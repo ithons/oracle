@@ -12,6 +12,7 @@ This repo now contains the v1 architecture foundation:
 - structured evidence and forecasting output models
 - versioned prompt templates and provider-neutral structured LLM forecasting engine
 - Gemini Interactions structured-output adapter, opt-in behind the CLI engine switch
+- registry-based tool policy, blind-stage enforcement, and local tool-result caching
 - robust log-odds forecast aggregation
 - fee-aware recommendation math
 - SQLAlchemy persistence schema

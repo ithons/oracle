@@ -24,6 +24,8 @@ from oracle.research.extraction import DeterministicEvidenceExtractor
 from oracle.research.planner import DeterministicResearchPlanner
 from oracle.research.schemas import ResearchPlan
 from oracle.research.source_cache import SourceCache, SourceDocument
+from oracle.tools.executor import ToolExecutor
+from oracle.tools.schemas import ToolRequest
 
 
 class StaticMarketClient:
@@ -71,30 +73,62 @@ class DeterministicResearchEngine:
         planner: DeterministicResearchPlanner | None = None,
         source_cache: SourceCache | None = None,
         extractor: DeterministicEvidenceExtractor | None = None,
+        tool_executor: ToolExecutor | None = None,
     ) -> None:
         self._planner = planner or DeterministicResearchPlanner()
         self._source_cache = source_cache or SourceCache(
             BlobStore(Path(gettempdir()) / "oracle-research-cache")
         )
         self._extractor = extractor or DeterministicEvidenceExtractor()
+        self._tool_executor = tool_executor
 
     async def plan(self, question: ForecastQuestion) -> ResearchPlan:
         return self._planner.plan(question)
 
     async def gather(self, plan: ResearchPlan) -> EvidenceGraph:
-        documents = tuple(
-            SourceDocument(
-                uri=f"local://research/{plan.market_ticker}/{task.dedup_key}",
-                title=f"Bootstrap research for {task.dedup_key}",
-                publisher="oracle",
-                content=f"Research task pending live tool integration: {task.question}",
-                credibility=0.45,
-                metadata={"task_id": task.task_id, "dedup_key": task.dedup_key},
-            )
-            for task in plan.tasks
-        )
+        documents = await self._gather_documents(plan)
         cached_documents = self._source_cache.put_many(documents)
         return self._extractor.extract(plan=plan, documents=cached_documents)
+
+    async def _gather_documents(self, plan: ResearchPlan) -> tuple[SourceDocument, ...]:
+        if self._tool_executor is None:
+            return _bootstrap_documents(plan)
+
+        documents: list[SourceDocument] = []
+        for task in plan.tasks:
+            specs = self._tool_executor.available_for_domains(
+                task.tool_domains,
+                ForecastPhase.BLIND,
+            )
+            for spec in specs:
+                result = await self._tool_executor.execute(
+                    ToolRequest(
+                        request_id=_tool_request_id(task.task_id, spec.tool_id),
+                        tool_id=spec.tool_id,
+                        phase=ForecastPhase.BLIND,
+                        query=task.question,
+                        task_id=task.task_id,
+                        dedup_key=task.dedup_key,
+                        freshness_required=task.freshness_required,
+                        parameters={
+                            "market_ticker": plan.market_ticker,
+                            "priority": task.priority.value,
+                        },
+                    )
+                )
+                documents.extend(
+                    document.model_copy(
+                        update={
+                            "metadata": {
+                                **document.metadata,
+                                "tool_cache_key": result.cache_key,
+                                "tool_cache_hit": result.cached,
+                            }
+                        }
+                    )
+                    for document in result.payload.documents
+                )
+        return tuple(documents) if documents else _bootstrap_documents(plan)
 
 
 @dataclass(frozen=True)
@@ -266,3 +300,21 @@ def _market_probability(reveal: MarketReveal) -> float | None:
         if total > 0:
             return yes_cost / total
     return None
+
+
+def _bootstrap_documents(plan: ResearchPlan) -> tuple[SourceDocument, ...]:
+    return tuple(
+        SourceDocument(
+            uri=f"local://research/{plan.market_ticker}/{task.dedup_key}",
+            title=f"Bootstrap research for {task.dedup_key}",
+            publisher="oracle",
+            content=f"Research task pending live tool integration: {task.question}",
+            credibility=0.45,
+            metadata={"task_id": task.task_id, "dedup_key": task.dedup_key},
+        )
+        for task in plan.tasks
+    )
+
+
+def _tool_request_id(task_id: str, tool_id: str) -> str:
+    return f"toolreq_{sha256_text(f'{task_id}:{tool_id}')[:24]}"

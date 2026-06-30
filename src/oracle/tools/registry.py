@@ -1,31 +1,98 @@
 from __future__ import annotations
 
+import tomllib
+from pathlib import Path
+
+from pydantic import Field, model_validator
+
 from oracle.core.types import ForecastPhase, OracleModel
 
 
+class ToolRegistryError(ValueError):
+    pass
+
+
+class ToolPermissionError(PermissionError):
+    pass
+
+
 class ToolSpec(OracleModel):
-    tool_id: str
+    tool_id: str = Field(alias="id")
     domain: str
     blind_allowed: bool
     market_visible_allowed: bool
-    cache_ttl_seconds: int
+    cache_ttl_seconds: int = Field(ge=0)
     requires_auth: bool = False
+    version: str = "v1"
+    aliases: tuple[str, ...] = ()
+    price_bearing: bool = False
+
+    @model_validator(mode="after")
+    def price_bearing_tools_are_not_blind_allowed(self) -> ToolSpec:
+        if self.price_bearing and self.blind_allowed:
+            raise ToolRegistryError("price-bearing tools must not be blind-stage allowed")
+        return self
 
     def is_allowed(self, phase: ForecastPhase) -> bool:
         if phase in {ForecastPhase.BLIND, ForecastPhase.BLIND_REVISION}:
             return self.blind_allowed
         return self.market_visible_allowed
 
+    def matches_any_domain(self, domains: tuple[str, ...]) -> bool:
+        normalized = {domain.strip().lower() for domain in domains}
+        candidates = {
+            self.tool_id.lower(),
+            self.domain.lower(),
+            *(alias.lower() for alias in self.aliases),
+        }
+        return bool(normalized & candidates)
+
 
 class ToolRegistry:
     def __init__(self, specs: tuple[ToolSpec, ...]) -> None:
-        self._specs = {spec.tool_id: spec for spec in specs}
+        self._specs = _index_specs(specs)
+
+    @classmethod
+    def from_toml(cls, path: Path) -> ToolRegistry:
+        with path.open("rb") as file:
+            raw = tomllib.load(file)
+        raw_tools = raw.get("tools")
+        if not isinstance(raw_tools, list):
+            raise ToolRegistryError(f"tool config must contain [[tools]] entries: {path}")
+        return cls(tuple(ToolSpec.model_validate(raw_tool) for raw_tool in raw_tools))
 
     def get(self, tool_id: str) -> ToolSpec:
         try:
             return self._specs[tool_id]
         except KeyError as exc:
-            raise KeyError(f"unknown tool: {tool_id}") from exc
+            raise ToolRegistryError(f"unknown tool: {tool_id}") from exc
 
     def allowed_for_phase(self, phase: ForecastPhase) -> tuple[ToolSpec, ...]:
         return tuple(spec for spec in self._specs.values() if spec.is_allowed(phase))
+
+    def allowed_for_domains(
+        self,
+        domains: tuple[str, ...],
+        phase: ForecastPhase,
+    ) -> tuple[ToolSpec, ...]:
+        specs = self.allowed_for_phase(phase)
+        if not domains:
+            return specs
+        return tuple(spec for spec in specs if spec.matches_any_domain(domains))
+
+    def assert_allowed(self, tool_id: str, phase: ForecastPhase) -> ToolSpec:
+        spec = self.get(tool_id)
+        if not spec.is_allowed(phase):
+            raise ToolPermissionError(
+                f"tool {tool_id} is not allowed during forecast phase {phase.value}"
+            )
+        return spec
+
+
+def _index_specs(specs: tuple[ToolSpec, ...]) -> dict[str, ToolSpec]:
+    by_id: dict[str, ToolSpec] = {}
+    for spec in specs:
+        if spec.tool_id in by_id:
+            raise ToolRegistryError(f"duplicate tool id: {spec.tool_id}")
+        by_id[spec.tool_id] = spec
+    return by_id
