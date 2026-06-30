@@ -1,0 +1,54 @@
+[project]
+name = "oracle-forecasting"
+version = "0.1.0"
+description = "Research-grade forecasting pipeline for Kalshi markets"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115.0",
+  "httpx>=0.27.0",
+  "pgvector>=0.3.0",
+  "psycopg[binary]>=3.2.0",
+  "pydantic>=2.8.0",
+  "sqlalchemy>=2.0.0",
+  "structlog>=24.0.0",
+  "typer>=0.12.0",
+  "uvicorn>=0.30.0",
+]
+
+[dependency-groups]
+dev = [
+  "hypothesis>=6.100.0",
+  "mypy>=1.10.0",
+  "pytest>=8.2.0",
+  "pytest-asyncio>=0.23.0",
+  "ruff>=0.5.0",
+]
+
+[project.scripts]
+oracle = "oracle.cli.main:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/oracle"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "C4", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+testpaths = ["tests"]
+asyncio_mode = "auto"

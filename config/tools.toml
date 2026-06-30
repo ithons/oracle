@@ -1,0 +1,34 @@
+[[tools]]
+id = "kalshi_market_metadata"
+domain = "market"
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 300
+
+[[tools]]
+id = "kalshi_market_prices"
+domain = "market"
+blind_allowed = false
+market_visible_allowed = true
+cache_ttl_seconds = 15
+
+[[tools]]
+id = "web_search"
+domain = "general"
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 3600
+
+[[tools]]
+id = "web_fetch"
+domain = "general"
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 86400
+
+[[tools]]
+id = "python_analysis"
+domain = "analysis"
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 0

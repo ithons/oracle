@@ -1,0 +1,21 @@
+[database]
+url = "postgresql+psycopg://oracle:oracle@localhost:5432/oracle"
+
+[storage]
+blob_dir = "data/blobs"
+
+[kalshi]
+base_url = "https://api.elections.kalshi.com/trade-api/v2"
+demo_base_url = "https://demo-api.kalshi.co/trade-api/v2"
+timeout_seconds = 20
+
+[llm]
+provider = "gemini"
+model = "gemini-3.1-pro-preview"
+reasoning_effort = "maximum"
+temperature = 0.2
+
+[forecasting]
+min_recommendation_edge = 0.02
+uncertainty_buffer = 0.01
+max_parallel_research_tasks = 12

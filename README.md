@@ -1,2 +1,43 @@
 # oracle
-research-grade forecasting pipeline for kalshi
+
+Research-grade forecasting pipeline for Kalshi markets.
+
+## Current implementation
+
+This repo now contains the v1 architecture foundation:
+
+- typed Pydantic domain schemas
+- Kalshi identifier parsing and market-question compilation
+- price quarantine checks for blind forecasting stages
+- structured evidence and forecasting output models
+- robust log-odds forecast aggregation
+- fee-aware recommendation math
+- SQLAlchemy persistence schema
+- content-addressed blob store
+- FastAPI and CLI scaffolding
+- unit tests for the critical invariants
+
+## Setup
+
+```bash
+uv sync --all-groups
+docker compose up -d postgres
+```
+
+## Checks
+
+Inside this sandbox, use the workspace cache:
+
+```bash
+UV_CACHE_DIR=.uv-cache uv run --no-sync pytest
+UV_CACHE_DIR=.uv-cache uv run --no-sync ruff check
+UV_CACHE_DIR=.uv-cache uv run --no-sync mypy src tests
+```
+
+## CLI
+
+```bash
+uv run oracle doctor
+uv run oracle parse KXEXAMPLE-26JUN30-YES
+uv run oracle compile-question path/to/kalshi_market.json
+```

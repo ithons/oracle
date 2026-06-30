@@ -1,0 +1,49 @@
+from __future__ import annotations
+
+import pytest
+
+from oracle.market.compiler import MarketCompiler
+from oracle.market.quarantine import PriceLeakageError, assert_price_blind
+from oracle.market.schemas import KalshiMarket, PriceSnapshot
+from oracle.market.urls import MarketIdentifierError, parse_market_identifier
+
+
+def test_parse_ticker() -> None:
+    identifier = parse_market_identifier("kxexample-26jun30-yes")
+
+    assert identifier.ticker == "KXEXAMPLE-26JUN30-YES"
+    assert identifier.source == "ticker"
+
+
+def test_parse_url_ticker_from_query() -> None:
+    identifier = parse_market_identifier("https://kalshi.com/markets/foo?ticker=KXABC-26DEC31-T1")
+
+    assert identifier.ticker == "KXABC-26DEC31-T1"
+
+
+def test_parse_invalid_identifier() -> None:
+    with pytest.raises(MarketIdentifierError):
+        parse_market_identifier("not a ticker")
+
+
+def test_market_compiler_redacts_price_snapshot() -> None:
+    market = KalshiMarket(
+        ticker="KXABC-26DEC31-T1",
+        event_ticker="KXABC",
+        title="Will the event happen?",
+        rules_primary="This market resolves Yes if the event happens.",
+        settlement_sources=("Official source",),
+        category="Politics",
+        price_snapshot=PriceSnapshot(yes_bid=0.4, yes_ask=0.45, volume=1000),
+    )
+
+    question = MarketCompiler().compile_question(market)
+
+    assert question.market_ticker == market.ticker
+    assert "price_snapshot" not in question.model_dump()
+    assert question.visibility.value == "blind"
+
+
+def test_price_quarantine_rejects_price_keys() -> None:
+    with pytest.raises(PriceLeakageError):
+        assert_price_blind({"title": "safe", "yes_bid": 0.42})

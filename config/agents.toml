@@ -1,0 +1,35 @@
+[[agents]]
+id = "base_rate"
+name = "Base-rate forecaster"
+role = "base_rate"
+weight = 1.1
+
+[[agents]]
+id = "domain_modeler"
+name = "Domain modeler"
+role = "domain_modeler"
+weight = 1.0
+
+[[agents]]
+id = "current_events"
+name = "Current-events researcher"
+role = "current_events"
+weight = 1.0
+
+[[agents]]
+id = "rules_analyst"
+name = "Resolution rules analyst"
+role = "rules_analyst"
+weight = 1.05
+
+[[agents]]
+id = "skeptic"
+name = "Skeptical forecaster"
+role = "skeptic"
+weight = 0.95
+
+[[agents]]
+id = "integrator"
+name = "Integrator"
+role = "integrator"
+weight = 1.15

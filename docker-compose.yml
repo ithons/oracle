@@ -1,0 +1,14 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: oracle
+      POSTGRES_PASSWORD: oracle
+      POSTGRES_DB: oracle
+    ports:
+      - "5432:5432"
+    volumes:
+      - oracle-postgres:/var/lib/postgresql/data
+
+volumes:
+  oracle-postgres:
