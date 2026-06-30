@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from typing import Annotated
 
 import typer
 
@@ -9,6 +11,24 @@ from oracle.config import load_settings
 from oracle.market.compiler import MarketCompiler
 from oracle.market.kalshi_client import parse_kalshi_market
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
+from oracle.orchestration.local import (
+    DeterministicForecastingEngine,
+    DeterministicResearchEngine,
+    StaticMarketClient,
+)
+from oracle.orchestration.workflow import OracleWorkflow
+from oracle.persistence.repositories import (
+    ForecastRunRepository,
+    build_config_hash,
+    build_run_id,
+)
+from oracle.persistence.session import (
+    create_db_engine,
+    create_schema,
+    create_session_factory,
+    session_scope,
+)
+from oracle.reporting.markdown import render_markdown_report
 
 app = typer.Typer(no_args_is_help=True)
 
@@ -39,9 +59,68 @@ def compile_question(market_json: Path) -> None:
 
 
 @app.command()
-def forecast(value: str) -> None:
+def forecast(
+    value: str,
+    market_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--market-json",
+            help="Run the workflow against a local Kalshi market JSON fixture.",
+        ),
+    ] = None,
+    persist: Annotated[
+        bool,
+        typer.Option(
+            "--persist/--no-persist",
+            help="Persist the run to the configured database.",
+        ),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit the full structured run result as JSON.",
+        ),
+    ] = False,
+) -> None:
     identifier = parse_market_identifier(value)
-    typer.echo(
-        "Forecast workflow is scaffolded. Configure concrete Kalshi, research, and LLM "
-        f"adapters to run market {identifier.ticker}."
+    if market_json is None:
+        typer.echo(
+            "Live forecasting adapters are not configured yet. Use --market-json to run the "
+            f"deterministic local workflow for {identifier.ticker}."
+        )
+        return
+    payload = json.loads(market_json.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise typer.BadParameter("market_json must contain a JSON object")
+    market = parse_kalshi_market(payload)
+    if market.ticker != identifier.ticker:
+        raise typer.BadParameter(
+            f"market_json ticker {market.ticker} does not match requested {identifier.ticker}"
+        )
+
+    result = asyncio.run(
+        OracleWorkflow(
+            market_client=StaticMarketClient(market),
+            research_engine=DeterministicResearchEngine(),
+            forecasting_engine=DeterministicForecastingEngine(),
+        ).run(identifier.ticker)
     )
+    if persist:
+        settings = load_settings()
+        engine = create_db_engine(settings.database.url)
+        create_schema(engine)
+        factory = create_session_factory(engine)
+        run_id = build_run_id(identifier.ticker, result.model_dump(mode="json"))
+        config_hash = build_config_hash(settings.model_dump(mode="json"))
+        with session_scope(factory) as session:
+            ForecastRunRepository(session).save_result(
+                run_id=run_id,
+                config_hash=config_hash,
+                result=result,
+            )
+        typer.echo(f"persisted run: {run_id}")
+    if json_output:
+        typer.echo(result.model_dump_json(indent=2))
+    else:
+        typer.echo(render_markdown_report(result))

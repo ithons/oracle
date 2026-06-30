@@ -1,0 +1,305 @@
+from __future__ import annotations
+
+from typing import cast
+
+from sqlalchemy.orm import Session
+
+from oracle.aggregation.schemas import AggregationResult
+from oracle.core.hashing import sha256_json
+from oracle.core.time import utc_now
+from oracle.core.types import JsonValue, RunStatus, StageStatus
+from oracle.evidence.schemas import EvidenceGraph
+from oracle.forecasting.schemas import Critique, ForecastEstimate
+from oracle.orchestration.workflow import ForecastRunResult
+from oracle.persistence.models import (
+    AgentRow,
+    AgentRunRow,
+    AggregationRow,
+    CritiqueRow,
+    EvidenceClaimRow,
+    EvidenceEdgeRow,
+    ForecastRow,
+    ForecastRunRow,
+    MarketRevealRow,
+    MarketRow,
+    RecommendationRow,
+    ResearchTaskRow,
+    RunStageRow,
+    SourceFetchRow,
+    SourceRow,
+)
+from oracle.recommendation.schemas import MarketReveal, Recommendation
+from oracle.research.schemas import ResearchPlan
+
+
+class ForecastRunRepository:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+        self._saved_agent_ids: set[str] = set()
+
+    def save_result(
+        self,
+        *,
+        run_id: str,
+        config_hash: str,
+        result: ForecastRunResult,
+    ) -> None:
+        now = utc_now()
+        question = result.question
+        self._session.merge(
+            MarketRow(
+                ticker=question.market_ticker,
+                event_ticker=question.event_ticker,
+                title=question.title,
+                rules=question.resolution_criteria,
+                settlement_sources=list(question.settlement_sources),
+                category=question.category,
+                close_time=question.close_time,
+                expected_expiration_time=question.expected_expiration_time,
+            )
+        )
+        self._session.merge(
+            ForecastRunRow(
+                id=run_id,
+                market_ticker=question.market_ticker,
+                status=RunStatus.COMPLETED.value,
+                config_hash=config_hash,
+                created_at=now,
+                completed_at=now,
+            )
+        )
+        self._save_stage(run_id, "question_compilation", result.question.model_dump(mode="json"))
+        self._save_research_plan(run_id, result.research_plan)
+        self._save_evidence(run_id, result.evidence)
+        self._save_forecasts(run_id, result.blind_forecasts)
+        self._save_critiques(run_id, result.critiques)
+        self._save_forecasts(run_id, result.blind_revisions)
+        self._save_aggregation(run_id, result.raw_aggregation)
+        self._save_market_reveal(run_id, result.market_reveal)
+        self._save_forecasts(run_id, result.market_aware_revisions)
+        self._save_aggregation(run_id, result.final_aggregation)
+        self._save_recommendation(run_id, result.recommendation)
+
+    def _save_stage(self, run_id: str, name: str, output: object) -> None:
+        self._session.merge(
+            RunStageRow(
+                run_id=run_id,
+                name=name,
+                status=StageStatus.COMPLETED.value,
+                input_hash=None,
+                output_hash=sha256_json(_json_value(output)),
+                retry_count=0,
+                started_at=utc_now(),
+                completed_at=utc_now(),
+            )
+        )
+
+    def _save_research_plan(self, run_id: str, plan: ResearchPlan) -> None:
+        self._save_stage(run_id, "research_planning", plan.model_dump(mode="json"))
+        for task in plan.tasks:
+            self._session.merge(
+                ResearchTaskRow(
+                    id=task.task_id,
+                    run_id=run_id,
+                    question=task.question,
+                    tool_policy={
+                        "priority": task.priority.value,
+                        "tool_domains": list(task.tool_domains),
+                        "freshness_required": task.freshness_required,
+                        "dedup_key": task.dedup_key,
+                    },
+                    status=task.status.value,
+                    result_artifact_hash=None,
+                )
+            )
+
+    def _save_evidence(self, run_id: str, graph: EvidenceGraph) -> None:
+        self._save_stage(run_id, "evidence_gathering", graph.model_dump(mode="json"))
+        for source in graph.sources:
+            self._session.merge(
+                SourceRow(
+                    id=source.source_id,
+                    canonical_uri=source.uri,
+                    publisher=source.publisher,
+                    title=source.title,
+                    credibility_prior=source.credibility,
+                )
+            )
+        for fetch in graph.fetches:
+            self._session.merge(
+                SourceFetchRow(
+                    id=fetch.fetch_id,
+                    source_id=fetch.source_id,
+                    fetched_at=fetch.fetched_at,
+                    published_at=fetch.published_at,
+                    content_hash=fetch.content_hash,
+                    raw_artifact_hash=fetch.raw_artifact_hash,
+                    metadata_json=_json_object(fetch.metadata),
+                )
+            )
+        for claim in graph.claims:
+            self._session.merge(
+                EvidenceClaimRow(
+                    id=claim.claim_id,
+                    run_id=run_id,
+                    source_id=claim.source_id,
+                    fetch_id=claim.fetch_id,
+                    text=claim.text,
+                    stance=claim.stance.value,
+                    confidence=claim.confidence,
+                    credibility=claim.credibility,
+                    recency=claim.recency,
+                    importance=claim.importance,
+                    extracted_at=claim.extracted_at,
+                )
+            )
+        for edge in graph.edges:
+            self._session.add(
+                EvidenceEdgeRow(
+                    source_claim_id=edge.source_claim_id,
+                    target_claim_id=edge.target_claim_id,
+                    edge_type=edge.edge_type.value,
+                    confidence=edge.confidence,
+                )
+            )
+
+    def _save_forecasts(self, run_id: str, forecasts: tuple[ForecastEstimate, ...]) -> None:
+        for forecast in forecasts:
+            self._save_agent(
+                agent_id=forecast.agent_id,
+                name=forecast.agent_id.replace("_", " ").title(),
+                role=forecast.role.value,
+            )
+            agent_run_id = f"agent-run:{forecast.forecast_id}"
+            payload = forecast.model_dump(mode="json")
+            self._session.merge(
+                AgentRunRow(
+                    id=agent_run_id,
+                    run_id=run_id,
+                    agent_id=forecast.agent_id,
+                    phase=forecast.phase.value,
+                    input_hash=sha256_json(_json_value(forecast.evidence_ids)),
+                    output_hash=sha256_json(_json_value(payload)),
+                    model="deterministic",
+                    latency_ms=0,
+                )
+            )
+            self._session.merge(
+                ForecastRow(
+                    id=forecast.forecast_id,
+                    run_id=run_id,
+                    agent_run_id=agent_run_id,
+                    phase=forecast.phase.value,
+                    probability=forecast.probability,
+                    interval_lower=forecast.interval_lower,
+                    interval_upper=forecast.interval_upper,
+                    confidence=forecast.confidence,
+                    payload=_json_object(payload),
+                    locked=int(forecast.locked),
+                )
+            )
+
+    def _save_critiques(self, run_id: str, critiques: tuple[Critique, ...]) -> None:
+        self._save_stage(
+            run_id,
+            "peer_critique",
+            [critique.model_dump(mode="json") for critique in critiques],
+        )
+        for critique in critiques:
+            self._save_agent(
+                agent_id=critique.critic_agent_id,
+                name=critique.critic_agent_id.replace("_", " ").title(),
+                role="critic",
+            )
+            self._session.merge(
+                CritiqueRow(
+                    id=critique.critique_id,
+                    run_id=run_id,
+                    critic_agent_id=critique.critic_agent_id,
+                    target_forecast_id=critique.target_forecast_id,
+                    payload=_json_object(critique.model_dump(mode="json")),
+                )
+            )
+
+    def _save_agent(self, *, agent_id: str, name: str, role: str) -> None:
+        if agent_id in self._saved_agent_ids:
+            return
+        self._saved_agent_ids.add(agent_id)
+        self._session.merge(
+            AgentRow(
+                id=agent_id,
+                name=name,
+                role=role,
+                version="deterministic-v1",
+            )
+        )
+
+    def _save_aggregation(self, run_id: str, aggregation: AggregationResult) -> None:
+        self._save_stage(
+            run_id,
+            f"{aggregation.phase.value}_aggregation",
+            aggregation.model_dump(mode="json"),
+        )
+        self._session.add(
+            AggregationRow(
+                run_id=run_id,
+                phase=aggregation.phase.value,
+                method=aggregation.method,
+                probability=aggregation.probability,
+                interval_lower=aggregation.interval_lower,
+                interval_upper=aggregation.interval_upper,
+                weights=aggregation.weights,
+                diagnostics=_json_object(aggregation.diagnostics),
+            )
+        )
+
+    def _save_market_reveal(self, run_id: str, reveal: MarketReveal) -> None:
+        self._save_stage(run_id, "market_reveal", reveal.model_dump(mode="json"))
+        self._session.add(
+            MarketRevealRow(
+                run_id=run_id,
+                revealed_at=reveal.revealed_at,
+                yes_bid=reveal.yes_bid,
+                yes_ask=reveal.yes_ask,
+                no_bid=reveal.no_bid,
+                no_ask=reveal.no_ask,
+                depth=reveal.depth,
+                spread=reveal.spread,
+                payload=_json_object(reveal.model_dump(mode="json")),
+            )
+        )
+
+    def _save_recommendation(self, run_id: str, recommendation: Recommendation) -> None:
+        self._save_stage(run_id, "recommendation", recommendation.model_dump(mode="json"))
+        self._session.add(
+            RecommendationRow(
+                run_id=run_id,
+                action=recommendation.action.value,
+                executable_price=recommendation.executable_price,
+                expected_edge=recommendation.expected_edge,
+                conservative_edge=recommendation.conservative_edge,
+                diagnostics=_json_object(recommendation.diagnostics),
+            )
+        )
+
+
+def build_run_id(market_ticker: str, payload: object) -> str:
+    return sha256_json(
+        {
+            "market_ticker": market_ticker,
+            "payload": _json_value(payload),
+            "created_at": utc_now().isoformat(),
+        }
+    )[:32]
+
+
+def build_config_hash(config: object) -> str:
+    return sha256_json(_json_value(config))
+
+
+def _json_value(value: object) -> JsonValue:
+    return cast(JsonValue, value)
+
+
+def _json_object(value: object) -> dict[str, object]:
+    return cast(dict[str, object], value)

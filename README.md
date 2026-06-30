@@ -40,4 +40,5 @@ UV_CACHE_DIR=.uv-cache uv run --no-sync mypy src tests
 uv run oracle doctor
 uv run oracle parse KXEXAMPLE-26JUN30-YES
 uv run oracle compile-question path/to/kalshi_market.json
+uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
 ```
