@@ -38,8 +38,9 @@ from oracle.research.schemas import ResearchPlan
 
 
 class ForecastRunRepository:
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, blob_store: BlobStore | None = None) -> None:
         self._session = session
+        self._blob_store = blob_store
         self._saved_agent_ids: set[str] = set()
 
     def save_result(
@@ -131,6 +132,7 @@ class ForecastRunRepository:
                 )
             )
         for fetch in graph.fetches:
+            self._save_artifact_if_available(fetch.raw_artifact_hash, "application/json")
             self._session.merge(
                 SourceFetchRow(
                     id=fetch.fetch_id,
@@ -236,6 +238,18 @@ class ForecastRunRepository:
                 name=name,
                 role=role,
                 version="deterministic-v1",
+            )
+        )
+
+    def _save_artifact_if_available(self, digest: str, content_type: str) -> None:
+        if self._blob_store is None:
+            return
+        self._session.merge(
+            ArtifactRow(
+                sha256=digest,
+                content_type=content_type,
+                byte_count=self._blob_store.byte_count(digest),
+                created_at=utc_now(),
             )
         )
 

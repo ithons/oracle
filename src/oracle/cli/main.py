@@ -32,6 +32,7 @@ from oracle.persistence.session import (
     session_scope,
 )
 from oracle.reporting.markdown import render_markdown_report
+from oracle.research.source_cache import SourceCache
 
 app = typer.Typer(no_args_is_help=True)
 
@@ -162,22 +163,25 @@ def forecast(
             f"market_json ticker {market.ticker} does not match requested {identifier.ticker}"
         )
 
+    settings = load_settings()
+    blob_store = BlobStore(settings.storage.blob_dir)
     result = asyncio.run(
         OracleWorkflow(
             market_client=StaticMarketClient(market),
-            research_engine=DeterministicResearchEngine(),
+            research_engine=DeterministicResearchEngine(
+                source_cache=SourceCache(blob_store),
+            ),
             forecasting_engine=DeterministicForecastingEngine(),
         ).run(identifier.ticker)
     )
     if persist:
-        settings = load_settings()
         engine = create_db_engine(settings.database.url)
         create_schema(engine)
         factory = create_session_factory(engine)
         run_id = build_run_id(identifier.ticker, result.model_dump(mode="json"))
         config_hash = build_config_hash(settings.model_dump(mode="json"))
         with session_scope(factory) as session:
-            ForecastRunRepository(session).save_result(
+            ForecastRunRepository(session, blob_store).save_result(
                 run_id=run_id,
                 config_hash=config_hash,
                 result=result,

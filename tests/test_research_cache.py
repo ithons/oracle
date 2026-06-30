@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+from sqlalchemy import create_engine, select
+
+from oracle.core.hashing import sha256_json
+from oracle.market.schemas import ForecastQuestion, KalshiMarket, PriceSnapshot
+from oracle.orchestration.local import (
+    DeterministicForecastingEngine,
+    DeterministicResearchEngine,
+    StaticMarketClient,
+)
+from oracle.orchestration.workflow import OracleWorkflow
+from oracle.persistence.blob_store import BlobStore
+from oracle.persistence.models import ArtifactRow, SourceFetchRow
+from oracle.persistence.repositories import ForecastRunRepository
+from oracle.persistence.session import create_schema, create_session_factory, session_scope
+from oracle.research.extraction import DeterministicEvidenceExtractor
+from oracle.research.planner import DeterministicResearchPlanner
+from oracle.research.source_cache import SourceCache, SourceDocument, normalize_source_uri
+
+
+def test_normalize_source_uri_sorts_query_and_strips_fragment() -> None:
+    assert (
+        normalize_source_uri("HTTPS://Example.COM/path?b=2&a=1#section")
+        == "https://example.com/path?a=1&b=2"
+    )
+
+
+def test_source_cache_deduplicates_identical_fetches(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    cache = SourceCache(BlobStore(tmp_path))
+    docs = (
+        SourceDocument(uri="https://example.com?a=1&b=2", content="Same claim.", credibility=0.7),
+        SourceDocument(
+            uri="https://EXAMPLE.com?b=2&a=1#frag",
+            content="Same claim.",
+            credibility=0.7,
+        ),
+    )
+
+    cached = cache.put_many(docs)
+
+    assert len(cached) == 1
+    assert cached[0].source.uri == "https://example.com/?a=1&b=2"
+
+
+def test_extractor_links_claims_to_source_fetches(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    question = ForecastQuestion(
+        market_ticker="KXABC-26DEC31-T1",
+        title="Will the event happen?",
+        proposition="Will the event happen?",
+        resolution_criteria="Will the event happen?",
+        settlement_sources=(),
+    )
+    plan = DeterministicResearchPlanner().plan(question)
+    task = plan.tasks[0]
+    cache = SourceCache(BlobStore(tmp_path))
+    cached = cache.put_many(
+        (
+            SourceDocument(
+                uri="local://source",
+                content="Authoritative source says this is the resolution criterion.",
+                credibility=0.8,
+                metadata={"task_id": task.task_id, "dedup_key": task.dedup_key},
+            ),
+        )
+    )
+
+    graph = DeterministicEvidenceExtractor().extract(plan=plan, documents=cached)
+
+    assert graph.claims
+    assert graph.claims[0].fetch_id == cached[0].fetch.fetch_id
+    assert graph.sources[0].source_id == cached[0].source.source_id
+    assert graph.fetches[0].raw_artifact_hash == cached[0].fetch.raw_artifact_hash
+
+
+async def test_run_repository_can_persist_source_fetch_artifacts(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    blob_store = BlobStore(tmp_path)
+    source_cache = SourceCache(blob_store)
+    result = await OracleWorkflow(
+        market_client=StaticMarketClient(
+            KalshiMarket(
+                ticker="KXABC-26DEC31-T1",
+                title="Will the event happen?",
+                rules_primary="Resolves Yes if the event happens.",
+                settlement_sources=("Official source",),
+                price_snapshot=PriceSnapshot(yes_bid=0.4, yes_ask=0.45, no_ask=0.58),
+            )
+        ),
+        research_engine=DeterministicResearchEngine(source_cache=source_cache),
+        forecasting_engine=DeterministicForecastingEngine(),
+    ).run("KXABC-26DEC31-T1")
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+
+    with session_scope(factory) as session:
+        ForecastRunRepository(session, blob_store).save_result(
+            run_id="research-cache-run",
+            config_hash=sha256_json({"test": True}),
+            result=result,
+        )
+
+    with session_scope(factory) as session:
+        fetches = session.scalars(select(SourceFetchRow)).all()
+        artifacts = session.scalars(select(ArtifactRow)).all()
+
+    assert fetches
+    assert {fetch.raw_artifact_hash for fetch in fetches}.issubset(
+        {artifact.sha256 for artifact in artifacts}
+    )

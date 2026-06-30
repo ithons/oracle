@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import gettempdir
 
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.hashing import sha256_text
 from oracle.core.probability import clamp_probability
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase
-from oracle.evidence.schemas import EvidenceClaim, EvidenceGraph, EvidenceStance, Source
+from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.schemas import (
     DEFAULT_AGENT_ROSTER,
     AgentRole,
@@ -16,9 +18,12 @@ from oracle.forecasting.schemas import (
     ForecastEstimate,
 )
 from oracle.market.schemas import ForecastQuestion, KalshiMarket
+from oracle.persistence.blob_store import BlobStore
 from oracle.recommendation.schemas import MarketReveal
+from oracle.research.extraction import DeterministicEvidenceExtractor
 from oracle.research.planner import DeterministicResearchPlanner
 from oracle.research.schemas import ResearchPlan
+from oracle.research.source_cache import SourceCache, SourceDocument
 
 
 class StaticMarketClient:
@@ -61,36 +66,35 @@ class StaticMarketClient:
 
 
 class DeterministicResearchEngine:
-    def __init__(self, planner: DeterministicResearchPlanner | None = None) -> None:
+    def __init__(
+        self,
+        planner: DeterministicResearchPlanner | None = None,
+        source_cache: SourceCache | None = None,
+        extractor: DeterministicEvidenceExtractor | None = None,
+    ) -> None:
         self._planner = planner or DeterministicResearchPlanner()
+        self._source_cache = source_cache or SourceCache(
+            BlobStore(Path(gettempdir()) / "oracle-research-cache")
+        )
+        self._extractor = extractor or DeterministicEvidenceExtractor()
 
     async def plan(self, question: ForecastQuestion) -> ResearchPlan:
         return self._planner.plan(question)
 
     async def gather(self, plan: ResearchPlan) -> EvidenceGraph:
-        source = Source(
-            source_id=f"source:{plan.market_ticker}:bootstrap",
-            uri=f"local://research/{plan.market_ticker}",
-            publisher="oracle",
-            title="Deterministic bootstrap research",
-            credibility=0.45,
-        )
-        claims = tuple(
-            EvidenceClaim(
-                claim_id=f"claim:{task.task_id}",
-                text=f"Research task pending live tool integration: {task.question}",
-                source_id=source.source_id,
-                fetch_id=None,
-                stance=EvidenceStance.BACKGROUND,
-                confidence=0.35,
-                credibility=source.credibility,
-                recency=0.5,
-                importance=0.5,
-                extracted_at=utc_now(),
+        documents = tuple(
+            SourceDocument(
+                uri=f"local://research/{plan.market_ticker}/{task.dedup_key}",
+                title=f"Bootstrap research for {task.dedup_key}",
+                publisher="oracle",
+                content=f"Research task pending live tool integration: {task.question}",
+                credibility=0.45,
+                metadata={"task_id": task.task_id, "dedup_key": task.dedup_key},
             )
             for task in plan.tasks
         )
-        return EvidenceGraph(claims=claims, sources=(source,))
+        cached_documents = self._source_cache.put_many(documents)
+        return self._extractor.extract(plan=plan, documents=cached_documents)
 
 
 @dataclass(frozen=True)
