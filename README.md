@@ -10,6 +10,7 @@ This repo now contains the v1 architecture foundation:
 - Kalshi identifier parsing and market-question compilation
 - price quarantine checks for blind forecasting stages
 - structured evidence and forecasting output models
+- versioned prompt templates and provider-neutral structured LLM forecasting engine
 - robust log-odds forecast aggregation
 - fee-aware recommendation math
 - SQLAlchemy persistence schema

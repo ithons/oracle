@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import TypeVar, cast
+
+import pytest
+from pydantic import BaseModel
+
+from oracle.aggregation.schemas import AggregationResult
+from oracle.core.time import utc_now
+from oracle.core.types import ForecastPhase, JsonValue
+from oracle.evidence.schemas import EvidenceGraph
+from oracle.forecasting.drafts import CritiqueDraft, ForecastDraft
+from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
+from oracle.forecasting.schemas import AgentRole, AgentSpec
+from oracle.llm.prompts import PromptRegistry, PromptRenderError
+from oracle.market.schemas import ForecastQuestion
+from oracle.recommendation.schemas import MarketReveal
+
+T = TypeVar("T", bound=BaseModel)
+
+
+def test_prompt_registry_renders_template() -> None:
+    registry = PromptRegistry.from_dir(Path("prompts"))
+
+    rendered = registry.get("blind_forecast").render(
+        {
+            "agent_json": "{}",
+            "question_json": "{}",
+            "evidence_json": "{}",
+        }
+    )
+
+    assert rendered.name == "blind_forecast"
+    assert rendered.version == "1"
+    assert "Do not use Kalshi prices" in rendered.messages[0]
+    assert rendered.input_hash
+
+
+def test_prompt_render_requires_all_context_keys() -> None:
+    registry = PromptRegistry.from_dir(Path("prompts"))
+
+    with pytest.raises(PromptRenderError):
+        registry.get("blind_forecast").render({"agent_json": "{}"})
+
+
+async def test_structured_llm_forecasting_engine_controls_ids_and_phases() -> None:
+    client = FakeStructuredLLMClient()
+    agent = AgentSpec(
+        agent_id="base_rate",
+        name="Base-rate forecaster",
+        role=AgentRole.BASE_RATE,
+    )
+    engine = StructuredLLMForecastingEngine(
+        client=client,
+        prompts=PromptRegistry.from_dir(Path("prompts")),
+        agents=(agent,),
+    )
+    question = ForecastQuestion(
+        market_ticker="KXABC-26DEC31-T1",
+        title="Will the event happen?",
+        proposition="Will the event happen?",
+        resolution_criteria="Resolves Yes if the event happens.",
+        settlement_sources=("Official source",),
+    )
+    evidence = EvidenceGraph()
+
+    blind = await engine.blind_forecasts(question, evidence)
+    critiques = await engine.critiques(question, evidence, blind)
+    revisions = await engine.blind_revisions(question, evidence, blind, critiques)
+    market_aware = await engine.market_aware_revisions(
+        question,
+        evidence,
+        AggregationResult(
+            method="test",
+            phase=ForecastPhase.BLIND_REVISION,
+            probability=0.52,
+            interval_lower=0.4,
+            interval_upper=0.64,
+            weights={"base_rate": 1.0},
+            disagreement=0.0,
+            consensus_level=1.0,
+            diagnostics={},
+        ),
+        MarketReveal(market_ticker="KXABC-26DEC31-T1", revealed_at=utc_now()),
+    )
+
+    assert blind[0].locked
+    assert blind[0].agent_id == "base_rate"
+    assert blind[0].phase is ForecastPhase.BLIND
+    assert critiques[0].target_forecast_id == blind[0].forecast_id
+    assert critiques[0].critic_agent_id == "critic:base_rate"
+    assert revisions[0].phase is ForecastPhase.BLIND_REVISION
+    assert market_aware[0].phase is ForecastPhase.MARKET_AWARE
+    assert [call.prompt_name for call in client.calls] == [
+        "blind_forecast",
+        "critique",
+        "blind_revision",
+        "market_aware_revision",
+    ]
+
+
+class FakeStructuredLLMClient:
+    def __init__(self) -> None:
+        self.calls: list[FakeCall] = []
+
+    async def complete_schema(
+        self,
+        *,
+        prompt_name: str,
+        prompt_version: str,
+        messages: tuple[str, ...],
+        response_model: type[T],
+        metadata: Mapping[str, JsonValue],
+    ) -> T:
+        self.calls.append(
+            FakeCall(
+                prompt_name=prompt_name,
+                prompt_version=prompt_version,
+                messages=messages,
+                metadata=dict(metadata),
+            )
+        )
+        if response_model is ForecastDraft:
+            return cast(
+                T,
+                ForecastDraft(
+                    probability=0.52,
+                    interval_lower=0.4,
+                    interval_upper=0.64,
+                    confidence=0.7,
+                    effective_sample_size=5.0,
+                    major_assumptions=("Assumption",),
+                    key_uncertainties=("Uncertainty",),
+                    reasoning_summary="Concise summary.",
+                    estimated_calibration=0.6,
+                    evidence_ids=("claim_1",),
+                ),
+            )
+        if response_model is CritiqueDraft:
+            return cast(
+                T,
+                CritiqueDraft(
+                    issues=("Potential overconfidence.",),
+                    missed_evidence_ids=("claim_2",),
+                    overconfidence_risk=0.7,
+                    settlement_rule_risk=0.2,
+                    recommended_revision="Widen interval.",
+                ),
+            )
+        raise AssertionError(f"unexpected response model: {response_model}")
+
+
+class FakeCall(BaseModel):
+    prompt_name: str
+    prompt_version: str
+    messages: tuple[str, ...]
+    metadata: dict[str, JsonValue]
