@@ -9,7 +9,8 @@ import typer
 
 from oracle.config import load_settings
 from oracle.market.compiler import MarketCompiler
-from oracle.market.kalshi_client import parse_kalshi_market
+from oracle.market.ingestion import MarketIngestionService
+from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.orchestration.local import (
     DeterministicForecastingEngine,
@@ -17,8 +18,10 @@ from oracle.orchestration.local import (
     StaticMarketClient,
 )
 from oracle.orchestration.workflow import OracleWorkflow
+from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.repositories import (
     ForecastRunRepository,
+    MarketSnapshotRepository,
     build_config_hash,
     build_run_id,
 )
@@ -56,6 +59,66 @@ def compile_question(market_json: Path) -> None:
     market = parse_kalshi_market(payload)
     question = MarketCompiler().compile_question(market)
     typer.echo(question.model_dump_json(indent=2))
+
+
+@app.command("ingest-market")
+def ingest_market(
+    value: str,
+    market_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--market-json",
+            help="Ingest a local Kalshi market payload instead of calling the live API.",
+        ),
+    ] = None,
+    include_orderbook: Annotated[
+        bool,
+        typer.Option(
+            "--include-orderbook/--no-include-orderbook",
+            help="Fetch and store the live Kalshi orderbook artifact.",
+        ),
+    ] = False,
+    persist: Annotated[
+        bool,
+        typer.Option(
+            "--persist/--no-persist",
+            help="Persist the private market snapshot to the configured database.",
+        ),
+    ] = False,
+) -> None:
+    identifier = parse_market_identifier(value)
+    settings = load_settings()
+    blob_store = BlobStore(settings.storage.blob_dir)
+    service = MarketIngestionService(blob_store=blob_store)
+    if market_json is not None:
+        payload = json.loads(market_json.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise typer.BadParameter("market_json must contain a JSON object")
+        result = service.ingest_payload(raw_market=payload)
+    else:
+        client = KalshiClient(
+            base_url=settings.kalshi.base_url,
+            timeout_seconds=settings.kalshi.timeout_seconds,
+        )
+        result = asyncio.run(
+            service.ingest_live(
+                ticker=identifier.ticker,
+                client=client,
+                include_orderbook=include_orderbook,
+            )
+        )
+    if result.market.ticker != identifier.ticker:
+        raise typer.BadParameter(
+            f"ingested ticker {result.market.ticker} does not match requested {identifier.ticker}"
+        )
+    if persist:
+        engine = create_db_engine(settings.database.url)
+        create_schema(engine)
+        factory = create_session_factory(engine)
+        with session_scope(factory) as session:
+            MarketSnapshotRepository(session, blob_store).save_ingestion(result)
+        typer.echo(f"persisted market snapshot: {result.raw_market_hash}")
+    typer.echo(result.question.model_dump_json(indent=2))
 
 
 @app.command()

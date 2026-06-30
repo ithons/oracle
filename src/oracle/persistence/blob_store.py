@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import cast
 
 from oracle.core.hashing import canonical_json, sha256_bytes, sha256_json
 from oracle.core.types import JsonValue
@@ -28,6 +30,12 @@ class BlobStore:
 
     def get_bytes(self, digest: str) -> bytes:
         return self._path_for(digest).read_bytes()
+
+    def get_json(self, digest: str) -> JsonValue:
+        return cast(JsonValue, json.loads(self._path_for(digest).read_text(encoding="utf-8")))
+
+    def byte_count(self, digest: str) -> int:
+        return self._path_for(digest).stat().st_size
 
     def _path_for(self, digest: str) -> Path:
         if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):

@@ -10,11 +10,15 @@ from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, RunStatus, StageStatus
 from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.schemas import Critique, ForecastEstimate
+from oracle.market.ingestion import MarketIngestionResult
+from oracle.market.schemas import KalshiMarket, PriceSnapshot
 from oracle.orchestration.workflow import ForecastRunResult
+from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.models import (
     AgentRow,
     AgentRunRow,
     AggregationRow,
+    ArtifactRow,
     CritiqueRow,
     EvidenceClaimRow,
     EvidenceEdgeRow,
@@ -22,6 +26,7 @@ from oracle.persistence.models import (
     ForecastRunRow,
     MarketRevealRow,
     MarketRow,
+    MarketSnapshotRow,
     RecommendationRow,
     ResearchTaskRow,
     RunStageRow,
@@ -283,6 +288,52 @@ class ForecastRunRepository:
         )
 
 
+class MarketSnapshotRepository:
+    def __init__(self, session: Session, blob_store: BlobStore) -> None:
+        self._session = session
+        self._blob_store = blob_store
+
+    def save_ingestion(self, result: MarketIngestionResult) -> None:
+        self._save_market(result.market)
+        self._save_artifact(result.raw_market_hash, "application/json")
+        if result.raw_orderbook_hash is not None:
+            self._save_artifact(result.raw_orderbook_hash, "application/json")
+        self._session.add(
+            MarketSnapshotRow(
+                market_ticker=result.market.ticker,
+                fetched_at=result.fetched_at,
+                visibility_phase=result.visibility.value,
+                raw_artifact_hash=result.raw_market_hash,
+                price_fields=_price_fields(result.market.price_snapshot),
+                orderbook_artifact_hash=result.raw_orderbook_hash,
+            )
+        )
+
+    def _save_market(self, market: KalshiMarket) -> None:
+        self._session.merge(
+            MarketRow(
+                ticker=market.ticker,
+                event_ticker=market.event_ticker,
+                title=market.title,
+                rules=_market_rules(market),
+                settlement_sources=list(market.settlement_sources),
+                category=market.category,
+                close_time=market.close_time,
+                expected_expiration_time=market.expected_expiration_time,
+            )
+        )
+
+    def _save_artifact(self, digest: str, content_type: str) -> None:
+        self._session.merge(
+            ArtifactRow(
+                sha256=digest,
+                content_type=content_type,
+                byte_count=self._blob_store.byte_count(digest),
+                created_at=utc_now(),
+            )
+        )
+
+
 def build_run_id(market_ticker: str, payload: object) -> str:
     return sha256_json(
         {
@@ -295,6 +346,26 @@ def build_run_id(market_ticker: str, payload: object) -> str:
 
 def build_config_hash(config: object) -> str:
     return sha256_json(_json_value(config))
+
+
+def _market_rules(market: KalshiMarket) -> str | None:
+    parts = [part for part in (market.rules_primary, market.rules_secondary) if part]
+    return "\n\n".join(parts) if parts else None
+
+
+def _price_fields(snapshot: PriceSnapshot | None) -> dict[str, float | None]:
+    if snapshot is None:
+        return {}
+    return {
+        "yes_bid": snapshot.yes_bid,
+        "yes_ask": snapshot.yes_ask,
+        "no_bid": snapshot.no_bid,
+        "no_ask": snapshot.no_ask,
+        "last_price": snapshot.last_price,
+        "volume": snapshot.volume,
+        "open_interest": snapshot.open_interest,
+        "liquidity": snapshot.liquidity,
+    }
 
 
 def _json_value(value: object) -> JsonValue:
