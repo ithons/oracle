@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
 from oracle.config import load_settings
+from oracle.core.time import utc_now
+from oracle.evaluation.schemas import MarketOutcome
 from oracle.market.compiler import MarketCompiler
 from oracle.market.ingestion import MarketIngestionService
 from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
@@ -20,6 +23,7 @@ from oracle.orchestration.local import (
 from oracle.orchestration.workflow import OracleWorkflow
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.repositories import (
+    EvaluationRepository,
     ForecastRunRepository,
     MarketSnapshotRepository,
     build_config_hash,
@@ -191,3 +195,63 @@ def forecast(
         typer.echo(result.model_dump_json(indent=2))
     else:
         typer.echo(render_markdown_report(result))
+
+
+@app.command("record-outcome")
+def record_outcome(
+    market_ticker: str,
+    outcome: Annotated[
+        str,
+        typer.Argument(help="Resolved outcome: yes/true/1 or no/false/0."),
+    ],
+    resolved_at: Annotated[
+        str | None,
+        typer.Option(
+            "--resolved-at",
+            help="ISO timestamp. Defaults to current UTC time.",
+        ),
+    ] = None,
+) -> None:
+    parsed_outcome = _parse_outcome(outcome)
+    parsed_resolved_at = (
+        datetime.fromisoformat(resolved_at.replace("Z", "+00:00"))
+        if resolved_at is not None
+        else utc_now()
+    )
+    settings = load_settings()
+    engine = create_db_engine(settings.database.url)
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    market_outcome = MarketOutcome(
+        market_ticker=market_ticker,
+        resolved_at=parsed_resolved_at,
+        outcome=parsed_outcome,
+    )
+    with session_scope(factory) as session:
+        EvaluationRepository(session).save_outcome(market_outcome)
+    typer.echo(f"recorded outcome: {market_ticker}={'YES' if parsed_outcome else 'NO'}")
+
+
+@app.command("evaluate-run")
+def evaluate_run(run_id: str) -> None:
+    settings = load_settings()
+    engine = create_db_engine(settings.database.url)
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        evaluations = EvaluationRepository(session).evaluate_run(run_id)
+    typer.echo(
+        json.dumps(
+            [evaluation.model_dump(mode="json") for evaluation in evaluations],
+            indent=2,
+        )
+    )
+
+
+def _parse_outcome(value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in {"yes", "true", "1", "y"}:
+        return True
+    if normalized in {"no", "false", "0", "n"}:
+        return False
+    raise typer.BadParameter("outcome must be yes/true/1 or no/false/0")

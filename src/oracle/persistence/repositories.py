@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from typing import cast
 
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, RunStatus, StageStatus
+from oracle.evaluation.schemas import ForecastEvaluation, MarketOutcome
+from oracle.evaluation.service import evaluate_probability
 from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.schemas import Critique, ForecastEstimate
 from oracle.market.ingestion import MarketIngestionResult
@@ -20,6 +23,7 @@ from oracle.persistence.models import (
     AggregationRow,
     ArtifactRow,
     CritiqueRow,
+    EvaluationRow,
     EvidenceClaimRow,
     EvidenceEdgeRow,
     ForecastRow,
@@ -27,6 +31,7 @@ from oracle.persistence.models import (
     MarketRevealRow,
     MarketRow,
     MarketSnapshotRow,
+    OutcomeRow,
     RecommendationRow,
     ResearchTaskRow,
     RunStageRow,
@@ -346,6 +351,72 @@ class MarketSnapshotRepository:
                 created_at=utc_now(),
             )
         )
+
+
+class EvaluationRepository:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def save_outcome(self, outcome: MarketOutcome) -> None:
+        self._session.merge(
+            OutcomeRow(
+                market_ticker=outcome.market_ticker,
+                resolved_at=outcome.resolved_at,
+                outcome=int(outcome.outcome),
+                settlement_payload=_json_object(outcome.settlement_payload),
+            )
+        )
+
+    def evaluate_run(self, run_id: str) -> tuple[ForecastEvaluation, ...]:
+        self._session.flush()
+        run = self._session.get(ForecastRunRow, run_id)
+        if run is None:
+            raise ValueError(f"unknown forecast run: {run_id}")
+        outcome_row = self._session.get(OutcomeRow, run.market_ticker)
+        if outcome_row is None:
+            raise ValueError(f"no outcome recorded for market: {run.market_ticker}")
+        outcome = MarketOutcome(
+            market_ticker=outcome_row.market_ticker,
+            resolved_at=outcome_row.resolved_at,
+            outcome=bool(outcome_row.outcome),
+            settlement_payload=_json_value(outcome_row.settlement_payload),
+        )
+        aggregation_rows = tuple(
+            self._session.scalars(
+                select(AggregationRow).where(AggregationRow.run_id == run_id)
+            )
+        )
+        evaluations = tuple(
+            evaluate_probability(
+                run_id=run_id,
+                market_ticker=run.market_ticker,
+                phase=aggregation.phase,
+                probability=aggregation.probability,
+                outcome=outcome,
+            )
+            for aggregation in aggregation_rows
+        )
+        self._replace_evaluations(run_id, evaluations)
+        return evaluations
+
+    def _replace_evaluations(
+        self,
+        run_id: str,
+        evaluations: tuple[ForecastEvaluation, ...],
+    ) -> None:
+        self._session.flush()
+        self._session.execute(delete(EvaluationRow).where(EvaluationRow.run_id == run_id))
+        for evaluation in evaluations:
+            self._session.add(
+                EvaluationRow(
+                    run_id=evaluation.run_id,
+                    phase=evaluation.phase,
+                    brier_score=evaluation.brier_score,
+                    log_loss=evaluation.log_loss,
+                    calibration_bucket=evaluation.calibration_bucket,
+                    payload=_json_object(evaluation.model_dump(mode="json")),
+                )
+            )
 
 
 def build_run_id(market_ticker: str, payload: object) -> str:
