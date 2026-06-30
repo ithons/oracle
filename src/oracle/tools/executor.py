@@ -62,6 +62,8 @@ class ToolExecutor:
                     cached=True,
                     latency_ms=0,
                     artifact_hash=hit.entry.artifact_hash,
+                    cache_created_at=hit.entry.created_at,
+                    cache_expires_at=hit.entry.expires_at,
                     payload=hit.payload,
                 )
 
@@ -87,6 +89,8 @@ class ToolExecutor:
             cached=False,
             latency_ms=latency_ms,
             artifact_hash=entry.artifact_hash if entry is not None else None,
+            cache_created_at=entry.created_at if entry is not None else None,
+            cache_expires_at=entry.expires_at if entry is not None else None,
             payload=payload,
         )
 

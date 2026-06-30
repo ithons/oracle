@@ -25,7 +25,7 @@ from oracle.research.planner import DeterministicResearchPlanner
 from oracle.research.schemas import ResearchPlan
 from oracle.research.source_cache import SourceCache, SourceDocument
 from oracle.tools.executor import ToolExecutor
-from oracle.tools.schemas import ToolRequest
+from oracle.tools.schemas import ToolExecutionResult, ToolRequest
 
 
 class StaticMarketClient:
@@ -81,11 +81,17 @@ class DeterministicResearchEngine:
         )
         self._extractor = extractor or DeterministicEvidenceExtractor()
         self._tool_executor = tool_executor
+        self._tool_results: list[ToolExecutionResult] = []
+
+    @property
+    def tool_results(self) -> tuple[ToolExecutionResult, ...]:
+        return tuple(self._tool_results)
 
     async def plan(self, question: ForecastQuestion) -> ResearchPlan:
         return self._planner.plan(question)
 
     async def gather(self, plan: ResearchPlan) -> EvidenceGraph:
+        self._tool_results = []
         documents = await self._gather_documents(plan)
         cached_documents = self._source_cache.put_many(documents)
         return self._extractor.extract(plan=plan, documents=cached_documents)
@@ -116,6 +122,7 @@ class DeterministicResearchEngine:
                         },
                     )
                 )
+                self._tool_results.append(result)
                 documents.extend(
                     document.model_copy(
                         update={

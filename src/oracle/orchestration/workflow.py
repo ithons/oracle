@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from oracle.aggregation.aggregator import aggregate_forecasts
 from oracle.aggregation.schemas import AggregationResult
@@ -13,6 +13,7 @@ from oracle.market.urls import parse_market_identifier
 from oracle.recommendation.engine import recommend
 from oracle.recommendation.schemas import MarketReveal, Recommendation, RecommendationConfig
 from oracle.research.schemas import ResearchPlan
+from oracle.tools.schemas import ToolExecutionResult
 
 
 class MarketClient(Protocol):
@@ -28,6 +29,13 @@ class ResearchEngine(Protocol):
         raise NotImplementedError
 
     async def gather(self, plan: ResearchPlan) -> EvidenceGraph:
+        raise NotImplementedError
+
+
+@runtime_checkable
+class ToolTraceProvider(Protocol):
+    @property
+    def tool_results(self) -> tuple[ToolExecutionResult, ...]:
         raise NotImplementedError
 
 
@@ -68,6 +76,7 @@ class ForecastRunResult(OracleModel):
     question: ForecastQuestion
     research_plan: ResearchPlan
     evidence: EvidenceGraph
+    tool_results: tuple[ToolExecutionResult, ...] = ()
     blind_forecasts: tuple[ForecastEstimate, ...]
     critiques: tuple[Critique, ...]
     blind_revisions: tuple[ForecastEstimate, ...]
@@ -100,6 +109,7 @@ class OracleWorkflow:
         question = self._compiler.compile_question(market)
         research_plan = await self._research_engine.plan(question)
         evidence = await self._research_engine.gather(research_plan)
+        tool_results = _tool_results_for(self._research_engine)
         blind_forecasts = await self._forecasting_engine.blind_forecasts(question, evidence)
         critiques = await self._forecasting_engine.critiques(question, evidence, blind_forecasts)
         blind_revisions = await self._forecasting_engine.blind_revisions(
@@ -116,6 +126,7 @@ class OracleWorkflow:
             question=question,
             research_plan=research_plan,
             evidence=evidence,
+            tool_results=tool_results,
             blind_forecasts=blind_forecasts,
             critiques=critiques,
             blind_revisions=blind_revisions,
@@ -125,3 +136,9 @@ class OracleWorkflow:
             final_aggregation=final_aggregation,
             recommendation=final_recommendation,
         )
+
+
+def _tool_results_for(research_engine: ResearchEngine) -> tuple[ToolExecutionResult, ...]:
+    if isinstance(research_engine, ToolTraceProvider):
+        return research_engine.tool_results
+    return ()

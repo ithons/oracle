@@ -22,6 +22,7 @@ from oracle.persistence.models import (
     AgentRunRow,
     AggregationRow,
     ArtifactRow,
+    CacheEntryRow,
     CritiqueRow,
     EvaluationRow,
     EvidenceClaimRow,
@@ -37,9 +38,11 @@ from oracle.persistence.models import (
     RunStageRow,
     SourceFetchRow,
     SourceRow,
+    ToolCallRow,
 )
 from oracle.recommendation.schemas import MarketReveal, Recommendation
 from oracle.research.schemas import ResearchPlan
+from oracle.tools.schemas import ToolExecutionResult
 
 
 class ForecastRunRepository:
@@ -82,6 +85,7 @@ class ForecastRunRepository:
         self._save_stage(run_id, "question_compilation", result.question.model_dump(mode="json"))
         self._save_research_plan(run_id, result.research_plan)
         self._save_evidence(run_id, result.evidence)
+        self._save_tool_results(run_id, result.tool_results)
         self._save_forecasts(run_id, result.blind_forecasts)
         self._save_critiques(run_id, result.critiques)
         self._save_forecasts(run_id, result.blind_revisions)
@@ -172,6 +176,47 @@ class ForecastRunRepository:
                     target_claim_id=edge.target_claim_id,
                     edge_type=edge.edge_type.value,
                     confidence=edge.confidence,
+                )
+            )
+
+    def _save_tool_results(
+        self,
+        run_id: str,
+        results: tuple[ToolExecutionResult, ...],
+    ) -> None:
+        if not results:
+            return
+        self._save_stage(
+            run_id,
+            "tool_execution",
+            [result.model_dump(mode="json") for result in results],
+        )
+        for result in results:
+            output_payload = result.payload.model_dump(mode="json")
+            output_hash = sha256_json(_json_value(output_payload))
+            self._session.merge(
+                ToolCallRow(
+                    id=_tool_call_id(run_id, result),
+                    run_id=run_id,
+                    tool_id=result.request.tool_id,
+                    phase=result.request.phase.value,
+                    input_hash=sha256_json(_json_value(result.request.model_dump(mode="json"))),
+                    output_hash=output_hash,
+                    error=None,
+                    latency_ms=result.latency_ms,
+                )
+            )
+            if result.artifact_hash is None:
+                continue
+            self._save_artifact_if_available(result.artifact_hash, "application/json")
+            self._session.merge(
+                CacheEntryRow(
+                    key=result.cache_key,
+                    namespace=result.request.tool_id,
+                    visibility_phase=result.visibility.value,
+                    artifact_hash=result.artifact_hash,
+                    created_at=result.cache_created_at or utc_now(),
+                    expires_at=result.cache_expires_at,
                 )
             )
 
@@ -451,6 +496,17 @@ def _price_fields(snapshot: PriceSnapshot | None) -> dict[str, float | None]:
         "open_interest": snapshot.open_interest,
         "liquidity": snapshot.liquidity,
     }
+
+
+def _tool_call_id(run_id: str, result: ToolExecutionResult) -> str:
+    digest = sha256_json(
+        {
+            "run_id": run_id,
+            "request_id": result.request.request_id,
+            "cache_key": result.cache_key,
+        }
+    )
+    return f"toolcall_{digest[:24]}"
 
 
 def _json_value(value: object) -> JsonValue:

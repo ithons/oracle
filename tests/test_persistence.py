@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from sqlalchemy import create_engine, select
 
 from oracle.core.hashing import sha256_json
@@ -10,9 +12,21 @@ from oracle.orchestration.local import (
     StaticMarketClient,
 )
 from oracle.orchestration.workflow import OracleWorkflow
-from oracle.persistence.models import AggregationRow, ForecastRunRow, RecommendationRow
+from oracle.persistence.blob_store import BlobStore
+from oracle.persistence.models import (
+    AggregationRow,
+    CacheEntryRow,
+    ForecastRunRow,
+    RecommendationRow,
+    ToolCallRow,
+)
 from oracle.persistence.repositories import ForecastRunRepository
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
+from oracle.research.source_cache import SourceCache
+from oracle.tools.bootstrap import BootstrapResearchTool
+from oracle.tools.cache import LocalToolCache
+from oracle.tools.executor import ToolExecutor
+from oracle.tools.registry import ToolRegistry, ToolSpec
 
 
 async def test_repository_persists_workflow_result() -> None:
@@ -50,3 +64,60 @@ async def test_repository_persists_workflow_result() -> None:
     assert run.market_ticker == "KXABC-26DEC31-T1"
     assert len(aggregations) == 2
     assert len(recommendations) == 1
+
+
+async def test_repository_persists_tool_results(tmp_path: Path) -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    blob_store = BlobStore(tmp_path / "blobs")
+    tool_spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+    result = await OracleWorkflow(
+        market_client=StaticMarketClient(
+            KalshiMarket(
+                ticker="KXABC-26DEC31-T1",
+                title="Will the event happen?",
+                rules_primary="Resolves Yes if the event happens.",
+                settlement_sources=("Official source",),
+                price_snapshot=PriceSnapshot(yes_bid=0.4, yes_ask=0.45, no_ask=0.58),
+            )
+        ),
+        research_engine=DeterministicResearchEngine(
+            source_cache=SourceCache(blob_store),
+            tool_executor=ToolExecutor(
+                registry=ToolRegistry((tool_spec,)),
+                tools=(BootstrapResearchTool(tool_spec),),
+                cache=LocalToolCache(
+                    root=tmp_path / "tool-cache",
+                    blob_store=blob_store,
+                ),
+            ),
+        ),
+        forecasting_engine=DeterministicForecastingEngine(),
+    ).run("KXABC-26DEC31-T1")
+
+    assert len(result.tool_results) == 4
+    assert all(not tool_result.cached for tool_result in result.tool_results)
+
+    with session_scope(factory) as session:
+        ForecastRunRepository(session, blob_store).save_result(
+            run_id="test-run",
+            config_hash=sha256_json({"test": True}),
+            result=result,
+        )
+
+    with session_scope(factory) as session:
+        tool_calls = session.scalars(select(ToolCallRow)).all()
+        cache_entries = session.scalars(select(CacheEntryRow)).all()
+
+    assert len(tool_calls) == 4
+    assert len(cache_entries) == 4
+    assert {tool_call.tool_id for tool_call in tool_calls} == {"web_search"}
+    assert all(cache_entry.visibility_phase == "blind" for cache_entry in cache_entries)

@@ -31,6 +31,8 @@ class ToolExecutionResult(OracleModel):
     cached: bool
     latency_ms: int
     artifact_hash: str | None
+    cache_created_at: datetime | None = None
+    cache_expires_at: datetime | None = None
     payload: ToolResultPayload
 
 
