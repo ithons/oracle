@@ -11,6 +11,7 @@ This repo now contains the v1 architecture foundation:
 - price quarantine checks for blind forecasting stages
 - structured evidence and forecasting output models
 - versioned prompt templates and provider-neutral structured LLM forecasting engine
+- Gemini Interactions structured-output adapter, opt-in behind the CLI engine switch
 - robust log-odds forecast aggregation
 - fee-aware recommendation math
 - SQLAlchemy persistence schema
@@ -43,6 +44,7 @@ uv run oracle parse KXEXAMPLE-26JUN30-YES
 uv run oracle compile-question path/to/kalshi_market.json
 uv run oracle ingest-market KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
+uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json --engine llm
 uv run oracle record-outcome KXEXAMPLE-26JUN30-YES yes
 uv run oracle evaluate-run <run-id>
 ```

@@ -12,6 +12,9 @@ timeout_seconds = 20
 [llm]
 provider = "gemini"
 model = "gemini-3.1-pro-preview"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env = "GEMINI_API_KEY"
+timeout_seconds = 120.0
 reasoning_effort = "maximum"
 temperature = 0.2
 

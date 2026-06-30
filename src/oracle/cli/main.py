@@ -3,14 +3,18 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
-from oracle.config import load_settings
+from oracle.config import Settings, load_settings
 from oracle.core.time import utc_now
 from oracle.evaluation.schemas import MarketOutcome
+from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
+from oracle.llm.gemini import GeminiStructuredClient
+from oracle.llm.prompts import PromptRegistry
 from oracle.market.compiler import MarketCompiler
 from oracle.market.ingestion import MarketIngestionService
 from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
@@ -39,6 +43,11 @@ from oracle.reporting.markdown import render_markdown_report
 from oracle.research.source_cache import SourceCache
 
 app = typer.Typer(no_args_is_help=True)
+
+
+class ForecastEngineChoice(StrEnum):
+    DETERMINISTIC = "deterministic"
+    LLM = "llm"
 
 
 @app.command()
@@ -150,6 +159,13 @@ def forecast(
             help="Emit the full structured run result as JSON.",
         ),
     ] = False,
+    forecast_engine_choice: Annotated[
+        ForecastEngineChoice,
+        typer.Option(
+            "--engine",
+            help="Forecasting engine to use for the local fixture workflow.",
+        ),
+    ] = ForecastEngineChoice.DETERMINISTIC,
 ) -> None:
     identifier = parse_market_identifier(value)
     if market_json is None:
@@ -175,7 +191,7 @@ def forecast(
             research_engine=DeterministicResearchEngine(
                 source_cache=SourceCache(blob_store),
             ),
-            forecasting_engine=DeterministicForecastingEngine(),
+            forecasting_engine=_build_forecasting_engine(forecast_engine_choice, settings),
         ).run(identifier.ticker)
     )
     if persist:
@@ -255,3 +271,20 @@ def _parse_outcome(value: str) -> bool:
     if normalized in {"no", "false", "0", "n"}:
         return False
     raise typer.BadParameter("outcome must be yes/true/1 or no/false/0")
+
+
+def _build_forecasting_engine(
+    choice: ForecastEngineChoice,
+    settings: Settings,
+) -> DeterministicForecastingEngine | StructuredLLMForecastingEngine:
+    if choice == ForecastEngineChoice.DETERMINISTIC:
+        return DeterministicForecastingEngine()
+    if choice == ForecastEngineChoice.LLM:
+        llm_settings = settings.llm
+        if llm_settings.provider != "gemini":
+            raise typer.BadParameter(f"unsupported LLM provider: {llm_settings.provider}")
+        return StructuredLLMForecastingEngine(
+            client=GeminiStructuredClient.from_settings(llm_settings),
+            prompts=PromptRegistry.from_dir(Path("prompts")),
+        )
+    raise typer.BadParameter(f"unknown forecasting engine: {choice}")

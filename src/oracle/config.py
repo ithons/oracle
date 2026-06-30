@@ -25,6 +25,9 @@ class KalshiSettings(OracleModel):
 class LLMSettings(OracleModel):
     provider: str = "gemini"
     model: str = "gemini-3.1-pro-preview"
+    base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    api_key_env: str = "GEMINI_API_KEY"
+    timeout_seconds: PositiveFloat = 120.0
     reasoning_effort: str = "maximum"
     temperature: NonNegativeFloat = 0.2
 
