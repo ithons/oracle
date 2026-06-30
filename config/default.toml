@@ -4,6 +4,11 @@ url = "postgresql+psycopg://oracle:oracle@localhost:5432/oracle"
 [storage]
 blob_dir = "data/blobs"
 
+[tools]
+registry_path = "config/tools.toml"
+cache_dir = "data/tool-cache"
+bootstrap_enabled = true
+
 [kalshi]
 base_url = "https://api.elections.kalshi.com/trade-api/v2"
 demo_base_url = "https://demo-api.kalshi.co/trade-api/v2"

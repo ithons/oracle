@@ -11,6 +11,7 @@ import typer
 
 from oracle.config import Settings, load_settings
 from oracle.core.time import utc_now
+from oracle.core.types import ForecastPhase
 from oracle.evaluation.schemas import MarketOutcome
 from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
 from oracle.llm.gemini import GeminiStructuredClient
@@ -42,6 +43,10 @@ from oracle.persistence.session import (
 )
 from oracle.reporting.markdown import render_markdown_report
 from oracle.research.source_cache import SourceCache
+from oracle.tools.bootstrap import BootstrapResearchTool
+from oracle.tools.cache import LocalToolCache
+from oracle.tools.executor import ToolExecutor
+from oracle.tools.registry import ToolRegistry
 
 app = typer.Typer(no_args_is_help=True)
 
@@ -180,9 +185,7 @@ def forecast(
     result = asyncio.run(
         OracleWorkflow(
             market_client=market_client,
-            research_engine=DeterministicResearchEngine(
-                source_cache=SourceCache(blob_store),
-            ),
+            research_engine=_build_research_engine(settings, blob_store),
             forecasting_engine=_build_forecasting_engine(forecast_engine_choice, settings),
         ).run(identifier.ticker)
     )
@@ -233,6 +236,30 @@ def _build_market_client(
             timeout_seconds=settings.kalshi.timeout_seconds,
         ),
         blob_store=blob_store,
+    )
+
+
+def _build_research_engine(
+    settings: Settings,
+    blob_store: BlobStore,
+) -> DeterministicResearchEngine:
+    registry = ToolRegistry.from_toml(settings.tools.registry_path)
+    tool_specs = registry.allowed_for_phase(ForecastPhase.BLIND)
+    tools = (
+        tuple(BootstrapResearchTool(spec) for spec in tool_specs)
+        if settings.tools.bootstrap_enabled
+        else ()
+    )
+    return DeterministicResearchEngine(
+        source_cache=SourceCache(blob_store),
+        tool_executor=ToolExecutor(
+            registry=registry,
+            tools=tools,
+            cache=LocalToolCache(
+                root=settings.tools.cache_dir,
+                blob_store=blob_store,
+            ),
+        ),
     )
 
 

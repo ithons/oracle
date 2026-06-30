@@ -16,6 +16,12 @@ class StorageSettings(OracleModel):
     blob_dir: Path = Path("data/blobs")
 
 
+class ToolSettings(OracleModel):
+    registry_path: Path = Path("config/tools.toml")
+    cache_dir: Path = Path("data/tool-cache")
+    bootstrap_enabled: bool = True
+
+
 class KalshiSettings(OracleModel):
     base_url: str
     demo_base_url: str
@@ -41,6 +47,7 @@ class ForecastingSettings(OracleModel):
 class Settings(OracleModel):
     database: DatabaseSettings
     storage: StorageSettings
+    tools: ToolSettings = Field(default_factory=ToolSettings)
     kalshi: KalshiSettings
     llm: LLMSettings
     forecasting: ForecastingSettings
