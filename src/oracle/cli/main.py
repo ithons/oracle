@@ -18,6 +18,7 @@ from oracle.llm.prompts import PromptRegistry
 from oracle.market.compiler import MarketCompiler
 from oracle.market.ingestion import MarketIngestionService
 from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
+from oracle.market.live_client import LiveKalshiMarketClient
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.orchestration.local import (
     DeterministicForecastingEngine,
@@ -163,31 +164,22 @@ def forecast(
         ForecastEngineChoice,
         typer.Option(
             "--engine",
-            help="Forecasting engine to use for the local fixture workflow.",
+            help="Forecasting engine to use.",
         ),
     ] = ForecastEngineChoice.DETERMINISTIC,
 ) -> None:
     identifier = parse_market_identifier(value)
-    if market_json is None:
-        typer.echo(
-            "Live forecasting adapters are not configured yet. Use --market-json to run the "
-            f"deterministic local workflow for {identifier.ticker}."
-        )
-        return
-    payload = json.loads(market_json.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise typer.BadParameter("market_json must contain a JSON object")
-    market = parse_kalshi_market(payload)
-    if market.ticker != identifier.ticker:
-        raise typer.BadParameter(
-            f"market_json ticker {market.ticker} does not match requested {identifier.ticker}"
-        )
-
     settings = load_settings()
     blob_store = BlobStore(settings.storage.blob_dir)
+    market_client = _build_market_client(
+        identifier_ticker=identifier.ticker,
+        market_json=market_json,
+        settings=settings,
+        blob_store=blob_store,
+    )
     result = asyncio.run(
         OracleWorkflow(
-            market_client=StaticMarketClient(market),
+            market_client=market_client,
             research_engine=DeterministicResearchEngine(
                 source_cache=SourceCache(blob_store),
             ),
@@ -201,6 +193,10 @@ def forecast(
         run_id = build_run_id(identifier.ticker, result.model_dump(mode="json"))
         config_hash = build_config_hash(settings.model_dump(mode="json"))
         with session_scope(factory) as session:
+            if isinstance(market_client, LiveKalshiMarketClient):
+                snapshot_repository = MarketSnapshotRepository(session, blob_store)
+                for ingestion in market_client.ingestions:
+                    snapshot_repository.save_ingestion(ingestion)
             ForecastRunRepository(session, blob_store).save_result(
                 run_id=run_id,
                 config_hash=config_hash,
@@ -211,6 +207,33 @@ def forecast(
         typer.echo(result.model_dump_json(indent=2))
     else:
         typer.echo(render_markdown_report(result))
+
+
+def _build_market_client(
+    *,
+    identifier_ticker: str,
+    market_json: Path | None,
+    settings: Settings,
+    blob_store: BlobStore,
+) -> StaticMarketClient | LiveKalshiMarketClient:
+    if market_json is not None:
+        payload = json.loads(market_json.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise typer.BadParameter("market_json must contain a JSON object")
+        market = parse_kalshi_market(payload)
+        if market.ticker != identifier_ticker:
+            raise typer.BadParameter(
+                f"market_json ticker {market.ticker} does not match requested {identifier_ticker}"
+            )
+        return StaticMarketClient(market)
+
+    return LiveKalshiMarketClient(
+        client=KalshiClient(
+            base_url=settings.kalshi.base_url,
+            timeout_seconds=settings.kalshi.timeout_seconds,
+        ),
+        blob_store=blob_store,
+    )
 
 
 @app.command("record-outcome")

@@ -17,9 +17,15 @@ class KalshiClientError(RuntimeError):
 
 
 class KalshiClient:
-    def __init__(self, base_url: str, timeout_seconds: float = 20.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout_seconds: float = 20.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
+        self._transport = transport
 
     async def get_market(self, ticker: str) -> KalshiMarket:
         payload = await self.get_market_payload(ticker)
@@ -51,7 +57,7 @@ class KalshiClient:
         params: QueryParams | None = None,
     ) -> dict[str, JsonValue]:
         url = f"{self._base_url}{path}"
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client:
             response = await client.get(url, params=params)
         if response.status_code >= 400:
             raise KalshiClientError(f"Kalshi request failed with {response.status_code}: {url}")

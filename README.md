@@ -44,6 +44,7 @@ uv run oracle doctor
 uv run oracle parse KXEXAMPLE-26JUN30-YES
 uv run oracle compile-question path/to/kalshi_market.json
 uv run oracle ingest-market KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
+uv run oracle forecast KXEXAMPLE-26JUN30-YES
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json --engine llm
 uv run oracle record-outcome KXEXAMPLE-26JUN30-YES yes
