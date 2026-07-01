@@ -26,6 +26,7 @@ This repo now contains the v1 architecture foundation:
 - structured markdown reports with evidence, source, uncertainty, and edge diagnostics
 - calibration-weighted aggregation hooks for future historical agent scoring
 - backtest summaries with per-agent, per-phase Brier and log-loss scoring
+- learned calibration weights generated from backtest agent scores
 - outcome watcher command for resolved-market evaluation
 - configurable TOML agent rosters with aggregation prior weights
 - CLI scaffolding

@@ -45,6 +45,8 @@ async def test_backtest_replays_jsonl_records_and_scores_outcomes(tmp_path: Path
     assert 0.0 <= summary.cases[0].final_probability <= 1.0
     assert len(summary.cases[0].agent_evaluations) == 12
     assert len(summary.agent_scores) == 12
+    assert summary.agent_calibration_weights
+    assert "integrator" in summary.agent_calibration_weights
     assert {
         (score.agent_id, score.phase, score.count)
         for score in summary.agent_scores

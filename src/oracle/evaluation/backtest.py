@@ -8,6 +8,7 @@ from pydantic import Field, model_validator
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue, OracleModel
+from oracle.evaluation.calibration import calibration_weights_from_agent_scores
 from oracle.evaluation.schemas import AgentForecastEvaluation, ForecastEvaluation, MarketOutcome
 from oracle.evaluation.service import evaluate_agent_forecast, evaluate_probability
 from oracle.forecasting.schemas import ForecastEstimate
@@ -70,6 +71,7 @@ class BacktestSummary(OracleModel):
     mean_raw_log_loss: float | None = None
     mean_final_log_loss: float | None = None
     agent_scores: tuple[AgentBacktestScore, ...] = ()
+    agent_calibration_weights: dict[str, float] = Field(default_factory=dict)
     cases: tuple[BacktestCaseResult, ...]
 
 
@@ -96,6 +98,7 @@ async def run_backtest(
     for index, record in enumerate(records):
         _assert_no_temporal_leakage(record)
         cases.append(await _run_case(record, index=index, blob_store=blob_store))
+    agent_scores = _agent_scores(cases)
     return BacktestSummary(
         total_cases=len(cases),
         scored_cases=sum(1 for case in cases if case.final_evaluation is not None),
@@ -103,7 +106,8 @@ async def run_backtest(
         mean_final_brier=_mean_evaluation_metric(cases, "final", "brier_score"),
         mean_raw_log_loss=_mean_evaluation_metric(cases, "raw", "log_loss"),
         mean_final_log_loss=_mean_evaluation_metric(cases, "final", "log_loss"),
-        agent_scores=_agent_scores(cases),
+        agent_scores=agent_scores,
+        agent_calibration_weights=calibration_weights_from_agent_scores(agent_scores),
         cases=tuple(cases),
     )
 
