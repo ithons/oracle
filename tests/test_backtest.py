@@ -9,6 +9,7 @@ from oracle.core.types import JsonValue
 from oracle.evaluation.backtest import (
     BacktestInputRecord,
     BacktestLeakageError,
+    load_backtest_dataset,
     load_backtest_records,
     run_backtest,
 )
@@ -68,6 +69,38 @@ async def test_backtest_rejects_outcome_known_before_replay_time(tmp_path: Path)
 
     with pytest.raises(BacktestLeakageError, match="resolves before replay as_of"):
         await run_backtest((record,), blob_store=BlobStore(tmp_path / "blobs"))
+
+
+def test_load_backtest_dataset_reads_manifest_shards_in_order(tmp_path: Path) -> None:
+    first = tmp_path / "part-001.jsonl"
+    second = tmp_path / "part-002.jsonl"
+    _write_backtest_record(first, "case-a")
+    _write_backtest_record(second, "case-b")
+    manifest = tmp_path / "manifest.toml"
+    manifest.write_text(
+        'name = "fixture"\nrecord_files = ["part-001.jsonl", "part-002.jsonl"]\n',
+        encoding="utf-8",
+    )
+
+    records = load_backtest_dataset(manifest)
+
+    assert [record.case_id for record in records] == ["case-a", "case-b"]
+
+
+def test_load_backtest_dataset_reads_directory_shards_in_sorted_order(tmp_path: Path) -> None:
+    _write_backtest_record(tmp_path / "b.jsonl", "case-b")
+    _write_backtest_record(tmp_path / "a.jsonl", "case-a")
+
+    records = load_backtest_dataset(tmp_path)
+
+    assert [record.case_id for record in records] == ["case-a", "case-b"]
+
+
+def _write_backtest_record(path: Path, case_id: str) -> None:
+    path.write_text(
+        f"{json.dumps({'case_id': case_id, 'market': _market_payload()})}\n",
+        encoding="utf-8",
+    )
 
 
 def _market_payload() -> dict[str, JsonValue]:

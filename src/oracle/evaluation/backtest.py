@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import tomllib
 from datetime import datetime
 from pathlib import Path
 
@@ -40,6 +41,18 @@ class BacktestInputRecord(OracleModel):
     def resolved_outcomes_need_resolution_time(self) -> BacktestInputRecord:
         if self.outcome is not None and self.resolved_at is None:
             raise ValueError("backtest outcomes must include resolved_at")
+        return self
+
+
+class BacktestDatasetManifest(OracleModel):
+    record_files: tuple[Path, ...]
+    name: str | None = None
+    description: str | None = None
+
+    @model_validator(mode="after")
+    def record_files_must_not_be_empty(self) -> BacktestDatasetManifest:
+        if not self.record_files:
+            raise ValueError("backtest dataset manifest must include record_files")
         return self
 
 
@@ -89,6 +102,23 @@ def load_backtest_records(path: Path) -> tuple[BacktestInputRecord, ...]:
     return tuple(records)
 
 
+def load_backtest_dataset(path: Path) -> tuple[BacktestInputRecord, ...]:
+    if path.is_dir():
+        toml_manifest = path / "manifest.toml"
+        json_manifest = path / "manifest.json"
+        if toml_manifest.exists():
+            return _load_manifest_records(toml_manifest)
+        if json_manifest.exists():
+            return _load_manifest_records(json_manifest)
+        return _load_directory_jsonl_records(path)
+
+    if path.suffix == ".jsonl":
+        return load_backtest_records(path)
+    if path.suffix in {".json", ".toml"}:
+        return _load_manifest_records(path)
+    raise ValueError(f"unsupported backtest dataset path: {path}")
+
+
 async def run_backtest(
     records: tuple[BacktestInputRecord, ...],
     *,
@@ -110,6 +140,36 @@ async def run_backtest(
         agent_calibration_weights=calibration_weights_from_agent_scores(agent_scores),
         cases=tuple(cases),
     )
+
+
+def _load_manifest_records(path: Path) -> tuple[BacktestInputRecord, ...]:
+    manifest = _load_backtest_manifest(path)
+    records: list[BacktestInputRecord] = []
+    for record_file in manifest.record_files:
+        shard_path = record_file if record_file.is_absolute() else path.parent / record_file
+        records.extend(load_backtest_records(shard_path))
+    return tuple(records)
+
+
+def _load_backtest_manifest(path: Path) -> BacktestDatasetManifest:
+    if path.suffix == ".json":
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    elif path.suffix == ".toml":
+        with path.open("rb") as handle:
+            raw = tomllib.load(handle)
+    else:
+        raise ValueError(f"unsupported backtest manifest type: {path}")
+    return BacktestDatasetManifest.model_validate(raw)
+
+
+def _load_directory_jsonl_records(path: Path) -> tuple[BacktestInputRecord, ...]:
+    record_files = tuple(sorted(path.glob("*.jsonl")))
+    if not record_files:
+        raise ValueError(f"backtest directory has no JSONL shards: {path}")
+    records: list[BacktestInputRecord] = []
+    for record_file in record_files:
+        records.extend(load_backtest_records(record_file))
+    return tuple(records)
 
 
 async def _run_case(

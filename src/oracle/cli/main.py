@@ -13,7 +13,7 @@ import typer
 from oracle.config import Settings, build_settings_snapshot, load_settings
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase
-from oracle.evaluation.backtest import BacktestLeakageError, load_backtest_records, run_backtest
+from oracle.evaluation.backtest import BacktestLeakageError, load_backtest_dataset, run_backtest
 from oracle.evaluation.schemas import MarketOutcome
 from oracle.evaluation.watcher import KalshiOutcomeProvider, watch_resolved_outcomes
 from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
@@ -426,15 +426,30 @@ def watch_outcomes(
 
 
 @app.command("backtest")
-def backtest(records_jsonl: Path) -> None:
+def backtest(
+    records_path: Annotated[
+        Path,
+        typer.Argument(help="Backtest JSONL file, manifest, or directory of JSONL shards."),
+    ],
+    summary_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--summary-json",
+            help="Write the backtest summary JSON to this path.",
+        ),
+    ] = None,
+) -> None:
     settings = load_settings()
     blob_store = BlobStore(settings.storage.blob_dir)
     try:
-        records = load_backtest_records(records_jsonl)
+        records = load_backtest_dataset(records_path)
         summary = asyncio.run(run_backtest(records, blob_store=blob_store))
-    except BacktestLeakageError as exc:
+    except (BacktestLeakageError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(summary.model_dump_json(indent=2))
+    payload = summary.model_dump_json(indent=2)
+    if summary_json is not None:
+        summary_json.write_text(f"{payload}\n", encoding="utf-8")
+    typer.echo(payload)
 
 
 def _parse_outcome(value: str) -> bool:

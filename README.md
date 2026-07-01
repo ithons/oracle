@@ -18,7 +18,7 @@ This repo now contains the v1 architecture foundation:
 - opt-in price-redacted Kalshi metadata research tool for blind stages
 - robust log-odds forecast aggregation
 - fee-aware recommendation math
-- deterministic JSONL backtest replay with leakage guardrails
+- deterministic backtest replay from JSONL files, manifests, or shard directories
 - SQLAlchemy persistence schema
 - sanitized immutable config snapshots for persisted runs
 - content-addressed blob store
@@ -65,6 +65,7 @@ uv run oracle record-outcome KXEXAMPLE-26JUN30-YES yes
 uv run oracle evaluate-run <run-id>
 uv run oracle watch-outcomes
 uv run oracle backtest path/to/backtest_records.jsonl
+uv run oracle backtest path/to/replay_manifest.toml --summary-json data/backtests/summary.json
 ```
 
 ## API

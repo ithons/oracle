@@ -26,9 +26,9 @@ The quarantine layer recursively scans blind-stage payload keys for price-bearin
 2. Add real Kalshi ingestion and content-addressed raw artifact storage.
 3. Add Gemini structured output adapters and registry-gated tool execution.
 4. Add SQLAlchemy run persistence, config snapshots, and inspection endpoints.
-5. Add deterministic backtesting, automatic post-resolution evaluation, and per-agent scoring.
+5. Add deterministic backtesting with replay datasets, automatic post-resolution evaluation, and per-agent scoring.
 
 ## Remaining V1 Gaps
 
 1. Add MCP and domain-specific API tool packs beyond the opt-in web fetch/search tools.
-2. Add larger historical replay datasets for domain-specific calibration.
+2. Add curated historical replay datasets for domain-specific calibration.
