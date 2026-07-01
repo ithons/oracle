@@ -14,6 +14,7 @@ from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 from oracle.research.source_cache import SourceCache, SourceDocument
 from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
+from oracle.tools.domain import OpenMeteoForecastTool, WikipediaSummaryTool
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolPermissionError, ToolRegistry, ToolSpec
@@ -245,6 +246,108 @@ async def test_json_web_search_tool_maps_results_to_documents() -> None:
     assert result.documents[0].uri == "https://example.test/source"
     assert result.documents[0].content == "Evidence snippet."
     assert result.documents[0].metadata["rank"] == 1
+
+
+async def test_wikipedia_summary_tool_maps_page_summary_to_document() -> None:
+    spec = ToolSpec(
+        tool_id="wikipedia_summary",
+        domain="general",
+        aliases=("wikipedia",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "en.wikipedia.org"
+        assert str(request.url).endswith("/Albert%20Einstein")
+        return httpx.Response(
+            200,
+            json={
+                "title": "Albert Einstein",
+                "extract": "Albert Einstein was a theoretical physicist.",
+                "pageid": 736,
+                "wikibase_item": "Q937",
+                "content_urls": {
+                    "desktop": {"page": "https://en.wikipedia.org/wiki/Albert_Einstein"}
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await WikipediaSummaryTool(spec, client=client).run(
+            ToolRequest(
+                request_id="wiki_1",
+                tool_id="wikipedia_summary",
+                phase=ForecastPhase.BLIND,
+                query="Albert Einstein",
+            )
+        )
+
+    document = result.documents[0]
+    assert document.uri == "https://en.wikipedia.org/wiki/Albert_Einstein"
+    assert document.title == "Albert Einstein"
+    assert document.publisher == "wikipedia.org"
+    assert "theoretical physicist" in document.content
+    assert document.metadata["wikibase_item"] == "Q937"
+
+
+async def test_open_meteo_weather_tool_fetches_forecast_json() -> None:
+    spec = ToolSpec(
+        tool_id="open_meteo_weather",
+        domain="weather",
+        aliases=("weather",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "api.open-meteo.com"
+        assert request.url.params["latitude"] == "42.36"
+        assert request.url.params["longitude"] == "-71.09"
+        assert "temperature_2m_max" in request.url.params["daily"]
+        return httpx.Response(
+            200,
+            json={
+                "latitude": 42.36,
+                "longitude": -71.09,
+                "daily": {
+                    "time": ["2026-06-30"],
+                    "temperature_2m_max": [29.0],
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await OpenMeteoForecastTool(spec, client=client).run(
+            ToolRequest(
+                request_id="weather_1",
+                tool_id="open_meteo_weather",
+                phase=ForecastPhase.BLIND,
+                query="Cambridge weather",
+                parameters={
+                    "latitude": 42.36,
+                    "longitude": -71.09,
+                    "forecast_days": 3,
+                },
+            )
+        )
+
+    document = result.documents[0]
+    assert document.publisher == "open-meteo.com"
+    assert document.content_type == "application/json"
+    assert "temperature_2m_max" in document.content
+    assert result.raw_output["parameters"] == {
+        "latitude": 42.36,
+        "longitude": -71.09,
+        "timezone": "UTC",
+        "daily": (
+            "temperature_2m_max,temperature_2m_min,"
+            "precipitation_probability_max,wind_speed_10m_max"
+        ),
+        "forecast_days": 3,
+    }
 
 
 async def test_kalshi_metadata_tool_redacts_price_fields() -> None:

@@ -32,6 +32,22 @@ market_visible_allowed = true
 cache_ttl_seconds = 86400
 
 [[tools]]
+id = "wikipedia_summary"
+domain = "general"
+aliases = ["wikipedia", "encyclopedia", "background"]
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 604800
+
+[[tools]]
+id = "open_meteo_weather"
+domain = "weather"
+aliases = ["weather", "forecast", "open_meteo"]
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 1800
+
+[[tools]]
 id = "python_analysis"
 domain = "analysis"
 aliases = ["python"]

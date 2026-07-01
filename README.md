@@ -16,6 +16,7 @@ This repo now contains the v1 architecture foundation:
 - CLI-wired registry-based tool policy, blind-stage enforcement, local tool-result caching, and durable tool-call traces
 - opt-in HTTP-backed web fetch and JSON search tools with mocked test coverage
 - opt-in price-redacted Kalshi metadata research tool for blind stages
+- opt-in Wikipedia and Open-Meteo domain research tools
 - robust log-odds forecast aggregation
 - fee-aware recommendation math
 - deterministic backtest replay from JSONL files, manifests, or shard directories

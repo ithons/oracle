@@ -50,6 +50,7 @@ from oracle.research.llm import StructuredLLMResearchEngine
 from oracle.research.source_cache import SourceCache
 from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
+from oracle.tools.domain import OpenMeteoForecastTool, WikipediaSummaryTool
 from oracle.tools.executor import ResearchTool, ToolExecutor
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolRegistry, ToolSpec
@@ -338,6 +339,16 @@ def _build_live_tool(settings: Settings, spec: ToolSpec) -> ResearchTool | None:
             spec,
             endpoint=settings.tools.web_search_endpoint,
             api_key=api_key,
+            timeout_seconds=settings.kalshi.timeout_seconds,
+        )
+    if spec.tool_id == "wikipedia_summary":
+        return WikipediaSummaryTool(
+            spec,
+            timeout_seconds=settings.kalshi.timeout_seconds,
+        )
+    if spec.tool_id == "open_meteo_weather":
+        return OpenMeteoForecastTool(
+            spec,
             timeout_seconds=settings.kalshi.timeout_seconds,
         )
     return None
