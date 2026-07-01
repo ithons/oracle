@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import xml.etree.ElementTree as ET
+from datetime import datetime
 from types import TracebackType
 from urllib.parse import quote
 
@@ -99,6 +101,96 @@ class OpenMeteoForecastTool:
         )
 
 
+class FederalRegisterSearchTool:
+    def __init__(
+        self,
+        spec: ToolSpec,
+        *,
+        client: httpx.AsyncClient | None = None,
+        timeout_seconds: float = 20.0,
+        endpoint: str = "https://www.federalregister.gov/api/v1/documents.json",
+    ) -> None:
+        self.spec = spec
+        self._client = client
+        self._timeout_seconds = timeout_seconds
+        self._endpoint = endpoint
+
+    async def run(self, request: ToolRequest) -> ToolResultPayload:
+        max_results = _bounded_int_parameter(
+            request.parameters.get("max_results"),
+            default=5,
+            min_value=1,
+            max_value=20,
+            name="max_results",
+        )
+        params: dict[str, str | int] = {
+            "conditions[term]": request.query,
+            "per_page": max_results,
+            "order": "newest",
+        }
+        async with _client_context(self._client, timeout_seconds=self._timeout_seconds) as client:
+            response = await client.get(self._endpoint, params=params, follow_redirects=True)
+        response.raise_for_status()
+        payload = response.json()
+        documents = _federal_register_documents(payload, max_results=max_results)
+        return ToolResultPayload(
+            documents=documents,
+            raw_output={
+                "endpoint": self._endpoint,
+                "status_code": response.status_code,
+                "fetched_at": utc_now().isoformat(),
+                "result_count": len(documents),
+            },
+        )
+
+
+class ArxivSearchTool:
+    def __init__(
+        self,
+        spec: ToolSpec,
+        *,
+        client: httpx.AsyncClient | None = None,
+        timeout_seconds: float = 20.0,
+        endpoint: str = "https://export.arxiv.org/api/query",
+    ) -> None:
+        self.spec = spec
+        self._client = client
+        self._timeout_seconds = timeout_seconds
+        self._endpoint = endpoint
+
+    async def run(self, request: ToolRequest) -> ToolResultPayload:
+        max_results = _bounded_int_parameter(
+            request.parameters.get("max_results"),
+            default=5,
+            min_value=1,
+            max_value=20,
+            name="max_results",
+        )
+        async with _client_context(self._client, timeout_seconds=self._timeout_seconds) as client:
+            response = await client.get(
+                self._endpoint,
+                params={
+                    "search_query": f"all:{request.query}",
+                    "start": 0,
+                    "max_results": max_results,
+                    "sortBy": "submittedDate",
+                    "sortOrder": "descending",
+                },
+                follow_redirects=True,
+            )
+        response.raise_for_status()
+        documents = _arxiv_documents(response.text, max_results=max_results)
+        return ToolResultPayload(
+            documents=documents,
+            raw_output={
+                "endpoint": self._endpoint,
+                "status_code": response.status_code,
+                "fetched_at": utc_now().isoformat(),
+                "result_count": len(documents),
+            },
+        )
+
+
 class _ManagedAsyncClient:
     def __init__(self, client: httpx.AsyncClient | None, *, timeout_seconds: float) -> None:
         self._client = client
@@ -161,6 +253,112 @@ def _wikipedia_page_url(payload: dict[object, object]) -> str | None:
     return page if isinstance(page, str) and page.strip() else None
 
 
+def _federal_register_documents(
+    payload: object,
+    *,
+    max_results: int,
+) -> tuple[SourceDocument, ...]:
+    if not isinstance(payload, dict):
+        raise DomainToolError("federal_register_search response must be a JSON object")
+    raw_results = payload.get("results")
+    if not isinstance(raw_results, list):
+        raise DomainToolError("federal_register_search response must contain results")
+    documents: list[SourceDocument] = []
+    for raw_result in raw_results[:max_results]:
+        if not isinstance(raw_result, dict):
+            continue
+        uri = _first_str(raw_result, ("html_url", "pdf_url"))
+        title = _first_str(raw_result, ("title",))
+        if uri is None or title is None:
+            continue
+        abstract = _first_str(raw_result, ("abstract", "type")) or ""
+        documents.append(
+            SourceDocument(
+                uri=uri,
+                title=title,
+                publisher="federalregister.gov",
+                content="\n".join(part for part in (title, abstract) if part),
+                content_type="text/plain",
+                credibility=0.8,
+                metadata={
+                    "fetched_by": "federal_register_search",
+                    "rank": len(documents) + 1,
+                    "publication_date": _json_value(raw_result.get("publication_date")),
+                    "document_number": _json_value(raw_result.get("document_number")),
+                    "agencies": _json_value(raw_result.get("agencies")),
+                },
+            )
+        )
+    return tuple(documents)
+
+
+def _arxiv_documents(feed_xml: str, *, max_results: int) -> tuple[SourceDocument, ...]:
+    try:
+        root = ET.fromstring(feed_xml)
+    except ET.ParseError as exc:
+        raise DomainToolError("arxiv_search response must be valid Atom XML") from exc
+    namespace = {"atom": "http://www.w3.org/2005/Atom"}
+    documents: list[SourceDocument] = []
+    for entry in root.findall("atom:entry", namespace)[:max_results]:
+        uri = _xml_text(entry, "atom:id", namespace)
+        title = _xml_text(entry, "atom:title", namespace)
+        summary = _xml_text(entry, "atom:summary", namespace)
+        if uri is None or title is None:
+            continue
+        authors = tuple(
+            name
+            for author in entry.findall("atom:author", namespace)
+            if (name := _xml_text(author, "atom:name", namespace)) is not None
+        )
+        published = _xml_text(entry, "atom:published", namespace)
+        documents.append(
+            SourceDocument(
+                uri=uri,
+                title=" ".join(title.split()),
+                publisher="arxiv.org",
+                content="\n".join(
+                    part
+                    for part in (
+                        " ".join(title.split()),
+                        " ".join(summary.split()) if summary else None,
+                    )
+                    if part
+                ),
+                content_type="text/plain",
+                published_at=_parse_datetime(published),
+                credibility=0.7,
+                metadata={
+                    "fetched_by": "arxiv_search",
+                    "rank": len(documents) + 1,
+                    "authors": list(authors),
+                    "published": published,
+                },
+            )
+        )
+    return tuple(documents)
+
+
+def _xml_text(
+    element: ET.Element,
+    path: str,
+    namespace: dict[str, str],
+) -> str | None:
+    child = element.find(path, namespace)
+    if child is None or child.text is None:
+        return None
+    stripped = child.text.strip()
+    return stripped or None
+
+
+def _parse_datetime(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
 def _open_meteo_params(parameters: dict[str, JsonValue]) -> dict[str, str | int | float]:
     params: dict[str, str | int | float] = {
         "latitude": _float_parameter(parameters.get("latitude"), name="latitude"),
@@ -214,6 +412,18 @@ def _int_parameter(value: JsonValue, *, name: str) -> int:
         except ValueError as exc:
             raise DomainToolError(f"invalid integer parameter: {name}") from exc
     raise DomainToolError(f"missing integer parameter: {name}")
+
+
+def _bounded_int_parameter(
+    value: JsonValue,
+    *,
+    default: int,
+    min_value: int,
+    max_value: int,
+    name: str,
+) -> int:
+    parsed = default if value is None else _int_parameter(value, name=name)
+    return max(min_value, min(max_value, parsed))
 
 
 def _series_parameter(value: JsonValue, *, name: str) -> str | None:

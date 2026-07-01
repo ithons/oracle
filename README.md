@@ -17,7 +17,7 @@ This repo now contains the v1 architecture foundation:
 - MCP research tool adapter contract with blind-stage price-leak checks
 - opt-in HTTP-backed web fetch and JSON search tools with mocked test coverage
 - opt-in price-redacted Kalshi metadata research tool for blind stages
-- opt-in Wikipedia and Open-Meteo domain research tools
+- opt-in Wikipedia, Open-Meteo, Federal Register, and arXiv domain research tools
 - robust log-odds forecast aggregation
 - fee-aware recommendation math
 - deterministic backtest replay from JSONL files, manifests, or shard directories

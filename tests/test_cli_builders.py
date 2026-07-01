@@ -22,7 +22,12 @@ from oracle.evidence.schemas import EvidenceGraph
 from oracle.market.schemas import ForecastQuestion
 from oracle.persistence.blob_store import BlobStore
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
-from oracle.tools.domain import OpenMeteoForecastTool, WikipediaSummaryTool
+from oracle.tools.domain import (
+    ArxivSearchTool,
+    FederalRegisterSearchTool,
+    OpenMeteoForecastTool,
+    WikipediaSummaryTool,
+)
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolSpec
 from oracle.tools.web import JsonWebSearchTool, WebFetchTool
@@ -156,6 +161,22 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(tmp_path: Path) -
             market_visible_allowed=True,
             cache_ttl_seconds=300,
         ),
+        ToolSpec(
+            tool_id="federal_register_search",
+            domain="government",
+            aliases=("government",),
+            blind_allowed=True,
+            market_visible_allowed=True,
+            cache_ttl_seconds=300,
+        ),
+        ToolSpec(
+            tool_id="arxiv_search",
+            domain="academic",
+            aliases=("arxiv",),
+            blind_allowed=True,
+            market_visible_allowed=True,
+            cache_ttl_seconds=300,
+        ),
     )
 
     tools = _build_research_tools(settings, specs)
@@ -166,6 +187,8 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(tmp_path: Path) -
         WebFetchTool,
         WikipediaSummaryTool,
         OpenMeteoForecastTool,
+        FederalRegisterSearchTool,
+        ArxivSearchTool,
     ]
 
 

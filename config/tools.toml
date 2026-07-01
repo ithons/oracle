@@ -48,6 +48,22 @@ market_visible_allowed = true
 cache_ttl_seconds = 1800
 
 [[tools]]
+id = "federal_register_search"
+domain = "government"
+aliases = ["federal_register", "regulation", "regulatory", "government"]
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 3600
+
+[[tools]]
+id = "arxiv_search"
+domain = "academic"
+aliases = ["arxiv", "papers", "research", "science"]
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 86400
+
+[[tools]]
 id = "python_analysis"
 domain = "analysis"
 aliases = ["python"]

@@ -14,7 +14,12 @@ from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 from oracle.research.source_cache import SourceCache, SourceDocument
 from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
-from oracle.tools.domain import OpenMeteoForecastTool, WikipediaSummaryTool
+from oracle.tools.domain import (
+    ArxivSearchTool,
+    FederalRegisterSearchTool,
+    OpenMeteoForecastTool,
+    WikipediaSummaryTool,
+)
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolPermissionError, ToolRegistry, ToolSpec
@@ -348,6 +353,101 @@ async def test_open_meteo_weather_tool_fetches_forecast_json() -> None:
         ),
         "forecast_days": 3,
     }
+
+
+async def test_federal_register_search_tool_maps_results_to_documents() -> None:
+    spec = ToolSpec(
+        tool_id="federal_register_search",
+        domain="government",
+        aliases=("government",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "www.federalregister.gov"
+        assert request.url.params["conditions[term]"] == "semiconductor export controls"
+        assert request.url.params["per_page"] == "1"
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "Export Administration Regulations",
+                        "abstract": "Rulemaking notice for advanced semiconductors.",
+                        "html_url": "https://www.federalregister.gov/documents/example",
+                        "publication_date": "2026-06-30",
+                        "document_number": "2026-12345",
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await FederalRegisterSearchTool(spec, client=client).run(
+            ToolRequest(
+                request_id="fr_1",
+                tool_id="federal_register_search",
+                phase=ForecastPhase.BLIND,
+                query="semiconductor export controls",
+                parameters={"max_results": 1},
+            )
+        )
+
+    document = result.documents[0]
+    assert document.uri == "https://www.federalregister.gov/documents/example"
+    assert document.publisher == "federalregister.gov"
+    assert "advanced semiconductors" in document.content
+    assert document.metadata["document_number"] == "2026-12345"
+
+
+async def test_arxiv_search_tool_maps_atom_entries_to_documents() -> None:
+    spec = ToolSpec(
+        tool_id="arxiv_search",
+        domain="academic",
+        aliases=("arxiv",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "export.arxiv.org"
+        assert request.url.params["search_query"] == "all:forecasting calibration"
+        assert request.url.params["max_results"] == "1"
+        return httpx.Response(
+            200,
+            text="""
+            <feed xmlns="http://www.w3.org/2005/Atom">
+              <entry>
+                <id>https://arxiv.org/abs/2601.00001</id>
+                <title> Forecasting Calibration </title>
+                <summary> A paper about calibration. </summary>
+                <published>2026-01-01T00:00:00Z</published>
+                <author><name>Ada Lovelace</name></author>
+              </entry>
+            </feed>
+            """,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await ArxivSearchTool(spec, client=client).run(
+            ToolRequest(
+                request_id="arxiv_1",
+                tool_id="arxiv_search",
+                phase=ForecastPhase.BLIND,
+                query="forecasting calibration",
+                parameters={"max_results": 1},
+            )
+        )
+
+    document = result.documents[0]
+    assert document.uri == "https://arxiv.org/abs/2601.00001"
+    assert document.title == "Forecasting Calibration"
+    assert document.publisher == "arxiv.org"
+    assert document.published_at is not None
+    assert document.metadata["authors"] == ["Ada Lovelace"]
 
 
 async def test_kalshi_metadata_tool_redacts_price_fields() -> None:
