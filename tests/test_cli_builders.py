@@ -97,6 +97,7 @@ weight = 0.7
     )
 
     assert [forecast.agent_id for forecast in forecasts] == ["custom_skeptic"]
+    assert forecasts[0].agent_weight == 0.7
 
 
 def _settings(

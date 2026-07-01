@@ -225,6 +225,7 @@ class DeterministicForecastingEngine:
             interval_upper=min(1.0, probability + width),
             confidence=0.35,
             effective_sample_size=2.0,
+            agent_weight=agent.weight,
             major_assumptions=("No live model or external research has been run.",),
             key_uncertainties=("Live evidence integration is pending.",),
             strongest_supporting_evidence=evidence_ids[:2],

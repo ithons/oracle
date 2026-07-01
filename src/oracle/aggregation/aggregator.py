@@ -48,6 +48,9 @@ def aggregate_forecasts(
         "input_count": len(estimates),
         "logit_pool": weighted_logit,
         "agent_calibration_weights": dict(config.agent_calibration_weights),
+        "agent_prior_weights": {
+            estimate.agent_id: estimate.agent_weight for estimate in estimates
+        },
     }
     return AggregationResult(
         method="robust_logit_pool",
@@ -74,6 +77,7 @@ def _normalized_weights(
             config.minimum_weight,
             config.agent_calibration_weights.get(estimate.agent_id, 1.0),
         )
+        agent_prior_weight = max(config.minimum_weight, estimate.agent_weight)
         sample_weight = math.sqrt(max(estimate.effective_sample_size, 1.0))
         independence_weight = _independence_weight(estimate, estimates)
         raw[estimate.agent_id] = max(
@@ -81,6 +85,7 @@ def _normalized_weights(
             confidence_weight
             * calibration_weight
             * historical_weight
+            * agent_prior_weight
             * sample_weight
             * independence_weight,
         )

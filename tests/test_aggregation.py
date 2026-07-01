@@ -5,7 +5,12 @@ from oracle.core.types import ForecastPhase
 from oracle.forecasting.schemas import AgentRole, ForecastEstimate
 
 
-def estimate(agent_id: str, probability: float, confidence: float = 0.7) -> ForecastEstimate:
+def estimate(
+    agent_id: str,
+    probability: float,
+    confidence: float = 0.7,
+    agent_weight: float = 1.0,
+) -> ForecastEstimate:
     return ForecastEstimate(
         forecast_id=f"forecast-{agent_id}",
         agent_id=agent_id,
@@ -16,6 +21,7 @@ def estimate(agent_id: str, probability: float, confidence: float = 0.7) -> Fore
         interval_upper=min(1.0, probability + 0.1),
         confidence=confidence,
         effective_sample_size=4.0,
+        agent_weight=agent_weight,
         reasoning_summary="Test forecast.",
         evidence_ids=(f"evidence-{agent_id}",),
     )
@@ -67,3 +73,24 @@ def test_aggregation_uses_configured_agent_calibration_weights() -> None:
     assert weighted.probability > unweighted.probability
     assert weighted.weights["high"] > unweighted.weights["high"]
     assert weighted.diagnostics["agent_calibration_weights"] == {"high": 8.0}
+
+
+def test_aggregation_uses_agent_prior_weights() -> None:
+    unweighted = aggregate_forecasts(
+        (
+            estimate("low", 0.2),
+            estimate("high", 0.8),
+        ),
+        ForecastPhase.BLIND_REVISION,
+    )
+    weighted = aggregate_forecasts(
+        (
+            estimate("low", 0.2),
+            estimate("high", 0.8, agent_weight=4.0),
+        ),
+        ForecastPhase.BLIND_REVISION,
+    )
+
+    assert weighted.probability > unweighted.probability
+    assert weighted.weights["high"] > unweighted.weights["high"]
+    assert weighted.diagnostics["agent_prior_weights"] == {"low": 1.0, "high": 4.0}

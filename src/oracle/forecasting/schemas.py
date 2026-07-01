@@ -34,6 +34,7 @@ class ForecastEstimate(OracleModel):
     interval_upper: Probability
     confidence: Probability
     effective_sample_size: PositiveFloat = 1.0
+    agent_weight: PositiveFloat = 1.0
     major_assumptions: tuple[str, ...] = ()
     key_uncertainties: tuple[str, ...] = ()
     strongest_supporting_evidence: tuple[str, ...] = ()

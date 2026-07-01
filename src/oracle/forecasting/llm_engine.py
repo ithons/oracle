@@ -173,6 +173,7 @@ class StructuredLLMForecastingEngine:
             interval_upper=draft.interval_upper,
             confidence=draft.confidence,
             effective_sample_size=draft.effective_sample_size,
+            agent_weight=agent.weight,
             major_assumptions=draft.major_assumptions,
             key_uncertainties=draft.key_uncertainties,
             strongest_supporting_evidence=draft.strongest_supporting_evidence,

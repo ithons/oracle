@@ -51,6 +51,7 @@ async def test_structured_llm_forecasting_engine_controls_ids_and_phases() -> No
         agent_id="base_rate",
         name="Base-rate forecaster",
         role=AgentRole.BASE_RATE,
+        weight=1.4,
     )
     engine = StructuredLLMForecastingEngine(
         client=client,
@@ -88,6 +89,7 @@ async def test_structured_llm_forecasting_engine_controls_ids_and_phases() -> No
 
     assert blind[0].locked
     assert blind[0].agent_id == "base_rate"
+    assert blind[0].agent_weight == 1.4
     assert blind[0].phase is ForecastPhase.BLIND
     assert critiques[0].target_forecast_id == blind[0].forecast_id
     assert critiques[0].critic_agent_id == "critic:base_rate"
