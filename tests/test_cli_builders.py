@@ -22,6 +22,7 @@ from oracle.evidence.schemas import EvidenceGraph
 from oracle.market.schemas import ForecastQuestion
 from oracle.persistence.blob_store import BlobStore
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
+from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolSpec
 from oracle.tools.web import JsonWebSearchTool, WebFetchTool
 
@@ -109,10 +110,19 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(tmp_path: Path) -
     settings = _settings(
         tmp_path=tmp_path,
         registry_path=registry_path,
+        live_api_enabled=True,
         live_web_enabled=True,
         web_search_endpoint="https://search.test/api",
     )
     specs = (
+        ToolSpec(
+            tool_id="kalshi_market_metadata",
+            domain="market",
+            aliases=("kalshi",),
+            blind_allowed=True,
+            market_visible_allowed=True,
+            cache_ttl_seconds=300,
+        ),
         ToolSpec(
             tool_id="web_search",
             domain="general",
@@ -133,7 +143,11 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(tmp_path: Path) -
 
     tools = _build_research_tools(settings, specs)
 
-    assert [type(tool) for tool in tools] == [JsonWebSearchTool, WebFetchTool]
+    assert [type(tool) for tool in tools] == [
+        KalshiMarketMetadataTool,
+        JsonWebSearchTool,
+        WebFetchTool,
+    ]
 
 
 def _settings(
@@ -141,6 +155,7 @@ def _settings(
     tmp_path: Path,
     registry_path: Path,
     agent_registry_path: Path | None = None,
+    live_api_enabled: bool = False,
     live_web_enabled: bool = False,
     web_search_endpoint: str | None = None,
 ) -> Settings:
@@ -151,6 +166,7 @@ def _settings(
             registry_path=registry_path,
             cache_dir=tmp_path / "tool-cache",
             bootstrap_enabled=True,
+            live_api_enabled=live_api_enabled,
             live_web_enabled=live_web_enabled,
             web_search_endpoint=web_search_endpoint,
         ),

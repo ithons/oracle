@@ -6,6 +6,8 @@ import httpx
 import pytest
 
 from oracle.core.types import ForecastPhase
+from oracle.market.kalshi_client import KalshiClient
+from oracle.market.quarantine import assert_price_blind
 from oracle.orchestration.local import DeterministicResearchEngine
 from oracle.persistence.blob_store import BlobStore
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
@@ -13,6 +15,7 @@ from oracle.research.source_cache import SourceCache, SourceDocument
 from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.executor import ToolExecutor
+from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolPermissionError, ToolRegistry, ToolSpec
 from oracle.tools.schemas import ToolRequest, ToolResultPayload
 from oracle.tools.web import JsonWebSearchTool, WebFetchTool
@@ -242,6 +245,57 @@ async def test_json_web_search_tool_maps_results_to_documents() -> None:
     assert result.documents[0].uri == "https://example.test/source"
     assert result.documents[0].content == "Evidence snippet."
     assert result.documents[0].metadata["rank"] == 1
+
+
+async def test_kalshi_metadata_tool_redacts_price_fields() -> None:
+    spec = ToolSpec(
+        tool_id="kalshi_market_metadata",
+        domain="market",
+        aliases=("kalshi",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/markets/KXABC-26DEC31-T1")
+        return httpx.Response(
+            200,
+            json={
+                "market": {
+                    "ticker": "KXABC-26DEC31-T1",
+                    "title": "Will the event happen?",
+                    "rules_primary": "Resolves Yes if the event happens.",
+                    "yes_bid": 42,
+                    "yes_ask": 44,
+                    "volume": 1000,
+                }
+            },
+        )
+
+    tool = KalshiMarketMetadataTool(
+        spec,
+        client=KalshiClient(
+            base_url="https://kalshi.test/trade-api/v2",
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+
+    result = await tool.run(
+        ToolRequest(
+            request_id="kalshi_1",
+            tool_id="kalshi_market_metadata",
+            phase=ForecastPhase.BLIND,
+            query="KXABC-26DEC31-T1",
+        )
+    )
+
+    document = result.documents[0]
+    assert document.uri == "kalshi://markets/KXABC-26DEC31-T1"
+    assert "yes_bid" not in document.content
+    assert "volume" not in document.content
+    assert "Will the event happen?" in document.content
+    assert_price_blind(result.raw_output)
 
 
 class FakeTool:

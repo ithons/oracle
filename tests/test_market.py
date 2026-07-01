@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from oracle.market.compiler import MarketCompiler
-from oracle.market.quarantine import PriceLeakageError, assert_price_blind
+from oracle.market.quarantine import PriceLeakageError, assert_price_blind, redact_price_fields
 from oracle.market.schemas import KalshiMarket, PriceSnapshot
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 
@@ -47,3 +47,22 @@ def test_market_compiler_redacts_price_snapshot() -> None:
 def test_price_quarantine_rejects_price_keys() -> None:
     with pytest.raises(PriceLeakageError):
         assert_price_blind({"title": "safe", "yes_bid": 0.42})
+
+
+def test_redact_price_fields_removes_nested_market_prices() -> None:
+    redacted = redact_price_fields(
+        {
+            "title": "Market title",
+            "yes_bid": 42,
+            "nested": {
+                "volume": 1000,
+                "expected_expiration_time": "2026-01-01T00:00:00Z",
+            },
+        }
+    )
+
+    assert redacted == {
+        "title": "Market title",
+        "nested": {"expected_expiration_time": "2026-01-01T00:00:00Z"},
+    }
+    assert_price_blind(redacted)

@@ -15,6 +15,7 @@ This repo now contains the v1 architecture foundation:
 - Gemini Interactions structured-output adapter, opt-in behind the CLI engine switch
 - CLI-wired registry-based tool policy, blind-stage enforcement, local tool-result caching, and durable tool-call traces
 - opt-in HTTP-backed web fetch and JSON search tools with mocked test coverage
+- opt-in price-redacted Kalshi metadata research tool for blind stages
 - robust log-odds forecast aggregation
 - fee-aware recommendation math
 - deterministic JSONL backtest replay with leakage guardrails

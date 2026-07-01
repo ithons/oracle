@@ -8,6 +8,7 @@ blob_dir = "data/blobs"
 registry_path = "config/tools.toml"
 cache_dir = "data/tool-cache"
 bootstrap_enabled = true
+live_api_enabled = false
 live_web_enabled = false
 web_search_endpoint = ""
 web_search_api_key_env = ""

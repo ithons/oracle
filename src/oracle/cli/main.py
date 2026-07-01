@@ -51,6 +51,7 @@ from oracle.research.source_cache import SourceCache
 from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.executor import ResearchTool, ToolExecutor
+from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolRegistry, ToolSpec
 from oracle.tools.web import JsonWebSearchTool, WebFetchTool
 
@@ -315,6 +316,14 @@ def _build_research_tools(
 
 
 def _build_live_tool(settings: Settings, spec: ToolSpec) -> ResearchTool | None:
+    if settings.tools.live_api_enabled and spec.tool_id == "kalshi_market_metadata":
+        return KalshiMarketMetadataTool(
+            spec,
+            client=KalshiClient(
+                base_url=settings.kalshi.base_url,
+                timeout_seconds=settings.kalshi.timeout_seconds,
+            ),
+        )
     if not settings.tools.live_web_enabled:
         return None
     if spec.tool_id == "web_fetch":
