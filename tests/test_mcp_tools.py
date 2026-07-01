@@ -5,7 +5,7 @@ import pytest
 from oracle.core.types import ForecastPhase, JsonValue
 from oracle.market.quarantine import PriceLeakageError
 from oracle.research.source_cache import SourceDocument
-from oracle.tools.mcp import MCPResearchTool, MCPToolResponse
+from oracle.tools.mcp import MCPJsonRpcInvoker, MCPResearchTool, MCPToolResponse
 from oracle.tools.registry import ToolSpec
 from oracle.tools.schemas import ToolRequest
 
@@ -79,6 +79,46 @@ async def test_mcp_research_tool_rejects_blind_price_bearing_output() -> None:
         )
 
 
+async def test_mcp_json_rpc_invoker_maps_tool_call_content_to_documents() -> None:
+    transport = FakeMCPTransport(
+        {
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Evidence from MCP search.",
+                    "title": "Search result",
+                },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "mcp://resource/result",
+                        "text": "Resource-backed evidence.",
+                    },
+                },
+            ],
+            "structuredContent": {"answer": "structured evidence"},
+        }
+    )
+    invoker = MCPJsonRpcInvoker(transport=transport, server_name="fixture")
+
+    response = await invoker.call_tool("search", {"query": "forecast evidence"})
+
+    assert transport.calls == (
+        (
+            "tools/call",
+            {"name": "search", "arguments": {"query": "forecast evidence"}},
+        ),
+    )
+    assert [document.content for document in response.documents] == [
+        "Evidence from MCP search.",
+        "Resource-backed evidence.",
+        '{"answer": "structured evidence"}',
+    ]
+    assert response.documents[0].uri == "mcp://fixture/search/0"
+    assert response.documents[1].uri == "mcp://resource/result"
+    assert response.raw_output["structuredContent"] == {"answer": "structured evidence"}
+
+
 def _mcp_spec() -> ToolSpec:
     return ToolSpec(
         tool_id="mcp_search",
@@ -102,3 +142,17 @@ class FakeMCPInvoker:
     ) -> MCPToolResponse:
         self.calls = (*self.calls, (tool_name, arguments))
         return self._response
+
+
+class FakeMCPTransport:
+    def __init__(self, result: dict[str, JsonValue]) -> None:
+        self._result = result
+        self.calls: tuple[tuple[str, dict[str, JsonValue]], ...] = ()
+
+    async def request(
+        self,
+        method: str,
+        params: dict[str, JsonValue],
+    ) -> dict[str, JsonValue]:
+        self.calls = (*self.calls, (method, params))
+        return self._result

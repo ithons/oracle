@@ -6,7 +6,7 @@ Oracle is a local-first forecasting research system for Kalshi markets. The core
 
 - `market`: parses Kalshi identifiers, fetches market metadata, compiles price-blind questions, and enforces quarantine.
 - `research`: creates domain-aware research tasks, gathers cached source documents, and can use structured LLM planning and extraction.
-- `tools`: exposes registry-gated blind-safe research tools, including MCP adapters, web retrieval, Kalshi metadata, Wikipedia summaries, Open-Meteo weather forecasts, Federal Register search, arXiv search, SEC company facts, and ESPN scoreboard snapshots.
+- `tools`: exposes registry-gated blind-safe research tools, including MCP JSON-RPC adapters, web retrieval, Kalshi metadata, Wikipedia summaries, Open-Meteo weather forecasts, Federal Register search, arXiv search, SEC company facts, and ESPN scoreboard snapshots.
 - `evidence`: stores normalized sources, fetches, claims, and claim graph edges.
 - `forecasting`: defines configurable agent rosters, critiques, revisions, locked forecast outputs, and provider-neutral structured LLM engines.
 - `aggregation`: pools forecasts on log-odds with robust trimming, roster prior weights, calibration weighting, source-overlap penalties, and disagreement widening.
@@ -31,5 +31,5 @@ The quarantine layer recursively scans blind-stage payload keys for price-bearin
 
 ## Remaining V1 Gaps
 
-1. Connect concrete MCP server clients.
+1. Add configured local MCP server profiles.
 2. Add curated historical replay records for domain-specific calibration.
