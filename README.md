@@ -22,6 +22,7 @@ This repo now contains the v1 architecture foundation:
 - content-addressed blob store
 - optional workflow stage telemetry for timing and failure diagnostics
 - read-only FastAPI inspection endpoints for runs, evaluations, and outcomes
+- structured markdown reports with evidence, source, uncertainty, and edge diagnostics
 - CLI scaffolding
 - unit tests for the critical invariants
 
