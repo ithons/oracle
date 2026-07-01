@@ -16,6 +16,7 @@ This repo now contains the v1 architecture foundation:
 - CLI-wired registry-based tool policy, blind-stage enforcement, local tool-result caching, and durable tool-call traces
 - robust log-odds forecast aggregation
 - fee-aware recommendation math
+- deterministic JSONL backtest replay with leakage guardrails
 - SQLAlchemy persistence schema
 - content-addressed blob store
 - FastAPI and CLI scaffolding
@@ -50,4 +51,5 @@ uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json --engine llm
 uv run oracle record-outcome KXEXAMPLE-26JUN30-YES yes
 uv run oracle evaluate-run <run-id>
+uv run oracle backtest path/to/backtest_records.jsonl
 ```

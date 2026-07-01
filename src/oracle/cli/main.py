@@ -12,6 +12,7 @@ import typer
 from oracle.config import Settings, load_settings
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase
+from oracle.evaluation.backtest import BacktestLeakageError, load_backtest_records, run_backtest
 from oracle.evaluation.schemas import MarketOutcome
 from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
 from oracle.llm.gemini import GeminiStructuredClient
@@ -347,6 +348,18 @@ def evaluate_run(run_id: str) -> None:
             indent=2,
         )
     )
+
+
+@app.command("backtest")
+def backtest(records_jsonl: Path) -> None:
+    settings = load_settings()
+    blob_store = BlobStore(settings.storage.blob_dir)
+    try:
+        records = load_backtest_records(records_jsonl)
+        summary = asyncio.run(run_backtest(records, blob_store=blob_store))
+    except BacktestLeakageError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(summary.model_dump_json(indent=2))
 
 
 def _parse_outcome(value: str) -> bool:
