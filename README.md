@@ -14,6 +14,7 @@ This repo now contains the v1 architecture foundation:
 - versioned prompt templates and provider-neutral structured LLM forecasting engine
 - Gemini Interactions structured-output adapter, opt-in behind the CLI engine switch
 - CLI-wired registry-based tool policy, blind-stage enforcement, local tool-result caching, and durable tool-call traces
+- MCP research tool adapter contract with blind-stage price-leak checks
 - opt-in HTTP-backed web fetch and JSON search tools with mocked test coverage
 - opt-in price-redacted Kalshi metadata research tool for blind stages
 - opt-in Wikipedia and Open-Meteo domain research tools
