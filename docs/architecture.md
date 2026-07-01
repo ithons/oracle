@@ -32,3 +32,5 @@ The quarantine layer recursively scans blind-stage payload keys for price-bearin
 ## Remaining V1 Gaps
 
 1. Add real curated historical replay records for domain-specific calibration.
+
+The replay infrastructure is implemented: manifests, validation, provenance, summary output, and JSONL record creation from market snapshots. The remaining item requires real historical Kalshi snapshots and outcomes rather than synthetic data.

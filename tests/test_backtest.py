@@ -10,6 +10,7 @@ from oracle.evaluation.backtest import (
     BacktestDatasetMetadata,
     BacktestInputRecord,
     BacktestLeakageError,
+    build_backtest_record_payload,
     load_backtest_dataset,
     load_backtest_dataset_bundle,
     load_backtest_records,
@@ -191,6 +192,25 @@ def test_synthetic_example_backtest_dataset_validates() -> None:
     assert validation.total_records == 1
     assert validation.scored_records == 1
     assert validation.issues == ()
+
+
+def test_build_backtest_record_payload_emits_loadable_jsonl_record(tmp_path: Path) -> None:
+    payload = build_backtest_record_payload(
+        raw_market=_market_payload(),
+        raw_orderbook={"orderbook": {"yes": [[40, 10]]}},
+        case_id="curated-case",
+        as_of="2026-01-01T00:00:00Z",
+        outcome=True,
+        resolved_at="2026-01-02T00:00:00Z",
+    )
+    records_path = tmp_path / "records.jsonl"
+    records_path.write_text(f"{json.dumps(payload)}\n", encoding="utf-8")
+
+    records = load_backtest_records(records_path)
+
+    assert records[0].case_id == "curated-case"
+    assert records[0].outcome is True
+    assert records[0].raw_orderbook == {"orderbook": {"yes": [[40, 10]]}}
 
 
 def _write_backtest_record(path: Path, case_id: str) -> None:

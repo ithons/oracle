@@ -138,6 +138,30 @@ def load_backtest_records(path: Path) -> tuple[BacktestInputRecord, ...]:
     return tuple(records)
 
 
+def build_backtest_record_payload(
+    *,
+    raw_market: dict[str, JsonValue],
+    raw_orderbook: dict[str, JsonValue] | None = None,
+    case_id: str | None = None,
+    as_of: str | None = None,
+    outcome: bool | None = None,
+    resolved_at: str | None = None,
+) -> dict[str, JsonValue]:
+    record = BacktestInputRecord(
+        raw_market=raw_market,
+        raw_orderbook=raw_orderbook,
+        case_id=case_id,
+        as_of=as_of,
+        outcome=outcome,
+        resolved_at=resolved_at,
+    )
+    return record.model_dump(
+        mode="json",
+        by_alias=True,
+        exclude_none=True,
+    )
+
+
 def load_backtest_dataset(path: Path) -> tuple[BacktestInputRecord, ...]:
     return load_backtest_dataset_bundle(path).records
 

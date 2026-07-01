@@ -12,9 +12,10 @@ import typer
 
 from oracle.config import Settings, build_settings_snapshot, load_settings
 from oracle.core.time import utc_now
-from oracle.core.types import ForecastPhase
+from oracle.core.types import ForecastPhase, JsonValue
 from oracle.evaluation.backtest import (
     BacktestLeakageError,
+    build_backtest_record_payload,
     load_backtest_dataset_bundle,
     run_backtest,
     validate_backtest_dataset,
@@ -526,6 +527,65 @@ def validate_backtest(
         raise typer.Exit(1)
 
 
+@app.command("make-backtest-record")
+def make_backtest_record(
+    market_json: Annotated[
+        Path,
+        typer.Argument(help="Kalshi market JSON snapshot."),
+    ],
+    orderbook_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--orderbook-json",
+            help="Optional Kalshi orderbook JSON snapshot.",
+        ),
+    ] = None,
+    case_id: Annotated[
+        str | None,
+        typer.Option("--case-id", help="Stable replay case id."),
+    ] = None,
+    as_of: Annotated[
+        str | None,
+        typer.Option("--as-of", help="Replay timestamp when this snapshot was knowable."),
+    ] = None,
+    outcome: Annotated[
+        str | None,
+        typer.Option("--outcome", help="Resolved outcome: yes/true/1 or no/false/0."),
+    ] = None,
+    resolved_at: Annotated[
+        str | None,
+        typer.Option("--resolved-at", help="ISO timestamp for market resolution."),
+    ] = None,
+    output_jsonl: Annotated[
+        Path | None,
+        typer.Option("--output-jsonl", help="Append the record to this JSONL file."),
+    ] = None,
+) -> None:
+    try:
+        parsed_outcome = _parse_outcome(outcome) if outcome is not None else None
+        payload = build_backtest_record_payload(
+            raw_market=_read_json_object(market_json, label="market_json"),
+            raw_orderbook=(
+                _read_json_object(orderbook_json, label="orderbook_json")
+                if orderbook_json is not None
+                else None
+            ),
+            case_id=case_id,
+            as_of=as_of,
+            outcome=parsed_outcome,
+            resolved_at=resolved_at,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    line = json.dumps(payload, sort_keys=True)
+    if output_jsonl is None:
+        typer.echo(line)
+        return
+    with output_jsonl.open("a", encoding="utf-8") as file:
+        file.write(f"{line}\n")
+    typer.echo(f"wrote replay record: {output_jsonl}")
+
+
 def _parse_outcome(value: str) -> bool:
     normalized = value.strip().lower()
     if normalized in {"yes", "true", "1", "y"}:
@@ -533,6 +593,23 @@ def _parse_outcome(value: str) -> bool:
     if normalized in {"no", "false", "0", "n"}:
         return False
     raise typer.BadParameter("outcome must be yes/true/1 or no/false/0")
+
+
+def _read_json_object(path: Path, *, label: str) -> dict[str, JsonValue]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise typer.BadParameter(f"{label} must contain a JSON object")
+    return {str(key): _json_value(value) for key, value in payload.items()}
+
+
+def _json_value(value: object) -> JsonValue:
+    if isinstance(value, str | int | float | bool) or value is None:
+        return value
+    if isinstance(value, list):
+        return [_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _json_value(item) for key, item in value.items()}
+    return str(value)
 
 
 def _build_forecasting_engine(
