@@ -29,6 +29,7 @@ This repo now contains the v1 architecture foundation:
 - learned calibration weights generated from backtest agent scores
 - outcome watcher command for resolved-market evaluation
 - configurable TOML agent rosters with aggregation prior weights
+- local read-only HTML inspection UI for persisted runs
 - CLI scaffolding
 - unit tests for the critical invariants
 
@@ -73,8 +74,11 @@ uv run uvicorn oracle.api.app:app --reload
 
 ```text
 GET /health
+GET /
 GET /markets/parse?value=KXEXAMPLE-26JUN30-YES
+GET /runs
 GET /runs/{run_id}
+GET /ui/runs/{run_id}
 GET /runs/{run_id}/evaluations
 GET /markets/{market_ticker}/outcome
 ```

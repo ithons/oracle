@@ -32,9 +32,23 @@ def test_api_inspects_persisted_run_evaluations_and_outcome() -> None:
     app = create_app(factory)
 
     with TestClient(app) as client:
+        index_response = client.get("/")
+        runs_response = client.get("/runs")
+        ui_detail_response = client.get(f"/ui/runs/{run_id}")
         run_response = client.get(f"/runs/{run_id}")
         evaluations_response = client.get(f"/runs/{run_id}/evaluations")
         outcome_response = client.get("/markets/KXABC-26DEC31-T1/outcome")
+
+    assert index_response.status_code == 200
+    assert "Oracle Runs" in index_response.text
+    assert "Will the event happen?" in index_response.text
+
+    assert runs_response.status_code == 200
+    assert runs_response.json()["runs"][0]["id"] == run_id
+
+    assert ui_detail_response.status_code == 200
+    assert "Aggregations" in ui_detail_response.text
+    assert "Evaluations" in ui_detail_response.text
 
     assert run_response.status_code == 200
     run_payload = run_response.json()

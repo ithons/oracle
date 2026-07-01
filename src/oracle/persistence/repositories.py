@@ -508,6 +508,14 @@ class InspectionRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
 
+    def list_runs(self, *, limit: int = 50) -> tuple[dict[str, JsonValue], ...]:
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        rows = self._session.scalars(
+            select(ForecastRunRow).order_by(ForecastRunRow.created_at.desc()).limit(limit)
+        )
+        return tuple(self._run_summary_payload(run) for run in rows)
+
     def get_run_detail(self, run_id: str) -> dict[str, JsonValue] | None:
         run = self._session.get(ForecastRunRow, run_id)
         if run is None:
@@ -582,6 +590,29 @@ class InspectionRepository:
     def _count(self, criterion: ColumnElement[bool]) -> int:
         count = self._session.scalar(select(func.count()).where(criterion))
         return int(count or 0)
+
+    def _run_summary_payload(self, run: ForecastRunRow) -> dict[str, JsonValue]:
+        market = self._session.get(MarketRow, run.market_ticker)
+        final_aggregation = self._session.scalar(
+            select(AggregationRow)
+            .where(AggregationRow.run_id == run.id)
+            .order_by(AggregationRow.id.desc())
+        )
+        recommendation = self._session.scalar(
+            select(RecommendationRow).where(RecommendationRow.run_id == run.id)
+        )
+        return {
+            "id": run.id,
+            "market_ticker": run.market_ticker,
+            "title": market.title if market is not None else run.market_ticker,
+            "status": run.status,
+            "created_at": _iso_or_none(run.created_at),
+            "completed_at": _iso_or_none(run.completed_at),
+            "final_probability": (
+                final_aggregation.probability if final_aggregation is not None else None
+            ),
+            "recommendation": recommendation.action if recommendation is not None else None,
+        }
 
 
 def build_run_id(market_ticker: str, payload: object) -> str:

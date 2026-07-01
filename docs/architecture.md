@@ -31,5 +31,4 @@ The quarantine layer recursively scans blind-stage payload keys for price-bearin
 ## Remaining V1 Gaps
 
 1. Add MCP and domain-specific API tool packs beyond the opt-in web fetch/search tools.
-2. Add a local inspection UI on top of the read-only API.
-3. Add larger historical replay datasets for domain-specific calibration.
+2. Add larger historical replay datasets for domain-specific calibration.
