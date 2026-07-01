@@ -5,22 +5,32 @@ Oracle is a local-first forecasting research system for Kalshi markets. The core
 ## Components
 
 - `market`: parses Kalshi identifiers, fetches market metadata, compiles price-blind questions, and enforces quarantine.
-- `research`: creates research tasks and eventually coordinates MCP and API tools.
+- `research`: creates research tasks, gathers cached source documents, and can use structured LLM planning and extraction.
 - `evidence`: stores normalized sources, fetches, claims, and claim graph edges.
-- `forecasting`: defines agent roles, critiques, revisions, and locked forecast outputs.
-- `aggregation`: pools forecasts on log-odds with robust trimming, calibration weighting, source-overlap penalties, and disagreement widening.
+- `forecasting`: defines configurable agent rosters, critiques, revisions, locked forecast outputs, and provider-neutral structured LLM engines.
+- `aggregation`: pools forecasts on log-odds with robust trimming, roster prior weights, calibration weighting, source-overlap penalties, and disagreement widening.
 - `recommendation`: converts final beliefs plus executable prices into BUY YES, BUY NO, or NO EDGE.
-- `persistence`: stores immutable run state, artifacts, and future evaluation data.
-- `orchestration`: wires the typed workflow without coupling the core to any one agent framework.
+- `persistence`: stores immutable run state, source artifacts, tool traces, sanitized config snapshots, outcomes, and evaluations.
+- `evaluation`: scores resolved forecasts with Brier score, log loss, calibration buckets, backtest summaries, and per-agent metrics.
+- `reporting`: renders structured markdown reports with source, evidence, uncertainty, disagreement, and edge diagnostics.
+- `api`: exposes read-only local inspection endpoints for persisted runs, evaluations, and outcomes.
+- `orchestration`: wires the typed workflow without coupling the core to any one agent framework, and emits optional stage telemetry.
 
 ## Price Quarantine
 
 The quarantine layer recursively scans blind-stage payload keys for price-bearing fields. A run should be invalidated if any blind input contains bid, ask, price, volume, liquidity, orderbook, trade, spread, or equivalent market microstructure fields.
 
-## Initial Roadmap
+## Implemented Roadmap
 
 1. Keep the core schemas and invariants small and heavily tested.
 2. Add real Kalshi ingestion and content-addressed raw artifact storage.
-3. Add Gemini structured output adapters and MCP tool execution.
-4. Add Postgres migrations and run persistence.
-5. Add backtesting and automatic post-resolution evaluation.
+3. Add Gemini structured output adapters and registry-gated tool execution.
+4. Add SQLAlchemy run persistence, config snapshots, and inspection endpoints.
+5. Add deterministic backtesting, automatic post-resolution evaluation, and per-agent scoring.
+
+## Remaining V1 Gaps
+
+1. Replace bootstrap research tools with real MCP/API-backed tool implementations.
+2. Add a local inspection UI on top of the read-only API.
+3. Add automated outcome watchers for resolved Kalshi markets.
+4. Add historical replay datasets and learned calibration-weight generation.
