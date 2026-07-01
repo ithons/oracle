@@ -70,6 +70,7 @@ uv run oracle record-outcome KXEXAMPLE-26JUN30-YES yes
 uv run oracle evaluate-run <run-id>
 uv run oracle watch-outcomes
 uv run oracle validate-backtest path/to/replay_manifest.toml
+uv run oracle validate-backtest examples/backtests/synthetic/manifest.toml
 uv run oracle backtest path/to/backtest_records.jsonl
 uv run oracle backtest path/to/replay_manifest.toml --summary-json data/backtests/summary.json
 ```

@@ -179,6 +179,20 @@ def test_validate_backtest_dataset_rejects_duplicates_and_temporal_leakage(
     }
 
 
+def test_synthetic_example_backtest_dataset_validates() -> None:
+    dataset = load_backtest_dataset_bundle(
+        Path("examples/backtests/synthetic/manifest.toml")
+    )
+
+    validation = validate_backtest_dataset(dataset)
+
+    assert validation.valid
+    assert validation.dataset.dataset_id == "example_synthetic_v1"
+    assert validation.total_records == 1
+    assert validation.scored_records == 1
+    assert validation.issues == ()
+
+
 def _write_backtest_record(path: Path, case_id: str) -> None:
     path.write_text(
         f"{json.dumps({'case_id': case_id, 'market': _market_payload()})}\n",

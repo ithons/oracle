@@ -32,4 +32,4 @@ The quarantine layer recursively scans blind-stage payload keys for price-bearin
 ## Remaining V1 Gaps
 
 1. Add configured local MCP server profiles.
-2. Add curated historical replay records for domain-specific calibration.
+2. Add real curated historical replay records for domain-specific calibration.
