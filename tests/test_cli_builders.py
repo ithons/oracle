@@ -24,8 +24,10 @@ from oracle.persistence.blob_store import BlobStore
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 from oracle.tools.domain import (
     ArxivSearchTool,
+    ESPNScoreboardTool,
     FederalRegisterSearchTool,
     OpenMeteoForecastTool,
+    SECCompanyFactsTool,
     WikipediaSummaryTool,
 )
 from oracle.tools.kalshi import KalshiMarketMetadataTool
@@ -177,6 +179,22 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(tmp_path: Path) -
             market_visible_allowed=True,
             cache_ttl_seconds=300,
         ),
+        ToolSpec(
+            tool_id="sec_company_facts",
+            domain="finance",
+            aliases=("sec",),
+            blind_allowed=True,
+            market_visible_allowed=True,
+            cache_ttl_seconds=300,
+        ),
+        ToolSpec(
+            tool_id="espn_scoreboard",
+            domain="sports",
+            aliases=("espn",),
+            blind_allowed=True,
+            market_visible_allowed=True,
+            cache_ttl_seconds=300,
+        ),
     )
 
     tools = _build_research_tools(settings, specs)
@@ -189,6 +207,8 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(tmp_path: Path) -
         OpenMeteoForecastTool,
         FederalRegisterSearchTool,
         ArxivSearchTool,
+        SECCompanyFactsTool,
+        ESPNScoreboardTool,
     ]
 
 

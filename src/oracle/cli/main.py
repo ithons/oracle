@@ -56,8 +56,10 @@ from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.domain import (
     ArxivSearchTool,
+    ESPNScoreboardTool,
     FederalRegisterSearchTool,
     OpenMeteoForecastTool,
+    SECCompanyFactsTool,
     WikipediaSummaryTool,
 )
 from oracle.tools.executor import ResearchTool, ToolExecutor
@@ -367,6 +369,16 @@ def _build_live_tool(settings: Settings, spec: ToolSpec) -> ResearchTool | None:
         )
     if spec.tool_id == "arxiv_search":
         return ArxivSearchTool(
+            spec,
+            timeout_seconds=settings.kalshi.timeout_seconds,
+        )
+    if spec.tool_id == "sec_company_facts":
+        return SECCompanyFactsTool(
+            spec,
+            timeout_seconds=settings.kalshi.timeout_seconds,
+        )
+    if spec.tool_id == "espn_scoreboard":
+        return ESPNScoreboardTool(
             spec,
             timeout_seconds=settings.kalshi.timeout_seconds,
         )

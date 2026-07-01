@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from types import TracebackType
@@ -191,6 +192,116 @@ class ArxivSearchTool:
         )
 
 
+class SECCompanyFactsTool:
+    def __init__(
+        self,
+        spec: ToolSpec,
+        *,
+        client: httpx.AsyncClient | None = None,
+        timeout_seconds: float = 20.0,
+        endpoint_base: str = "https://data.sec.gov/api/xbrl/companyfacts",
+    ) -> None:
+        self.spec = spec
+        self._client = client
+        self._timeout_seconds = timeout_seconds
+        self._endpoint_base = endpoint_base.rstrip("/")
+
+    async def run(self, request: ToolRequest) -> ToolResultPayload:
+        cik = _cik_parameter(request)
+        concept = _optional_str_parameter(request.parameters.get("concept"))
+        url = f"{self._endpoint_base}/CIK{cik}.json"
+        async with _client_context(self._client, timeout_seconds=self._timeout_seconds) as client:
+            response = await client.get(
+                url,
+                headers={"User-Agent": "oracle-forecasting personal research"},
+                follow_redirects=True,
+            )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise DomainToolError("sec_company_facts response must be a JSON object")
+        return ToolResultPayload(
+            documents=(
+                _sec_company_facts_document(
+                    payload,
+                    api_url=str(response.url),
+                    cik=cik,
+                    requested_concept=concept,
+                ),
+            ),
+            raw_output={
+                "endpoint": self._endpoint_base,
+                "status_code": response.status_code,
+                "fetched_at": utc_now().isoformat(),
+                "cik": cik,
+                "concept": concept,
+            },
+        )
+
+
+class ESPNScoreboardTool:
+    def __init__(
+        self,
+        spec: ToolSpec,
+        *,
+        client: httpx.AsyncClient | None = None,
+        timeout_seconds: float = 20.0,
+        endpoint_base: str = "https://site.api.espn.com/apis/site/v2/sports",
+    ) -> None:
+        self.spec = spec
+        self._client = client
+        self._timeout_seconds = timeout_seconds
+        self._endpoint_base = endpoint_base.rstrip("/")
+
+    async def run(self, request: ToolRequest) -> ToolResultPayload:
+        sport = _str_parameter(request.parameters.get("sport"), default="football")
+        league = _str_parameter(request.parameters.get("league"), default="nfl")
+        max_events = _bounded_int_parameter(
+            request.parameters.get("max_events"),
+            default=25,
+            min_value=1,
+            max_value=100,
+            name="max_events",
+        )
+        params: dict[str, str | int] = {"limit": max_events}
+        dates = _optional_str_parameter(request.parameters.get("dates"))
+        if dates is not None:
+            params["dates"] = dates
+        endpoint = f"{self._endpoint_base}/{sport}/{league}/scoreboard"
+        async with _client_context(self._client, timeout_seconds=self._timeout_seconds) as client:
+            response = await client.get(endpoint, params=params, follow_redirects=True)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise DomainToolError("espn_scoreboard response must be a JSON object")
+        document = SourceDocument(
+            uri=str(response.url),
+            title=f"ESPN scoreboard for {sport}/{league}",
+            publisher="espn.com",
+            content=json.dumps(
+                _espn_scoreboard_summary(payload, max_events=max_events),
+                sort_keys=True,
+            ),
+            content_type="application/json",
+            credibility=0.65,
+            metadata={
+                "fetched_by": "espn_scoreboard",
+                "sport": sport,
+                "league": league,
+                "dates": dates,
+            },
+        )
+        return ToolResultPayload(
+            documents=(document,),
+            raw_output={
+                "endpoint": endpoint,
+                "status_code": response.status_code,
+                "fetched_at": utc_now().isoformat(),
+                "event_count": _espn_event_count(payload),
+            },
+        )
+
+
 class _ManagedAsyncClient:
     def __init__(self, client: httpx.AsyncClient | None, *, timeout_seconds: float) -> None:
         self._client = client
@@ -338,6 +449,144 @@ def _arxiv_documents(feed_xml: str, *, max_results: int) -> tuple[SourceDocument
     return tuple(documents)
 
 
+def _sec_company_facts_document(
+    payload: dict[object, object],
+    *,
+    api_url: str,
+    cik: str,
+    requested_concept: str | None,
+) -> SourceDocument:
+    entity_name = _first_str(payload, ("entityName",)) or f"CIK {cik}"
+    content_payload = _sec_content_payload(payload, requested_concept=requested_concept)
+    return SourceDocument(
+        uri=api_url,
+        title=f"SEC company facts for {entity_name}",
+        publisher="sec.gov",
+        content=json.dumps(content_payload, sort_keys=True),
+        content_type="application/json",
+        credibility=0.85,
+        metadata={
+            "fetched_by": "sec_company_facts",
+            "cik": cik,
+            "entity_name": entity_name,
+            "requested_concept": requested_concept,
+        },
+    )
+
+
+def _sec_content_payload(
+    payload: dict[object, object],
+    *,
+    requested_concept: str | None,
+) -> JsonValue:
+    if requested_concept is not None:
+        concept_payload = _sec_concept_payload(payload, requested_concept)
+        if concept_payload is not None:
+            return concept_payload
+        return {
+            "entityName": _json_value(payload.get("entityName")),
+            "requested_concept": requested_concept,
+            "found": False,
+        }
+    facts = payload.get("facts")
+    taxonomy_counts: dict[str, JsonValue] = {}
+    if isinstance(facts, dict):
+        taxonomy_counts = {
+            str(taxonomy): len(concepts) if isinstance(concepts, dict) else 0
+            for taxonomy, concepts in facts.items()
+        }
+    return {
+        "cik": _json_value(payload.get("cik")),
+        "entityName": _json_value(payload.get("entityName")),
+        "fact_taxonomies": taxonomy_counts,
+    }
+
+
+def _sec_concept_payload(
+    payload: dict[object, object],
+    requested_concept: str,
+) -> JsonValue | None:
+    facts = payload.get("facts")
+    if not isinstance(facts, dict):
+        return None
+    normalized_requested = requested_concept.lower()
+    for taxonomy, concepts in facts.items():
+        if not isinstance(concepts, dict):
+            continue
+        for concept_name, concept_payload in concepts.items():
+            if str(concept_name).lower() == normalized_requested:
+                return {
+                    "taxonomy": str(taxonomy),
+                    "concept": str(concept_name),
+                    "fact": _json_value(concept_payload),
+                }
+    return None
+
+
+def _espn_scoreboard_summary(
+    payload: dict[object, object],
+    *,
+    max_events: int,
+) -> JsonValue:
+    raw_events = payload.get("events")
+    if not isinstance(raw_events, list):
+        return {"events": []}
+    events: list[JsonValue] = []
+    for raw_event in raw_events[:max_events]:
+        if not isinstance(raw_event, dict):
+            continue
+        events.append(
+            {
+                "id": _json_value(raw_event.get("id")),
+                "name": _json_value(raw_event.get("name")),
+                "date": _json_value(raw_event.get("date")),
+                "status": _json_value(_event_status(raw_event)),
+                "competitors": _json_value(_event_competitors(raw_event)),
+            }
+        )
+    return {"events": events}
+
+
+def _event_status(raw_event: dict[object, object]) -> str | None:
+    raw_status = raw_event.get("status")
+    if not isinstance(raw_status, dict):
+        return None
+    raw_type = raw_status.get("type")
+    if not isinstance(raw_type, dict):
+        return None
+    return _first_str(raw_type, ("description", "name", "state"))
+
+
+def _event_competitors(raw_event: dict[object, object]) -> list[JsonValue]:
+    raw_competitions = raw_event.get("competitions")
+    if not isinstance(raw_competitions, list) or not raw_competitions:
+        return []
+    first_competition = raw_competitions[0]
+    if not isinstance(first_competition, dict):
+        return []
+    raw_competitors = first_competition.get("competitors")
+    if not isinstance(raw_competitors, list):
+        return []
+    competitors: list[JsonValue] = []
+    for raw_competitor in raw_competitors:
+        if not isinstance(raw_competitor, dict):
+            continue
+        team = raw_competitor.get("team")
+        competitors.append(
+            {
+                "home_away": _json_value(raw_competitor.get("homeAway")),
+                "score": _json_value(raw_competitor.get("score")),
+                "team": _json_value(team.get("displayName") if isinstance(team, dict) else None),
+            }
+        )
+    return competitors
+
+
+def _espn_event_count(payload: dict[object, object]) -> int:
+    events = payload.get("events")
+    return len(events) if isinstance(events, list) else 0
+
+
 def _xml_text(
     element: ET.Element,
     path: str,
@@ -357,6 +606,21 @@ def _parse_datetime(value: str | None) -> datetime | None:
         return datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
+
+
+def _cik_parameter(request: ToolRequest) -> str:
+    explicit = request.parameters.get("cik")
+    if explicit is not None:
+        raw = str(explicit)
+    else:
+        match = re.search(r"\bCIK\s*([0-9]{1,10})\b|\b([0-9]{1,10})\b", request.query, re.I)
+        if match is None:
+            raise DomainToolError("sec_company_facts requires a CIK parameter or query token")
+        raw = next(group for group in match.groups() if group is not None)
+    digits = "".join(char for char in raw if char.isdigit())
+    if not 1 <= len(digits) <= 10:
+        raise DomainToolError("sec_company_facts CIK must contain 1 to 10 digits")
+    return digits.zfill(10)
 
 
 def _open_meteo_params(parameters: dict[str, JsonValue]) -> dict[str, str | int | float]:
@@ -385,6 +649,14 @@ def _open_meteo_params(parameters: dict[str, JsonValue]) -> dict[str, str | int 
 def _str_parameter(value: JsonValue, *, default: str) -> str:
     if value is None:
         return default
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    raise DomainToolError(f"expected string parameter, got {type(value).__name__}")
+
+
+def _optional_str_parameter(value: JsonValue) -> str | None:
+    if value is None:
+        return None
     if isinstance(value, str) and value.strip():
         return value.strip()
     raise DomainToolError(f"expected string parameter, got {type(value).__name__}")

@@ -64,6 +64,22 @@ market_visible_allowed = true
 cache_ttl_seconds = 86400
 
 [[tools]]
+id = "sec_company_facts"
+domain = "finance"
+aliases = ["sec", "company_facts", "filings", "xbrl"]
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 86400
+
+[[tools]]
+id = "espn_scoreboard"
+domain = "sports"
+aliases = ["espn", "scoreboard", "sport"]
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 300
+
+[[tools]]
 id = "python_analysis"
 domain = "analysis"
 aliases = ["python"]

@@ -16,8 +16,10 @@ from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.domain import (
     ArxivSearchTool,
+    ESPNScoreboardTool,
     FederalRegisterSearchTool,
     OpenMeteoForecastTool,
+    SECCompanyFactsTool,
     WikipediaSummaryTool,
 )
 from oracle.tools.executor import ToolExecutor
@@ -448,6 +450,122 @@ async def test_arxiv_search_tool_maps_atom_entries_to_documents() -> None:
     assert document.publisher == "arxiv.org"
     assert document.published_at is not None
     assert document.metadata["authors"] == ["Ada Lovelace"]
+
+
+async def test_sec_company_facts_tool_extracts_requested_concept() -> None:
+    spec = ToolSpec(
+        tool_id="sec_company_facts",
+        domain="finance",
+        aliases=("sec",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "data.sec.gov"
+        assert request.url.path.endswith("/CIK0000320193.json")
+        assert "oracle-forecasting" in request.headers["user-agent"]
+        return httpx.Response(
+            200,
+            json={
+                "cik": 320193,
+                "entityName": "Apple Inc.",
+                "facts": {
+                    "us-gaap": {
+                        "Revenues": {
+                            "label": "Revenues",
+                            "units": {"USD": [{"fy": 2025, "val": 100}]},
+                        }
+                    }
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await SECCompanyFactsTool(spec, client=client).run(
+            ToolRequest(
+                request_id="sec_1",
+                tool_id="sec_company_facts",
+                phase=ForecastPhase.BLIND,
+                query="Apple CIK 320193",
+                parameters={"concept": "Revenues"},
+            )
+        )
+
+    document = result.documents[0]
+    assert document.publisher == "sec.gov"
+    assert document.metadata["cik"] == "0000320193"
+    assert "Revenues" in document.content
+    assert result.raw_output["cik"] == "0000320193"
+
+
+async def test_espn_scoreboard_tool_summarizes_events() -> None:
+    spec = ToolSpec(
+        tool_id="espn_scoreboard",
+        domain="sports",
+        aliases=("espn",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "site.api.espn.com"
+        assert request.url.path.endswith("/football/nfl/scoreboard")
+        assert request.url.params["limit"] == "1"
+        assert request.url.params["dates"] == "20260910"
+        return httpx.Response(
+            200,
+            json={
+                "events": [
+                    {
+                        "id": "401",
+                        "name": "Example Team at Sample Team",
+                        "date": "2026-09-10T00:00Z",
+                        "status": {"type": {"description": "Scheduled"}},
+                        "competitions": [
+                            {
+                                "competitors": [
+                                    {
+                                        "homeAway": "away",
+                                        "score": "0",
+                                        "team": {"displayName": "Example Team"},
+                                    },
+                                    {
+                                        "homeAway": "home",
+                                        "score": "0",
+                                        "team": {"displayName": "Sample Team"},
+                                    },
+                                ]
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await ESPNScoreboardTool(spec, client=client).run(
+            ToolRequest(
+                request_id="espn_1",
+                tool_id="espn_scoreboard",
+                phase=ForecastPhase.BLIND,
+                query="NFL opening game",
+                parameters={
+                    "sport": "football",
+                    "league": "nfl",
+                    "dates": "20260910",
+                    "max_events": 1,
+                },
+            )
+        )
+
+    document = result.documents[0]
+    assert document.publisher == "espn.com"
+    assert "Example Team" in document.content
+    assert "Scheduled" in document.content
+    assert result.raw_output["event_count"] == 1
 
 
 async def test_kalshi_metadata_tool_redacts_price_fields() -> None:
