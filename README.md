@@ -16,6 +16,7 @@ This repo now contains the v1 architecture foundation:
 - Gemini Interactions structured-output adapter, opt-in behind the CLI engine switch
 - CLI-wired registry-based tool policy, blind-stage enforcement, local tool-result caching, and durable tool-call traces
 - MCP research tool adapter with JSON-RPC stdio transport and blind-stage price-leak checks
+- opt-in local MCP server profiles in `config/mcp.toml`
 - opt-in HTTP-backed web fetch and JSON search tools with mocked test coverage
 - opt-in price-redacted Kalshi metadata research tool for blind stages
 - opt-in Wikipedia, Open-Meteo, Federal Register, arXiv, SEC, and ESPN domain research tools
@@ -66,6 +67,7 @@ uv run oracle ingest-market KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_m
 uv run oracle forecast KXEXAMPLE-26JUN30-YES
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json --engine llm
+uv run oracle forecast KXEXAMPLE-26JUN30-YES --research-engine llm
 uv run oracle record-outcome KXEXAMPLE-26JUN30-YES yes
 uv run oracle evaluate-run <run-id>
 uv run oracle watch-outcomes

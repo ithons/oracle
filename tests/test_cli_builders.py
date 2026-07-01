@@ -31,6 +31,7 @@ from oracle.tools.domain import (
     WikipediaSummaryTool,
 )
 from oracle.tools.kalshi import KalshiMarketMetadataTool
+from oracle.tools.mcp import MCPResearchTool
 from oracle.tools.registry import ToolSpec
 from oracle.tools.web import JsonWebSearchTool, WebFetchTool
 
@@ -212,6 +213,42 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(tmp_path: Path) -
     ]
 
 
+def test_build_research_tools_uses_enabled_mcp_profiles(tmp_path: Path) -> None:
+    registry_path = tmp_path / "tools.toml"
+    registry_path.write_text("tools = []\n", encoding="utf-8")
+    mcp_profiles_path = tmp_path / "mcp.toml"
+    mcp_profiles_path.write_text(
+        """
+[[profiles]]
+tool_id = "mcp_web_search"
+server_name = "search-server"
+mcp_tool_name = "search"
+command = ["python", "-m", "server"]
+""".strip(),
+        encoding="utf-8",
+    )
+    settings = _settings(
+        tmp_path=tmp_path,
+        registry_path=registry_path,
+        live_mcp_enabled=True,
+        mcp_profiles_path=mcp_profiles_path,
+    )
+    specs = (
+        ToolSpec(
+            tool_id="mcp_web_search",
+            domain="mcp",
+            aliases=("mcp",),
+            blind_allowed=True,
+            market_visible_allowed=True,
+            cache_ttl_seconds=300,
+        ),
+    )
+
+    tools = _build_research_tools(settings, specs)
+
+    assert [type(tool) for tool in tools] == [MCPResearchTool]
+
+
 def _settings(
     *,
     tmp_path: Path,
@@ -219,6 +256,8 @@ def _settings(
     agent_registry_path: Path | None = None,
     live_api_enabled: bool = False,
     live_web_enabled: bool = False,
+    live_mcp_enabled: bool = False,
+    mcp_profiles_path: Path | None = None,
     web_search_endpoint: str | None = None,
 ) -> Settings:
     return Settings(
@@ -230,6 +269,8 @@ def _settings(
             bootstrap_enabled=True,
             live_api_enabled=live_api_enabled,
             live_web_enabled=live_web_enabled,
+            live_mcp_enabled=live_mcp_enabled,
+            mcp_profiles_path=mcp_profiles_path or tmp_path / "mcp.toml",
             web_search_endpoint=web_search_endpoint,
         ),
         kalshi=KalshiSettings(

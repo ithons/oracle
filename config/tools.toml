@@ -32,6 +32,22 @@ market_visible_allowed = true
 cache_ttl_seconds = 86400
 
 [[tools]]
+id = "mcp_web_search"
+domain = "mcp"
+aliases = ["mcp", "web", "search"]
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 3600
+
+[[tools]]
+id = "mcp_document_fetch"
+domain = "mcp"
+aliases = ["mcp", "document", "fetch"]
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 86400
+
+[[tools]]
 id = "wikipedia_summary"
 domain = "general"
 aliases = ["wikipedia", "encyclopedia", "background"]

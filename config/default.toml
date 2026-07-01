@@ -10,6 +10,8 @@ cache_dir = "data/tool-cache"
 bootstrap_enabled = true
 live_api_enabled = false
 live_web_enabled = false
+live_mcp_enabled = false
+mcp_profiles_path = "config/mcp.toml"
 web_search_endpoint = ""
 web_search_api_key_env = ""
 

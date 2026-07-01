@@ -23,6 +23,8 @@ class ToolSettings(OracleModel):
     bootstrap_enabled: bool = True
     live_api_enabled: bool = False
     live_web_enabled: bool = False
+    live_mcp_enabled: bool = False
+    mcp_profiles_path: Path = Path("config/mcp.toml")
     web_search_endpoint: str | None = None
     web_search_api_key_env: str | None = None
 

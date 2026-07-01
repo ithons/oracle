@@ -65,6 +65,7 @@ from oracle.tools.domain import (
 )
 from oracle.tools.executor import ResearchTool, ToolExecutor
 from oracle.tools.kalshi import KalshiMarketMetadataTool
+from oracle.tools.mcp_profiles import MCPProfileRegistry
 from oracle.tools.registry import ToolRegistry, ToolSpec
 from oracle.tools.web import JsonWebSearchTool, WebFetchTool
 
@@ -319,8 +320,15 @@ def _build_research_tools(
     tool_specs: tuple[ToolSpec, ...],
 ) -> tuple[ResearchTool, ...]:
     tools: list[ResearchTool] = []
+    mcp_profiles = (
+        MCPProfileRegistry.from_toml(settings.tools.mcp_profiles_path)
+        if settings.tools.live_mcp_enabled
+        else None
+    )
     for spec in tool_specs:
         live_tool = _build_live_tool(settings, spec)
+        if live_tool is None and mcp_profiles is not None:
+            live_tool = mcp_profiles.enabled_tool(spec)
         if live_tool is not None:
             tools.append(live_tool)
         elif settings.tools.bootstrap_enabled:
