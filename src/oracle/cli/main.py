@@ -42,6 +42,7 @@ from oracle.persistence.session import (
     session_scope,
 )
 from oracle.reporting.markdown import render_markdown_report
+from oracle.research.llm import StructuredLLMResearchEngine
 from oracle.research.source_cache import SourceCache
 from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
@@ -52,6 +53,11 @@ app = typer.Typer(no_args_is_help=True)
 
 
 class ForecastEngineChoice(StrEnum):
+    DETERMINISTIC = "deterministic"
+    LLM = "llm"
+
+
+class ResearchEngineChoice(StrEnum):
     DETERMINISTIC = "deterministic"
     LLM = "llm"
 
@@ -172,6 +178,13 @@ def forecast(
             help="Forecasting engine to use.",
         ),
     ] = ForecastEngineChoice.DETERMINISTIC,
+    research_engine_choice: Annotated[
+        ResearchEngineChoice,
+        typer.Option(
+            "--research-engine",
+            help="Research planning and evidence extraction engine to use.",
+        ),
+    ] = ResearchEngineChoice.DETERMINISTIC,
 ) -> None:
     identifier = parse_market_identifier(value)
     settings = load_settings()
@@ -185,7 +198,7 @@ def forecast(
     result = asyncio.run(
         OracleWorkflow(
             market_client=market_client,
-            research_engine=_build_research_engine(settings, blob_store),
+            research_engine=_build_research_engine(research_engine_choice, settings, blob_store),
             forecasting_engine=_build_forecasting_engine(forecast_engine_choice, settings),
         ).run(identifier.ticker)
     )
@@ -240,9 +253,34 @@ def _build_market_client(
 
 
 def _build_research_engine(
+    choice: ResearchEngineChoice,
     settings: Settings,
     blob_store: BlobStore,
-) -> DeterministicResearchEngine:
+) -> DeterministicResearchEngine | StructuredLLMResearchEngine:
+    tool_executor = _build_tool_executor(settings, blob_store)
+    source_cache = SourceCache(blob_store)
+    if choice == ResearchEngineChoice.DETERMINISTIC:
+        return DeterministicResearchEngine(
+            source_cache=source_cache,
+            tool_executor=tool_executor,
+        )
+    if choice == ResearchEngineChoice.LLM:
+        llm_settings = settings.llm
+        if llm_settings.provider != "gemini":
+            raise typer.BadParameter(f"unsupported LLM provider: {llm_settings.provider}")
+        return StructuredLLMResearchEngine(
+            client=GeminiStructuredClient.from_settings(llm_settings),
+            prompts=PromptRegistry.from_dir(Path("prompts")),
+            source_cache=source_cache,
+            tool_executor=tool_executor,
+        )
+    raise typer.BadParameter(f"unknown research engine: {choice}")
+
+
+def _build_tool_executor(
+    settings: Settings,
+    blob_store: BlobStore,
+) -> ToolExecutor:
     registry = ToolRegistry.from_toml(settings.tools.registry_path)
     tool_specs = registry.allowed_for_phase(ForecastPhase.BLIND)
     tools = (
@@ -250,15 +288,12 @@ def _build_research_engine(
         if settings.tools.bootstrap_enabled
         else ()
     )
-    return DeterministicResearchEngine(
-        source_cache=SourceCache(blob_store),
-        tool_executor=ToolExecutor(
-            registry=registry,
-            tools=tools,
-            cache=LocalToolCache(
-                root=settings.tools.cache_dir,
-                blob_store=blob_store,
-            ),
+    return ToolExecutor(
+        registry=registry,
+        tools=tools,
+        cache=LocalToolCache(
+            root=settings.tools.cache_dir,
+            blob_store=blob_store,
         ),
     )
 

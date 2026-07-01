@@ -10,6 +10,7 @@ This repo now contains the v1 architecture foundation:
 - Kalshi identifier parsing and market-question compilation
 - price quarantine checks for blind forecasting stages
 - structured evidence and forecasting output models
+- structured LLM research planner and evidence extractor, opt-in behind the CLI research switch
 - versioned prompt templates and provider-neutral structured LLM forecasting engine
 - Gemini Interactions structured-output adapter, opt-in behind the CLI engine switch
 - CLI-wired registry-based tool policy, blind-stage enforcement, local tool-result caching, and durable tool-call traces
