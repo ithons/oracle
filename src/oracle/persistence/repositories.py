@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import cast
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.hashing import sha256_json
@@ -464,6 +466,80 @@ class EvaluationRepository:
             )
 
 
+class InspectionRepository:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def get_run_detail(self, run_id: str) -> dict[str, JsonValue] | None:
+        run = self._session.get(ForecastRunRow, run_id)
+        if run is None:
+            return None
+        market = self._session.get(MarketRow, run.market_ticker)
+        recommendation = self._session.scalar(
+            select(RecommendationRow).where(RecommendationRow.run_id == run_id)
+        )
+        return {
+            "id": run.id,
+            "market_ticker": run.market_ticker,
+            "status": run.status,
+            "config_hash": run.config_hash,
+            "created_at": _iso_or_none(run.created_at),
+            "completed_at": _iso_or_none(run.completed_at),
+            "market": _market_row_payload(market),
+            "stages": [
+                _stage_row_payload(stage)
+                for stage in self._session.scalars(
+                    select(RunStageRow)
+                    .where(RunStageRow.run_id == run_id)
+                    .order_by(RunStageRow.id)
+                )
+            ],
+            "aggregations": [
+                _aggregation_row_payload(aggregation)
+                for aggregation in self._session.scalars(
+                    select(AggregationRow)
+                    .where(AggregationRow.run_id == run_id)
+                    .order_by(AggregationRow.id)
+                )
+            ],
+            "recommendation": (
+                _recommendation_row_payload(recommendation)
+                if recommendation is not None
+                else None
+            ),
+            "counts": {
+                "forecasts": self._count(ForecastRow.run_id == run_id),
+                "evidence_claims": self._count(EvidenceClaimRow.run_id == run_id),
+                "tool_calls": self._count(ToolCallRow.run_id == run_id),
+            },
+        }
+
+    def get_run_evaluations(self, run_id: str) -> tuple[dict[str, JsonValue], ...] | None:
+        if self._session.get(ForecastRunRow, run_id) is None:
+            return None
+        rows = self._session.scalars(
+            select(EvaluationRow)
+            .where(EvaluationRow.run_id == run_id)
+            .order_by(EvaluationRow.id)
+        )
+        return tuple(_evaluation_row_payload(row) for row in rows)
+
+    def get_market_outcome(self, market_ticker: str) -> dict[str, JsonValue] | None:
+        outcome = self._session.get(OutcomeRow, market_ticker)
+        if outcome is None:
+            return None
+        return {
+            "market_ticker": outcome.market_ticker,
+            "resolved_at": _iso_or_none(outcome.resolved_at),
+            "outcome": bool(outcome.outcome),
+            "settlement_payload": _json_value(outcome.settlement_payload),
+        }
+
+    def _count(self, criterion: ColumnElement[bool]) -> int:
+        count = self._session.scalar(select(func.count()).where(criterion))
+        return int(count or 0)
+
+
 def build_run_id(market_ticker: str, payload: object) -> str:
     return sha256_json(
         {
@@ -507,6 +583,69 @@ def _tool_call_id(run_id: str, result: ToolExecutionResult) -> str:
         }
     )
     return f"toolcall_{digest[:24]}"
+
+
+def _market_row_payload(market: MarketRow | None) -> dict[str, JsonValue] | None:
+    if market is None:
+        return None
+    return {
+        "ticker": market.ticker,
+        "event_ticker": market.event_ticker,
+        "title": market.title,
+        "rules": market.rules,
+        "settlement_sources": _json_value(market.settlement_sources),
+        "category": market.category,
+        "close_time": _iso_or_none(market.close_time),
+        "expected_expiration_time": _iso_or_none(market.expected_expiration_time),
+    }
+
+
+def _stage_row_payload(row: RunStageRow) -> dict[str, JsonValue]:
+    return {
+        "name": row.name,
+        "status": row.status,
+        "input_hash": row.input_hash,
+        "output_hash": row.output_hash,
+        "retry_count": row.retry_count,
+        "started_at": _iso_or_none(row.started_at),
+        "completed_at": _iso_or_none(row.completed_at),
+    }
+
+
+def _aggregation_row_payload(row: AggregationRow) -> dict[str, JsonValue]:
+    return {
+        "phase": row.phase,
+        "method": row.method,
+        "probability": row.probability,
+        "interval_lower": row.interval_lower,
+        "interval_upper": row.interval_upper,
+        "weights": _json_value(row.weights),
+        "diagnostics": _json_value(row.diagnostics),
+    }
+
+
+def _recommendation_row_payload(row: RecommendationRow) -> dict[str, JsonValue]:
+    return {
+        "action": row.action,
+        "executable_price": row.executable_price,
+        "expected_edge": row.expected_edge,
+        "conservative_edge": row.conservative_edge,
+        "diagnostics": _json_value(row.diagnostics),
+    }
+
+
+def _evaluation_row_payload(row: EvaluationRow) -> dict[str, JsonValue]:
+    return {
+        "phase": row.phase,
+        "brier_score": row.brier_score,
+        "log_loss": row.log_loss,
+        "calibration_bucket": row.calibration_bucket,
+        "payload": _json_value(row.payload),
+    }
+
+
+def _iso_or_none(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
 
 
 def _json_value(value: object) -> JsonValue:

@@ -19,7 +19,8 @@ This repo now contains the v1 architecture foundation:
 - deterministic JSONL backtest replay with leakage guardrails
 - SQLAlchemy persistence schema
 - content-addressed blob store
-- FastAPI and CLI scaffolding
+- read-only FastAPI inspection endpoints for runs, evaluations, and outcomes
+- CLI scaffolding
 - unit tests for the critical invariants
 
 ## Setup
@@ -52,4 +53,18 @@ uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market
 uv run oracle record-outcome KXEXAMPLE-26JUN30-YES yes
 uv run oracle evaluate-run <run-id>
 uv run oracle backtest path/to/backtest_records.jsonl
+```
+
+## API
+
+```bash
+uv run uvicorn oracle.api.app:app --reload
+```
+
+```text
+GET /health
+GET /markets/parse?value=KXEXAMPLE-26JUN30-YES
+GET /runs/{run_id}
+GET /runs/{run_id}/evaluations
+GET /markets/{market_ticker}/outcome
 ```
