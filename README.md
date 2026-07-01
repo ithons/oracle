@@ -18,6 +18,7 @@ This repo now contains the v1 architecture foundation:
 - fee-aware recommendation math
 - deterministic JSONL backtest replay with leakage guardrails
 - SQLAlchemy persistence schema
+- sanitized immutable config snapshots for persisted runs
 - content-addressed blob store
 - read-only FastAPI inspection endpoints for runs, evaluations, and outcomes
 - CLI scaffolding

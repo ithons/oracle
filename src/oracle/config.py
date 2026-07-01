@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
+from typing import cast
 
 from pydantic import Field
 
-from oracle.core.types import NonNegativeFloat, OracleModel, PositiveFloat
+from oracle.core.types import JsonValue, NonNegativeFloat, OracleModel, PositiveFloat
 
 
 class DatabaseSettings(OracleModel):
@@ -57,3 +58,38 @@ def load_settings(path: Path = Path("config/default.toml")) -> Settings:
     with path.open("rb") as file:
         raw = tomllib.load(file)
     return Settings.model_validate(raw)
+
+
+def build_settings_snapshot(settings: Settings) -> dict[str, JsonValue]:
+    payload = cast(dict[str, JsonValue], settings.model_dump(mode="json"))
+    return cast(dict[str, JsonValue], _redact_snapshot_value(payload, ()))
+
+
+_REDACTED_CONFIG_PATHS = {
+    ("database", "url"),
+}
+_SENSITIVE_KEY_PARTS = ("password", "secret", "token", "api_key", "credential")
+
+
+def _redact_snapshot_value(value: JsonValue, path: tuple[str, ...]) -> JsonValue:
+    if isinstance(value, dict):
+        return {
+            key: (
+                "<redacted>"
+                if _should_redact_config_key((*path, key))
+                else _redact_snapshot_value(child, (*path, key))
+            )
+            for key, child in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_snapshot_value(child, path) for child in value]
+    return value
+
+
+def _should_redact_config_key(path: tuple[str, ...]) -> bool:
+    if path in _REDACTED_CONFIG_PATHS:
+        return True
+    key = path[-1].lower()
+    if key.endswith("_env"):
+        return False
+    return any(part in key for part in _SENSITIVE_KEY_PARTS)

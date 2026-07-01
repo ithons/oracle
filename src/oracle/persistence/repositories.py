@@ -25,6 +25,7 @@ from oracle.persistence.models import (
     AggregationRow,
     ArtifactRow,
     CacheEntryRow,
+    ConfigSnapshotRow,
     CritiqueRow,
     EvaluationRow,
     EvidenceClaimRow,
@@ -45,6 +46,22 @@ from oracle.persistence.models import (
 from oracle.recommendation.schemas import MarketReveal, Recommendation
 from oracle.research.schemas import ResearchPlan
 from oracle.tools.schemas import ToolExecutionResult
+
+
+class ConfigSnapshotRepository:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def save(self, payload: dict[str, JsonValue]) -> str:
+        digest = build_config_hash(payload)
+        self._session.merge(
+            ConfigSnapshotRow(
+                hash=digest,
+                payload=_json_object(payload),
+                created_at=utc_now(),
+            )
+        )
+        return digest
 
 
 class ForecastRunRepository:
@@ -475,6 +492,7 @@ class InspectionRepository:
         if run is None:
             return None
         market = self._session.get(MarketRow, run.market_ticker)
+        config_snapshot = self._session.get(ConfigSnapshotRow, run.config_hash)
         recommendation = self._session.scalar(
             select(RecommendationRow).where(RecommendationRow.run_id == run_id)
         )
@@ -483,6 +501,11 @@ class InspectionRepository:
             "market_ticker": run.market_ticker,
             "status": run.status,
             "config_hash": run.config_hash,
+            "config_snapshot": (
+                _config_snapshot_row_payload(config_snapshot)
+                if config_snapshot is not None
+                else None
+            ),
             "created_at": _iso_or_none(run.created_at),
             "completed_at": _iso_or_none(run.completed_at),
             "market": _market_row_payload(market),
@@ -641,6 +664,14 @@ def _evaluation_row_payload(row: EvaluationRow) -> dict[str, JsonValue]:
         "log_loss": row.log_loss,
         "calibration_bucket": row.calibration_bucket,
         "payload": _json_value(row.payload),
+    }
+
+
+def _config_snapshot_row_payload(row: ConfigSnapshotRow) -> dict[str, JsonValue]:
+    return {
+        "hash": row.hash,
+        "payload": _json_value(row.payload),
+        "created_at": _iso_or_none(row.created_at),
     }
 
 

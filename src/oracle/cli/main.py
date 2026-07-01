@@ -9,7 +9,7 @@ from typing import Annotated
 
 import typer
 
-from oracle.config import Settings, load_settings
+from oracle.config import Settings, build_settings_snapshot, load_settings
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase
 from oracle.evaluation.backtest import BacktestLeakageError, load_backtest_records, run_backtest
@@ -30,10 +30,10 @@ from oracle.orchestration.local import (
 from oracle.orchestration.workflow import OracleWorkflow
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.repositories import (
+    ConfigSnapshotRepository,
     EvaluationRepository,
     ForecastRunRepository,
     MarketSnapshotRepository,
-    build_config_hash,
     build_run_id,
 )
 from oracle.persistence.session import (
@@ -208,8 +208,9 @@ def forecast(
         create_schema(engine)
         factory = create_session_factory(engine)
         run_id = build_run_id(identifier.ticker, result.model_dump(mode="json"))
-        config_hash = build_config_hash(settings.model_dump(mode="json"))
+        config_snapshot = build_settings_snapshot(settings)
         with session_scope(factory) as session:
+            config_hash = ConfigSnapshotRepository(session).save(config_snapshot)
             if isinstance(market_client, LiveKalshiMarketClient):
                 snapshot_repository = MarketSnapshotRepository(session, blob_store)
                 for ingestion in market_client.ingestions:

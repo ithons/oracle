@@ -5,6 +5,7 @@ from pathlib import Path
 from sqlalchemy import create_engine, select
 
 from oracle.core.hashing import sha256_json
+from oracle.core.types import JsonValue
 from oracle.market.schemas import KalshiMarket, PriceSnapshot
 from oracle.orchestration.local import (
     DeterministicForecastingEngine,
@@ -16,11 +17,16 @@ from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.models import (
     AggregationRow,
     CacheEntryRow,
+    ConfigSnapshotRow,
     ForecastRunRow,
     RecommendationRow,
     ToolCallRow,
 )
-from oracle.persistence.repositories import ForecastRunRepository
+from oracle.persistence.repositories import (
+    ConfigSnapshotRepository,
+    ForecastRunRepository,
+    build_config_hash,
+)
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
 from oracle.research.source_cache import SourceCache
 from oracle.tools.bootstrap import BootstrapResearchTool
@@ -64,6 +70,26 @@ async def test_repository_persists_workflow_result() -> None:
     assert run.market_ticker == "KXABC-26DEC31-T1"
     assert len(aggregations) == 2
     assert len(recommendations) == 1
+
+
+def test_config_snapshot_repository_persists_payload() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    payload: dict[str, JsonValue] = {
+        "database": {"url": "<redacted>"},
+        "llm": {"provider": "gemini", "model": "gemini-3.1-pro-preview"},
+    }
+
+    with session_scope(factory) as session:
+        digest = ConfigSnapshotRepository(session).save(payload)
+
+    with session_scope(factory) as session:
+        row = session.get(ConfigSnapshotRow, digest)
+
+    assert digest == build_config_hash(payload)
+    assert row is not None
+    assert row.payload == payload
 
 
 async def test_repository_persists_tool_results(tmp_path: Path) -> None:

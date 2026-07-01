@@ -8,7 +8,6 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from oracle.api.app import create_app
-from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.evaluation.schemas import MarketOutcome
 from oracle.market.schemas import KalshiMarket, PriceSnapshot
@@ -18,7 +17,11 @@ from oracle.orchestration.local import (
     StaticMarketClient,
 )
 from oracle.orchestration.workflow import OracleWorkflow
-from oracle.persistence.repositories import EvaluationRepository, ForecastRunRepository
+from oracle.persistence.repositories import (
+    ConfigSnapshotRepository,
+    EvaluationRepository,
+    ForecastRunRepository,
+)
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
 
 
@@ -38,6 +41,7 @@ def test_api_inspects_persisted_run_evaluations_and_outcome() -> None:
     assert run_payload["id"] == run_id
     assert run_payload["market_ticker"] == "KXABC-26DEC31-T1"
     assert run_payload["market"]["title"] == "Will the event happen?"
+    assert run_payload["config_snapshot"]["payload"]["database"]["url"] == "<redacted>"
     assert len(run_payload["aggregations"]) == 2
     assert run_payload["recommendation"]["action"] in {"BUY YES", "BUY NO", "NO EDGE"}
     assert run_payload["counts"]["forecasts"] == 18
@@ -88,9 +92,12 @@ async def _persist_run(factory: sessionmaker[Session], run_id: str) -> None:
         forecasting_engine=DeterministicForecastingEngine(),
     ).run("KXABC-26DEC31-T1")
     with session_scope(factory) as session:
+        config_hash = ConfigSnapshotRepository(session).save(
+            {"database": {"url": "<redacted>"}, "llm": {"model": "test"}}
+        )
         ForecastRunRepository(session).save_result(
             run_id=run_id,
-            config_hash=sha256_json({"test": True}),
+            config_hash=config_hash,
             result=result,
         )
         repository = EvaluationRepository(session)
