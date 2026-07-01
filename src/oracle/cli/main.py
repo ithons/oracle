@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -48,8 +49,9 @@ from oracle.research.llm import StructuredLLMResearchEngine
 from oracle.research.source_cache import SourceCache
 from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
-from oracle.tools.executor import ToolExecutor
-from oracle.tools.registry import ToolRegistry
+from oracle.tools.executor import ResearchTool, ToolExecutor
+from oracle.tools.registry import ToolRegistry, ToolSpec
+from oracle.tools.web import JsonWebSearchTool, WebFetchTool
 
 app = typer.Typer(no_args_is_help=True)
 
@@ -286,11 +288,7 @@ def _build_tool_executor(
 ) -> ToolExecutor:
     registry = ToolRegistry.from_toml(settings.tools.registry_path)
     tool_specs = registry.allowed_for_phase(ForecastPhase.BLIND)
-    tools = (
-        tuple(BootstrapResearchTool(spec) for spec in tool_specs)
-        if settings.tools.bootstrap_enabled
-        else ()
-    )
+    tools = _build_research_tools(settings, tool_specs)
     return ToolExecutor(
         registry=registry,
         tools=tools,
@@ -299,6 +297,40 @@ def _build_tool_executor(
             blob_store=blob_store,
         ),
     )
+
+
+def _build_research_tools(
+    settings: Settings,
+    tool_specs: tuple[ToolSpec, ...],
+) -> tuple[ResearchTool, ...]:
+    tools: list[ResearchTool] = []
+    for spec in tool_specs:
+        live_tool = _build_live_tool(settings, spec)
+        if live_tool is not None:
+            tools.append(live_tool)
+        elif settings.tools.bootstrap_enabled:
+            tools.append(BootstrapResearchTool(spec))
+    return tuple(tools)
+
+
+def _build_live_tool(settings: Settings, spec: ToolSpec) -> ResearchTool | None:
+    if not settings.tools.live_web_enabled:
+        return None
+    if spec.tool_id == "web_fetch":
+        return WebFetchTool(spec, timeout_seconds=settings.kalshi.timeout_seconds)
+    if spec.tool_id == "web_search" and settings.tools.web_search_endpoint:
+        api_key = (
+            os.getenv(settings.tools.web_search_api_key_env)
+            if settings.tools.web_search_api_key_env
+            else None
+        )
+        return JsonWebSearchTool(
+            spec,
+            endpoint=settings.tools.web_search_endpoint,
+            api_key=api_key,
+            timeout_seconds=settings.kalshi.timeout_seconds,
+        )
+    return None
 
 
 @app.command("record-outcome")

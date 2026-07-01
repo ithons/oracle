@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 
 from oracle.core.types import ForecastPhase
@@ -14,6 +15,7 @@ from oracle.tools.cache import LocalToolCache
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.registry import ToolPermissionError, ToolRegistry, ToolSpec
 from oracle.tools.schemas import ToolRequest, ToolResultPayload
+from oracle.tools.web import JsonWebSearchTool, WebFetchTool
 
 
 def test_tool_registry_loads_config_and_enforces_visibility() -> None:
@@ -143,6 +145,103 @@ async def test_research_engine_uses_tool_executor_cache(tmp_path: Path) -> None:
         first.fetches[0].metadata["tool_cache_key"]
         == second.fetches[0].metadata["tool_cache_key"]
     )
+
+
+async def test_web_fetch_tool_fetches_and_normalizes_html() -> None:
+    spec = ToolSpec(
+        tool_id="web_fetch",
+        domain="general",
+        aliases=("fetch",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://example.test/report"
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html; charset=utf-8"},
+            text="""
+            <html>
+              <head><title>Official Report</title><script>ignored()</script></head>
+              <body><h1>Result</h1><p>Evidence text.</p></body>
+            </html>
+            """,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await WebFetchTool(spec, client=client).run(
+            ToolRequest(
+                request_id="fetch_1",
+                tool_id="web_fetch",
+                phase=ForecastPhase.BLIND,
+                query="Fetch official report",
+                parameters={"url": "https://example.test/report"},
+            )
+        )
+
+    document = result.documents[0]
+    assert document.uri == "https://example.test/report"
+    assert document.title == "Official Report"
+    assert document.publisher == "example.test"
+    assert "Result" in document.content
+    assert "ignored" not in document.content
+
+
+async def test_json_web_search_tool_maps_results_to_documents() -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["q"] == "current evidence"
+        assert request.url.params["max_results"] == "1"
+        assert request.headers["authorization"] == "Bearer test-key"
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "url": "https://example.test/source",
+                        "title": "Source",
+                        "snippet": "Evidence snippet.",
+                        "publisher": "Example",
+                    },
+                    {
+                        "url": "https://example.test/ignored",
+                        "title": "Ignored",
+                        "snippet": "Ignored snippet.",
+                    },
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await JsonWebSearchTool(
+            spec,
+            endpoint="https://search.test/api",
+            api_key="test-key",
+            client=client,
+        ).run(
+            ToolRequest(
+                request_id="search_1",
+                tool_id="web_search",
+                phase=ForecastPhase.BLIND,
+                query="current evidence",
+                parameters={"max_results": 1},
+            )
+        )
+
+    assert len(result.documents) == 1
+    assert result.documents[0].uri == "https://example.test/source"
+    assert result.documents[0].content == "Evidence snippet."
+    assert result.documents[0].metadata["rank"] == 1
 
 
 class FakeTool:

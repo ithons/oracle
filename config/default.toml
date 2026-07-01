@@ -8,6 +8,9 @@ blob_dir = "data/blobs"
 registry_path = "config/tools.toml"
 cache_dir = "data/tool-cache"
 bootstrap_enabled = true
+live_web_enabled = false
+web_search_endpoint = ""
+web_search_api_key_env = ""
 
 [kalshi]
 base_url = "https://api.elections.kalshi.com/trade-api/v2"

@@ -21,6 +21,9 @@ class ToolSettings(OracleModel):
     registry_path: Path = Path("config/tools.toml")
     cache_dir: Path = Path("data/tool-cache")
     bootstrap_enabled: bool = True
+    live_web_enabled: bool = False
+    web_search_endpoint: str | None = None
+    web_search_api_key_env: str | None = None
 
 
 class KalshiSettings(OracleModel):
