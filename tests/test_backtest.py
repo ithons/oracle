@@ -7,9 +7,11 @@ import pytest
 
 from oracle.core.types import JsonValue
 from oracle.evaluation.backtest import (
+    BacktestDatasetMetadata,
     BacktestInputRecord,
     BacktestLeakageError,
     load_backtest_dataset,
+    load_backtest_dataset_bundle,
     load_backtest_records,
     run_backtest,
 )
@@ -32,8 +34,18 @@ async def test_backtest_replays_jsonl_records_and_scores_outcomes(tmp_path: Path
     )
     records = load_backtest_records(records_path)
 
-    summary = await run_backtest(records, blob_store=BlobStore(tmp_path / "blobs"))
+    dataset = BacktestDatasetMetadata(
+        dataset_id="dataset_fixture",
+        source_path=str(records_path),
+        name="fixture",
+    )
+    summary = await run_backtest(
+        records,
+        blob_store=BlobStore(tmp_path / "blobs"),
+        dataset=dataset,
+    )
 
+    assert summary.dataset == dataset
     assert summary.total_cases == 1
     assert summary.scored_cases == 1
     assert summary.mean_raw_brier is not None
@@ -78,13 +90,33 @@ def test_load_backtest_dataset_reads_manifest_shards_in_order(tmp_path: Path) ->
     _write_backtest_record(second, "case-b")
     manifest = tmp_path / "manifest.toml"
     manifest.write_text(
-        'name = "fixture"\nrecord_files = ["part-001.jsonl", "part-002.jsonl"]\n',
+        "\n".join(
+            (
+                'dataset_id = "dataset_fixture"',
+                'name = "fixture"',
+                'description = "Two deterministic replay records."',
+                'source = "local test fixture"',
+                'temporal_policy = "records are evaluated as of their as_of timestamps"',
+                'tags = ["test", "deterministic"]',
+                'record_files = ["part-001.jsonl", "part-002.jsonl"]',
+            )
+        ),
         encoding="utf-8",
     )
 
     records = load_backtest_dataset(manifest)
+    dataset = load_backtest_dataset_bundle(manifest)
 
     assert [record.case_id for record in records] == ["case-a", "case-b"]
+    assert dataset.metadata.dataset_id == "dataset_fixture"
+    assert dataset.metadata.name == "fixture"
+    assert dataset.metadata.description == "Two deterministic replay records."
+    assert dataset.metadata.source == "local test fixture"
+    assert dataset.metadata.temporal_policy == (
+        "records are evaluated as of their as_of timestamps"
+    )
+    assert dataset.metadata.tags == ("test", "deterministic")
+    assert [record.case_id for record in dataset.records] == ["case-a", "case-b"]
 
 
 def test_load_backtest_dataset_reads_directory_shards_in_sorted_order(tmp_path: Path) -> None:

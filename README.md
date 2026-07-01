@@ -21,6 +21,7 @@ This repo now contains the v1 architecture foundation:
 - robust log-odds forecast aggregation
 - fee-aware recommendation math
 - deterministic backtest replay from JSONL files, manifests, or shard directories
+- replay dataset metadata in backtest summaries for calibration provenance
 - SQLAlchemy persistence schema
 - sanitized immutable config snapshots for persisted runs
 - content-addressed blob store

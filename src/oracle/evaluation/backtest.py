@@ -46,14 +46,34 @@ class BacktestInputRecord(OracleModel):
 
 class BacktestDatasetManifest(OracleModel):
     record_files: tuple[Path, ...]
+    dataset_id: str | None = None
     name: str | None = None
     description: str | None = None
+    source: str | None = None
+    temporal_policy: str | None = None
+    tags: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def record_files_must_not_be_empty(self) -> BacktestDatasetManifest:
         if not self.record_files:
             raise ValueError("backtest dataset manifest must include record_files")
         return self
+
+
+class BacktestDatasetMetadata(OracleModel):
+    dataset_id: str
+    source_path: str
+    name: str | None = None
+    description: str | None = None
+    source: str | None = None
+    temporal_policy: str | None = None
+    tags: tuple[str, ...] = ()
+    record_files: tuple[str, ...] = ()
+
+
+class BacktestDataset(OracleModel):
+    metadata: BacktestDatasetMetadata
+    records: tuple[BacktestInputRecord, ...]
 
 
 class BacktestCaseResult(OracleModel):
@@ -77,6 +97,7 @@ class AgentBacktestScore(OracleModel):
 
 
 class BacktestSummary(OracleModel):
+    dataset: BacktestDatasetMetadata | None = None
     total_cases: int
     scored_cases: int
     mean_raw_brier: float | None = None
@@ -103,19 +124,39 @@ def load_backtest_records(path: Path) -> tuple[BacktestInputRecord, ...]:
 
 
 def load_backtest_dataset(path: Path) -> tuple[BacktestInputRecord, ...]:
+    return load_backtest_dataset_bundle(path).records
+
+
+def load_backtest_dataset_bundle(path: Path) -> BacktestDataset:
     if path.is_dir():
         toml_manifest = path / "manifest.toml"
         json_manifest = path / "manifest.json"
         if toml_manifest.exists():
-            return _load_manifest_records(toml_manifest)
+            return _load_manifest_dataset(toml_manifest)
         if json_manifest.exists():
-            return _load_manifest_records(json_manifest)
-        return _load_directory_jsonl_records(path)
+            return _load_manifest_dataset(json_manifest)
+        records = _load_directory_jsonl_records(path)
+        record_files = tuple(str(record_file) for record_file in sorted(path.glob("*.jsonl")))
+        return BacktestDataset(
+            metadata=_dataset_metadata(
+                path=path,
+                record_files=record_files,
+                name=path.name,
+            ),
+            records=records,
+        )
 
     if path.suffix == ".jsonl":
-        return load_backtest_records(path)
+        return BacktestDataset(
+            metadata=_dataset_metadata(
+                path=path,
+                record_files=(str(path),),
+                name=path.stem,
+            ),
+            records=load_backtest_records(path),
+        )
     if path.suffix in {".json", ".toml"}:
-        return _load_manifest_records(path)
+        return _load_manifest_dataset(path)
     raise ValueError(f"unsupported backtest dataset path: {path}")
 
 
@@ -123,6 +164,7 @@ async def run_backtest(
     records: tuple[BacktestInputRecord, ...],
     *,
     blob_store: BlobStore,
+    dataset: BacktestDatasetMetadata | None = None,
 ) -> BacktestSummary:
     cases: list[BacktestCaseResult] = []
     for index, record in enumerate(records):
@@ -130,6 +172,7 @@ async def run_backtest(
         cases.append(await _run_case(record, index=index, blob_store=blob_store))
     agent_scores = _agent_scores(cases)
     return BacktestSummary(
+        dataset=dataset,
         total_cases=len(cases),
         scored_cases=sum(1 for case in cases if case.final_evaluation is not None),
         mean_raw_brier=_mean_evaluation_metric(cases, "raw", "brier_score"),
@@ -142,13 +185,22 @@ async def run_backtest(
     )
 
 
-def _load_manifest_records(path: Path) -> tuple[BacktestInputRecord, ...]:
+def _load_manifest_dataset(path: Path) -> BacktestDataset:
     manifest = _load_backtest_manifest(path)
     records: list[BacktestInputRecord] = []
+    record_files: list[str] = []
     for record_file in manifest.record_files:
         shard_path = record_file if record_file.is_absolute() else path.parent / record_file
+        record_files.append(str(shard_path))
         records.extend(load_backtest_records(shard_path))
-    return tuple(records)
+    return BacktestDataset(
+        metadata=_dataset_metadata(
+            path=path,
+            record_files=tuple(record_files),
+            manifest=manifest,
+        ),
+        records=tuple(records),
+    )
 
 
 def _load_backtest_manifest(path: Path) -> BacktestDatasetManifest:
@@ -170,6 +222,38 @@ def _load_directory_jsonl_records(path: Path) -> tuple[BacktestInputRecord, ...]
     for record_file in record_files:
         records.extend(load_backtest_records(record_file))
     return tuple(records)
+
+
+def _dataset_metadata(
+    *,
+    path: Path,
+    record_files: tuple[str, ...],
+    name: str | None = None,
+    manifest: BacktestDatasetManifest | None = None,
+) -> BacktestDatasetMetadata:
+    dataset_id = manifest.dataset_id if manifest is not None else None
+    if dataset_id is None:
+        dataset_id = _dataset_id(path=path, record_files=record_files)
+    return BacktestDatasetMetadata(
+        dataset_id=dataset_id,
+        source_path=str(path),
+        name=manifest.name if manifest is not None else name,
+        description=manifest.description if manifest is not None else None,
+        source=manifest.source if manifest is not None else None,
+        temporal_policy=manifest.temporal_policy if manifest is not None else None,
+        tags=manifest.tags if manifest is not None else (),
+        record_files=record_files,
+    )
+
+
+def _dataset_id(*, path: Path, record_files: tuple[str, ...]) -> str:
+    digest = sha256_json(
+        {
+            "source_path": str(path),
+            "record_files": list(record_files),
+        }
+    )
+    return f"dataset_{digest[:24]}"
 
 
 async def _run_case(

@@ -13,7 +13,11 @@ import typer
 from oracle.config import Settings, build_settings_snapshot, load_settings
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase
-from oracle.evaluation.backtest import BacktestLeakageError, load_backtest_dataset, run_backtest
+from oracle.evaluation.backtest import (
+    BacktestLeakageError,
+    load_backtest_dataset_bundle,
+    run_backtest,
+)
 from oracle.evaluation.schemas import MarketOutcome
 from oracle.evaluation.watcher import KalshiOutcomeProvider, watch_resolved_outcomes
 from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
@@ -468,8 +472,14 @@ def backtest(
     settings = load_settings()
     blob_store = BlobStore(settings.storage.blob_dir)
     try:
-        records = load_backtest_dataset(records_path)
-        summary = asyncio.run(run_backtest(records, blob_store=blob_store))
+        dataset = load_backtest_dataset_bundle(records_path)
+        summary = asyncio.run(
+            run_backtest(
+                dataset.records,
+                blob_store=blob_store,
+                dataset=dataset.metadata,
+            )
+        )
     except (BacktestLeakageError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     payload = summary.model_dump_json(indent=2)
