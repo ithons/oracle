@@ -15,6 +15,7 @@ from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase
 from oracle.evaluation.backtest import BacktestLeakageError, load_backtest_records, run_backtest
 from oracle.evaluation.schemas import MarketOutcome
+from oracle.evaluation.watcher import KalshiOutcomeProvider, watch_resolved_outcomes
 from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
 from oracle.forecasting.roster import load_agent_roster
 from oracle.llm.gemini import GeminiStructuredClient
@@ -382,6 +383,37 @@ def evaluate_run(run_id: str) -> None:
             indent=2,
         )
     )
+
+
+@app.command("watch-outcomes")
+def watch_outcomes(
+    limit: Annotated[
+        int,
+        typer.Option(
+            "--limit",
+            min=1,
+            help="Maximum completed runs to check.",
+        ),
+    ] = 100,
+) -> None:
+    settings = load_settings()
+    engine = create_db_engine(settings.database.url)
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    provider = KalshiOutcomeProvider(
+        KalshiClient(
+            base_url=settings.kalshi.base_url,
+            timeout_seconds=settings.kalshi.timeout_seconds,
+        )
+    )
+    result = asyncio.run(
+        watch_resolved_outcomes(
+            factory,
+            provider,
+            limit=limit,
+        )
+    )
+    typer.echo(result.model_dump_json(indent=2))
 
 
 @app.command("backtest")

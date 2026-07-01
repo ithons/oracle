@@ -32,5 +32,4 @@ The quarantine layer recursively scans blind-stage payload keys for price-bearin
 
 1. Add MCP and domain-specific API tool packs beyond the opt-in web fetch/search tools.
 2. Add a local inspection UI on top of the read-only API.
-3. Add automated outcome watchers for resolved Kalshi markets.
-4. Add historical replay datasets and learned calibration-weight generation.
+3. Add historical replay datasets and learned calibration-weight generation.

@@ -26,6 +26,7 @@ This repo now contains the v1 architecture foundation:
 - structured markdown reports with evidence, source, uncertainty, and edge diagnostics
 - calibration-weighted aggregation hooks for future historical agent scoring
 - backtest summaries with per-agent, per-phase Brier and log-loss scoring
+- outcome watcher command for resolved-market evaluation
 - configurable TOML agent rosters with aggregation prior weights
 - CLI scaffolding
 - unit tests for the critical invariants
@@ -59,6 +60,7 @@ uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json --engine llm
 uv run oracle record-outcome KXEXAMPLE-26JUN30-YES yes
 uv run oracle evaluate-run <run-id>
+uv run oracle watch-outcomes
 uv run oracle backtest path/to/backtest_records.jsonl
 ```
 

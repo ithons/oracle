@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import cast
 
@@ -46,6 +47,12 @@ from oracle.persistence.models import (
 from oracle.recommendation.schemas import MarketReveal, Recommendation
 from oracle.research.schemas import ResearchPlan
 from oracle.tools.schemas import ToolExecutionResult
+
+
+@dataclass(frozen=True, slots=True)
+class RunOutcomeCandidate:
+    run_id: str
+    market_ticker: str
 
 
 class ConfigSnapshotRepository:
@@ -429,6 +436,20 @@ class EvaluationRepository:
                 outcome=int(outcome.outcome),
                 settlement_payload=_json_object(outcome.settlement_payload),
             )
+        )
+
+    def list_completed_runs(self, *, limit: int = 100) -> tuple[RunOutcomeCandidate, ...]:
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        rows = self._session.execute(
+            select(ForecastRunRow.id, ForecastRunRow.market_ticker)
+            .where(ForecastRunRow.status == RunStatus.COMPLETED.value)
+            .order_by(ForecastRunRow.created_at)
+            .limit(limit)
+        ).tuples()
+        return tuple(
+            RunOutcomeCandidate(run_id=run_id, market_ticker=market_ticker)
+            for run_id, market_ticker in rows
         )
 
     def evaluate_run(self, run_id: str) -> tuple[ForecastEvaluation, ...]:
