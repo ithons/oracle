@@ -5,7 +5,7 @@ from datetime import datetime
 from time import perf_counter
 from typing import Protocol, TypeVar, runtime_checkable
 
-from oracle.aggregation.aggregator import aggregate_forecasts
+from oracle.aggregation.aggregator import AggregatorConfig, aggregate_forecasts
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, OracleModel
@@ -103,6 +103,7 @@ class OracleWorkflow:
         forecasting_engine: ForecastingEngine,
         compiler: MarketCompiler | None = None,
         recommendation_config: RecommendationConfig | None = None,
+        aggregator_config: AggregatorConfig | None = None,
         telemetry_sink: TelemetrySink | None = None,
     ) -> None:
         self._market_client = market_client
@@ -110,6 +111,7 @@ class OracleWorkflow:
         self._forecasting_engine = forecasting_engine
         self._compiler = compiler or MarketCompiler()
         self._recommendation_config = recommendation_config or RecommendationConfig()
+        self._aggregator_config = aggregator_config
         self._telemetry_sink = telemetry_sink
 
     async def run(self, market_input: str) -> ForecastRunResult:
@@ -156,7 +158,11 @@ class OracleWorkflow:
         raw_aggregation = self._run_sync_stage(
             "raw_aggregation",
             ticker,
-            lambda: aggregate_forecasts(blind_revisions, ForecastPhase.BLIND_REVISION),
+            lambda: aggregate_forecasts(
+                blind_revisions,
+                ForecastPhase.BLIND_REVISION,
+                self._aggregator_config,
+            ),
         )
         reveal = await self._run_async_stage(
             "market_reveal",
@@ -173,7 +179,11 @@ class OracleWorkflow:
         final_aggregation = self._run_sync_stage(
             "final_aggregation",
             ticker,
-            lambda: aggregate_forecasts(market_aware, ForecastPhase.MARKET_AWARE),
+            lambda: aggregate_forecasts(
+                market_aware,
+                ForecastPhase.MARKET_AWARE,
+                self._aggregator_config,
+            ),
         )
         final_recommendation = self._run_sync_stage(
             "recommendation",

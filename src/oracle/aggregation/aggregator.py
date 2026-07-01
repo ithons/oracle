@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import math
 import statistics
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.probability import clamp_probability, inv_logit, logit
@@ -15,6 +16,7 @@ class AggregatorConfig:
     trim_fraction: float = 0.15
     disagreement_interval_scale: float = 0.65
     minimum_weight: float = 0.05
+    agent_calibration_weights: Mapping[str, float] = field(default_factory=dict)
 
 
 def aggregate_forecasts(
@@ -45,6 +47,7 @@ def aggregate_forecasts(
         ],
         "input_count": len(estimates),
         "logit_pool": weighted_logit,
+        "agent_calibration_weights": dict(config.agent_calibration_weights),
     }
     return AggregationResult(
         method="robust_logit_pool",
@@ -67,11 +70,19 @@ def _normalized_weights(
     for estimate in estimates:
         confidence_weight = 0.5 + estimate.confidence
         calibration_weight = 0.5 + estimate.estimated_calibration
+        historical_weight = max(
+            config.minimum_weight,
+            config.agent_calibration_weights.get(estimate.agent_id, 1.0),
+        )
         sample_weight = math.sqrt(max(estimate.effective_sample_size, 1.0))
         independence_weight = _independence_weight(estimate, estimates)
         raw[estimate.agent_id] = max(
             config.minimum_weight,
-            confidence_weight * calibration_weight * sample_weight * independence_weight,
+            confidence_weight
+            * calibration_weight
+            * historical_weight
+            * sample_weight
+            * independence_weight,
         )
     total = sum(raw.values())
     return {agent_id: weight / total for agent_id, weight in raw.items()}

@@ -23,6 +23,7 @@ This repo now contains the v1 architecture foundation:
 - optional workflow stage telemetry for timing and failure diagnostics
 - read-only FastAPI inspection endpoints for runs, evaluations, and outcomes
 - structured markdown reports with evidence, source, uncertainty, and edge diagnostics
+- calibration-weighted aggregation hooks for future historical agent scoring
 - CLI scaffolding
 - unit tests for the critical invariants
 
