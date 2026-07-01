@@ -5,7 +5,7 @@ Oracle is a local-first forecasting research system for Kalshi markets. The core
 ## Components
 
 - `market`: parses Kalshi identifiers, fetches market metadata, compiles price-blind questions, and enforces quarantine.
-- `research`: creates research tasks, gathers cached source documents, and can use structured LLM planning and extraction.
+- `research`: creates domain-aware research tasks, gathers cached source documents, and can use structured LLM planning and extraction.
 - `tools`: exposes registry-gated blind-safe research tools, including MCP adapters, web retrieval, Kalshi metadata, Wikipedia summaries, Open-Meteo weather forecasts, Federal Register search, arXiv search, SEC company facts, and ESPN scoreboard snapshots.
 - `evidence`: stores normalized sources, fetches, claims, and claim graph edges.
 - `forecasting`: defines configurable agent rosters, critiques, revisions, locked forecast outputs, and provider-neutral structured LLM engines.
