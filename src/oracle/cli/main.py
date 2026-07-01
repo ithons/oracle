@@ -17,6 +17,7 @@ from oracle.evaluation.backtest import (
     BacktestLeakageError,
     load_backtest_dataset_bundle,
     run_backtest,
+    validate_backtest_dataset,
 )
 from oracle.evaluation.schemas import MarketOutcome
 from oracle.evaluation.watcher import KalshiOutcomeProvider, watch_resolved_outcomes
@@ -498,6 +499,23 @@ def backtest(
     if summary_json is not None:
         summary_json.write_text(f"{payload}\n", encoding="utf-8")
     typer.echo(payload)
+
+
+@app.command("validate-backtest")
+def validate_backtest(
+    records_path: Annotated[
+        Path,
+        typer.Argument(help="Backtest JSONL file, manifest, or directory of JSONL shards."),
+    ],
+) -> None:
+    try:
+        dataset = load_backtest_dataset_bundle(records_path)
+        validation = validate_backtest_dataset(dataset)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(validation.model_dump_json(indent=2))
+    if not validation.valid:
+        raise typer.Exit(1)
 
 
 def _parse_outcome(value: str) -> bool:

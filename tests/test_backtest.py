@@ -14,6 +14,7 @@ from oracle.evaluation.backtest import (
     load_backtest_dataset_bundle,
     load_backtest_records,
     run_backtest,
+    validate_backtest_dataset,
 )
 from oracle.persistence.blob_store import BlobStore
 
@@ -126,6 +127,56 @@ def test_load_backtest_dataset_reads_directory_shards_in_sorted_order(tmp_path: 
     records = load_backtest_dataset(tmp_path)
 
     assert [record.case_id for record in records] == ["case-a", "case-b"]
+
+
+def test_validate_backtest_dataset_allows_warning_only_records(tmp_path: Path) -> None:
+    _write_backtest_record(tmp_path / "records.jsonl", "case-a")
+    dataset = load_backtest_dataset_bundle(tmp_path / "records.jsonl")
+
+    validation = validate_backtest_dataset(dataset)
+
+    assert validation.valid
+    assert validation.total_records == 1
+    assert validation.scored_records == 0
+    assert {issue.severity for issue in validation.issues} == {"warning"}
+
+
+def test_validate_backtest_dataset_rejects_duplicates_and_temporal_leakage(
+    tmp_path: Path,
+) -> None:
+    records_path = tmp_path / "records.jsonl"
+    records_path.write_text(
+        "\n".join(
+            json.dumps(record)
+            for record in (
+                {
+                    "case_id": "duplicate",
+                    "as_of": "2026-01-02T00:00:00Z",
+                    "resolved_at": "2026-01-03T00:00:00Z",
+                    "outcome": True,
+                    "market": _market_payload(),
+                },
+                {
+                    "case_id": "duplicate",
+                    "as_of": "2026-01-02T00:00:00Z",
+                    "resolved_at": "2026-01-01T00:00:00Z",
+                    "outcome": False,
+                    "market": _market_payload(),
+                },
+            )
+        ),
+        encoding="utf-8",
+    )
+    dataset = load_backtest_dataset_bundle(records_path)
+
+    validation = validate_backtest_dataset(dataset)
+
+    assert not validation.valid
+    assert validation.scored_records == 2
+    assert {issue.message for issue in validation.issues if issue.severity == "error"} == {
+        "duplicate case_id also seen at index 0",
+        "record resolves before replay as_of",
+    }
 
 
 def _write_backtest_record(path: Path, case_id: str) -> None:

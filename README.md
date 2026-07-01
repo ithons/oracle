@@ -22,6 +22,7 @@ This repo now contains the v1 architecture foundation:
 - fee-aware recommendation math
 - deterministic backtest replay from JSONL files, manifests, or shard directories
 - replay dataset metadata in backtest summaries for calibration provenance
+- backtest dataset validation for duplicates, scoreability, and temporal leakage
 - SQLAlchemy persistence schema
 - sanitized immutable config snapshots for persisted runs
 - content-addressed blob store
@@ -67,6 +68,7 @@ uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market
 uv run oracle record-outcome KXEXAMPLE-26JUN30-YES yes
 uv run oracle evaluate-run <run-id>
 uv run oracle watch-outcomes
+uv run oracle validate-backtest path/to/replay_manifest.toml
 uv run oracle backtest path/to/backtest_records.jsonl
 uv run oracle backtest path/to/replay_manifest.toml --summary-json data/backtests/summary.json
 ```

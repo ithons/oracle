@@ -76,6 +76,21 @@ class BacktestDataset(OracleModel):
     records: tuple[BacktestInputRecord, ...]
 
 
+class BacktestDatasetValidationIssue(OracleModel):
+    severity: str
+    message: str
+    record_index: int | None = None
+    case_id: str | None = None
+
+
+class BacktestDatasetValidation(OracleModel):
+    dataset: BacktestDatasetMetadata
+    total_records: int
+    scored_records: int
+    valid: bool
+    issues: tuple[BacktestDatasetValidationIssue, ...] = ()
+
+
 class BacktestCaseResult(OracleModel):
     case_id: str
     run_id: str
@@ -158,6 +173,57 @@ def load_backtest_dataset_bundle(path: Path) -> BacktestDataset:
     if path.suffix in {".json", ".toml"}:
         return _load_manifest_dataset(path)
     raise ValueError(f"unsupported backtest dataset path: {path}")
+
+
+def validate_backtest_dataset(dataset: BacktestDataset) -> BacktestDatasetValidation:
+    issues: list[BacktestDatasetValidationIssue] = []
+    if not dataset.records:
+        issues.append(_validation_issue("error", "dataset has no records"))
+    seen_case_ids: dict[str, int] = {}
+    scored_records = 0
+    for index, record in enumerate(dataset.records):
+        if record.case_id is None:
+            issues.append(
+                _validation_issue(
+                    "warning",
+                    "record is missing case_id",
+                    record_index=index,
+                    case_id=None,
+                )
+            )
+        elif record.case_id in seen_case_ids:
+            issues.append(
+                _validation_issue(
+                    "error",
+                    f"duplicate case_id also seen at index {seen_case_ids[record.case_id]}",
+                    record_index=index,
+                    case_id=record.case_id,
+                )
+            )
+        else:
+            seen_case_ids[record.case_id] = index
+
+        if record.outcome is None:
+            issues.append(
+                _validation_issue(
+                    "warning",
+                    "record has no outcome and will not contribute scoring metrics",
+                    record_index=index,
+                    case_id=record.case_id,
+                )
+            )
+        else:
+            scored_records += 1
+
+        issues.extend(_temporal_validation_issues(record, index=index))
+
+    return BacktestDatasetValidation(
+        dataset=dataset.metadata,
+        total_records=len(dataset.records),
+        scored_records=scored_records,
+        valid=not any(issue.severity == "error" for issue in issues),
+        issues=tuple(issues),
+    )
 
 
 async def run_backtest(
@@ -254,6 +320,75 @@ def _dataset_id(*, path: Path, record_files: tuple[str, ...]) -> str:
         }
     )
     return f"dataset_{digest[:24]}"
+
+
+def _temporal_validation_issues(
+    record: BacktestInputRecord,
+    *,
+    index: int,
+) -> tuple[BacktestDatasetValidationIssue, ...]:
+    issues: list[BacktestDatasetValidationIssue] = []
+    if record.as_of is None:
+        issues.append(
+            _validation_issue(
+                "warning",
+                "record has no as_of timestamp for temporal leakage checks",
+                record_index=index,
+                case_id=record.case_id,
+            )
+        )
+        return tuple(issues)
+    try:
+        as_of = _parse_iso_datetime(record.as_of)
+    except ValueError:
+        issues.append(
+            _validation_issue(
+                "error",
+                "record has invalid as_of timestamp",
+                record_index=index,
+                case_id=record.case_id,
+            )
+        )
+        return tuple(issues)
+    if record.resolved_at is None:
+        return tuple(issues)
+    try:
+        resolved_at = _parse_iso_datetime(record.resolved_at)
+    except ValueError:
+        issues.append(
+            _validation_issue(
+                "error",
+                "record has invalid resolved_at timestamp",
+                record_index=index,
+                case_id=record.case_id,
+            )
+        )
+        return tuple(issues)
+    if resolved_at <= as_of:
+        issues.append(
+            _validation_issue(
+                "error",
+                "record resolves before replay as_of",
+                record_index=index,
+                case_id=record.case_id,
+            )
+        )
+    return tuple(issues)
+
+
+def _validation_issue(
+    severity: str,
+    message: str,
+    *,
+    record_index: int | None = None,
+    case_id: str | None = None,
+) -> BacktestDatasetValidationIssue:
+    return BacktestDatasetValidationIssue(
+        severity=severity,
+        message=message,
+        record_index=record_index,
+        case_id=case_id,
+    )
 
 
 async def _run_case(

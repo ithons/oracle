@@ -12,7 +12,7 @@ Oracle is a local-first forecasting research system for Kalshi markets. The core
 - `aggregation`: pools forecasts on log-odds with robust trimming, roster prior weights, calibration weighting, source-overlap penalties, and disagreement widening.
 - `recommendation`: converts final beliefs plus executable prices into BUY YES, BUY NO, or NO EDGE.
 - `persistence`: stores immutable run state, source artifacts, tool traces, sanitized config snapshots, outcomes, and evaluations.
-- `evaluation`: scores resolved forecasts with Brier score, log loss, calibration buckets, replay dataset provenance, backtest summaries, and per-agent metrics.
+- `evaluation`: validates replay datasets, scores resolved forecasts with Brier score, log loss, calibration buckets, replay dataset provenance, backtest summaries, and per-agent metrics.
 - `reporting`: renders structured markdown reports with source, evidence, uncertainty, disagreement, and edge diagnostics.
 - `api`: exposes read-only local inspection endpoints for persisted runs, evaluations, and outcomes.
 - `orchestration`: wires the typed workflow without coupling the core to any one agent framework, and emits optional stage telemetry.
