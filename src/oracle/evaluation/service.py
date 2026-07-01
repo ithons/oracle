@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from oracle.evaluation.metrics import brier_score, calibration_bucket, log_loss
-from oracle.evaluation.schemas import ForecastEvaluation, MarketOutcome
+from oracle.evaluation.schemas import AgentForecastEvaluation, ForecastEvaluation, MarketOutcome
+from oracle.forecasting.schemas import ForecastEstimate
 
 
 def evaluate_probability(
@@ -25,4 +26,24 @@ def evaluate_probability(
         brier_score=brier_score(probability, outcome.outcome),
         log_loss=log_loss(probability, outcome.outcome),
         calibration_bucket=calibration_bucket(probability),
+    )
+
+
+def evaluate_agent_forecast(
+    *,
+    run_id: str,
+    market_ticker: str,
+    forecast: ForecastEstimate,
+    outcome: MarketOutcome,
+) -> AgentForecastEvaluation:
+    evaluation = evaluate_probability(
+        run_id=run_id,
+        market_ticker=market_ticker,
+        phase=forecast.phase.value,
+        probability=forecast.probability,
+        outcome=outcome,
+    )
+    return AgentForecastEvaluation(
+        **evaluation.model_dump(mode="python"),
+        agent_id=forecast.agent_id,
     )

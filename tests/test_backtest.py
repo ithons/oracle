@@ -43,6 +43,16 @@ async def test_backtest_replays_jsonl_records_and_scores_outcomes(tmp_path: Path
     assert summary.cases[0].market_ticker == "KXABC-26DEC31-T1"
     assert 0.0 <= summary.cases[0].raw_probability <= 1.0
     assert 0.0 <= summary.cases[0].final_probability <= 1.0
+    assert len(summary.cases[0].agent_evaluations) == 12
+    assert len(summary.agent_scores) == 12
+    assert {
+        (score.agent_id, score.phase, score.count)
+        for score in summary.agent_scores
+        if score.agent_id == "integrator"
+    } == {
+        ("integrator", "blind_revision", 1),
+        ("integrator", "market_aware", 1),
+    }
 
 
 async def test_backtest_rejects_outcome_known_before_replay_time(tmp_path: Path) -> None:

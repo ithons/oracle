@@ -8,8 +8,9 @@ from pydantic import Field, model_validator
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue, OracleModel
-from oracle.evaluation.schemas import ForecastEvaluation, MarketOutcome
-from oracle.evaluation.service import evaluate_probability
+from oracle.evaluation.schemas import AgentForecastEvaluation, ForecastEvaluation, MarketOutcome
+from oracle.evaluation.service import evaluate_agent_forecast, evaluate_probability
+from oracle.forecasting.schemas import ForecastEstimate
 from oracle.market.ingestion import MarketIngestionService
 from oracle.orchestration.local import (
     DeterministicForecastingEngine,
@@ -50,6 +51,15 @@ class BacktestCaseResult(OracleModel):
     recommendation: Recommendation
     raw_evaluation: ForecastEvaluation | None = None
     final_evaluation: ForecastEvaluation | None = None
+    agent_evaluations: tuple[AgentForecastEvaluation, ...] = ()
+
+
+class AgentBacktestScore(OracleModel):
+    agent_id: str
+    phase: str
+    count: int
+    mean_brier: float
+    mean_log_loss: float
 
 
 class BacktestSummary(OracleModel):
@@ -59,6 +69,7 @@ class BacktestSummary(OracleModel):
     mean_final_brier: float | None = None
     mean_raw_log_loss: float | None = None
     mean_final_log_loss: float | None = None
+    agent_scores: tuple[AgentBacktestScore, ...] = ()
     cases: tuple[BacktestCaseResult, ...]
 
 
@@ -92,6 +103,7 @@ async def run_backtest(
         mean_final_brier=_mean_evaluation_metric(cases, "final", "brier_score"),
         mean_raw_log_loss=_mean_evaluation_metric(cases, "raw", "log_loss"),
         mean_final_log_loss=_mean_evaluation_metric(cases, "final", "log_loss"),
+        agent_scores=_agent_scores(cases),
         cases=tuple(cases),
     )
 
@@ -115,6 +127,7 @@ async def _run_case(
     outcome = _outcome_for(record, ingestion.market.ticker)
     raw_evaluation = None
     final_evaluation = None
+    agent_evaluations: tuple[AgentForecastEvaluation, ...] = ()
     if outcome is not None:
         raw_evaluation = evaluate_probability(
             run_id=run_id,
@@ -130,6 +143,20 @@ async def _run_case(
             probability=result.final_aggregation.probability,
             outcome=outcome,
         )
+        agent_evaluations = (
+            *_agent_evaluations_for(
+                run_id=run_id,
+                market_ticker=ingestion.market.ticker,
+                forecasts=result.blind_revisions,
+                outcome=outcome,
+            ),
+            *_agent_evaluations_for(
+                run_id=run_id,
+                market_ticker=ingestion.market.ticker,
+                forecasts=result.market_aware_revisions,
+                outcome=outcome,
+            ),
+        )
     return BacktestCaseResult(
         case_id=record.case_id or f"case-{index + 1}",
         run_id=run_id,
@@ -139,6 +166,7 @@ async def _run_case(
         recommendation=result.recommendation,
         raw_evaluation=raw_evaluation,
         final_evaluation=final_evaluation,
+        agent_evaluations=agent_evaluations,
     )
 
 
@@ -193,6 +221,48 @@ def _mean_evaluation_metric(
             continue
         values.append(float(getattr(evaluation, metric)))
     return _mean(tuple(values))
+
+
+def _agent_evaluations_for(
+    *,
+    run_id: str,
+    market_ticker: str,
+    forecasts: tuple[ForecastEstimate, ...],
+    outcome: MarketOutcome,
+) -> tuple[AgentForecastEvaluation, ...]:
+    return tuple(
+        evaluate_agent_forecast(
+            run_id=run_id,
+            market_ticker=market_ticker,
+            forecast=forecast,
+            outcome=outcome,
+        )
+        for forecast in forecasts
+    )
+
+
+def _agent_scores(cases: list[BacktestCaseResult]) -> tuple[AgentBacktestScore, ...]:
+    grouped: dict[tuple[str, str], list[AgentForecastEvaluation]] = {}
+    for case in cases:
+        for evaluation in case.agent_evaluations:
+            grouped.setdefault((evaluation.agent_id, evaluation.phase), []).append(evaluation)
+    return tuple(
+        AgentBacktestScore(
+            agent_id=agent_id,
+            phase=phase,
+            count=len(evaluations),
+            mean_brier=_required_mean(tuple(row.brier_score for row in evaluations)),
+            mean_log_loss=_required_mean(tuple(row.log_loss for row in evaluations)),
+        )
+        for (agent_id, phase), evaluations in sorted(grouped.items())
+    )
+
+
+def _required_mean(values: tuple[float, ...]) -> float:
+    result = _mean(values)
+    if result is None:
+        raise ValueError("cannot score an empty evaluation set")
+    return result
 
 
 def _mean(values: tuple[float, ...]) -> float | None:

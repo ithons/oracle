@@ -23,3 +23,7 @@ class ForecastEvaluation(OracleModel):
     brier_score: float
     log_loss: float
     calibration_bucket: int
+
+
+class AgentForecastEvaluation(ForecastEvaluation):
+    agent_id: str
