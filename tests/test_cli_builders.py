@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from oracle.cli.main import ResearchEngineChoice, _build_research_engine
+from oracle.cli.main import (
+    ForecastEngineChoice,
+    ResearchEngineChoice,
+    _build_forecasting_engine,
+    _build_research_engine,
+)
 from oracle.config import (
     DatabaseSettings,
     ForecastingSettings,
@@ -12,6 +17,8 @@ from oracle.config import (
     StorageSettings,
     ToolSettings,
 )
+from oracle.evidence.schemas import EvidenceGraph
+from oracle.market.schemas import ForecastQuestion
 from oracle.persistence.blob_store import BlobStore
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 
@@ -57,7 +64,47 @@ cache_ttl_seconds = 300
     assert any(settings.tools.cache_dir.iterdir())
 
 
-def _settings(*, tmp_path: Path, registry_path: Path) -> Settings:
+async def test_build_forecasting_engine_uses_configured_agent_roster(tmp_path: Path) -> None:
+    registry_path = tmp_path / "tools.toml"
+    registry_path.write_text("tools = []\n", encoding="utf-8")
+    agents_path = tmp_path / "agents.toml"
+    agents_path.write_text(
+        """
+[[agents]]
+id = "custom_skeptic"
+name = "Custom skeptic"
+role = "skeptic"
+weight = 0.7
+""".strip(),
+        encoding="utf-8",
+    )
+    settings = _settings(
+        tmp_path=tmp_path,
+        registry_path=registry_path,
+        agent_registry_path=agents_path,
+    )
+    engine = _build_forecasting_engine(ForecastEngineChoice.DETERMINISTIC, settings)
+
+    forecasts = await engine.blind_forecasts(
+        ForecastQuestion(
+            market_ticker="KXABC-26DEC31-T1",
+            title="Will the event happen?",
+            proposition="Will the event happen?",
+            resolution_criteria="Resolves Yes if the event happens.",
+            settlement_sources=("Official source",),
+        ),
+        EvidenceGraph(),
+    )
+
+    assert [forecast.agent_id for forecast in forecasts] == ["custom_skeptic"]
+
+
+def _settings(
+    *,
+    tmp_path: Path,
+    registry_path: Path,
+    agent_registry_path: Path | None = None,
+) -> Settings:
     return Settings(
         database=DatabaseSettings(url="sqlite+pysqlite:///:memory:"),
         storage=StorageSettings(blob_dir=tmp_path / "blobs"),
@@ -71,5 +118,7 @@ def _settings(*, tmp_path: Path, registry_path: Path) -> Settings:
             demo_base_url="https://kalshi-demo.test/trade-api/v2",
         ),
         llm=LLMSettings(),
-        forecasting=ForecastingSettings(),
+        forecasting=ForecastingSettings(
+            agent_registry_path=agent_registry_path or Path("config/agents.toml")
+        ),
     )

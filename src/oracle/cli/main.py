@@ -15,6 +15,7 @@ from oracle.core.types import ForecastPhase
 from oracle.evaluation.backtest import BacktestLeakageError, load_backtest_records, run_backtest
 from oracle.evaluation.schemas import MarketOutcome
 from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
+from oracle.forecasting.roster import load_agent_roster
 from oracle.llm.gemini import GeminiStructuredClient
 from oracle.llm.prompts import PromptRegistry
 from oracle.market.compiler import MarketCompiler
@@ -376,8 +377,9 @@ def _build_forecasting_engine(
     choice: ForecastEngineChoice,
     settings: Settings,
 ) -> DeterministicForecastingEngine | StructuredLLMForecastingEngine:
+    agents = load_agent_roster(settings.forecasting.agent_registry_path)
     if choice == ForecastEngineChoice.DETERMINISTIC:
-        return DeterministicForecastingEngine()
+        return DeterministicForecastingEngine(agents=agents)
     if choice == ForecastEngineChoice.LLM:
         llm_settings = settings.llm
         if llm_settings.provider != "gemini":
@@ -385,5 +387,6 @@ def _build_forecasting_engine(
         return StructuredLLMForecastingEngine(
             client=GeminiStructuredClient.from_settings(llm_settings),
             prompts=PromptRegistry.from_dir(Path("prompts")),
+            agents=agents,
         )
     raise typer.BadParameter(f"unknown forecasting engine: {choice}")
