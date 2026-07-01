@@ -1,19 +1,26 @@
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from time import perf_counter
+from typing import Protocol, TypeVar, runtime_checkable
 
 from oracle.aggregation.aggregator import aggregate_forecasts
 from oracle.aggregation.schemas import AggregationResult
+from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, OracleModel
 from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.schemas import Critique, ForecastEstimate
 from oracle.market.compiler import MarketCompiler
 from oracle.market.schemas import ForecastQuestion, KalshiMarket
 from oracle.market.urls import parse_market_identifier
+from oracle.observability.telemetry import StageTelemetryEvent, TelemetrySink
 from oracle.recommendation.engine import recommend
 from oracle.recommendation.schemas import MarketReveal, Recommendation, RecommendationConfig
 from oracle.research.schemas import ResearchPlan
 from oracle.tools.schemas import ToolExecutionResult
+
+T = TypeVar("T")
 
 
 class MarketClient(Protocol):
@@ -96,32 +103,83 @@ class OracleWorkflow:
         forecasting_engine: ForecastingEngine,
         compiler: MarketCompiler | None = None,
         recommendation_config: RecommendationConfig | None = None,
+        telemetry_sink: TelemetrySink | None = None,
     ) -> None:
         self._market_client = market_client
         self._research_engine = research_engine
         self._forecasting_engine = forecasting_engine
         self._compiler = compiler or MarketCompiler()
         self._recommendation_config = recommendation_config or RecommendationConfig()
+        self._telemetry_sink = telemetry_sink
 
     async def run(self, market_input: str) -> ForecastRunResult:
         identifier = parse_market_identifier(market_input)
-        market = await self._market_client.get_market(identifier.ticker)
-        question = self._compiler.compile_question(market)
-        research_plan = await self._research_engine.plan(question)
-        evidence = await self._research_engine.gather(research_plan)
+        ticker = identifier.ticker
+        market = await self._run_async_stage(
+            "market_ingestion",
+            ticker,
+            lambda: self._market_client.get_market(ticker),
+        )
+        question = self._run_sync_stage(
+            "question_compilation",
+            ticker,
+            lambda: self._compiler.compile_question(market),
+        )
+        research_plan = await self._run_async_stage(
+            "research_planning",
+            ticker,
+            lambda: self._research_engine.plan(question),
+        )
+        evidence = await self._run_async_stage(
+            "evidence_gathering",
+            ticker,
+            lambda: self._research_engine.gather(research_plan),
+        )
         tool_results = _tool_results_for(self._research_engine)
-        blind_forecasts = await self._forecasting_engine.blind_forecasts(question, evidence)
-        critiques = await self._forecasting_engine.critiques(question, evidence, blind_forecasts)
-        blind_revisions = await self._forecasting_engine.blind_revisions(
-            question, evidence, blind_forecasts, critiques
+        blind_forecasts = await self._run_async_stage(
+            "blind_forecasting",
+            ticker,
+            lambda: self._forecasting_engine.blind_forecasts(question, evidence),
         )
-        raw_aggregation = aggregate_forecasts(blind_revisions, ForecastPhase.BLIND_REVISION)
-        reveal = await self._market_client.reveal_market(identifier.ticker)
-        market_aware = await self._forecasting_engine.market_aware_revisions(
-            question, evidence, raw_aggregation, reveal
+        critiques = await self._run_async_stage(
+            "peer_critique",
+            ticker,
+            lambda: self._forecasting_engine.critiques(question, evidence, blind_forecasts),
         )
-        final_aggregation = aggregate_forecasts(market_aware, ForecastPhase.MARKET_AWARE)
-        final_recommendation = recommend(final_aggregation, reveal, self._recommendation_config)
+        blind_revisions = await self._run_async_stage(
+            "blind_revision",
+            ticker,
+            lambda: self._forecasting_engine.blind_revisions(
+                question, evidence, blind_forecasts, critiques
+            ),
+        )
+        raw_aggregation = self._run_sync_stage(
+            "raw_aggregation",
+            ticker,
+            lambda: aggregate_forecasts(blind_revisions, ForecastPhase.BLIND_REVISION),
+        )
+        reveal = await self._run_async_stage(
+            "market_reveal",
+            ticker,
+            lambda: self._market_client.reveal_market(ticker),
+        )
+        market_aware = await self._run_async_stage(
+            "market_aware_revision",
+            ticker,
+            lambda: self._forecasting_engine.market_aware_revisions(
+                question, evidence, raw_aggregation, reveal
+            ),
+        )
+        final_aggregation = self._run_sync_stage(
+            "final_aggregation",
+            ticker,
+            lambda: aggregate_forecasts(market_aware, ForecastPhase.MARKET_AWARE),
+        )
+        final_recommendation = self._run_sync_stage(
+            "recommendation",
+            ticker,
+            lambda: recommend(final_aggregation, reveal, self._recommendation_config),
+        )
         return ForecastRunResult(
             question=question,
             research_plan=research_plan,
@@ -137,8 +195,104 @@ class OracleWorkflow:
             recommendation=final_recommendation,
         )
 
+    async def _run_async_stage(
+        self,
+        stage_name: str,
+        market_ticker: str,
+        operation: Callable[[], Awaitable[T]],
+    ) -> T:
+        started_at = utc_now()
+        started_monotonic = perf_counter()
+        self._emit_stage(
+            StageTelemetryEvent(
+                stage_name=stage_name,
+                market_ticker=market_ticker,
+                status="started",
+                started_at=started_at,
+            )
+        )
+        try:
+            result = await operation()
+        except Exception as exc:
+            self._emit_failed_stage(stage_name, market_ticker, started_at, started_monotonic, exc)
+            raise
+        self._emit_completed_stage(stage_name, market_ticker, started_at, started_monotonic)
+        return result
+
+    def _run_sync_stage(
+        self,
+        stage_name: str,
+        market_ticker: str,
+        operation: Callable[[], T],
+    ) -> T:
+        started_at = utc_now()
+        started_monotonic = perf_counter()
+        self._emit_stage(
+            StageTelemetryEvent(
+                stage_name=stage_name,
+                market_ticker=market_ticker,
+                status="started",
+                started_at=started_at,
+            )
+        )
+        try:
+            result = operation()
+        except Exception as exc:
+            self._emit_failed_stage(stage_name, market_ticker, started_at, started_monotonic, exc)
+            raise
+        self._emit_completed_stage(stage_name, market_ticker, started_at, started_monotonic)
+        return result
+
+    def _emit_completed_stage(
+        self,
+        stage_name: str,
+        market_ticker: str,
+        started_at: datetime,
+        started_monotonic: float,
+    ) -> None:
+        self._emit_stage(
+            StageTelemetryEvent(
+                stage_name=stage_name,
+                market_ticker=market_ticker,
+                status="completed",
+                started_at=started_at,
+                completed_at=utc_now(),
+                duration_ms=_duration_ms(started_monotonic),
+            )
+        )
+
+    def _emit_failed_stage(
+        self,
+        stage_name: str,
+        market_ticker: str,
+        started_at: datetime,
+        started_monotonic: float,
+        exc: Exception,
+    ) -> None:
+        self._emit_stage(
+            StageTelemetryEvent(
+                stage_name=stage_name,
+                market_ticker=market_ticker,
+                status="failed",
+                started_at=started_at,
+                completed_at=utc_now(),
+                duration_ms=_duration_ms(started_monotonic),
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+            )
+        )
+
+    def _emit_stage(self, event: StageTelemetryEvent) -> None:
+        if self._telemetry_sink is None:
+            return
+        self._telemetry_sink.emit_stage(event)
+
 
 def _tool_results_for(research_engine: ResearchEngine) -> tuple[ToolExecutionResult, ...]:
     if isinstance(research_engine, ToolTraceProvider):
         return research_engine.tool_results
     return ()
+
+
+def _duration_ms(started_monotonic: float) -> int:
+    return max(0, round((perf_counter() - started_monotonic) * 1000))

@@ -20,6 +20,7 @@ This repo now contains the v1 architecture foundation:
 - SQLAlchemy persistence schema
 - sanitized immutable config snapshots for persisted runs
 - content-addressed blob store
+- optional workflow stage telemetry for timing and failure diagnostics
 - read-only FastAPI inspection endpoints for runs, evaluations, and outcomes
 - CLI scaffolding
 - unit tests for the critical invariants

@@ -3,27 +3,21 @@ from __future__ import annotations
 import pytest
 
 from oracle.core.types import ForecastPhase
-from oracle.market.schemas import KalshiMarket, PriceSnapshot
+from oracle.evidence.schemas import EvidenceGraph
+from oracle.market.schemas import ForecastQuestion, KalshiMarket, PriceSnapshot
+from oracle.observability.telemetry import InMemoryTelemetrySink
 from oracle.orchestration.local import (
     DeterministicForecastingEngine,
     DeterministicResearchEngine,
     StaticMarketClient,
 )
 from oracle.orchestration.workflow import OracleWorkflow
+from oracle.research.schemas import ResearchPlan
 
 
 @pytest.mark.asyncio
 async def test_local_workflow_reveals_market_after_blind_revisions() -> None:
-    market_client = StaticMarketClient(
-        KalshiMarket(
-            ticker="KXABC-26DEC31-T1",
-            event_ticker="KXABC",
-            title="Will the event happen?",
-            rules_primary="Resolves Yes if the event happens.",
-            settlement_sources=("Official source",),
-            price_snapshot=PriceSnapshot(yes_bid=0.4, yes_ask=0.44, no_ask=0.6, liquidity=100.0),
-        )
-    )
+    market_client = _market_client()
 
     result = await OracleWorkflow(
         market_client=market_client,
@@ -36,3 +30,78 @@ async def test_local_workflow_reveals_market_after_blind_revisions() -> None:
     assert result.final_aggregation.phase is ForecastPhase.MARKET_AWARE
     assert result.question.model_dump().get("price_snapshot") is None
     assert result.market_reveal.yes_ask == 0.44
+
+
+@pytest.mark.asyncio
+async def test_workflow_emits_stage_telemetry() -> None:
+    telemetry = InMemoryTelemetrySink()
+
+    await OracleWorkflow(
+        market_client=_market_client(),
+        research_engine=DeterministicResearchEngine(),
+        forecasting_engine=DeterministicForecastingEngine(),
+        telemetry_sink=telemetry,
+    ).run("KXABC-26DEC31-T1")
+
+    completed = [event for event in telemetry.events if event.status == "completed"]
+    failed = [event for event in telemetry.events if event.status == "failed"]
+
+    assert [event.stage_name for event in completed] == [
+        "market_ingestion",
+        "question_compilation",
+        "research_planning",
+        "evidence_gathering",
+        "blind_forecasting",
+        "peer_critique",
+        "blind_revision",
+        "raw_aggregation",
+        "market_reveal",
+        "market_aware_revision",
+        "final_aggregation",
+        "recommendation",
+    ]
+    assert failed == []
+    assert all(event.duration_ms is not None and event.duration_ms >= 0 for event in completed)
+
+
+@pytest.mark.asyncio
+async def test_workflow_emits_failed_stage_telemetry() -> None:
+    telemetry = InMemoryTelemetrySink()
+
+    with pytest.raises(RuntimeError, match="planner failed"):
+        await OracleWorkflow(
+            market_client=_market_client(),
+            research_engine=FailingResearchEngine(),
+            forecasting_engine=DeterministicForecastingEngine(),
+            telemetry_sink=telemetry,
+        ).run("KXABC-26DEC31-T1")
+
+    completed = [event.stage_name for event in telemetry.events if event.status == "completed"]
+    failed = [event for event in telemetry.events if event.status == "failed"]
+
+    assert completed == ["market_ingestion", "question_compilation"]
+    assert len(failed) == 1
+    assert failed[0].stage_name == "research_planning"
+    assert failed[0].error_type == "RuntimeError"
+    assert failed[0].error_message == "planner failed"
+
+
+class FailingResearchEngine:
+    async def plan(self, question: ForecastQuestion) -> ResearchPlan:
+        raise RuntimeError("planner failed")
+
+    async def gather(self, plan: ResearchPlan) -> EvidenceGraph:
+        raise AssertionError("gather should not be reached")
+
+
+def _market_client() -> StaticMarketClient:
+    return StaticMarketClient(
+        KalshiMarket(
+            ticker="KXABC-26DEC31-T1",
+            event_ticker="KXABC",
+            title="Will the event happen?",
+            rules_primary="Resolves Yes if the event happens.",
+            settlement_sources=("Official source",),
+            price_snapshot=PriceSnapshot(yes_bid=0.4, yes_ask=0.44, no_ask=0.6, liquidity=100.0),
+        )
+    )
