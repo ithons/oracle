@@ -29,8 +29,6 @@ The quarantine layer recursively scans blind-stage payload keys for price-bearin
 4. Add SQLAlchemy run persistence, config snapshots, and inspection endpoints.
 5. Add deterministic backtesting with replay datasets, automatic post-resolution evaluation, and per-agent scoring.
 
-## Remaining V1 Gaps
+## External Data Requirement
 
-1. Add real curated historical replay records for domain-specific calibration.
-
-The replay infrastructure is implemented: manifests, validation, provenance, summary output, and JSONL record creation from market snapshots. The remaining item requires real historical Kalshi snapshots and outcomes rather than synthetic data.
+The replay infrastructure is implemented: manifests, validation, provenance, summary output, and JSONL record creation from market snapshots. Calibration quality now depends on adding real historical Kalshi snapshots and outcomes rather than synthetic data.
