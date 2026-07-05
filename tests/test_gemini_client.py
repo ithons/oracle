@@ -243,6 +243,78 @@ async def test_vertex_gemini_client_reports_validation_error_details() -> None:
         )
 
 
+async def test_vertex_gemini_client_retries_transient_http_status() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(status_code=503, json={"error": {"message": "busy"}})
+        return httpx.Response(
+            status_code=200,
+            json={
+                "output_text": json.dumps(
+                    {
+                        "probability": 0.51,
+                        "interval_lower": 0.4,
+                        "interval_upper": 0.6,
+                        "confidence": 0.5,
+                        "effective_sample_size": 4.0,
+                        "major_assumptions": [],
+                        "key_uncertainties": [],
+                        "reasoning_summary": "Recovered after retry.",
+                        "estimated_calibration": 0.5,
+                        "evidence_ids": [],
+                    }
+                )
+            },
+        )
+
+    client = VertexGeminiStructuredClient(
+        model="gemini-test",
+        project="test-project",
+        location="global",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(handler),
+        max_retries=1,
+        retry_base_delay_seconds=0.0,
+    )
+
+    result = await client.complete_schema(
+        prompt_name="blind_forecast",
+        prompt_version="1",
+        messages=("Return JSON.",),
+        response_model=ForecastDraft,
+        metadata={},
+    )
+
+    assert calls == 2
+    assert result.reasoning_summary == "Recovered after retry."
+
+
+async def test_vertex_gemini_client_names_empty_transport_errors() -> None:
+    client = VertexGeminiStructuredClient(
+        model="gemini-test",
+        project="test-project",
+        location="global",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(
+            lambda request: (_ for _ in ()).throw(httpx.ReadTimeout(""))
+        ),
+        max_retries=0,
+    )
+
+    with pytest.raises(GeminiClientError, match="ReadTimeout"):
+        await client.complete_schema(
+            prompt_name="critique",
+            prompt_version="2",
+            messages=("Return JSON.",),
+            response_model=ResearchPlanDraft,
+            metadata={},
+        )
+
+
 def test_vertex_settings_read_google_vertex_env(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setenv("GOOGLE_VERTEX_PROJECT", "project-from-zshrc")
     monkeypatch.setenv("GOOGLE_VERTEX_LOCATION", "us-central1")

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from asyncio import to_thread
+from asyncio import sleep, to_thread
 from collections.abc import Mapping
 from time import monotonic
 from typing import Any, TypeVar
@@ -118,6 +118,8 @@ class VertexGeminiStructuredClient:
         base_url: str | None = None,
         temperature: float = 0.2,
         timeout_seconds: float = 120.0,
+        max_retries: int = 2,
+        retry_base_delay_seconds: float = 0.5,
         token_provider: AccessTokenProvider | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -138,6 +140,8 @@ class VertexGeminiStructuredClient:
         )
         self._temperature = temperature
         self._timeout = httpx.Timeout(timeout_seconds)
+        self._max_retries = max(0, max_retries)
+        self._retry_base_delay_seconds = max(0.0, retry_base_delay_seconds)
         self._token_provider = token_provider or GCloudADCAccessTokenProvider()
         self._transport = transport
 
@@ -162,6 +166,8 @@ class VertexGeminiStructuredClient:
             base_url=settings.vertex_base_url,
             temperature=settings.temperature,
             timeout_seconds=settings.timeout_seconds,
+            max_retries=settings.max_retries,
+            retry_base_delay_seconds=settings.retry_base_delay_seconds,
             token_provider=token_provider,
             transport=transport,
         )
@@ -185,23 +191,13 @@ class VertexGeminiStructuredClient:
         headers = {"Authorization": f"Bearer {token}"}
         if self._quota_project is not None:
             headers["X-Goog-User-Project"] = self._quota_project
-        try:
-            async with httpx.AsyncClient(
-                timeout=self._timeout,
-                transport=self._transport,
-            ) as client:
-                response = await client.post(url, headers=headers, json=payload)
-                response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            detail = _http_error_detail(exc.response)
-            raise GeminiClientError(
-                f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
-                f"HTTP {exc.response.status_code}{detail}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise GeminiClientError(
-                f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: {exc}"
-            ) from exc
+        response = await self._post_with_retries(
+            url=url,
+            headers=headers,
+            payload=payload,
+            prompt_name=prompt_name,
+            prompt_version=prompt_version,
+        )
 
         try:
             response_payload = response.json()
@@ -241,6 +237,51 @@ class VertexGeminiStructuredClient:
                 "responseSchema": _sanitize_schema(response_model.model_json_schema()),
             },
         }
+
+    async def _post_with_retries(
+        self,
+        *,
+        url: str,
+        headers: dict[str, str],
+        payload: JsonValue,
+        prompt_name: str,
+        prompt_version: str,
+    ) -> httpx.Response:
+        attempts = self._max_retries + 1
+        async with httpx.AsyncClient(
+            timeout=self._timeout,
+            transport=self._transport,
+        ) as client:
+            for attempt_index in range(attempts):
+                try:
+                    response = await client.post(url, headers=headers, json=payload)
+                    response.raise_for_status()
+                    return response
+                except httpx.HTTPStatusError as exc:
+                    exhausted = attempt_index >= attempts - 1
+                    if not _retryable_status(exc.response.status_code) or exhausted:
+                        detail = _http_error_detail(exc.response)
+                        raise GeminiClientError(
+                            f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
+                            f"HTTP {exc.response.status_code}{detail}"
+                        ) from exc
+                    await self._retry_delay(attempt_index)
+                except httpx.HTTPError as exc:
+                    if not _retryable_http_error(exc) or attempt_index >= attempts - 1:
+                        raise GeminiClientError(
+                            f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
+                            f"{_http_exception_detail(exc)}"
+                        ) from exc
+                    await self._retry_delay(attempt_index)
+        raise GeminiClientError(
+            f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
+            "retry loop exited unexpectedly"
+        )
+
+    async def _retry_delay(self, attempt_index: int) -> None:
+        if self._retry_base_delay_seconds <= 0:
+            return
+        await sleep(self._retry_base_delay_seconds * (2**attempt_index))
 
 
 def vertex_project_from_settings(settings: LLMSettings) -> str | None:
@@ -328,6 +369,21 @@ def _http_error_detail(response: httpx.Response) -> str:
     if message is not None:
         return f": {message[:500]}"
     return f": {json.dumps(payload, sort_keys=True)[:500]}"
+
+
+def _retryable_status(status_code: int) -> bool:
+    return status_code in {408, 409, 429, 500, 502, 503, 504}
+
+
+def _retryable_http_error(error: httpx.HTTPError) -> bool:
+    return isinstance(error, httpx.TimeoutException | httpx.TransportError)
+
+
+def _http_exception_detail(error: httpx.HTTPError) -> str:
+    message = str(error).strip()
+    if message:
+        return f"{type(error).__name__}: {message}"
+    return type(error).__name__
 
 
 def _validation_error_summary(error: ValidationError) -> str:

@@ -46,6 +46,8 @@ class LLMSettings(OracleModel):
     vertex_quota_project_env: str = "GOOGLE_VERTEX_QUOTA_PROJECT"
     vertex_base_url: str | None = None
     timeout_seconds: PositiveFloat = 120.0
+    max_retries: int = Field(default=2, ge=0)
+    retry_base_delay_seconds: NonNegativeFloat = 0.5
     reasoning_effort: str = "maximum"
     temperature: NonNegativeFloat = 0.2
 

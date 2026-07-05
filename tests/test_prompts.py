@@ -185,6 +185,36 @@ async def test_forecasting_engine_sanitizes_invalid_draft_interval() -> None:
     assert forecast.interval_upper == 0.8
 
 
+async def test_forecasting_engine_falls_back_when_critique_call_fails() -> None:
+    agent = AgentSpec(
+        agent_id="base_rate",
+        name="Base-rate forecaster",
+        role=AgentRole.BASE_RATE,
+    )
+    engine = StructuredLLMForecastingEngine(
+        client=FailingCritiqueLLMClient(),
+        prompts=PromptRegistry.from_dir(Path("prompts")),
+        agents=(agent,),
+    )
+    question = ForecastQuestion(
+        market_ticker="KXABC-26DEC31-T1",
+        title="Will the event happen?",
+        proposition="Will the event happen?",
+        resolution_criteria="Resolves Yes if the event happens.",
+        settlement_sources=("Official source",),
+    )
+    blind = await engine.blind_forecasts(question, EvidenceGraph())
+
+    critiques = await engine.critiques(question, EvidenceGraph(), blind)
+    revisions = await engine.blind_revisions(question, EvidenceGraph(), blind, critiques)
+
+    assert len(critiques) == 1
+    assert critiques[0].target_forecast_id == blind[0].forecast_id
+    assert critiques[0].issues[0].startswith("Critique LLM call failed:")
+    assert critiques[0].overconfidence_risk == 0.8
+    assert revisions[0].phase is ForecastPhase.BLIND_REVISION
+
+
 class FakeStructuredLLMClient:
     def __init__(self) -> None:
         self.calls: list[FakeCall] = []
@@ -290,6 +320,27 @@ class InvalidIntervalLLMClient:
                 ),
             )
         raise AssertionError(f"unexpected response model: {response_model}")
+
+
+class FailingCritiqueLLMClient(FakeStructuredLLMClient):
+    async def complete_schema(
+        self,
+        *,
+        prompt_name: str,
+        prompt_version: str,
+        messages: tuple[str, ...],
+        response_model: type[T],
+        metadata: Mapping[str, JsonValue],
+    ) -> T:
+        if response_model is CritiqueDraft:
+            raise RuntimeError("provider unavailable")
+        return await super().complete_schema(
+            prompt_name=prompt_name,
+            prompt_version=prompt_version,
+            messages=messages,
+            response_model=response_model,
+            metadata=metadata,
+        )
 
 
 class FakeCall(BaseModel):

@@ -71,17 +71,21 @@ class StructuredLLMForecastingEngine:
                     "current_date": _current_date(),
                 }
             )
-            draft = await self._client.complete_schema(
-                prompt_name=rendered.name,
-                prompt_version=rendered.version,
-                messages=rendered.messages,
-                response_model=CritiqueDraft,
-                metadata={
-                    "phase": ForecastPhase.BLIND_REVISION.value,
-                    "target_forecast_id": forecast.forecast_id,
-                    "input_hash": rendered.input_hash,
-                },
-            )
+            try:
+                draft = await self._client.complete_schema(
+                    prompt_name=rendered.name,
+                    prompt_version=rendered.version,
+                    messages=rendered.messages,
+                    response_model=CritiqueDraft,
+                    metadata={
+                        "phase": ForecastPhase.BLIND_REVISION.value,
+                        "target_forecast_id": forecast.forecast_id,
+                        "input_hash": rendered.input_hash,
+                    },
+                )
+            except RuntimeError as exc:
+                critiques.append(_fallback_critique(forecast, rendered.input_hash, exc))
+                continue
             critiques.append(
                 Critique(
                     critique_id=_stable_id("critique", forecast.forecast_id, rendered.input_hash),
@@ -211,7 +215,35 @@ class StructuredLLMForecastingEngine:
             estimated_calibration=draft.estimated_calibration,
             evidence_ids=draft.evidence_ids,
             locked=True,
-        )
+    )
+
+
+def _fallback_critique(
+    forecast: ForecastEstimate,
+    input_hash: str,
+    error: RuntimeError,
+) -> Critique:
+    return Critique(
+        critique_id=_stable_id("critique", forecast.forecast_id, input_hash),
+        critic_agent_id=f"critic:{forecast.agent_id}",
+        target_forecast_id=forecast.forecast_id,
+        issues=(f"Critique LLM call failed: {_short_error(error)}",),
+        missed_evidence_ids=(),
+        overconfidence_risk=0.8,
+        settlement_rule_risk=0.7,
+        recommended_revision=(
+            "Treat the missing peer critique as an uncertainty source. Recheck settlement "
+            "rules and widen the interval unless the evidence is unusually strong."
+        ),
+    )
+
+
+def _short_error(error: RuntimeError, *, limit: int = 240) -> str:
+    message = str(error).strip()
+    text = f"{type(error).__name__}: {message}" if message else type(error).__name__
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
 
 
 def _json(model: BaseModel) -> str:
