@@ -25,7 +25,10 @@ def test_build_settings_snapshot_redacts_database_url_and_keeps_env_names(
             base_url="https://kalshi.test/trade-api/v2",
             demo_base_url="https://demo.kalshi.test/trade-api/v2",
         ),
-        llm=LLMSettings(api_key_env="GEMINI_API_KEY"),
+        llm=LLMSettings(
+            vertex_project_env="GOOGLE_VERTEX_PROJECT",
+            vertex_location_env="GOOGLE_VERTEX_LOCATION",
+        ),
         forecasting=ForecastingSettings(),
     )
 
@@ -36,4 +39,5 @@ def test_build_settings_snapshot_redacts_database_url_and_keeps_env_names(
     assert isinstance(database_payload, dict)
     assert isinstance(llm_payload, dict)
     assert database_payload["url"] == "<redacted>"
-    assert llm_payload["api_key_env"] == "GEMINI_API_KEY"
+    assert llm_payload["vertex_project_env"] == "GOOGLE_VERTEX_PROJECT"
+    assert llm_payload["vertex_location_env"] == "GOOGLE_VERTEX_LOCATION"

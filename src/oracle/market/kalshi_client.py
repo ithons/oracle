@@ -70,8 +70,14 @@ class KalshiClient:
         params: QueryParams | None = None,
     ) -> dict[str, JsonValue]:
         url = f"{self._base_url}{path}"
-        async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client:
-            response = await client.get(url, params=params)
+        try:
+            async with httpx.AsyncClient(
+                timeout=self._timeout,
+                transport=self._transport,
+            ) as client:
+                response = await client.get(url, params=params)
+        except httpx.HTTPError as exc:
+            raise KalshiClientError(f"Kalshi request failed: {url}: {exc}") from exc
         if response.status_code >= 400:
             raise KalshiClientError(
                 f"Kalshi request failed with {response.status_code}: {url}",

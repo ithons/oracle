@@ -26,7 +26,6 @@ from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
 from oracle.forecasting.roster import load_agent_roster
 from oracle.llm.gemini import (
     GeminiClientError,
-    GeminiStructuredClient,
     VertexGeminiStructuredClient,
     vertex_project_from_settings,
 )
@@ -344,9 +343,10 @@ def _validate_real_forecast_mode(
     raise typer.BadParameter(
         "Refusing to run a real forecast until setup is complete: "
         f"{'; '.join(blockers)}. "
-        "For Vertex, set GOOGLE_CLOUD_PROJECT or llm.vertex_project. For Gemini API key, "
-        "set GEMINI_API_KEY. Disable tools.bootstrap_enabled, enable at least one live "
-        "research tool in config/default.toml, or pass --smoke-test for plumbing output only."
+        "For Vertex, set GOOGLE_VERTEX_PROJECT or llm.vertex_project. "
+        "GOOGLE_CLOUD_PROJECT is also accepted as a fallback. Disable "
+        "tools.bootstrap_enabled, enable at least one live research tool in "
+        "config/default.toml, or pass --smoke-test for plumbing output only."
     )
 
 
@@ -365,14 +365,13 @@ def _real_forecast_mode_blockers(
         blockers.append("bootstrap research fallback is enabled")
     if not _has_live_research_tool(settings):
         blockers.append("no live research tools are enabled")
-    if settings.llm.provider == "gemini" and not os.getenv(settings.llm.api_key_env):
-        blockers.append(f"missing Gemini API key in {settings.llm.api_key_env}")
     if settings.llm.provider == "vertex" and vertex_project_from_settings(settings.llm) is None:
         blockers.append(
-            f"missing Vertex project in llm.vertex_project or {settings.llm.vertex_project_env}"
+            "missing Vertex project in llm.vertex_project, "
+            f"{settings.llm.vertex_project_env}, or GOOGLE_CLOUD_PROJECT"
         )
-    if settings.llm.provider not in {"gemini", "vertex"}:
-        blockers.append(f"unsupported LLM provider: {settings.llm.provider}")
+    if settings.llm.provider != "vertex":
+        blockers.append(f"unsupported LLM provider for this project: {settings.llm.provider}")
     return tuple(blockers)
 
 
@@ -715,8 +714,6 @@ def _build_forecasting_engine(
 
 def _build_llm_client(settings: Settings) -> StructuredLLMClient:
     llm_settings = settings.llm
-    if llm_settings.provider == "gemini":
-        return GeminiStructuredClient.from_settings(llm_settings)
     if llm_settings.provider == "vertex":
         return VertexGeminiStructuredClient.from_settings(llm_settings)
-    raise typer.BadParameter(f"unsupported LLM provider: {llm_settings.provider}")
+    raise typer.BadParameter(f"unsupported LLM provider for this project: {llm_settings.provider}")

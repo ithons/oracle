@@ -230,3 +230,16 @@ async def test_live_client_reveals_resolved_event_market_ticker(tmp_path: Path) 
         "/trade-api/v2/markets/KXEVENT-26-YES",
         "/trade-api/v2/markets/KXEVENT-26-YES/orderbook",
     ]
+
+
+async def test_kalshi_client_wraps_network_errors() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("dns failed", request=request)
+
+    client = KalshiClient(
+        base_url="https://kalshi.test/trade-api/v2",
+        transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(KalshiClientError, match="Kalshi request failed"):
+        await client.get_market("KXEVENT-26")

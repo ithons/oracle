@@ -23,11 +23,10 @@ timeout_seconds = 20
 [llm]
 provider = "vertex"
 model = "gemini-3.1-pro-preview"
-base_url = "https://generativelanguage.googleapis.com/v1beta"
-api_key_env = "GEMINI_API_KEY"
-vertex_project_env = "GOOGLE_CLOUD_PROJECT"
+vertex_project_env = "GOOGLE_VERTEX_PROJECT"
 vertex_location = "global"
-vertex_quota_project_env = "GOOGLE_CLOUD_QUOTA_PROJECT"
+vertex_location_env = "GOOGLE_VERTEX_LOCATION"
+vertex_quota_project_env = "GOOGLE_VERTEX_QUOTA_PROJECT"
 timeout_seconds = 120.0
 reasoning_effort = "maximum"
 temperature = 0.2

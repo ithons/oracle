@@ -17,15 +17,6 @@ from oracle.core.types import JsonValue
 T = TypeVar("T", bound=BaseModel)
 
 _STRIPPED_SCHEMA_KEYS = frozenset({"title", "$schema", "default", "examples"})
-_THINKING_LEVELS = {
-    "auto": None,
-    "default": None,
-    "maximum": "high",
-    "high": "high",
-    "medium": "medium",
-    "low": "low",
-    "minimal": "minimal",
-}
 
 
 class GeminiClientError(RuntimeError):
@@ -35,122 +26,6 @@ class GeminiClientError(RuntimeError):
 class AccessTokenProvider:
     async def token(self) -> str:
         raise NotImplementedError
-
-
-class GeminiStructuredClient:
-    def __init__(
-        self,
-        *,
-        model: str,
-        api_key: str | None,
-        api_key_env: str = "GEMINI_API_KEY",
-        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
-        reasoning_effort: str = "maximum",
-        temperature: float = 0.2,
-        timeout_seconds: float = 120.0,
-        transport: httpx.AsyncBaseTransport | None = None,
-    ) -> None:
-        self._model = model
-        self._api_key = api_key
-        self._api_key_env = api_key_env
-        self._base_url = base_url.rstrip("/")
-        self._thinking_level = _normalize_thinking_level(reasoning_effort)
-        self._temperature = temperature
-        self._timeout = httpx.Timeout(timeout_seconds)
-        self._transport = transport
-
-    @classmethod
-    def from_settings(
-        cls,
-        settings: LLMSettings,
-        *,
-        transport: httpx.AsyncBaseTransport | None = None,
-    ) -> GeminiStructuredClient:
-        return cls(
-            model=settings.model,
-            api_key=os.getenv(settings.api_key_env),
-            api_key_env=settings.api_key_env,
-            base_url=settings.base_url,
-            reasoning_effort=settings.reasoning_effort,
-            temperature=settings.temperature,
-            timeout_seconds=settings.timeout_seconds,
-            transport=transport,
-        )
-
-    async def complete_schema(
-        self,
-        *,
-        prompt_name: str,
-        prompt_version: str,
-        messages: tuple[str, ...],
-        response_model: type[T],
-        metadata: Mapping[str, JsonValue],
-    ) -> T:
-        if not self._api_key:
-            raise GeminiClientError(f"missing Gemini API key in env var {self._api_key_env}")
-        del metadata
-
-        payload = self._build_payload(messages=messages, response_model=response_model)
-        url = f"{self._base_url}/interactions"
-        try:
-            async with httpx.AsyncClient(
-                timeout=self._timeout,
-                transport=self._transport,
-            ) as client:
-                response = await client.post(
-                    url,
-                    headers={"x-goog-api-key": self._api_key},
-                    json=payload,
-                )
-                response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            raise GeminiClientError(
-                f"Gemini request failed for {prompt_name}@{prompt_version}: "
-                f"HTTP {exc.response.status_code}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise GeminiClientError(
-                f"Gemini request failed for {prompt_name}@{prompt_version}: {exc}"
-            ) from exc
-
-        try:
-            response_payload = response.json()
-        except json.JSONDecodeError as exc:
-            raise GeminiClientError("Gemini response was not valid JSON") from exc
-        text = _extract_text(response_payload)
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise GeminiClientError(
-                f"Gemini returned invalid JSON for {prompt_name}@{prompt_version}"
-            ) from exc
-        try:
-            return response_model.model_validate(parsed)
-        except ValidationError as exc:
-            raise GeminiClientError(
-                f"Gemini JSON did not match {response_model.__name__} for "
-                f"{prompt_name}@{prompt_version}"
-            ) from exc
-
-    def _build_payload(
-        self,
-        *,
-        messages: tuple[str, ...],
-        response_model: type[BaseModel],
-    ) -> JsonValue:
-        generation_config: dict[str, JsonValue] = {"temperature": self._temperature}
-        if self._thinking_level is not None:
-            generation_config["thinking_level"] = self._thinking_level
-        return {
-            "model": self._model,
-            "input": "\n\n".join(messages),
-            "generation_config": generation_config,
-            "response_format": {
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": _sanitize_schema(response_model.model_json_schema()),
-            },
-        }
 
 
 class GCloudADCAccessTokenProvider(AccessTokenProvider):
@@ -236,7 +111,7 @@ class VertexGeminiStructuredClient:
     ) -> None:
         if not project.strip():
             raise GeminiClientError(
-                "missing Vertex project. Set llm.vertex_project or GOOGLE_CLOUD_PROJECT."
+                "missing Vertex project. Set llm.vertex_project or GOOGLE_VERTEX_PROJECT."
             )
         if not location.strip():
             raise GeminiClientError("missing Vertex location")
@@ -270,7 +145,7 @@ class VertexGeminiStructuredClient:
         return cls(
             model=settings.model,
             project=project,
-            location=settings.vertex_location,
+            location=vertex_location_from_settings(settings),
             quota_project=vertex_quota_project_from_settings(settings),
             base_url=settings.vertex_base_url,
             temperature=settings.temperature,
@@ -356,14 +231,31 @@ class VertexGeminiStructuredClient:
 
 
 def vertex_project_from_settings(settings: LLMSettings) -> str | None:
-    return _optional_str(settings.vertex_project) or _optional_str(
-        os.getenv(settings.vertex_project_env)
+    configured_project = _optional_str(settings.vertex_project)
+    if configured_project is not None:
+        return configured_project
+    return _first_env_value(
+        settings.vertex_project_env,
+        "GOOGLE_VERTEX_PROJECT",
+        "GOOGLE_CLOUD_PROJECT",
+    )
+
+
+def vertex_location_from_settings(settings: LLMSettings) -> str:
+    return (
+        _first_env_value(settings.vertex_location_env, "GOOGLE_VERTEX_LOCATION")
+        or settings.vertex_location
     )
 
 
 def vertex_quota_project_from_settings(settings: LLMSettings) -> str | None:
-    return _optional_str(settings.vertex_quota_project) or _optional_str(
-        os.getenv(settings.vertex_quota_project_env)
+    configured_project = _optional_str(settings.vertex_quota_project)
+    if configured_project is not None:
+        return configured_project
+    return _first_env_value(
+        settings.vertex_quota_project_env,
+        "GOOGLE_VERTEX_QUOTA_PROJECT",
+        "GOOGLE_CLOUD_QUOTA_PROJECT",
     )
 
 
@@ -446,18 +338,21 @@ def _strip_schema_metadata(value: JsonValue) -> JsonValue:
     return value
 
 
-def _normalize_thinking_level(reasoning_effort: str) -> str | None:
-    try:
-        return _THINKING_LEVELS[reasoning_effort.strip().lower()]
-    except KeyError as exc:
-        allowed = ", ".join(sorted(_THINKING_LEVELS))
-        raise GeminiClientError(
-            f"unsupported Gemini reasoning_effort {reasoning_effort!r}; expected one of: {allowed}"
-        ) from exc
-
-
 def _optional_str(value: str | None) -> str | None:
     if value is None:
         return None
     stripped = value.strip()
     return stripped or None
+
+
+def _first_env_value(*env_names: str) -> str | None:
+    seen: set[str] = set()
+    for env_name in env_names:
+        normalized = env_name.strip()
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        value = _optional_str(os.getenv(normalized))
+        if value is not None:
+            return value
+    return None

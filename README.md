@@ -22,14 +22,19 @@ Authenticate with Vertex AI through Application Default Credentials:
 
 ```bash
 gcloud auth application-default login
-export GOOGLE_CLOUD_PROJECT=your-project-id
+export GOOGLE_VERTEX_PROJECT=your-project-id
+export GOOGLE_VERTEX_LOCATION=global
 ```
 
 If your ADC user credential requires a quota project, set this too:
 
 ```bash
-export GOOGLE_CLOUD_QUOTA_PROJECT=your-project-id
+export GOOGLE_VERTEX_QUOTA_PROJECT=your-project-id
 ```
+
+If these variables are exported from your shell profile, `uv run oracle ...` reads
+them directly. You do not need to re-authenticate per project after ADC is set up,
+as long as `gcloud auth application-default print-access-token` works.
 
 Then edit `config/default.toml` so bootstrap fallback is off, the provider is
 Vertex, and at least one live research tool class is on:
@@ -37,8 +42,9 @@ Vertex, and at least one live research tool class is on:
 ```toml
 [llm]
 provider = "vertex"
-vertex_project_env = "GOOGLE_CLOUD_PROJECT"
+vertex_project_env = "GOOGLE_VERTEX_PROJECT"
 vertex_location = "global"
+vertex_location_env = "GOOGLE_VERTEX_LOCATION"
 
 [tools]
 bootstrap_enabled = false
@@ -94,7 +100,6 @@ This repo now contains the v1 architecture foundation:
 - domain-aware deterministic research planning for specialized tool routing
 - versioned prompt templates and provider-neutral structured LLM forecasting engine
 - Vertex AI Gemini structured-output adapter using gcloud ADC access tokens
-- Gemini Interactions structured-output adapter, opt-in behind the CLI engine switch
 - CLI-wired registry-based tool policy, blind-stage enforcement, local tool-result caching, and durable tool-call traces
 - MCP research tool adapter with JSON-RPC stdio transport and blind-stage price-leak checks
 - opt-in local MCP server profiles in `config/mcp.toml`

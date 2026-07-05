@@ -120,6 +120,7 @@ def test_real_forecast_mode_blocks_smoke_test_components(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("GOOGLE_VERTEX_PROJECT", raising=False)
     monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
     registry_path = tmp_path / "tools.toml"
     registry_path.write_text("tools = []\n", encoding="utf-8")
@@ -136,7 +137,8 @@ def test_real_forecast_mode_blocks_smoke_test_components(
         "research engine is deterministic",
         "bootstrap research fallback is enabled",
         "no live research tools are enabled",
-        "missing Vertex project in llm.vertex_project or GOOGLE_CLOUD_PROJECT",
+        "missing Vertex project in llm.vertex_project, "
+        "GOOGLE_VERTEX_PROJECT, or GOOGLE_CLOUD_PROJECT",
     )
 
 
@@ -144,7 +146,7 @@ def test_real_forecast_mode_accepts_llm_live_non_bootstrap_config(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-project")
+    monkeypatch.setenv("GOOGLE_VERTEX_PROJECT", "test-project")
     registry_path = tmp_path / "tools.toml"
     registry_path.write_text("tools = []\n", encoding="utf-8")
     settings = _settings(
