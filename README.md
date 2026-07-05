@@ -18,16 +18,28 @@ uv run oracle doctor
 
 3. Configure real forecast mode.
 
-Set a Gemini API key:
+Authenticate with Vertex AI through Application Default Credentials:
 
 ```bash
-export GEMINI_API_KEY=...
+gcloud auth application-default login
+export GOOGLE_CLOUD_PROJECT=your-project-id
 ```
 
-Then edit `config/default.toml` so bootstrap fallback is off and at least one live
-research tool class is on:
+If your ADC user credential requires a quota project, set this too:
+
+```bash
+export GOOGLE_CLOUD_QUOTA_PROJECT=your-project-id
+```
+
+Then edit `config/default.toml` so bootstrap fallback is off, the provider is
+Vertex, and at least one live research tool class is on:
 
 ```toml
+[llm]
+provider = "vertex"
+vertex_project_env = "GOOGLE_CLOUD_PROJECT"
+vertex_location = "global"
+
 [tools]
 bootstrap_enabled = false
 live_api_enabled = true
@@ -81,6 +93,7 @@ This repo now contains the v1 architecture foundation:
 - structured LLM research planner and evidence extractor, opt-in behind the CLI research switch
 - domain-aware deterministic research planning for specialized tool routing
 - versioned prompt templates and provider-neutral structured LLM forecasting engine
+- Vertex AI Gemini structured-output adapter using gcloud ADC access tokens
 - Gemini Interactions structured-output adapter, opt-in behind the CLI engine switch
 - CLI-wired registry-based tool policy, blind-stage enforcement, local tool-result caching, and durable tool-call traces
 - MCP research tool adapter with JSON-RPC stdio transport and blind-stage price-leak checks

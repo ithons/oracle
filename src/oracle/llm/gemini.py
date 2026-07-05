@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+from asyncio import to_thread
 from collections.abc import Mapping
+from time import monotonic
 from typing import Any, TypeVar
 
 import httpx
@@ -27,6 +30,11 @@ _THINKING_LEVELS = {
 
 class GeminiClientError(RuntimeError):
     pass
+
+
+class AccessTokenProvider:
+    async def token(self) -> str:
+        raise NotImplementedError
 
 
 class GeminiStructuredClient:
@@ -145,6 +153,226 @@ class GeminiStructuredClient:
         }
 
 
+class GCloudADCAccessTokenProvider(AccessTokenProvider):
+    def __init__(
+        self,
+        *,
+        command: tuple[str, ...] = (
+            "gcloud",
+            "auth",
+            "application-default",
+            "print-access-token",
+            "--scopes=https://www.googleapis.com/auth/cloud-platform",
+        ),
+        timeout_seconds: float = 30.0,
+        cache_seconds: float = 3000.0,
+    ) -> None:
+        self._command = command
+        self._timeout_seconds = timeout_seconds
+        self._cache_seconds = cache_seconds
+        self._token: str | None = None
+        self._expires_monotonic = 0.0
+
+    async def token(self) -> str:
+        now = monotonic()
+        if self._token is not None and now < self._expires_monotonic:
+            return self._token
+        token = await to_thread(self._load_token)
+        self._token = token
+        self._expires_monotonic = monotonic() + self._cache_seconds
+        return token
+
+    def _load_token(self) -> str:
+        try:
+            result = subprocess.run(
+                self._command,
+                capture_output=True,
+                check=True,
+                text=True,
+                timeout=self._timeout_seconds,
+            )
+        except FileNotFoundError as exc:
+            raise GeminiClientError(
+                "gcloud was not found. Install the Google Cloud CLI and run "
+                "gcloud auth application-default login."
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            message = exc.stderr.strip() or exc.stdout.strip() or str(exc)
+            raise GeminiClientError(
+                "failed to load Vertex ADC access token with gcloud: "
+                f"{message}. Run gcloud auth application-default login."
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise GeminiClientError(
+                "timed out loading Vertex ADC access token with gcloud"
+            ) from exc
+        token = result.stdout.strip()
+        if not token:
+            raise GeminiClientError("gcloud returned an empty Vertex ADC access token")
+        return token
+
+
+class StaticAccessTokenProvider(AccessTokenProvider):
+    def __init__(self, token: str) -> None:
+        self._token = token
+
+    async def token(self) -> str:
+        return self._token
+
+
+class VertexGeminiStructuredClient:
+    def __init__(
+        self,
+        *,
+        model: str,
+        project: str,
+        location: str = "us-central1",
+        quota_project: str | None = None,
+        base_url: str | None = None,
+        temperature: float = 0.2,
+        timeout_seconds: float = 120.0,
+        token_provider: AccessTokenProvider | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        if not project.strip():
+            raise GeminiClientError(
+                "missing Vertex project. Set llm.vertex_project or GOOGLE_CLOUD_PROJECT."
+            )
+        if not location.strip():
+            raise GeminiClientError("missing Vertex location")
+        self._model = model
+        self._project = project.strip()
+        self._location = location.strip()
+        self._quota_project = _optional_str(quota_project)
+        self._base_url = (
+            base_url.rstrip("/")
+            if base_url
+            else _default_vertex_base_url(self._location)
+        )
+        self._temperature = temperature
+        self._timeout = httpx.Timeout(timeout_seconds)
+        self._token_provider = token_provider or GCloudADCAccessTokenProvider()
+        self._transport = transport
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: LLMSettings,
+        *,
+        token_provider: AccessTokenProvider | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> VertexGeminiStructuredClient:
+        project = vertex_project_from_settings(settings)
+        if project is None:
+            raise GeminiClientError(
+                f"missing Vertex project. Set llm.vertex_project or {settings.vertex_project_env}."
+            )
+        return cls(
+            model=settings.model,
+            project=project,
+            location=settings.vertex_location,
+            quota_project=vertex_quota_project_from_settings(settings),
+            base_url=settings.vertex_base_url,
+            temperature=settings.temperature,
+            timeout_seconds=settings.timeout_seconds,
+            token_provider=token_provider,
+            transport=transport,
+        )
+
+    async def complete_schema(
+        self,
+        *,
+        prompt_name: str,
+        prompt_version: str,
+        messages: tuple[str, ...],
+        response_model: type[T],
+        metadata: Mapping[str, JsonValue],
+    ) -> T:
+        del metadata
+        payload = self._build_payload(messages=messages, response_model=response_model)
+        url = (
+            f"{self._base_url}/projects/{self._project}/locations/{self._location}"
+            f"/publishers/google/models/{self._model}:generateContent"
+        )
+        token = await self._token_provider.token()
+        headers = {"Authorization": f"Bearer {token}"}
+        if self._quota_project is not None:
+            headers["X-Goog-User-Project"] = self._quota_project
+        try:
+            async with httpx.AsyncClient(
+                timeout=self._timeout,
+                transport=self._transport,
+            ) as client:
+                response = await client.post(url, headers=headers, json=payload)
+                response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise GeminiClientError(
+                f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
+                f"HTTP {exc.response.status_code}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise GeminiClientError(
+                f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: {exc}"
+            ) from exc
+
+        try:
+            response_payload = response.json()
+        except json.JSONDecodeError as exc:
+            raise GeminiClientError("Vertex Gemini response was not valid JSON") from exc
+        text = _extract_text(response_payload)
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise GeminiClientError(
+                f"Vertex Gemini returned invalid JSON for {prompt_name}@{prompt_version}"
+            ) from exc
+        try:
+            return response_model.model_validate(parsed)
+        except ValidationError as exc:
+            raise GeminiClientError(
+                f"Vertex Gemini JSON did not match {response_model.__name__} for "
+                f"{prompt_name}@{prompt_version}"
+            ) from exc
+
+    def _build_payload(
+        self,
+        *,
+        messages: tuple[str, ...],
+        response_model: type[BaseModel],
+    ) -> JsonValue:
+        return {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": "\n\n".join(messages)}],
+                },
+            ],
+            "generationConfig": {
+                "temperature": self._temperature,
+                "responseMimeType": "application/json",
+                "responseSchema": _sanitize_schema(response_model.model_json_schema()),
+            },
+        }
+
+
+def vertex_project_from_settings(settings: LLMSettings) -> str | None:
+    return _optional_str(settings.vertex_project) or _optional_str(
+        os.getenv(settings.vertex_project_env)
+    )
+
+
+def vertex_quota_project_from_settings(settings: LLMSettings) -> str | None:
+    return _optional_str(settings.vertex_quota_project) or _optional_str(
+        os.getenv(settings.vertex_quota_project_env)
+    )
+
+
+def _default_vertex_base_url(location: str) -> str:
+    if location == "global":
+        return "https://aiplatform.googleapis.com/v1"
+    return f"https://{location}-aiplatform.googleapis.com/v1"
+
+
 def _extract_text(payload: JsonValue) -> str:
     if not isinstance(payload, dict):
         raise GeminiClientError("Gemini response was not a JSON object")
@@ -226,3 +454,10 @@ def _normalize_thinking_level(reasoning_effort: str) -> str | None:
         raise GeminiClientError(
             f"unsupported Gemini reasoning_effort {reasoning_effort!r}; expected one of: {allowed}"
         ) from exc
+
+
+def _optional_str(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None

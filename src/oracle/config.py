@@ -36,10 +36,16 @@ class KalshiSettings(OracleModel):
 
 
 class LLMSettings(OracleModel):
-    provider: str = "gemini"
+    provider: str = "vertex"
     model: str = "gemini-3.1-pro-preview"
     base_url: str = "https://generativelanguage.googleapis.com/v1beta"
     api_key_env: str = "GEMINI_API_KEY"
+    vertex_project: str | None = None
+    vertex_project_env: str = "GOOGLE_CLOUD_PROJECT"
+    vertex_location: str = "global"
+    vertex_quota_project: str | None = None
+    vertex_quota_project_env: str = "GOOGLE_CLOUD_QUOTA_PROJECT"
+    vertex_base_url: str | None = None
     timeout_seconds: PositiveFloat = 120.0
     reasoning_effort: str = "maximum"
     temperature: NonNegativeFloat = 0.2

@@ -120,7 +120,7 @@ def test_real_forecast_mode_blocks_smoke_test_components(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
     registry_path = tmp_path / "tools.toml"
     registry_path.write_text("tools = []\n", encoding="utf-8")
     settings = _settings(tmp_path=tmp_path, registry_path=registry_path)
@@ -136,7 +136,7 @@ def test_real_forecast_mode_blocks_smoke_test_components(
         "research engine is deterministic",
         "bootstrap research fallback is enabled",
         "no live research tools are enabled",
-        "missing Gemini API key in GEMINI_API_KEY",
+        "missing Vertex project in llm.vertex_project or GOOGLE_CLOUD_PROJECT",
     )
 
 
@@ -144,7 +144,7 @@ def test_real_forecast_mode_accepts_llm_live_non_bootstrap_config(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-project")
     registry_path = tmp_path / "tools.toml"
     registry_path.write_text("tools = []\n", encoding="utf-8")
     settings = _settings(

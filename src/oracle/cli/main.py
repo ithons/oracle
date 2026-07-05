@@ -24,8 +24,14 @@ from oracle.evaluation.schemas import MarketOutcome
 from oracle.evaluation.watcher import KalshiOutcomeProvider, watch_resolved_outcomes
 from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
 from oracle.forecasting.roster import load_agent_roster
-from oracle.llm.gemini import GeminiClientError, GeminiStructuredClient
+from oracle.llm.gemini import (
+    GeminiClientError,
+    GeminiStructuredClient,
+    VertexGeminiStructuredClient,
+    vertex_project_from_settings,
+)
 from oracle.llm.prompts import PromptRegistry
+from oracle.llm.provider import StructuredLLMClient
 from oracle.market.compiler import MarketCompiler
 from oracle.market.ingestion import MarketIngestionService
 from oracle.market.kalshi_client import KalshiClient, KalshiClientError, parse_kalshi_market
@@ -313,11 +319,8 @@ def _build_research_engine(
             tool_executor=tool_executor,
         )
     if choice == ResearchEngineChoice.LLM:
-        llm_settings = settings.llm
-        if llm_settings.provider != "gemini":
-            raise typer.BadParameter(f"unsupported LLM provider: {llm_settings.provider}")
         return StructuredLLMResearchEngine(
-            client=GeminiStructuredClient.from_settings(llm_settings),
+            client=_build_llm_client(settings),
             prompts=PromptRegistry.from_dir(Path("prompts")),
             source_cache=source_cache,
             tool_executor=tool_executor,
@@ -339,9 +342,10 @@ def _validate_real_forecast_mode(
     if not blockers:
         return
     raise typer.BadParameter(
-        "Refusing to run a real forecast with smoke-test components: "
+        "Refusing to run a real forecast until setup is complete: "
         f"{'; '.join(blockers)}. "
-        "Set GEMINI_API_KEY, disable tools.bootstrap_enabled, enable at least one live "
+        "For Vertex, set GOOGLE_CLOUD_PROJECT or llm.vertex_project. For Gemini API key, "
+        "set GEMINI_API_KEY. Disable tools.bootstrap_enabled, enable at least one live "
         "research tool in config/default.toml, or pass --smoke-test for plumbing output only."
     )
 
@@ -363,6 +367,12 @@ def _real_forecast_mode_blockers(
         blockers.append("no live research tools are enabled")
     if settings.llm.provider == "gemini" and not os.getenv(settings.llm.api_key_env):
         blockers.append(f"missing Gemini API key in {settings.llm.api_key_env}")
+    if settings.llm.provider == "vertex" and vertex_project_from_settings(settings.llm) is None:
+        blockers.append(
+            f"missing Vertex project in llm.vertex_project or {settings.llm.vertex_project_env}"
+        )
+    if settings.llm.provider not in {"gemini", "vertex"}:
+        blockers.append(f"unsupported LLM provider: {settings.llm.provider}")
     return tuple(blockers)
 
 
@@ -695,12 +705,18 @@ def _build_forecasting_engine(
     if choice == ForecastEngineChoice.DETERMINISTIC:
         return DeterministicForecastingEngine(agents=agents)
     if choice == ForecastEngineChoice.LLM:
-        llm_settings = settings.llm
-        if llm_settings.provider != "gemini":
-            raise typer.BadParameter(f"unsupported LLM provider: {llm_settings.provider}")
         return StructuredLLMForecastingEngine(
-            client=GeminiStructuredClient.from_settings(llm_settings),
+            client=_build_llm_client(settings),
             prompts=PromptRegistry.from_dir(Path("prompts")),
             agents=agents,
         )
     raise typer.BadParameter(f"unknown forecasting engine: {choice}")
+
+
+def _build_llm_client(settings: Settings) -> StructuredLLMClient:
+    llm_settings = settings.llm
+    if llm_settings.provider == "gemini":
+        return GeminiStructuredClient.from_settings(llm_settings)
+    if llm_settings.provider == "vertex":
+        return VertexGeminiStructuredClient.from_settings(llm_settings)
+    raise typer.BadParameter(f"unsupported LLM provider: {llm_settings.provider}")
