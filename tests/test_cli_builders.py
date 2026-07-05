@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pytest import MonkeyPatch
+
 from oracle.cli.main import (
     ForecastEngineChoice,
     ResearchEngineChoice,
     _build_forecasting_engine,
     _build_research_engine,
     _build_research_tools,
+    _real_forecast_mode_blockers,
 )
 from oracle.config import (
     DatabaseSettings,
@@ -111,6 +114,53 @@ weight = 0.7
 
     assert [forecast.agent_id for forecast in forecasts] == ["custom_skeptic"]
     assert forecasts[0].agent_weight == 0.7
+
+
+def test_real_forecast_mode_blocks_smoke_test_components(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    registry_path = tmp_path / "tools.toml"
+    registry_path.write_text("tools = []\n", encoding="utf-8")
+    settings = _settings(tmp_path=tmp_path, registry_path=registry_path)
+
+    blockers = _real_forecast_mode_blockers(
+        forecast_engine_choice=ForecastEngineChoice.DETERMINISTIC,
+        research_engine_choice=ResearchEngineChoice.DETERMINISTIC,
+        settings=settings,
+    )
+
+    assert blockers == (
+        "forecasting engine is deterministic",
+        "research engine is deterministic",
+        "bootstrap research fallback is enabled",
+        "no live research tools are enabled",
+        "missing Gemini API key in GEMINI_API_KEY",
+    )
+
+
+def test_real_forecast_mode_accepts_llm_live_non_bootstrap_config(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    registry_path = tmp_path / "tools.toml"
+    registry_path.write_text("tools = []\n", encoding="utf-8")
+    settings = _settings(
+        tmp_path=tmp_path,
+        registry_path=registry_path,
+        bootstrap_enabled=False,
+        live_api_enabled=True,
+    )
+
+    blockers = _real_forecast_mode_blockers(
+        forecast_engine_choice=ForecastEngineChoice.LLM,
+        research_engine_choice=ResearchEngineChoice.LLM,
+        settings=settings,
+    )
+
+    assert blockers == ()
 
 
 def test_build_research_tools_uses_live_web_tools_when_enabled(tmp_path: Path) -> None:
@@ -254,6 +304,7 @@ def _settings(
     tmp_path: Path,
     registry_path: Path,
     agent_registry_path: Path | None = None,
+    bootstrap_enabled: bool = True,
     live_api_enabled: bool = False,
     live_web_enabled: bool = False,
     live_mcp_enabled: bool = False,
@@ -266,7 +317,7 @@ def _settings(
         tools=ToolSettings(
             registry_path=registry_path,
             cache_dir=tmp_path / "tool-cache",
-            bootstrap_enabled=True,
+            bootstrap_enabled=bootstrap_enabled,
             live_api_enabled=live_api_enabled,
             live_web_enabled=live_web_enabled,
             live_mcp_enabled=live_mcp_enabled,

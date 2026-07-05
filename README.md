@@ -16,10 +16,35 @@ uv sync --all-groups
 uv run oracle doctor
 ```
 
-3. Run a forecast from a Kalshi ticker or URL:
+3. Configure real forecast mode.
+
+Set a Gemini API key:
+
+```bash
+export GEMINI_API_KEY=...
+```
+
+Then edit `config/default.toml` so bootstrap fallback is off and at least one live
+research tool class is on:
+
+```toml
+[tools]
+bootstrap_enabled = false
+live_api_enabled = true
+live_web_enabled = true
+```
+
+4. Run a real forecast from a Kalshi ticker or URL:
 
 ```bash
 uv run oracle forecast KXEXAMPLE-26JUN30-YES
+```
+
+Oracle refuses to emit a normal forecast if it would use deterministic or bootstrap
+components. For a plumbing smoke test only:
+
+```bash
+uv run oracle forecast KXEXAMPLE-26JUN30-YES --smoke-test
 ```
 
 For a local Kalshi market JSON fixture:
@@ -28,13 +53,13 @@ For a local Kalshi market JSON fixture:
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
 ```
 
-4. Save a forecast run to the local SQLite database:
+5. Save a forecast run to the local SQLite database:
 
 ```bash
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --persist
 ```
 
-5. Inspect saved runs in the local API:
+6. Inspect saved runs in the local API:
 
 ```bash
 uv run uvicorn oracle.api.app:app --reload
@@ -109,9 +134,9 @@ uv run oracle parse KXEXAMPLE-26JUN30-YES
 uv run oracle compile-question path/to/kalshi_market.json
 uv run oracle ingest-market KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
 uv run oracle forecast KXEXAMPLE-26JUN30-YES
+uv run oracle forecast KXEXAMPLE-26JUN30-YES --smoke-test
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
-uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json --engine llm
-uv run oracle forecast KXEXAMPLE-26JUN30-YES --research-engine llm
+uv run oracle forecast KXEXAMPLE-26JUN30-YES --engine llm --research-engine llm
 uv run oracle record-outcome KXEXAMPLE-26JUN30-YES yes
 uv run oracle evaluate-run <run-id>
 uv run oracle watch-outcomes

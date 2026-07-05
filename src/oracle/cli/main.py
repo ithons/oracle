@@ -24,7 +24,7 @@ from oracle.evaluation.schemas import MarketOutcome
 from oracle.evaluation.watcher import KalshiOutcomeProvider, watch_resolved_outcomes
 from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
 from oracle.forecasting.roster import load_agent_roster
-from oracle.llm.gemini import GeminiStructuredClient
+from oracle.llm.gemini import GeminiClientError, GeminiStructuredClient
 from oracle.llm.prompts import PromptRegistry
 from oracle.market.compiler import MarketCompiler
 from oracle.market.ingestion import MarketIngestionService
@@ -64,7 +64,7 @@ from oracle.tools.domain import (
     SECCompanyFactsTool,
     WikipediaSummaryTool,
 )
-from oracle.tools.executor import ResearchTool, ToolExecutor
+from oracle.tools.executor import ResearchTool, ToolExecutionError, ToolExecutor
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.mcp_profiles import MCPProfileRegistry
 from oracle.tools.registry import ToolRegistry, ToolSpec
@@ -201,17 +201,33 @@ def forecast(
             "--engine",
             help="Forecasting engine to use.",
         ),
-    ] = ForecastEngineChoice.DETERMINISTIC,
+    ] = ForecastEngineChoice.LLM,
     research_engine_choice: Annotated[
         ResearchEngineChoice,
         typer.Option(
             "--research-engine",
             help="Research planning and evidence extraction engine to use.",
         ),
-    ] = ResearchEngineChoice.DETERMINISTIC,
+    ] = ResearchEngineChoice.LLM,
+    smoke_test: Annotated[
+        bool,
+        typer.Option(
+            "--smoke-test/--no-smoke-test",
+            help="Run deterministic bootstrap plumbing output. This is not a real forecast.",
+        ),
+    ] = False,
 ) -> None:
     identifier = parse_market_identifier(value)
     settings = load_settings()
+    if smoke_test:
+        forecast_engine_choice = ForecastEngineChoice.DETERMINISTIC
+        research_engine_choice = ResearchEngineChoice.DETERMINISTIC
+    else:
+        _validate_real_forecast_mode(
+            forecast_engine_choice=forecast_engine_choice,
+            research_engine_choice=research_engine_choice,
+            settings=settings,
+        )
     blob_store = BlobStore(settings.storage.blob_dir)
     market_client = _build_market_client(
         identifier_ticker=identifier.ticker,
@@ -231,7 +247,7 @@ def forecast(
                 forecasting_engine=_build_forecasting_engine(forecast_engine_choice, settings),
             ).run(identifier.ticker)
         )
-    except KalshiClientError as exc:
+    except (KalshiClientError, GeminiClientError, ToolExecutionError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     if persist:
         engine = create_db_engine(settings.database.url)
@@ -307,6 +323,55 @@ def _build_research_engine(
             tool_executor=tool_executor,
         )
     raise typer.BadParameter(f"unknown research engine: {choice}")
+
+
+def _validate_real_forecast_mode(
+    *,
+    forecast_engine_choice: ForecastEngineChoice,
+    research_engine_choice: ResearchEngineChoice,
+    settings: Settings,
+) -> None:
+    blockers = _real_forecast_mode_blockers(
+        forecast_engine_choice=forecast_engine_choice,
+        research_engine_choice=research_engine_choice,
+        settings=settings,
+    )
+    if not blockers:
+        return
+    raise typer.BadParameter(
+        "Refusing to run a real forecast with smoke-test components: "
+        f"{'; '.join(blockers)}. "
+        "Set GEMINI_API_KEY, disable tools.bootstrap_enabled, enable at least one live "
+        "research tool in config/default.toml, or pass --smoke-test for plumbing output only."
+    )
+
+
+def _real_forecast_mode_blockers(
+    *,
+    forecast_engine_choice: ForecastEngineChoice,
+    research_engine_choice: ResearchEngineChoice,
+    settings: Settings,
+) -> tuple[str, ...]:
+    blockers: list[str] = []
+    if forecast_engine_choice is not ForecastEngineChoice.LLM:
+        blockers.append("forecasting engine is deterministic")
+    if research_engine_choice is not ResearchEngineChoice.LLM:
+        blockers.append("research engine is deterministic")
+    if settings.tools.bootstrap_enabled:
+        blockers.append("bootstrap research fallback is enabled")
+    if not _has_live_research_tool(settings):
+        blockers.append("no live research tools are enabled")
+    if settings.llm.provider == "gemini" and not os.getenv(settings.llm.api_key_env):
+        blockers.append(f"missing Gemini API key in {settings.llm.api_key_env}")
+    return tuple(blockers)
+
+
+def _has_live_research_tool(settings: Settings) -> bool:
+    return (
+        settings.tools.live_api_enabled
+        or settings.tools.live_web_enabled
+        or settings.tools.live_mcp_enabled
+    )
 
 
 def _build_tool_executor(
