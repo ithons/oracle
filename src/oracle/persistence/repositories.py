@@ -86,17 +86,16 @@ class ForecastRunRepository:
     ) -> None:
         now = utc_now()
         question = result.question
-        self._session.merge(
-            MarketRow(
-                ticker=question.market_ticker,
-                event_ticker=question.event_ticker,
-                title=question.title,
-                rules=question.resolution_criteria,
-                settlement_sources=list(question.settlement_sources),
-                category=question.category,
-                close_time=question.close_time,
-                expected_expiration_time=question.expected_expiration_time,
-            )
+        _save_market_row(
+            self._session,
+            ticker=question.market_ticker,
+            event_ticker=question.event_ticker,
+            title=question.title,
+            rules=question.resolution_criteria,
+            settlement_sources=result.question.settlement_sources,
+            category=question.category,
+            close_time=question.close_time,
+            expected_expiration_time=question.expected_expiration_time,
         )
         self._session.merge(
             ForecastRunRow(
@@ -328,6 +327,7 @@ class ForecastRunRepository:
                 created_at=utc_now(),
             )
         )
+        self._session.flush()
 
     def _save_aggregation(self, run_id: str, aggregation: AggregationResult) -> None:
         self._save_stage(
@@ -400,17 +400,16 @@ class MarketSnapshotRepository:
         )
 
     def _save_market(self, market: KalshiMarket) -> None:
-        self._session.merge(
-            MarketRow(
-                ticker=market.ticker,
-                event_ticker=market.event_ticker,
-                title=market.title,
-                rules=_market_rules(market),
-                settlement_sources=list(market.settlement_sources),
-                category=market.category,
-                close_time=market.close_time,
-                expected_expiration_time=market.expected_expiration_time,
-            )
+        _save_market_row(
+            self._session,
+            ticker=market.ticker,
+            event_ticker=market.event_ticker,
+            title=market.title,
+            rules=_market_rules(market),
+            settlement_sources=market.settlement_sources,
+            category=market.category,
+            close_time=market.close_time,
+            expected_expiration_time=market.expected_expiration_time,
         )
 
     def _save_artifact(self, digest: str, content_type: str) -> None:
@@ -422,6 +421,7 @@ class MarketSnapshotRepository:
                 created_at=utc_now(),
             )
         )
+        self._session.flush()
 
 
 class EvaluationRepository:
@@ -632,6 +632,33 @@ def build_config_hash(config: object) -> str:
 def _market_rules(market: KalshiMarket) -> str | None:
     parts = [part for part in (market.rules_primary, market.rules_secondary) if part]
     return "\n\n".join(parts) if parts else None
+
+
+def _save_market_row(
+    session: Session,
+    *,
+    ticker: str,
+    event_ticker: str | None,
+    title: str,
+    rules: str | None,
+    settlement_sources: tuple[str, ...],
+    category: str | None,
+    close_time: datetime | None,
+    expected_expiration_time: datetime | None,
+) -> None:
+    session.merge(
+        MarketRow(
+            ticker=ticker,
+            event_ticker=event_ticker,
+            title=title,
+            rules=rules,
+            settlement_sources=list(settlement_sources),
+            category=category,
+            close_time=close_time,
+            expected_expiration_time=expected_expiration_time,
+        )
+    )
+    session.flush()
 
 
 def _price_fields(snapshot: PriceSnapshot | None) -> dict[str, float | None]:

@@ -6,6 +6,7 @@ from sqlalchemy import create_engine, select
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
+from oracle.market.ingestion import MarketIngestionService
 from oracle.market.schemas import KalshiMarket, PriceSnapshot
 from oracle.orchestration.local import (
     DeterministicForecastingEngine,
@@ -19,12 +20,15 @@ from oracle.persistence.models import (
     CacheEntryRow,
     ConfigSnapshotRow,
     ForecastRunRow,
+    MarketRow,
+    MarketSnapshotRow,
     RecommendationRow,
     ToolCallRow,
 )
 from oracle.persistence.repositories import (
     ConfigSnapshotRepository,
     ForecastRunRepository,
+    MarketSnapshotRepository,
     build_config_hash,
 )
 from oracle.persistence.session import (
@@ -87,6 +91,51 @@ async def test_repository_persists_workflow_result() -> None:
     assert len(recommendations) == 1
     assert "edge_audit" in recommendations[0].diagnostics
     assert "shadow_policies" in recommendations[0].diagnostics
+
+
+async def test_repository_persists_duplicate_market_ingestions_in_one_transaction(
+    tmp_path: Path,
+) -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    blob_store = BlobStore(tmp_path / "blobs")
+    raw_market: dict[str, JsonValue] = {
+        "ticker": "KXABC-26DEC31-T1",
+        "title": "Will the event happen?",
+        "rules_primary": "Resolves Yes if the event happens.",
+        "settlement_sources": "Official source",
+        "yes_bid": 40,
+        "yes_ask": 45,
+        "no_ask": 58,
+    }
+    ingestion_service = MarketIngestionService(blob_store=blob_store)
+    first_ingestion = ingestion_service.ingest_payload(raw_market=raw_market)
+    second_ingestion = ingestion_service.ingest_payload(raw_market=raw_market)
+    result = await OracleWorkflow(
+        market_client=StaticMarketClient(first_ingestion.market),
+        research_engine=DeterministicResearchEngine(),
+        forecasting_engine=DeterministicForecastingEngine(),
+    ).run("KXABC-26DEC31-T1")
+
+    with session_scope(factory) as session:
+        snapshot_repository = MarketSnapshotRepository(session, blob_store)
+        snapshot_repository.save_ingestion(first_ingestion)
+        snapshot_repository.save_ingestion(second_ingestion)
+        ForecastRunRepository(session).save_result(
+            run_id="test-run",
+            config_hash=sha256_json({"test": True}),
+            result=result,
+        )
+
+    with session_scope(factory) as session:
+        markets = session.scalars(select(MarketRow)).all()
+        snapshots = session.scalars(select(MarketSnapshotRow)).all()
+        recommendations = session.scalars(select(RecommendationRow)).all()
+
+    assert len(markets) == 1
+    assert len(snapshots) == 2
+    assert len(recommendations) == 1
 
 
 def test_config_snapshot_repository_persists_payload() -> None:
