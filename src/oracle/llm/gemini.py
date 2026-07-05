@@ -219,7 +219,7 @@ class VertexGeminiStructuredClient:
         except ValidationError as exc:
             raise GeminiClientError(
                 f"Vertex Gemini JSON did not match {response_model.__name__} for "
-                f"{prompt_name}@{prompt_version}"
+                f"{prompt_name}@{prompt_version}: {_validation_error_summary(exc)}"
             ) from exc
 
     def _build_payload(
@@ -328,6 +328,13 @@ def _http_error_detail(response: httpx.Response) -> str:
     if message is not None:
         return f": {message[:500]}"
     return f": {json.dumps(payload, sort_keys=True)[:500]}"
+
+
+def _validation_error_summary(error: ValidationError) -> str:
+    return "; ".join(
+        f"{'.'.join(str(part) for part in issue['loc']) or '<root>'}: {issue['msg']}"
+        for issue in error.errors()[:5]
+    )
 
 
 def _google_error_message(payload: object) -> str | None:

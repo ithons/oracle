@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 from oracle.market.schemas import ForecastQuestion
-from oracle.research.planner import DeterministicResearchPlanner, expand_tool_domains_for_text
+from oracle.research.planner import (
+    DeterministicResearchPlanner,
+    contextualized_research_question,
+    expand_tool_domains_for_text,
+)
 
 
 def test_deterministic_research_planner_includes_question_domain_tags() -> None:
@@ -56,4 +60,42 @@ def test_expand_tool_domains_for_text_adds_specialized_domains() -> None:
         "Find current FIFA World Cup evidence for France.",
     )
 
-    assert domains == ("web", "sports")
+    assert domains == ("web", "news", "sports")
+
+
+def test_expand_tool_domains_for_text_adds_political_background_domains() -> None:
+    domains = expand_tool_domains_for_text(
+        ("government",),
+        "Find current evidence about Gavin Newsom as a 2028 presidential candidate.",
+    )
+
+    assert "government" in domains
+    assert "news" in domains
+    assert "wikipedia" in domains
+
+
+def test_expand_tool_domains_for_text_does_not_treat_generic_research_as_academic() -> None:
+    domains = expand_tool_domains_for_text(
+        ("web",),
+        "Research base rates for a presidential election candidate.",
+    )
+
+    assert "academic" not in domains
+
+
+def test_contextualized_research_question_keeps_person_market_resolution() -> None:
+    question = ForecastQuestion(
+        market_ticker="KXPRESPERSON-28-GNEWS",
+        title="Who will win the next presidential election?",
+        proposition=":: Democratic",
+        resolution_criteria=(
+            "If Gavin Newsom is the next person inaugurated as President for the "
+            "term beginning in 2029, then the market resolves to Yes."
+        ),
+        settlement_sources=(),
+    )
+
+    text = contextualized_research_question("Find current campaign evidence.", question)
+
+    assert "Gavin Newsom" in text
+    assert "term beginning in 2029" in text

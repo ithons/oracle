@@ -36,6 +36,7 @@ from oracle.market.ingestion import MarketIngestionService
 from oracle.market.kalshi_client import KalshiClient, KalshiClientError, parse_kalshi_market
 from oracle.market.live_client import LiveKalshiMarketClient
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
+from oracle.observability.telemetry import StageTelemetryEvent
 from oracle.orchestration.local import (
     DeterministicForecastingEngine,
     DeterministicResearchEngine,
@@ -56,7 +57,7 @@ from oracle.persistence.session import (
     create_session_factory,
     session_scope,
 )
-from oracle.reporting.markdown import render_markdown_report
+from oracle.reporting.markdown import render_terminal_report
 from oracle.research.gathering import ResearchGatheringError
 from oracle.research.llm import StructuredLLMResearchEngine
 from oracle.research.source_cache import SourceCache
@@ -66,6 +67,7 @@ from oracle.tools.domain import (
     ArxivSearchTool,
     ESPNScoreboardTool,
     FederalRegisterSearchTool,
+    GoogleNewsRssTool,
     OpenMeteoForecastTool,
     SECCompanyFactsTool,
     WikipediaSummaryTool,
@@ -87,6 +89,22 @@ class ForecastEngineChoice(StrEnum):
 class ResearchEngineChoice(StrEnum):
     DETERMINISTIC = "deterministic"
     LLM = "llm"
+
+
+class ConsoleTelemetrySink:
+    def emit_stage(self, event: StageTelemetryEvent) -> None:
+        label = event.stage_name.replace("_", " ")
+        if event.status == "started":
+            typer.echo(f"[stage] {label}...", err=True)
+            return
+        if event.status == "completed":
+            duration = f" ({event.duration_ms} ms)" if event.duration_ms is not None else ""
+            typer.echo(f"[done]  {label}{duration}", err=True)
+            return
+        typer.echo(
+            f"[fail]  {label}: {event.error_type or 'error'}: {event.error_message or ''}",
+            err=True,
+        )
 
 
 @app.command()
@@ -251,6 +269,7 @@ def forecast(
                     blob_store,
                 ),
                 forecasting_engine=_build_forecasting_engine(forecast_engine_choice, settings),
+                telemetry_sink=ConsoleTelemetrySink() if not json_output else None,
             ).run(identifier.ticker)
         )
     except (
@@ -281,7 +300,7 @@ def forecast(
     if json_output:
         typer.echo(result.model_dump_json(indent=2))
     else:
-        typer.echo(render_markdown_report(result))
+        typer.echo(render_terminal_report(result))
 
 
 def _build_market_client(
@@ -456,6 +475,11 @@ def _build_live_tool(settings: Settings, spec: ToolSpec) -> ResearchTool | None:
         )
     if spec.tool_id == "wikipedia_summary":
         return WikipediaSummaryTool(
+            spec,
+            timeout_seconds=settings.kalshi.timeout_seconds,
+        )
+    if spec.tool_id == "google_news_rss":
+        return GoogleNewsRssTool(
             spec,
             timeout_seconds=settings.kalshi.timeout_seconds,
         )

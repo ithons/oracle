@@ -10,7 +10,7 @@ from oracle.llm.provider import StructuredLLMClient
 from oracle.market.schemas import ForecastQuestion
 from oracle.research.drafts import EvidenceGraphDraft, ResearchPlanDraft, ResearchTaskDraft
 from oracle.research.gathering import ResearchDocumentGatherer
-from oracle.research.planner import expand_tool_domains_for_text
+from oracle.research.planner import contextualized_research_question, expand_tool_domains_for_text
 from oracle.research.schemas import ResearchPlan, ResearchTask
 from oracle.research.source_cache import CachedSourceDocument, SourceCache
 from oracle.tools.executor import ToolExecutor
@@ -29,7 +29,10 @@ class StructuredLLMResearchPlanner:
 
     async def plan(self, question: ForecastQuestion) -> ResearchPlan:
         rendered = self._prompts.get("research_plan").render(
-            {"question_json": _json(question)}
+            {
+                "current_date": _current_date(),
+                "question_json": _json(question),
+            }
         )
         draft = await self._client.complete_schema(
             prompt_name=rendered.name,
@@ -43,7 +46,7 @@ class StructuredLLMResearchPlanner:
         )
         return ResearchPlan(
             market_ticker=question.market_ticker,
-            tasks=tuple(_task_from_draft(question.market_ticker, task) for task in draft.tasks),
+            tasks=tuple(_task_from_draft(question, task) for task in draft.tasks),
             notes=draft.notes,
         )
 
@@ -97,6 +100,7 @@ class StructuredLLMEvidenceExtractor:
     ) -> EvidenceGraph:
         rendered = self._prompts.get("evidence_extract").render(
             {
+                "current_date": _current_date(),
                 "plan_json": _json(plan),
                 "documents_json": _json_tuple(
                     tuple(document.document for document in documents)
@@ -142,14 +146,15 @@ class StructuredLLMEvidenceExtractor:
         )
 
 
-def _task_from_draft(market_ticker: str, draft: ResearchTaskDraft) -> ResearchTask:
+def _task_from_draft(question: ForecastQuestion, draft: ResearchTaskDraft) -> ResearchTask:
     key = draft.key.strip().lower().replace(" ", "_")
-    dedup_key = f"{market_ticker}:{key}"
+    dedup_key = f"{question.market_ticker}:{key}"
+    task_question = contextualized_research_question(draft.question, question)
     return ResearchTask(
         task_id=sha256_text(dedup_key)[:16],
-        question=draft.question,
+        question=task_question,
         priority=draft.priority,
-        tool_domains=expand_tool_domains_for_text(draft.tool_domains, draft.question),
+        tool_domains=expand_tool_domains_for_text(draft.tool_domains, task_question),
         freshness_required=draft.freshness_required,
         dedup_key=dedup_key,
     )
@@ -162,6 +167,10 @@ def _claim_id(source_id: str, fetch_id: str | None, text: str) -> str:
 
 def _json(model: BaseModel) -> str:
     return model.model_dump_json(indent=2)
+
+
+def _current_date() -> str:
+    return utc_now().date().isoformat()
 
 
 def _json_tuple(models: tuple[BaseModel, ...]) -> str:

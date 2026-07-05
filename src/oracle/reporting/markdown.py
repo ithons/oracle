@@ -1,14 +1,120 @@
 from __future__ import annotations
 
 import json
+import textwrap
 from collections.abc import Iterable
 from datetime import datetime
+from urllib.parse import urlparse
 
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.types import JsonValue
 from oracle.evidence.schemas import EvidenceClaim, EvidenceGraph, Source
 from oracle.forecasting.schemas import ForecastEstimate
 from oracle.orchestration.workflow import ForecastRunResult
+
+
+def render_terminal_report(result: ForecastRunResult, *, width: int = 100) -> str:
+    width = max(72, width)
+    lines: list[str] = [
+        "ORACLE FORECAST",
+        "=" * 15,
+        f"Market: {result.question.market_ticker}",
+        f"Title:  {result.question.title}",
+        f"Event:  {result.question.event_ticker or 'unknown'}",
+        f"Close:  {_format_optional(result.question.close_time)}",
+        f"Settle: {_format_optional(result.question.expected_expiration_time)}",
+        "",
+        "PROBABILITY",
+        "-" * 11,
+        _summary_line("Raw blind", result.raw_aggregation),
+        _summary_line("Final", result.final_aggregation),
+        "",
+        "MARKET",
+        "-" * 6,
+        (
+            f"YES {_format_probability(result.market_reveal.yes_bid)} bid / "
+            f"{_format_probability(result.market_reveal.yes_ask)} ask"
+        ),
+        (
+            f"NO  {_format_probability(result.market_reveal.no_bid)} bid / "
+            f"{_format_probability(result.market_reveal.no_ask)} ask"
+        ),
+        (
+            f"Spread {_format_probability(result.market_reveal.spread)} | "
+            f"Depth {_format_number(result.market_reveal.depth)} | "
+            f"Staleness {_format_number(result.market_reveal.staleness_seconds)}s"
+        ),
+        "",
+        "RECOMMENDATION",
+        "-" * 14,
+        f"Action: {result.recommendation.action.value}",
+        f"Executable price: {_format_probability(result.recommendation.executable_price)}",
+        f"Expected edge: {_format_signed_probability(result.recommendation.expected_edge)}",
+        f"Conservative edge: {_format_signed_probability(result.recommendation.conservative_edge)}",
+        f"Confidence: {_format_probability(result.recommendation.confidence)}",
+        f"Liquidity: {result.recommendation.liquidity_note or 'not specified'}",
+        "",
+        "RESEARCH",
+        "-" * 8,
+        _research_quality_line(result),
+        *_wrapped_text(
+            _tool_summary_line(result),
+            width=width,
+            initial_indent="",
+            subsequent_indent="  ",
+        ),
+        "",
+        "AGENTS",
+        "-" * 6,
+    ]
+    blind_by_agent = {forecast.agent_id: forecast for forecast in result.blind_revisions}
+    for forecast in result.market_aware_revisions:
+        lines.extend(
+            _forecast_transition_block(
+                forecast,
+                blind_forecast=blind_by_agent.get(forecast.agent_id),
+                width=width,
+            )
+        )
+    lines.extend(
+        [
+            "",
+            "CRITIQUE THEMES",
+            "-" * 15,
+            *_critique_blocks(result, width=width),
+            "",
+            "EVIDENCE",
+            "-" * 8,
+            *_evidence_blocks(result.evidence, width=width),
+            "",
+            "SOURCES",
+            "-" * 7,
+            *_source_blocks(result.evidence, width=width),
+            "",
+            "KEY UNCERTAINTIES",
+            "-" * 17,
+            *_wrapped_bullets(
+                _limited_unique(
+                    uncertainty
+                    for forecast in result.market_aware_revisions
+                    for uncertainty in forecast.key_uncertainties
+                ),
+                width=width,
+            ),
+            "",
+            "FAILURE MODES",
+            "-" * 13,
+            *_wrapped_bullets(
+                _limited_unique(
+                    failure_mode
+                    for forecast in result.market_aware_revisions
+                    for failure_mode in forecast.failure_modes
+                ),
+                width=width,
+            ),
+        ]
+    )
+    return "\n".join(lines) + "\n"
 
 
 def render_markdown_report(result: ForecastRunResult) -> str:
@@ -96,6 +202,15 @@ def render_markdown_report(result: ForecastRunResult) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _summary_line(label: str, aggregation: AggregationResult) -> str:
+    return (
+        f"{label}: {_format_probability(aggregation.probability)} "
+        f"[{_format_interval(aggregation.interval_lower, aggregation.interval_upper)}], "
+        f"disagreement {_format_probability(aggregation.disagreement)}, "
+        f"consensus {_format_probability(aggregation.consensus_level)}"
+    )
+
+
 def _aggregation_row(label: str, aggregation: AggregationResult) -> str:
     return (
         f"| {label} | {_format_probability(aggregation.probability)} "
@@ -103,6 +218,124 @@ def _aggregation_row(label: str, aggregation: AggregationResult) -> str:
         f"| {_format_probability(aggregation.disagreement)} "
         f"| {_format_probability(aggregation.consensus_level)} |"
     )
+
+
+def _research_quality_line(result: ForecastRunResult) -> str:
+    succeeded = sum(1 for tool_result in result.tool_results if tool_result.succeeded)
+    total = len(result.tool_results)
+    return (
+        f"{len(result.evidence.claims)} claims, {len(result.evidence.sources)} sources, "
+        f"{succeeded}/{total} tool calls succeeded"
+    )
+
+
+def _tool_summary_line(result: ForecastRunResult) -> str:
+    if not result.tool_results:
+        return "Tools: none recorded"
+    counts: dict[str, dict[str, int]] = {}
+    for tool_result in result.tool_results:
+        tool_id = tool_result.request.tool_id
+        count = counts.setdefault(tool_id, {"calls": 0, "ok": 0, "docs": 0})
+        count["calls"] += 1
+        if tool_result.succeeded:
+            count["ok"] += 1
+        count["docs"] += len(tool_result.payload.documents)
+    parts = [
+        f"{tool_id} {values['ok']}/{values['calls']} ok, {values['docs']} docs"
+        for tool_id, values in sorted(counts.items())
+    ]
+    return "Tools: " + "; ".join(parts)
+
+
+def _forecast_transition_block(
+    forecast: ForecastEstimate,
+    *,
+    blind_forecast: ForecastEstimate | None,
+    width: int,
+) -> list[str]:
+    if blind_forecast is None:
+        movement = _format_probability(forecast.probability)
+    else:
+        delta = forecast.probability - blind_forecast.probability
+        movement = (
+            f"blind {_format_probability(blind_forecast.probability)} -> "
+            f"final {_format_probability(forecast.probability)} "
+            f"({_format_signed_probability(delta)})"
+        )
+    header = (
+        f"- {forecast.agent_id} ({forecast.role.value}): "
+        f"{movement}, "
+        f"[{_format_interval(forecast.interval_lower, forecast.interval_upper)}], "
+        f"confidence {_format_probability(forecast.confidence)}"
+    )
+    return [
+        header,
+        *_wrapped_text(
+            _shorten(forecast.reasoning_summary, 360),
+            width=width,
+            initial_indent="  ",
+            subsequent_indent="  ",
+        ),
+    ]
+
+
+def _critique_blocks(result: ForecastRunResult, *, width: int) -> list[str]:
+    if not result.critiques:
+        return ["- No critiques returned."]
+    forecast_by_id = {forecast.forecast_id: forecast for forecast in result.blind_forecasts}
+    lines: list[str] = []
+    for critique in result.critiques[:6]:
+        target = forecast_by_id.get(critique.target_forecast_id)
+        target_label = target.agent_id if target is not None else critique.target_forecast_id
+        issues = "; ".join(critique.issues[:2]) or "No issue text returned."
+        revision = (
+            f" Recommended revision: {critique.recommended_revision}"
+            if critique.recommended_revision
+            else ""
+        )
+        text = (
+            f"{target_label}: {issues}{revision} "
+            f"Overconfidence risk {_format_probability(critique.overconfidence_risk)}, "
+            f"rules risk {_format_probability(critique.settlement_rule_risk)}."
+        )
+        lines.extend(_wrapped_bullet(text, width=width))
+    return lines
+
+
+def _evidence_blocks(graph: EvidenceGraph, *, width: int) -> list[str]:
+    source_by_id = {source.source_id: source for source in graph.sources}
+    claims = sorted(graph.claims, key=lambda claim: claim.importance, reverse=True)[:8]
+    if not claims:
+        return ["- No evidence claims were extracted."]
+    lines: list[str] = []
+    for claim in claims:
+        source = source_by_id.get(claim.source_id)
+        source_label = (
+            source.title or source.publisher or source.source_id
+            if source
+            else claim.source_id
+        )
+        text = (
+            f"{claim.text} "
+            f"({claim.stance.value}, importance {_format_probability(claim.importance)}, "
+            f"confidence {_format_probability(claim.confidence)}, source {source_label})"
+        )
+        lines.extend(_wrapped_bullet(text, width=width))
+    return lines
+
+
+def _source_blocks(graph: EvidenceGraph, *, width: int) -> list[str]:
+    if not graph.sources:
+        return ["- No sources returned."]
+    lines: list[str] = []
+    for source in graph.sources[:12]:
+        text = (
+            f"{source.publisher or 'unknown'} | credibility "
+            f"{_format_probability(source.credibility)} | "
+            f"{source.title or 'untitled'} | {_compact_uri(source.uri)}"
+        )
+        lines.extend(_wrapped_bullet(text, width=width))
+    return lines
 
 
 def _forecast_rows(forecasts: tuple[ForecastEstimate, ...]) -> list[str]:
@@ -204,6 +437,19 @@ def _format_optional(value: datetime | None) -> str:
     return value.isoformat()
 
 
+def _compact_uri(uri: str, *, limit: int = 72) -> str:
+    parsed = urlparse(uri)
+    if parsed.netloc == "news.google.com":
+        return "news.google.com/rss article"
+    compact = (
+        f"{parsed.netloc}{parsed.path}" if parsed.scheme and parsed.netloc else uri.strip()
+    )
+    compact = compact.rstrip("/") or uri.strip()
+    if len(compact) <= limit:
+        return compact
+    return textwrap.shorten(compact, width=limit, placeholder="...")
+
+
 def _format_json(value: dict[str, JsonValue]) -> str:
     if not value:
         return "{}"
@@ -212,3 +458,57 @@ def _format_json(value: dict[str, JsonValue]) -> str:
 
 def _escape_cell(value: object) -> str:
     return str(value).replace("\n", " ").replace("|", "\\|")
+
+
+def _limited_unique(items: Iterable[object], *, limit: int = 8) -> list[str]:
+    unique: dict[str, str] = {}
+    for item in items:
+        value = " ".join(str(item).split())
+        if not value:
+            continue
+        key = value.lower().rstrip(".")
+        unique.setdefault(key, value)
+    return sorted(unique.values())[:limit]
+
+
+def _wrapped_bullets(items: Iterable[str], *, width: int) -> list[str]:
+    values = list(items)
+    if not values:
+        return ["- None returned."]
+    lines: list[str] = []
+    for value in values:
+        lines.extend(_wrapped_bullet(value, width=width))
+    return lines
+
+
+def _wrapped_bullet(value: str, *, width: int) -> list[str]:
+    return _wrapped_text(
+        value,
+        width=width,
+        initial_indent="- ",
+        subsequent_indent="  ",
+    )
+
+
+def _wrapped_text(
+    value: str,
+    *,
+    width: int,
+    initial_indent: str,
+    subsequent_indent: str,
+) -> list[str]:
+    return textwrap.wrap(
+        value,
+        width=width,
+        initial_indent=initial_indent,
+        subsequent_indent=subsequent_indent,
+        break_long_words=False,
+        break_on_hyphens=False,
+    ) or [initial_indent.rstrip()]
+
+
+def _shorten(value: str, limit: int) -> str:
+    normalized = " ".join(value.split())
+    if len(normalized) <= limit:
+        return normalized
+    return textwrap.shorten(normalized, width=limit, placeholder="...")

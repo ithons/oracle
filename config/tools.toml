@@ -54,6 +54,16 @@ aliases = ["wikipedia", "encyclopedia", "background"]
 blind_allowed = true
 market_visible_allowed = true
 cache_ttl_seconds = 604800
+version = "v2"
+
+[[tools]]
+id = "google_news_rss"
+domain = "news"
+aliases = ["news", "current", "current_events"]
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 1800
+version = "v2"
 
 [[tools]]
 id = "open_meteo_weather"

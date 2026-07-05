@@ -26,6 +26,7 @@ def test_prompt_registry_renders_template() -> None:
 
     rendered = registry.get("blind_forecast").render(
         {
+            "current_date": "2026-07-05",
             "agent_json": "{}",
             "question_json": "{}",
             "evidence_json": "{}",
@@ -33,8 +34,9 @@ def test_prompt_registry_renders_template() -> None:
     )
 
     assert rendered.name == "blind_forecast"
-    assert rendered.version == "1"
+    assert rendered.version == "2"
     assert "Do not use Kalshi prices" in rendered.messages[0]
+    assert "Current date: 2026-07-05" in rendered.messages[0]
     assert rendered.input_hash
 
 
@@ -147,11 +149,40 @@ async def test_market_aware_forecast_caps_market_copying() -> None:
     )
 
     forecast = forecasts[0]
-    assert forecast.probability <= 0.421
+    assert forecast.probability <= 0.321
     assert forecast.interval_lower <= forecast.probability <= forecast.interval_upper
     assert forecast.confidence == 0.65
     assert forecast.effective_sample_size == 8.0
-    assert "Engine bounded the market-aware probability" in forecast.reasoning_summary
+    assert "Engine replaced the model's proposed 90.0%" in forecast.reasoning_summary
+
+
+async def test_forecasting_engine_sanitizes_invalid_draft_interval() -> None:
+    agent = AgentSpec(
+        agent_id="base_rate",
+        name="Base-rate forecaster",
+        role=AgentRole.BASE_RATE,
+    )
+    engine = StructuredLLMForecastingEngine(
+        client=InvalidIntervalLLMClient(),
+        prompts=PromptRegistry.from_dir(Path("prompts")),
+        agents=(agent,),
+    )
+
+    forecasts = await engine.blind_forecasts(
+        ForecastQuestion(
+            market_ticker="KXABC-26DEC31-T1",
+            title="Will the event happen?",
+            proposition="Will the event happen?",
+            resolution_criteria="Resolves Yes if the event happens.",
+            settlement_sources=("Official source",),
+        ),
+        EvidenceGraph(),
+    )
+
+    forecast = forecasts[0]
+    assert forecast.probability == 0.3
+    assert forecast.interval_lower == 0.3
+    assert forecast.interval_upper == 0.8
 
 
 class FakeStructuredLLMClient:
@@ -230,6 +261,32 @@ class MarketCopyingLLMClient:
                     reasoning_summary="Copied the market price.",
                     estimated_calibration=1.0,
                     evidence_ids=(),
+                ),
+            )
+        raise AssertionError(f"unexpected response model: {response_model}")
+
+
+class InvalidIntervalLLMClient:
+    async def complete_schema(
+        self,
+        *,
+        prompt_name: str,
+        prompt_version: str,
+        messages: tuple[str, ...],
+        response_model: type[T],
+        metadata: Mapping[str, JsonValue],
+    ) -> T:
+        del prompt_name, prompt_version, messages, metadata
+        if response_model is ForecastDraft:
+            return cast(
+                T,
+                ForecastDraft(
+                    probability=0.3,
+                    interval_lower=0.6,
+                    interval_upper=0.8,
+                    confidence=0.5,
+                    effective_sample_size=2.0,
+                    reasoning_summary="Interval needs repair.",
                 ),
             )
         raise AssertionError(f"unexpected response model: {response_model}")

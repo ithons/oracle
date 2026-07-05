@@ -210,6 +210,39 @@ async def test_vertex_gemini_client_rejects_invalid_model_json() -> None:
         )
 
 
+async def test_vertex_gemini_client_reports_validation_error_details() -> None:
+    client = VertexGeminiStructuredClient(
+        model="gemini-test",
+        project="test-project",
+        location="global",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                status_code=200,
+                json={
+                    "output_text": json.dumps(
+                        {
+                            "probability": 0.51,
+                            "interval_lower": 0.4,
+                            "interval_upper": 0.6,
+                            "reasoning_summary": "Missing required fields.",
+                        }
+                    )
+                },
+            )
+        ),
+    )
+
+    with pytest.raises(GeminiClientError, match="confidence"):
+        await client.complete_schema(
+            prompt_name="blind_forecast",
+            prompt_version="1",
+            messages=("Return JSON.",),
+            response_model=ForecastDraft,
+            metadata={},
+        )
+
+
 def test_vertex_settings_read_google_vertex_env(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setenv("GOOGLE_VERTEX_PROJECT", "project-from-zshrc")
     monkeypatch.setenv("GOOGLE_VERTEX_LOCATION", "us-central1")

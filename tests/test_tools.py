@@ -19,6 +19,7 @@ from oracle.tools.domain import (
     ArxivSearchTool,
     ESPNScoreboardTool,
     FederalRegisterSearchTool,
+    GoogleNewsRssTool,
     OpenMeteoForecastTool,
     SECCompanyFactsTool,
     WikipediaSummaryTool,
@@ -343,6 +344,7 @@ async def test_wikipedia_summary_tool_maps_page_summary_to_document() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "en.wikipedia.org"
         assert str(request.url).endswith("/Albert%20Einstein")
+        assert "oracle-forecasting" in request.headers["user-agent"]
         return httpx.Response(
             200,
             json={
@@ -372,6 +374,205 @@ async def test_wikipedia_summary_tool_maps_page_summary_to_document() -> None:
     assert document.publisher == "wikipedia.org"
     assert "theoretical physicist" in document.content
     assert document.metadata["wikibase_item"] == "Q937"
+
+
+async def test_wikipedia_summary_tool_infers_person_title_from_query() -> None:
+    spec = ToolSpec(
+        tool_id="wikipedia_summary",
+        domain="general",
+        aliases=("wikipedia",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url).endswith("/Gavin%20Newsom")
+        return httpx.Response(
+            200,
+            json={
+                "title": "Gavin Newsom",
+                "extract": "Gavin Newsom is an American politician.",
+                "pageid": 123,
+                "content_urls": {
+                    "desktop": {"page": "https://en.wikipedia.org/wiki/Gavin_Newsom"}
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await WikipediaSummaryTool(spec, client=client).run(
+            ToolRequest(
+                request_id="wiki_newsom",
+                tool_id="wikipedia_summary",
+                phase=ForecastPhase.BLIND,
+                query="Find background on Gavin Newsom as a 2028 presidential candidate.",
+            )
+        )
+
+    assert result.documents[0].title == "Gavin Newsom"
+
+
+async def test_wikipedia_summary_tool_routes_2028_election_queries() -> None:
+    spec = ToolSpec(
+        tool_id="wikipedia_summary",
+        domain="general",
+        aliases=("wikipedia",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url).endswith("/2028%20United%20States%20presidential%20election")
+        return httpx.Response(
+            200,
+            json={
+                "title": "2028 United States presidential election",
+                "extract": "The 2028 United States presidential election is scheduled.",
+                "pageid": 456,
+                "content_urls": {
+                    "desktop": {
+                        "page": (
+                            "https://en.wikipedia.org/wiki/"
+                            "2028_United_States_presidential_election"
+                        )
+                    }
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await WikipediaSummaryTool(spec, client=client).run(
+            ToolRequest(
+                request_id="wiki_2028",
+                tool_id="wikipedia_summary",
+                phase=ForecastPhase.BLIND,
+                query="Find the 2028 presidential election candidate field.",
+            )
+        )
+
+    assert result.documents[0].title == "2028 United States presidential election"
+
+
+async def test_wikipedia_summary_tool_routes_democratic_primary_queries() -> None:
+    spec = ToolSpec(
+        tool_id="wikipedia_summary",
+        domain="general",
+        aliases=("wikipedia",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        title = str(request.url).rsplit("/", maxsplit=1)[-1]
+        payloads = {
+            "2028%20Democratic%20Party%20presidential%20primaries": {
+                "title": "2028 Democratic Party presidential primaries",
+                "extract": "The 2028 Democratic primaries will select delegates.",
+                "pageid": 789,
+                "content_urls": {
+                    "desktop": {
+                        "page": (
+                            "https://en.wikipedia.org/wiki/"
+                            "2028_Democratic_Party_presidential_primaries"
+                        )
+                    }
+                },
+            },
+            "Gavin%20Newsom": {
+                "title": "Gavin Newsom",
+                "extract": "Gavin Newsom is a Democratic politician.",
+                "pageid": 123,
+                "content_urls": {
+                    "desktop": {"page": "https://en.wikipedia.org/wiki/Gavin_Newsom"}
+                },
+            },
+        }
+        assert title in payloads
+        return httpx.Response(
+            200,
+            json=payloads[title],
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await WikipediaSummaryTool(spec, client=client).run(
+            ToolRequest(
+                request_id="wiki_primary",
+                tool_id="wikipedia_summary",
+                phase=ForecastPhase.BLIND,
+                query="Find Democratic primary nomination context for Gavin Newsom.",
+            )
+        )
+
+    assert [document.title for document in result.documents] == [
+        "2028 Democratic Party presidential primaries",
+        "Gavin Newsom",
+    ]
+
+
+async def test_google_news_rss_tool_fetches_news_and_filters_market_sources() -> None:
+    spec = ToolSpec(
+        tool_id="google_news_rss",
+        domain="news",
+        aliases=("news",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=1800,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "news.google.com"
+        assert request.url.params["q"].startswith("Gavin Newsom 2028")
+        assert "oracle-forecasting" in request.headers["user-agent"]
+        return httpx.Response(
+            200,
+            text="""
+            <rss>
+              <channel>
+                <item>
+                  <title>Newsom visits early primary state</title>
+                  <link>https://example.com/newsom-primary</link>
+                  <source url="https://example.com">Example News</source>
+                  <pubDate>Sun, 05 Jul 2026 12:00:00 GMT</pubDate>
+                  <description><![CDATA[Campaign travel increased this week.]]></description>
+                </item>
+                <item>
+                  <title>Kalshi odds move on Newsom</title>
+                  <link>https://kalshi.com/markets/example</link>
+                  <source url="https://kalshi.com">Kalshi</source>
+                  <description>Prediction market odds changed.</description>
+                </item>
+                <item>
+                  <title>2028 Democratic Primary Polls and Odds</title>
+                  <link>https://example.com/polls-odds</link>
+                  <source url="https://example.com">Example Odds</source>
+                  <description>Odds and betting context.</description>
+                </item>
+              </channel>
+            </rss>
+            """,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await GoogleNewsRssTool(spec, client=client).run(
+            ToolRequest(
+                request_id="news_1",
+                tool_id="google_news_rss",
+                phase=ForecastPhase.BLIND,
+                query="Find current evidence about Gavin Newsom as a Democratic candidate.",
+            )
+        )
+
+    assert [document.title for document in result.documents] == [
+        "Newsom visits early primary state"
+    ]
+    assert result.documents[0].publisher == "Example News"
+    assert "Campaign travel increased" in result.documents[0].content
+    assert result.raw_output["query"] == (
+        "Gavin Newsom 2028 Democratic presidential primary -Kalshi -Polymarket"
+    )
 
 
 async def test_open_meteo_weather_tool_fetches_forecast_json() -> None:

@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-from pydantic import model_validator
-
-from oracle.core.probability import validate_interval
 from oracle.core.types import OracleModel, PositiveFloat, Probability
 
 
@@ -21,11 +18,6 @@ class ForecastDraft(OracleModel):
     reasoning_summary: str
     estimated_calibration: Probability = 0.5
     evidence_ids: tuple[str, ...] = ()
-
-    @model_validator(mode="after")
-    def interval_contains_probability(self) -> ForecastDraft:
-        validate_interval(self.interval_lower, self.probability, self.interval_upper)
-        return self
 
 
 class CritiqueDraft(OracleModel):

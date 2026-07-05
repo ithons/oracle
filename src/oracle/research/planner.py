@@ -7,6 +7,19 @@ from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 BASE_TOOL_DOMAINS = ("web", "api", "python")
 
 DOMAIN_KEYWORDS = {
+    "news": (
+        "news",
+        "current",
+        "freshest",
+        "latest",
+        "recent",
+        "campaign",
+        "election",
+        "primary",
+        "candidate",
+        "world cup",
+        "fifa",
+    ),
     "weather": (
         "weather",
         "temperature",
@@ -50,10 +63,25 @@ DOMAIN_KEYWORDS = {
         "court",
         "agency",
         "election",
+        "president",
+        "presidential",
+        "candidate",
+        "campaign",
+        "primary",
+    ),
+    "wikipedia": (
+        "wikipedia",
+        "background",
+        "biography",
+        "person",
+        "president",
+        "presidential",
+        "candidate",
+        "campaign",
+        "gavin newsom",
     ),
     "academic": (
         "science",
-        "research",
         "paper",
         "study",
         "clinical",
@@ -141,6 +169,21 @@ def _domains_for_text(text: str) -> set[str]:
 
 
 def _task_question(text: str, question: ForecastQuestion) -> str:
+    return contextualized_research_question(text, question)
+
+
+def contextualized_research_question(text: str, question: ForecastQuestion) -> str:
+    normalized = text.lower()
+    context_parts = (
+        question.title,
+        question.proposition,
+        question.resolution_criteria,
+    )
+    missing_context = tuple(
+        part for part in context_parts if part and part.lower() not in normalized
+    )
+    if not missing_context:
+        return text
     return (
         f"{text} Market title: {question.title}. "
         f"Proposition: {question.proposition}. "

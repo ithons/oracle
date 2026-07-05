@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.hashing import sha256_text
 from oracle.core.probability import clamp_probability
+from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase
 from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.drafts import CritiqueDraft, ForecastDraft
@@ -45,6 +46,7 @@ class StructuredLLMForecastingEngine:
                     phase=ForecastPhase.BLIND,
                     agent=agent,
                     context={
+                        "current_date": _current_date(),
                         "agent_json": _json(agent),
                         "question_json": _json(question),
                         "evidence_json": _json(evidence),
@@ -66,6 +68,7 @@ class StructuredLLMForecastingEngine:
                     "question_json": _json(question),
                     "evidence_json": _json(evidence),
                     "forecast_json": _json(forecast),
+                    "current_date": _current_date(),
                 }
             )
             draft = await self._client.complete_schema(
@@ -109,6 +112,7 @@ class StructuredLLMForecastingEngine:
                     phase=ForecastPhase.BLIND_REVISION,
                     agent=_agent_for(self._agents, forecast.agent_id),
                     context={
+                        "current_date": _current_date(),
                         "agent_json": _json(_agent_for(self._agents, forecast.agent_id)),
                         "question_json": _json(question),
                         "evidence_json": _json(evidence),
@@ -134,6 +138,7 @@ class StructuredLLMForecastingEngine:
                     phase=ForecastPhase.MARKET_AWARE,
                     agent=agent,
                     context={
+                        "current_date": _current_date(),
                         "agent_json": _json(agent),
                         "question_json": _json(question),
                         "evidence_json": _json(evidence),
@@ -213,6 +218,10 @@ def _json(model: BaseModel) -> str:
     return model.model_dump_json(indent=2)
 
 
+def _current_date() -> str:
+    return utc_now().date().isoformat()
+
+
 def _json_tuple(models: tuple[BaseModel, ...]) -> str:
     return "[" + ",".join(model.model_dump_json() for model in models) + "]"
 
@@ -270,19 +279,21 @@ def _trusted_probability(
     allowed_delta = market_delta * _market_influence_fraction(market_reveal)
     limit = raw_probability + allowed_delta
     if market_delta > 0 and probability > limit:
-        return _capped_probability(limit)
+        return _capped_probability(limit, proposed_probability=probability)
     if market_delta < 0 and probability < limit:
-        return _capped_probability(limit)
+        return _capped_probability(limit, proposed_probability=probability)
     return probability, None
 
 
-def _capped_probability(limit: float) -> tuple[float, str]:
+def _capped_probability(limit: float, *, proposed_probability: float) -> tuple[float, str]:
     probability = clamp_probability(limit, epsilon=0.0)
     return (
         probability,
         (
-            f"Engine bounded the market-aware probability to {probability:.1%} "
-            "to enforce the market-influence cap."
+            "Engine replaced the model's proposed "
+            f"{proposed_probability:.1%} market-aware probability with capped "
+            f"{probability:.1%} because market signal quality did not justify "
+            "a larger move."
         ),
     )
 
@@ -339,16 +350,17 @@ def _market_probability(reveal: MarketReveal) -> float | None:
 
 
 def _market_influence_fraction(reveal: MarketReveal) -> float:
-    fraction = 0.35
+    fraction = 0.20
     if reveal.spread is not None and reveal.spread <= 0.02:
-        fraction += 0.10
+        fraction += 0.05
     if reveal.depth is not None and reveal.depth > 0:
         fraction += 0.05
     if reveal.staleness_seconds <= 300:
         fraction += 0.05
     if _diagnostic_float(reveal.diagnostics.get("volume")) >= 1_000_000:
         fraction += 0.05
-    return min(fraction, 0.60)
+    cap = 0.30 if reveal.depth is None or reveal.depth <= 0 else 0.50
+    return min(fraction, cap)
 
 
 def _diagnostic_float(value: object) -> float:

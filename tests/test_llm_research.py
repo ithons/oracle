@@ -67,7 +67,7 @@ async def test_structured_llm_research_engine_plans_extracts_and_tracks_tools(
 
     assert plan.tasks[0].task_id
     assert plan.tasks[0].dedup_key == "KXABC-26DEC31-T1:current_state"
-    assert plan.tasks[0].tool_domains == ("web",)
+    assert plan.tasks[0].tool_domains == ("web", "news")
     assert graph.claims[0].text == "The cached source contains direct current evidence."
     assert graph.claims[0].stance is EvidenceStance.SUPPORTS
     assert graph.sources
