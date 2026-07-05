@@ -19,6 +19,8 @@ DOMAIN_KEYWORDS = {
     ),
     "sports": (
         "sports",
+        "world cup",
+        "fifa",
         "football",
         "basketball",
         "baseball",
@@ -89,7 +91,7 @@ class DeterministicResearchPlanner:
         tasks = tuple(
             ResearchTask(
                 task_id=sha256_text(f"{question.market_ticker}:{key}")[:16],
-                question=text,
+                question=_task_question(text, question),
                 priority=priority,
                 tool_domains=tool_domains,
                 dedup_key=f"{question.market_ticker}:{key}",
@@ -116,7 +118,31 @@ def _tool_domains(question: ForecastQuestion) -> tuple[str, ...]:
         )
         if part
     ).lower()
-    for domain, keywords in DOMAIN_KEYWORDS.items():
-        if any(keyword in searchable_text for keyword in keywords):
-            inferred.add(domain)
+    inferred.update(_domains_for_text(searchable_text))
     return (*BASE_TOOL_DOMAINS, *tuple(sorted(inferred - set(BASE_TOOL_DOMAINS))))
+
+
+def expand_tool_domains_for_text(
+    tool_domains: tuple[str, ...],
+    text: str,
+) -> tuple[str, ...]:
+    existing = tuple(dict.fromkeys(domain.strip().lower() for domain in tool_domains if domain))
+    base = existing or BASE_TOOL_DOMAINS
+    inferred = _domains_for_text(text.lower())
+    return (*base, *tuple(sorted(inferred - set(base))))
+
+
+def _domains_for_text(text: str) -> set[str]:
+    inferred: set[str] = set()
+    for domain, keywords in DOMAIN_KEYWORDS.items():
+        if any(keyword in text for keyword in keywords):
+            inferred.add(domain)
+    return inferred
+
+
+def _task_question(text: str, question: ForecastQuestion) -> str:
+    return (
+        f"{text} Market title: {question.title}. "
+        f"Proposition: {question.proposition}. "
+        f"Resolution criteria: {question.resolution_criteria}"
+    )

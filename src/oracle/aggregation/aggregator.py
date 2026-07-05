@@ -16,6 +16,13 @@ class AggregatorConfig:
     trim_fraction: float = 0.15
     disagreement_interval_scale: float = 0.65
     minimum_weight: float = 0.05
+    max_self_reported_confidence: float = 0.75
+    max_self_reported_calibration: float = 0.75
+    max_self_reported_sample_size: float = 16.0
+    no_evidence_weight_multiplier: float = 0.65
+    no_evidence_consensus_penalty: float = 0.25
+    source_overlap_consensus_penalty: float = 0.15
+    market_aware_consensus_penalty: float = 0.10
     agent_calibration_weights: Mapping[str, float] = field(default_factory=dict)
 
 
@@ -40,6 +47,13 @@ def aggregate_forecasts(
     probability = clamp_probability(inv_logit(weighted_logit), epsilon=0.0)
     disagreement = _weighted_disagreement(estimates, weights, probability)
     lower, upper = _aggregate_interval(estimates, probability, disagreement, config)
+    evidence_gap_penalty = _evidence_gap_consensus_penalty(estimates, config)
+    source_overlap_penalty = _source_overlap_consensus_penalty(estimates, config)
+    market_aware_penalty = (
+        config.market_aware_consensus_penalty
+        if phase is ForecastPhase.MARKET_AWARE
+        else 0.0
+    )
     diagnostics: dict[str, JsonValue] = {
         "kept_agent_ids": list(kept_agent_ids),
         "trimmed_agent_ids": [
@@ -51,6 +65,17 @@ def aggregate_forecasts(
         "agent_prior_weights": {
             estimate.agent_id: estimate.agent_weight for estimate in estimates
         },
+        "forecasts_without_evidence": [
+            estimate.agent_id for estimate in estimates if not estimate.evidence_ids
+        ],
+        "evidence_gap_consensus_penalty": evidence_gap_penalty,
+        "source_overlap_consensus_penalty": source_overlap_penalty,
+        "market_aware_consensus_penalty": market_aware_penalty,
+        "weight_caps": {
+            "max_self_reported_confidence": config.max_self_reported_confidence,
+            "max_self_reported_calibration": config.max_self_reported_calibration,
+            "max_self_reported_sample_size": config.max_self_reported_sample_size,
+        },
     }
     return AggregationResult(
         method="robust_logit_pool",
@@ -60,7 +85,14 @@ def aggregate_forecasts(
         interval_upper=upper,
         weights=weights,
         disagreement=disagreement,
-        consensus_level=clamp_probability(1.0 - disagreement, epsilon=0.0),
+        consensus_level=clamp_probability(
+            1.0
+            - disagreement
+            - evidence_gap_penalty
+            - source_overlap_penalty
+            - market_aware_penalty,
+            epsilon=0.0,
+        ),
         diagnostics=diagnostics,
     )
 
@@ -71,15 +103,26 @@ def _normalized_weights(
 ) -> dict[str, float]:
     raw: dict[str, float] = {}
     for estimate in estimates:
-        confidence_weight = 0.5 + estimate.confidence
-        calibration_weight = 0.5 + estimate.estimated_calibration
+        confidence_weight = 0.5 + min(
+            estimate.confidence,
+            config.max_self_reported_confidence,
+        )
+        calibration_weight = 0.5 + min(
+            estimate.estimated_calibration,
+            config.max_self_reported_calibration,
+        )
         historical_weight = max(
             config.minimum_weight,
             config.agent_calibration_weights.get(estimate.agent_id, 1.0),
         )
         agent_prior_weight = max(config.minimum_weight, estimate.agent_weight)
-        sample_weight = math.sqrt(max(estimate.effective_sample_size, 1.0))
-        independence_weight = _independence_weight(estimate, estimates)
+        sample_weight = math.sqrt(
+            max(
+                min(estimate.effective_sample_size, config.max_self_reported_sample_size),
+                1.0,
+            )
+        )
+        independence_weight = _independence_weight(estimate, estimates, config)
         raw[estimate.agent_id] = max(
             config.minimum_weight,
             confidence_weight
@@ -96,10 +139,11 @@ def _normalized_weights(
 def _independence_weight(
     estimate: ForecastEstimate,
     estimates: tuple[ForecastEstimate, ...],
+    config: AggregatorConfig,
 ) -> float:
     this_evidence = set(estimate.evidence_ids)
     if not this_evidence:
-        return 1.0
+        return config.no_evidence_weight_multiplier
     overlaps: list[float] = []
     for other in estimates:
         if other.agent_id == estimate.agent_id:
@@ -112,6 +156,38 @@ def _independence_weight(
             overlaps.append(len(this_evidence & other_evidence) / len(union))
     max_overlap = max(overlaps, default=0.0)
     return max(0.4, 1.0 - 0.4 * max_overlap)
+
+
+def _evidence_gap_consensus_penalty(
+    estimates: tuple[ForecastEstimate, ...],
+    config: AggregatorConfig,
+) -> float:
+    empty_count = sum(1 for estimate in estimates if not estimate.evidence_ids)
+    if empty_count == 0:
+        return 0.0
+    empty_share = empty_count / len(estimates)
+    return config.no_evidence_consensus_penalty * empty_share
+
+
+def _source_overlap_consensus_penalty(
+    estimates: tuple[ForecastEstimate, ...],
+    config: AggregatorConfig,
+) -> float:
+    overlaps: list[float] = []
+    for index, estimate in enumerate(estimates):
+        left = set(estimate.evidence_ids)
+        if not left:
+            continue
+        for other in estimates[index + 1 :]:
+            right = set(other.evidence_ids)
+            if not right:
+                continue
+            union = left | right
+            if union:
+                overlaps.append(len(left & right) / len(union))
+    if not overlaps:
+        return 0.0
+    return config.source_overlap_consensus_penalty * statistics.mean(overlaps)
 
 
 def _trimmed_agent_ids(logits: dict[str, float], trim_fraction: float) -> tuple[str, ...]:

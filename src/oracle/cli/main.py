@@ -57,6 +57,7 @@ from oracle.persistence.session import (
     session_scope,
 )
 from oracle.reporting.markdown import render_markdown_report
+from oracle.research.gathering import ResearchGatheringError
 from oracle.research.llm import StructuredLLMResearchEngine
 from oracle.research.source_cache import SourceCache
 from oracle.tools.bootstrap import BootstrapResearchTool
@@ -252,7 +253,12 @@ def forecast(
                 forecasting_engine=_build_forecasting_engine(forecast_engine_choice, settings),
             ).run(identifier.ticker)
         )
-    except (KalshiClientError, GeminiClientError, ToolExecutionError) as exc:
+    except (
+        KalshiClientError,
+        GeminiClientError,
+        ResearchGatheringError,
+        ToolExecutionError,
+    ) as exc:
         raise typer.BadParameter(str(exc)) from exc
     if persist:
         engine = create_db_engine(settings.database.url)
@@ -316,6 +322,7 @@ def _build_research_engine(
         return DeterministicResearchEngine(
             source_cache=source_cache,
             tool_executor=tool_executor,
+            allow_bootstrap_fallback=True,
         )
     if choice == ResearchEngineChoice.LLM:
         return StructuredLLMResearchEngine(
@@ -323,6 +330,7 @@ def _build_research_engine(
             prompts=PromptRegistry.from_dir(Path("prompts")),
             source_cache=source_cache,
             tool_executor=tool_executor,
+            allow_bootstrap_fallback=settings.tools.bootstrap_enabled,
         )
     raise typer.BadParameter(f"unknown research engine: {choice}")
 

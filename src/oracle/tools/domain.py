@@ -254,8 +254,9 @@ class ESPNScoreboardTool:
         self._endpoint_base = endpoint_base.rstrip("/")
 
     async def run(self, request: ToolRequest) -> ToolResultPayload:
-        sport = _str_parameter(request.parameters.get("sport"), default="football")
-        league = _str_parameter(request.parameters.get("league"), default="nfl")
+        default_sport, default_league = _default_espn_sport_league(request.query)
+        sport = _str_parameter(request.parameters.get("sport"), default=default_sport)
+        league = _str_parameter(request.parameters.get("league"), default=default_league)
         max_events = _bounded_int_parameter(
             request.parameters.get("max_events"),
             default=25,
@@ -264,7 +265,9 @@ class ESPNScoreboardTool:
             name="max_events",
         )
         params: dict[str, str | int] = {"limit": max_events}
-        dates = _optional_str_parameter(request.parameters.get("dates"))
+        dates = _optional_str_parameter(request.parameters.get("dates")) or _default_espn_dates(
+            request.query
+        )
         if dates is not None:
             params["dates"] = dates
         endpoint = f"{self._endpoint_base}/{sport}/{league}/scoreboard"
@@ -540,11 +543,60 @@ def _espn_scoreboard_summary(
                 "id": _json_value(raw_event.get("id")),
                 "name": _json_value(raw_event.get("name")),
                 "date": _json_value(raw_event.get("date")),
+                "stage": _json_value(_event_stage(raw_event)),
                 "status": _json_value(_event_status(raw_event)),
                 "competitors": _json_value(_event_competitors(raw_event)),
             }
         )
     return {"events": events}
+
+
+def _default_espn_sport_league(query: str) -> tuple[str, str]:
+    normalized = query.lower()
+    if any(
+        term in normalized
+        for term in (
+            "world cup",
+            "fifa",
+            "soccer",
+            "uefa",
+            "euro",
+            "champions league",
+            "premier league",
+            "la liga",
+            "ligue 1",
+            "serie a",
+            "bundesliga",
+            "france national team",
+        )
+    ):
+        return "soccer", "fifa.world"
+    if "nba" in normalized or "basketball" in normalized:
+        return "basketball", "nba"
+    if "mlb" in normalized or "baseball" in normalized:
+        return "baseball", "mlb"
+    if "nhl" in normalized or "hockey" in normalized:
+        return "hockey", "nhl"
+    if re.search(r"\bncaaf\b|college football", normalized):
+        return "football", "college-football"
+    return "football", "nfl"
+
+
+def _default_espn_dates(query: str) -> str | None:
+    normalized = query.lower()
+    if "world cup" in normalized or "fifa" in normalized:
+        return "20260701-20260719"
+    return None
+
+
+def _event_stage(raw_event: dict[object, object]) -> str | None:
+    note = _first_str(raw_event, ("altGameNote",))
+    if note is not None:
+        return note
+    season = raw_event.get("season")
+    if isinstance(season, dict):
+        return _first_str(season, ("slug",))
+    return None
 
 
 def _event_status(raw_event: dict[object, object]) -> str | None:
@@ -575,6 +627,8 @@ def _event_competitors(raw_event: dict[object, object]) -> list[JsonValue]:
         competitors.append(
             {
                 "home_away": _json_value(raw_competitor.get("homeAway")),
+                "winner": _json_value(raw_competitor.get("winner")),
+                "advance": _json_value(raw_competitor.get("advance")),
                 "score": _json_value(raw_competitor.get("score")),
                 "team": _json_value(team.get("displayName") if isinstance(team, dict) else None),
             }

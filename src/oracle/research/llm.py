@@ -10,6 +10,7 @@ from oracle.llm.provider import StructuredLLMClient
 from oracle.market.schemas import ForecastQuestion
 from oracle.research.drafts import EvidenceGraphDraft, ResearchPlanDraft, ResearchTaskDraft
 from oracle.research.gathering import ResearchDocumentGatherer
+from oracle.research.planner import expand_tool_domains_for_text
 from oracle.research.schemas import ResearchPlan, ResearchTask
 from oracle.research.source_cache import CachedSourceDocument, SourceCache
 from oracle.tools.executor import ToolExecutor
@@ -55,11 +56,15 @@ class StructuredLLMResearchEngine:
         prompts: PromptRegistry,
         source_cache: SourceCache,
         tool_executor: ToolExecutor | None = None,
+        allow_bootstrap_fallback: bool = True,
     ) -> None:
         self._planner = StructuredLLMResearchPlanner(client=client, prompts=prompts)
         self._extractor = StructuredLLMEvidenceExtractor(client=client, prompts=prompts)
         self._source_cache = source_cache
-        self._gatherer = ResearchDocumentGatherer(tool_executor)
+        self._gatherer = ResearchDocumentGatherer(
+            tool_executor,
+            allow_bootstrap_fallback=allow_bootstrap_fallback,
+        )
 
     @property
     def tool_results(self) -> tuple[ToolExecutionResult, ...]:
@@ -144,7 +149,7 @@ def _task_from_draft(market_ticker: str, draft: ResearchTaskDraft) -> ResearchTa
         task_id=sha256_text(dedup_key)[:16],
         question=draft.question,
         priority=draft.priority,
-        tool_domains=draft.tool_domains,
+        tool_domains=expand_tool_domains_for_text(draft.tool_domains, draft.question),
         freshness_required=draft.freshness_required,
         dedup_key=dedup_key,
     )

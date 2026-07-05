@@ -10,6 +10,7 @@ from oracle.market.kalshi_client import KalshiClient
 from oracle.market.quarantine import assert_price_blind
 from oracle.orchestration.local import DeterministicResearchEngine
 from oracle.persistence.blob_store import BlobStore
+from oracle.research.gathering import ResearchDocumentGatherer, ResearchGatheringError
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 from oracle.research.source_cache import SourceCache, SourceDocument
 from oracle.tools.bootstrap import BootstrapResearchTool
@@ -191,6 +192,45 @@ async def test_research_engine_uses_tool_executor_cache(tmp_path: Path) -> None:
         first.fetches[0].metadata["tool_cache_key"]
         == second.fetches[0].metadata["tool_cache_key"]
     )
+
+
+async def test_research_gatherer_rejects_empty_live_research_without_bootstrap(
+    tmp_path: Path,
+) -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+    gatherer = ResearchDocumentGatherer(
+        ToolExecutor(
+            registry=ToolRegistry((spec,)),
+            tools=(EmptyTool(spec),),
+            cache=LocalToolCache(
+                root=tmp_path / "tool-cache",
+                blob_store=BlobStore(tmp_path / "tool-blobs"),
+            ),
+        ),
+        allow_bootstrap_fallback=False,
+    )
+    plan = ResearchPlan(
+        market_ticker="KXABC-26DEC31-T1",
+        tasks=(
+            ResearchTask(
+                task_id="task_1",
+                question="Find live evidence.",
+                priority=SourcePriority.PRIMARY,
+                tool_domains=("web",),
+                dedup_key="KXABC-26DEC31-T1:current",
+            ),
+        ),
+    )
+
+    with pytest.raises(ResearchGatheringError, match="no source documents"):
+        await gatherer.gather_documents(plan)
 
 
 async def test_web_fetch_tool_fetches_and_normalizes_html() -> None:
@@ -603,6 +643,73 @@ async def test_espn_scoreboard_tool_summarizes_events() -> None:
     assert result.raw_output["event_count"] == 1
 
 
+async def test_espn_scoreboard_tool_infers_soccer_fifa_for_world_cup_query() -> None:
+    spec = ToolSpec(
+        tool_id="espn_scoreboard",
+        domain="sports",
+        aliases=("espn",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "site.api.espn.com"
+        assert request.url.path.endswith("/soccer/fifa.world/scoreboard")
+        assert request.url.params["dates"] == "20260701-20260719"
+        return httpx.Response(
+            200,
+            json={
+                "events": [
+                    {
+                        "id": "760510",
+                        "name": "Morocco at France",
+                        "date": "2026-07-09T20:00Z",
+                        "altGameNote": "FIFA World Cup, Quarterfinals",
+                        "status": {"type": {"description": "Scheduled"}},
+                        "competitions": [
+                            {
+                                "competitors": [
+                                    {
+                                        "homeAway": "home",
+                                        "score": "0",
+                                        "winner": False,
+                                        "advance": True,
+                                        "team": {"displayName": "France"},
+                                    },
+                                    {
+                                        "homeAway": "away",
+                                        "score": "0",
+                                        "winner": False,
+                                        "advance": True,
+                                        "team": {"displayName": "Morocco"},
+                                    },
+                                ]
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await ESPNScoreboardTool(spec, client=client).run(
+            ToolRequest(
+                request_id="espn_world_cup",
+                tool_id="espn_scoreboard",
+                phase=ForecastPhase.BLIND,
+                query="Find current FIFA World Cup evidence for France.",
+            )
+        )
+
+    document = result.documents[0]
+    assert document.title == "ESPN scoreboard for soccer/fifa.world"
+    assert "Quarterfinals" in document.content
+    assert "France" in document.content
+    assert document.metadata["sport"] == "soccer"
+    assert document.metadata["league"] == "fifa.world"
+
+
 async def test_kalshi_metadata_tool_redacts_price_fields() -> None:
     spec = ToolSpec(
         tool_id="kalshi_market_metadata",
@@ -685,3 +792,12 @@ class FailingTool:
     async def run(self, request: ToolRequest) -> ToolResultPayload:
         del request
         raise RuntimeError("search unavailable")
+
+
+class EmptyTool:
+    def __init__(self, spec: ToolSpec) -> None:
+        self.spec = spec
+
+    async def run(self, request: ToolRequest) -> ToolResultPayload:
+        del request
+        return ToolResultPayload()

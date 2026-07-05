@@ -10,7 +10,11 @@ def estimate(
     probability: float,
     confidence: float = 0.7,
     agent_weight: float = 1.0,
+    effective_sample_size: float = 4.0,
+    estimated_calibration: float = 0.5,
+    evidence_ids: tuple[str, ...] | None = None,
 ) -> ForecastEstimate:
+    evidence = evidence_ids if evidence_ids is not None else (f"evidence-{agent_id}",)
     return ForecastEstimate(
         forecast_id=f"forecast-{agent_id}",
         agent_id=agent_id,
@@ -20,10 +24,11 @@ def estimate(
         interval_lower=max(0.0, probability - 0.1),
         interval_upper=min(1.0, probability + 0.1),
         confidence=confidence,
-        effective_sample_size=4.0,
+        effective_sample_size=effective_sample_size,
         agent_weight=agent_weight,
         reasoning_summary="Test forecast.",
-        evidence_ids=(f"evidence-{agent_id}",),
+        estimated_calibration=estimated_calibration,
+        evidence_ids=evidence,
     )
 
 
@@ -94,3 +99,57 @@ def test_aggregation_uses_agent_prior_weights() -> None:
     assert weighted.probability > unweighted.probability
     assert weighted.weights["high"] > unweighted.weights["high"]
     assert weighted.diagnostics["agent_prior_weights"] == {"low": 1.0, "high": 4.0}
+
+
+def test_aggregation_caps_uncalibrated_self_reported_weight() -> None:
+    result = aggregate_forecasts(
+        (
+            estimate("grounded", 0.2, confidence=0.5, effective_sample_size=4.0),
+            estimate(
+                "overstated",
+                0.8,
+                confidence=1.0,
+                effective_sample_size=1_000_000.0,
+                estimated_calibration=1.0,
+            ),
+        ),
+        ForecastPhase.BLIND_REVISION,
+    )
+
+    assert result.weights["overstated"] < 0.85
+    assert result.probability < 0.7
+    assert result.diagnostics["weight_caps"] == {
+        "max_self_reported_confidence": 0.75,
+        "max_self_reported_calibration": 0.75,
+        "max_self_reported_sample_size": 16.0,
+    }
+
+
+def test_aggregation_penalizes_consensus_when_forecasts_have_no_evidence() -> None:
+    result = aggregate_forecasts(
+        (
+            estimate("a", 0.42, evidence_ids=()),
+            estimate("b", 0.42, evidence_ids=()),
+            estimate("c", 0.42, evidence_ids=()),
+        ),
+        ForecastPhase.BLIND_REVISION,
+    )
+
+    assert result.consensus_level == 0.75
+    assert result.diagnostics["forecasts_without_evidence"] == ["a", "b", "c"]
+    assert result.diagnostics["evidence_gap_consensus_penalty"] == 0.25
+
+
+def test_aggregation_penalizes_market_aware_shared_evidence_consensus() -> None:
+    result = aggregate_forecasts(
+        (
+            estimate("a", 0.42, evidence_ids=("same",)),
+            estimate("b", 0.42, evidence_ids=("same",)),
+            estimate("c", 0.42, evidence_ids=("same",)),
+        ),
+        ForecastPhase.MARKET_AWARE,
+    )
+
+    assert result.consensus_level == 0.75
+    assert result.diagnostics["source_overlap_consensus_penalty"] == 0.15
+    assert result.diagnostics["market_aware_consensus_penalty"] == 0.10

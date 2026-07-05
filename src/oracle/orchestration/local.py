@@ -75,13 +75,17 @@ class DeterministicResearchEngine:
         source_cache: SourceCache | None = None,
         extractor: DeterministicEvidenceExtractor | None = None,
         tool_executor: ToolExecutor | None = None,
+        allow_bootstrap_fallback: bool = True,
     ) -> None:
         self._planner = planner or DeterministicResearchPlanner()
         self._source_cache = source_cache or SourceCache(
             BlobStore(Path(gettempdir()) / "oracle-research-cache")
         )
         self._extractor = extractor or DeterministicEvidenceExtractor()
-        self._gatherer = ResearchDocumentGatherer(tool_executor)
+        self._gatherer = ResearchDocumentGatherer(
+            tool_executor,
+            allow_bootstrap_fallback=allow_bootstrap_fallback,
+        )
 
     @property
     def tool_results(self) -> tuple[ToolExecutionResult, ...]:

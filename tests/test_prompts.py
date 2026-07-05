@@ -103,6 +103,57 @@ async def test_structured_llm_forecasting_engine_controls_ids_and_phases() -> No
     ]
 
 
+async def test_market_aware_forecast_caps_market_copying() -> None:
+    agent = AgentSpec(
+        agent_id="base_rate",
+        name="Base-rate forecaster",
+        role=AgentRole.BASE_RATE,
+    )
+    engine = StructuredLLMForecastingEngine(
+        client=MarketCopyingLLMClient(),
+        prompts=PromptRegistry.from_dir(Path("prompts")),
+        agents=(agent,),
+    )
+    question = ForecastQuestion(
+        market_ticker="KXABC-26DEC31-T1",
+        title="Will the event happen?",
+        proposition="Will the event happen?",
+        resolution_criteria="Resolves Yes if the event happens.",
+        settlement_sources=("Official source",),
+    )
+
+    forecasts = await engine.market_aware_revisions(
+        question,
+        EvidenceGraph(),
+        AggregationResult(
+            method="test",
+            phase=ForecastPhase.BLIND_REVISION,
+            probability=0.2,
+            interval_lower=0.12,
+            interval_upper=0.28,
+            weights={"base_rate": 1.0},
+            disagreement=0.0,
+            consensus_level=1.0,
+            diagnostics={},
+        ),
+        MarketReveal(
+            market_ticker="KXABC-26DEC31-T1",
+            revealed_at=utc_now(),
+            yes_bid=0.59,
+            yes_ask=0.61,
+            spread=0.02,
+            diagnostics={"volume": 2_000_000},
+        ),
+    )
+
+    forecast = forecasts[0]
+    assert forecast.probability <= 0.421
+    assert forecast.interval_lower <= forecast.probability <= forecast.interval_upper
+    assert forecast.confidence == 0.65
+    assert forecast.effective_sample_size == 8.0
+    assert "Engine bounded the market-aware probability" in forecast.reasoning_summary
+
+
 class FakeStructuredLLMClient:
     def __init__(self) -> None:
         self.calls: list[FakeCall] = []
@@ -149,6 +200,36 @@ class FakeStructuredLLMClient:
                     overconfidence_risk=0.7,
                     settlement_rule_risk=0.2,
                     recommended_revision="Widen interval.",
+                ),
+            )
+        raise AssertionError(f"unexpected response model: {response_model}")
+
+
+class MarketCopyingLLMClient:
+    async def complete_schema(
+        self,
+        *,
+        prompt_name: str,
+        prompt_version: str,
+        messages: tuple[str, ...],
+        response_model: type[T],
+        metadata: Mapping[str, JsonValue],
+    ) -> T:
+        del prompt_name, prompt_version, messages, metadata
+        if response_model is ForecastDraft:
+            return cast(
+                T,
+                ForecastDraft(
+                    probability=0.9,
+                    interval_lower=0.84,
+                    interval_upper=0.96,
+                    confidence=1.0,
+                    effective_sample_size=500.0,
+                    major_assumptions=("Market price is correct.",),
+                    key_uncertainties=("Market could be wrong.",),
+                    reasoning_summary="Copied the market price.",
+                    estimated_calibration=1.0,
+                    evidence_ids=(),
                 ),
             )
         raise AssertionError(f"unexpected response model: {response_model}")

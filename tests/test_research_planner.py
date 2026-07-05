@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from oracle.market.schemas import ForecastQuestion
-from oracle.research.planner import DeterministicResearchPlanner
+from oracle.research.planner import DeterministicResearchPlanner, expand_tool_domains_for_text
 
 
 def test_deterministic_research_planner_includes_question_domain_tags() -> None:
@@ -32,3 +32,28 @@ def test_deterministic_research_planner_infers_specialized_domains() -> None:
 
     assert all("finance" in task.tool_domains for task in plan.tasks)
     assert all("web" in task.tool_domains for task in plan.tasks)
+
+
+def test_deterministic_research_planner_preserves_market_context_in_queries() -> None:
+    plan = DeterministicResearchPlanner().plan(
+        ForecastQuestion(
+            market_ticker="KXMENWORLDCUP-26-FR",
+            title="Will France win the 2026 FIFA World Cup?",
+            proposition="France wins the 2026 FIFA World Cup.",
+            resolution_criteria="Resolves from FIFA tournament results.",
+            settlement_sources=("FIFA",),
+        )
+    )
+
+    assert all("France" in task.question for task in plan.tasks)
+    assert all("FIFA World Cup" in task.question for task in plan.tasks)
+    assert all("sports" in task.tool_domains for task in plan.tasks)
+
+
+def test_expand_tool_domains_for_text_adds_specialized_domains() -> None:
+    domains = expand_tool_domains_for_text(
+        ("web",),
+        "Find current FIFA World Cup evidence for France.",
+    )
+
+    assert domains == ("web", "sports")
