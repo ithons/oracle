@@ -2,6 +2,49 @@
 
 Research-grade forecasting pipeline for Kalshi markets.
 
+## Simple Use
+
+1. Install the local environment:
+
+```bash
+uv sync --all-groups
+```
+
+2. Check the app can load its config:
+
+```bash
+uv run oracle doctor
+```
+
+3. Run a forecast from a Kalshi ticker or URL:
+
+```bash
+uv run oracle forecast KXEXAMPLE-26JUN30-YES
+```
+
+For a local Kalshi market JSON fixture:
+
+```bash
+uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
+```
+
+4. Save a forecast run to the local SQLite database:
+
+```bash
+uv run oracle forecast KXEXAMPLE-26JUN30-YES --persist
+```
+
+5. Inspect saved runs in the local API:
+
+```bash
+uv run uvicorn oracle.api.app:app --reload
+```
+
+Then open `http://127.0.0.1:8000/`.
+
+By default, Oracle stores local state under `data/` and uses `data/oracle.sqlite3`.
+No Docker service is required.
+
 ## Current implementation
 
 This repo now contains the v1 architecture foundation:
