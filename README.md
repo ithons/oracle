@@ -44,8 +44,9 @@ This repo now contains the v1 architecture foundation:
 
 ```bash
 uv sync --all-groups
-docker compose up -d postgres
 ```
+
+The default database is `data/oracle.sqlite3`; no Docker service is required.
 
 ## Checks
 

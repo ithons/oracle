@@ -18,7 +18,7 @@ def test_build_settings_snapshot_redacts_database_url_and_keeps_env_names(
     tmp_path: Path,
 ) -> None:
     settings = Settings(
-        database=DatabaseSettings(url="postgresql://user:password@localhost/oracle"),
+        database=DatabaseSettings(url="sqlite+pysqlite:///data/oracle.sqlite3"),
         storage=StorageSettings(blob_dir=tmp_path / "blobs"),
         tools=ToolSettings(cache_dir=tmp_path / "cache"),
         kalshi=KalshiSettings(

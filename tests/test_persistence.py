@@ -27,12 +27,27 @@ from oracle.persistence.repositories import (
     ForecastRunRepository,
     build_config_hash,
 )
-from oracle.persistence.session import create_schema, create_session_factory, session_scope
+from oracle.persistence.session import (
+    create_db_engine,
+    create_schema,
+    create_session_factory,
+    session_scope,
+)
 from oracle.research.source_cache import SourceCache
 from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.registry import ToolRegistry, ToolSpec
+
+
+def test_create_db_engine_creates_sqlite_parent_directory(tmp_path: Path) -> None:
+    db_path = tmp_path / "nested" / "oracle.sqlite3"
+
+    engine = create_db_engine(f"sqlite+pysqlite:///{db_path}")
+    create_schema(engine)
+    engine.dispose()
+
+    assert db_path.exists()
 
 
 async def test_repository_persists_workflow_result() -> None:

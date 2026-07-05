@@ -1,5 +1,5 @@
 [database]
-url = "postgresql+psycopg://oracle:oracle@localhost:5432/oracle"
+url = "sqlite+pysqlite:///data/oracle.sqlite3"
 
 [storage]
 blob_dir = "data/blobs"
