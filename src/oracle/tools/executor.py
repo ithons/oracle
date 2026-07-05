@@ -71,7 +71,24 @@ class ToolExecutor:
         try:
             payload = await tool.run(request)
         except Exception as exc:
-            raise ToolExecutionError(f"tool execution failed: {spec.tool_id}") from exc
+            latency_ms = int((perf_counter() - started) * 1000)
+            error = f"{type(exc).__name__}: {exc}"
+            return ToolExecutionResult(
+                request=request,
+                visibility=visibility,
+                cache_key=cache_key,
+                cached=False,
+                succeeded=False,
+                error=error,
+                latency_ms=latency_ms,
+                artifact_hash=None,
+                payload=ToolResultPayload(
+                    raw_output={
+                        "error": error,
+                        "tool_id": spec.tool_id,
+                    }
+                ),
+            )
         latency_ms = int((perf_counter() - started) * 1000)
         entry = None
         if self._cache is not None and spec.cache_ttl_seconds > 0:

@@ -29,6 +29,8 @@ class ToolExecutionResult(OracleModel):
     visibility: VisibilityPhase
     cache_key: str
     cached: bool
+    succeeded: bool = True
+    error: str | None = None
     latency_ms: int
     artifact_hash: str | None
     cache_created_at: datetime | None = None

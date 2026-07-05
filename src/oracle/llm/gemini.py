@@ -16,7 +16,19 @@ from oracle.core.types import JsonValue
 
 T = TypeVar("T", bound=BaseModel)
 
-_STRIPPED_SCHEMA_KEYS = frozenset({"title", "$schema", "default", "examples"})
+_STRIPPED_SCHEMA_KEYS = frozenset(
+    {
+        "$defs",
+        "$schema",
+        "default",
+        "examples",
+        "exclusiveMaximum",
+        "exclusiveMinimum",
+        "maximum",
+        "minimum",
+        "title",
+    }
+)
 
 
 class GeminiClientError(RuntimeError):
@@ -181,9 +193,10 @@ class VertexGeminiStructuredClient:
                 response = await client.post(url, headers=headers, json=payload)
                 response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            detail = _http_error_detail(exc.response)
             raise GeminiClientError(
                 f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
-                f"HTTP {exc.response.status_code}"
+                f"HTTP {exc.response.status_code}{detail}"
             ) from exc
         except httpx.HTTPError as exc:
             raise GeminiClientError(
@@ -305,6 +318,30 @@ def _extract_text(payload: JsonValue) -> str:
     return "".join(part_texts)
 
 
+def _http_error_detail(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except json.JSONDecodeError:
+        text = response.text.strip()
+        return f": {text[:500]}" if text else ""
+    message = _google_error_message(payload)
+    if message is not None:
+        return f": {message[:500]}"
+    return f": {json.dumps(payload, sort_keys=True)[:500]}"
+
+
+def _google_error_message(payload: object) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return None
+    message = error.get("message")
+    if isinstance(message, str) and message.strip():
+        return message.strip()
+    return None
+
+
 def _texts_from_interaction_steps(steps: list[JsonValue]) -> list[str]:
     texts: list[str] = []
     for step in steps:
@@ -323,7 +360,31 @@ def _texts_from_interaction_steps(steps: list[JsonValue]) -> list[str]:
 
 
 def _sanitize_schema(schema: Mapping[str, Any]) -> JsonValue:
-    return _strip_schema_metadata(dict(schema))
+    schema_payload = dict(schema)
+    defs = schema_payload.get("$defs")
+    if not isinstance(defs, dict):
+        defs = {}
+    return _strip_schema_metadata(_inline_schema_refs(schema_payload, defs))
+
+
+def _inline_schema_refs(value: object, defs: Mapping[str, object]) -> JsonValue:
+    if isinstance(value, dict):
+        ref = value.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            ref_name = ref.removeprefix("#/$defs/")
+            target = defs.get(ref_name)
+            if isinstance(target, dict):
+                merged = dict(target)
+                for key, child in value.items():
+                    if key != "$ref":
+                        merged[key] = child
+                return _inline_schema_refs(merged, defs)
+        return {str(key): _inline_schema_refs(child, defs) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_inline_schema_refs(child, defs) for child in value]
+    if isinstance(value, str | int | float | bool) or value is None:
+        return value
+    return str(value)
 
 
 def _strip_schema_metadata(value: JsonValue) -> JsonValue:

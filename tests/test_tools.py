@@ -110,6 +110,41 @@ async def test_tool_executor_rejects_blind_price_tool(tmp_path: Path) -> None:
     assert tool.calls == 0
 
 
+async def test_tool_executor_records_failed_tool_results(tmp_path: Path) -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+    executor = ToolExecutor(
+        registry=ToolRegistry((spec,)),
+        tools=(FailingTool(spec),),
+        cache=LocalToolCache(
+            root=tmp_path / "tool-cache",
+            blob_store=BlobStore(tmp_path / "blobs"),
+        ),
+    )
+
+    result = await executor.execute(
+        ToolRequest(
+            request_id="request_1",
+            tool_id="web_search",
+            phase=ForecastPhase.BLIND,
+            query="current evidence",
+        )
+    )
+
+    assert not result.succeeded
+    assert not result.cached
+    assert result.artifact_hash is None
+    assert result.payload.documents == ()
+    assert result.error == "RuntimeError: search unavailable"
+    assert result.payload.raw_output["error"] == "RuntimeError: search unavailable"
+
+
 async def test_research_engine_uses_tool_executor_cache(tmp_path: Path) -> None:
     spec = ToolSpec(
         tool_id="web_search",
@@ -641,3 +676,12 @@ class FakeTool:
             ),
             raw_output={"calls": self.calls},
         )
+
+
+class FailingTool:
+    def __init__(self, spec: ToolSpec) -> None:
+        self.spec = spec
+
+    async def run(self, request: ToolRequest) -> ToolResultPayload:
+        del request
+        raise RuntimeError("search unavailable")

@@ -228,7 +228,7 @@ class ForecastRunRepository:
                     phase=result.request.phase.value,
                     input_hash=sha256_json(_json_value(result.request.model_dump(mode="json"))),
                     output_hash=output_hash,
-                    error=None,
+                    error=result.error,
                     latency_ms=result.latency_ms,
                 )
             )

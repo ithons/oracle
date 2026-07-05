@@ -17,6 +17,7 @@ from oracle.llm.gemini import (
     vertex_project_from_settings,
     vertex_quota_project_from_settings,
 )
+from oracle.research.drafts import ResearchPlanDraft
 
 
 async def test_vertex_gemini_client_posts_generate_content_request() -> None:
@@ -86,6 +87,10 @@ async def test_vertex_gemini_client_posts_generate_content_request() -> None:
     assert payload["contents"][0]["parts"][0]["text"] == "Return JSON."
     assert payload["generationConfig"]["responseMimeType"] == "application/json"
     assert payload["generationConfig"]["responseSchema"]["type"] == "object"
+    schema_text = json.dumps(payload["generationConfig"]["responseSchema"])
+    assert "exclusiveMinimum" not in schema_text
+    assert "minimum" not in schema_text
+    assert "maximum" not in schema_text
     assert result.probability == 0.71
     assert result.reasoning_summary == "Evidence favors Yes."
 
@@ -135,6 +140,50 @@ async def test_vertex_gemini_client_uses_global_host_for_global_location() -> No
         "https://aiplatform.googleapis.com/v1/projects/test-project/locations/global/"
         "publishers/google/models/gemini-test:generateContent"
     )
+
+
+async def test_vertex_gemini_client_inlines_schema_refs() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["payload"] = json.loads(request.content)
+        return httpx.Response(
+            status_code=200,
+            json={
+                "output_text": json.dumps(
+                    {
+                        "tasks": [
+                            {
+                                "key": "current_state",
+                                "question": "Find current evidence.",
+                                "priority": "primary",
+                            }
+                        ]
+                    }
+                )
+            },
+        )
+
+    client = VertexGeminiStructuredClient(
+        model="gemini-test",
+        project="test-project",
+        location="global",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(handler),
+    )
+
+    await client.complete_schema(
+        prompt_name="research_plan",
+        prompt_version="1",
+        messages=("Return JSON.",),
+        response_model=ResearchPlanDraft,
+        metadata={},
+    )
+
+    schema_text = json.dumps(captured["payload"]["generationConfig"]["responseSchema"])
+    assert "$defs" not in schema_text
+    assert "$ref" not in schema_text
+    assert "current_state" not in schema_text
 
 
 async def test_vertex_gemini_client_rejects_invalid_model_json() -> None:
