@@ -77,7 +77,18 @@ uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --persist
 ```
 
-6. Inspect saved runs in the local API:
+6. Run the edge-audit experiment:
+
+```bash
+uv run oracle experiment edge-audit config/experiments/edge_audit_v1.toml --persist
+```
+
+This runs the normal forecast pipeline on a basket of markets, keeps the
+production recommendation unchanged, records shadow policies, and writes JSONL
+results under `data/experiments/edge_audit_v1/`. Use `--limit 3` for a shorter
+trial run.
+
+7. Inspect saved runs in the local API:
 
 ```bash
 uv run uvicorn oracle.api.app:app --reload
@@ -108,6 +119,8 @@ This repo now contains the v1 architecture foundation:
 - opt-in Wikipedia, Open-Meteo, Federal Register, arXiv, SEC, and ESPN domain research tools
 - robust log-odds forecast aggregation
 - fee-aware recommendation math
+- edge-audit diagnostics and shadow recommendation policies
+- fixed edge-audit experiment basket with runtime market replacement
 - deterministic backtest replay from JSONL files, manifests, or shard directories
 - replay dataset metadata in backtest summaries for calibration provenance
 - backtest dataset validation for duplicates, scoreability, and temporal leakage
@@ -155,6 +168,8 @@ uv run oracle forecast KXEXAMPLE-26JUN30-YES
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --smoke-test
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
 uv run oracle forecast KXEXAMPLE-26JUN30-YES --engine llm --research-engine llm
+uv run oracle experiment edge-audit config/experiments/edge_audit_v1.toml --persist
+uv run oracle experiment edge-audit config/experiments/edge_audit_v1.toml --limit 3
 uv run oracle record-outcome KXEXAMPLE-26JUN30-YES yes
 uv run oracle evaluate-run <run-id>
 uv run oracle watch-outcomes

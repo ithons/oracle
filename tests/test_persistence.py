@@ -85,6 +85,8 @@ async def test_repository_persists_workflow_result() -> None:
     assert run.market_ticker == "KXABC-26DEC31-T1"
     assert len(aggregations) == 2
     assert len(recommendations) == 1
+    assert "edge_audit" in recommendations[0].diagnostics
+    assert "shadow_policies" in recommendations[0].diagnostics
 
 
 def test_config_snapshot_repository_persists_payload() -> None:

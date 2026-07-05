@@ -22,6 +22,15 @@ from oracle.evaluation.backtest import (
 )
 from oracle.evaluation.schemas import MarketOutcome
 from oracle.evaluation.watcher import KalshiOutcomeProvider, watch_resolved_outcomes
+from oracle.experiments.edge_audit import (
+    EdgeAuditFailure,
+    build_experiment_summary,
+    load_edge_audit_config,
+    record_from_result,
+    render_edge_audit_table,
+    resolve_edge_audit_ticker,
+    write_jsonl_record,
+)
 from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
 from oracle.forecasting.roster import load_agent_roster
 from oracle.llm.gemini import (
@@ -42,7 +51,7 @@ from oracle.orchestration.local import (
     DeterministicResearchEngine,
     StaticMarketClient,
 )
-from oracle.orchestration.workflow import OracleWorkflow
+from oracle.orchestration.workflow import ForecastRunResult, OracleWorkflow
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.repositories import (
     ConfigSnapshotRepository,
@@ -79,6 +88,8 @@ from oracle.tools.registry import ToolRegistry, ToolSpec
 from oracle.tools.web import JsonWebSearchTool, WebFetchTool
 
 app = typer.Typer(no_args_is_help=True)
+experiment_app = typer.Typer(no_args_is_help=True)
+app.add_typer(experiment_app, name="experiment")
 
 
 class ForecastEngineChoice(StrEnum):
@@ -280,27 +291,160 @@ def forecast(
     ) as exc:
         raise typer.BadParameter(str(exc)) from exc
     if persist:
-        engine = create_db_engine(settings.database.url)
-        create_schema(engine)
-        factory = create_session_factory(engine)
         run_id = build_run_id(identifier.ticker, result.model_dump(mode="json"))
-        config_snapshot = build_settings_snapshot(settings)
-        with session_scope(factory) as session:
-            config_hash = ConfigSnapshotRepository(session).save(config_snapshot)
-            if isinstance(market_client, LiveKalshiMarketClient):
-                snapshot_repository = MarketSnapshotRepository(session, blob_store)
-                for ingestion in market_client.ingestions:
-                    snapshot_repository.save_ingestion(ingestion)
-            ForecastRunRepository(session, blob_store).save_result(
-                run_id=run_id,
-                config_hash=config_hash,
-                result=result,
-            )
+        _persist_forecast_result(
+            settings=settings,
+            blob_store=blob_store,
+            market_client=market_client,
+            run_id=run_id,
+            result=result,
+        )
         typer.echo(f"persisted run: {run_id}")
     if json_output:
         typer.echo(result.model_dump_json(indent=2))
     else:
         typer.echo(render_terminal_report(result))
+
+
+@experiment_app.command("edge-audit")
+def edge_audit_experiment(
+    config_path: Annotated[
+        Path,
+        typer.Argument(help="Edge audit experiment TOML config."),
+    ],
+    persist: Annotated[
+        bool,
+        typer.Option(
+            "--persist/--no-persist",
+            help="Persist each normal forecast run before writing experiment records.",
+        ),
+    ] = False,
+    limit: Annotated[
+        int | None,
+        typer.Option("--limit", min=1, help="Run only the first N configured markets."),
+    ] = None,
+    verbose: Annotated[
+        bool,
+        typer.Option(
+            "--verbose/--quiet",
+            help="Show per-stage forecast telemetry for each market.",
+        ),
+    ] = False,
+    forecast_engine_choice: Annotated[
+        ForecastEngineChoice,
+        typer.Option(
+            "--engine",
+            help="Forecasting engine to use.",
+        ),
+    ] = ForecastEngineChoice.LLM,
+    research_engine_choice: Annotated[
+        ResearchEngineChoice,
+        typer.Option(
+            "--research-engine",
+            help="Research planning and evidence extraction engine to use.",
+        ),
+    ] = ResearchEngineChoice.LLM,
+) -> None:
+    try:
+        experiment_config = load_edge_audit_config(config_path)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    settings = load_settings()
+    _validate_real_forecast_mode(
+        forecast_engine_choice=forecast_engine_choice,
+        research_engine_choice=research_engine_choice,
+        settings=settings,
+    )
+    blob_store = BlobStore(settings.storage.blob_dir)
+    records = []
+    failures: list[EdgeAuditFailure] = []
+    started = utc_now().strftime("%Y%m%dT%H%M%SZ")
+    output_path = (
+        experiment_config.output_dir
+        / f"{experiment_config.experiment_id}_{started}.jsonl"
+    )
+    specs = experiment_config.markets[:limit] if limit is not None else experiment_config.markets
+    lister = KalshiClient(
+        base_url=settings.kalshi.base_url,
+        timeout_seconds=settings.kalshi.timeout_seconds,
+    )
+    for index, spec in enumerate(specs, start=1):
+        typer.echo(
+            f"[{index}/{len(specs)}] {spec.ticker}"
+            + (f" ({spec.label})" if spec.label else ""),
+            err=True,
+        )
+        resolved_ticker: str | None = None
+        try:
+            resolved_ticker = asyncio.run(resolve_edge_audit_ticker(spec, lister))
+            if resolved_ticker != spec.ticker:
+                typer.echo(f"  using open substitute: {resolved_ticker}", err=True)
+            market_client = _build_market_client(
+                identifier_ticker=resolved_ticker,
+                market_json=None,
+                settings=settings,
+                blob_store=blob_store,
+            )
+            result = asyncio.run(
+                OracleWorkflow(
+                    market_client=market_client,
+                    research_engine=_build_research_engine(
+                        research_engine_choice,
+                        settings,
+                        blob_store,
+                    ),
+                    forecasting_engine=_build_forecasting_engine(
+                        forecast_engine_choice,
+                        settings,
+                    ),
+                    telemetry_sink=ConsoleTelemetrySink() if verbose else None,
+                ).run(resolved_ticker)
+            )
+            run_id = build_run_id(resolved_ticker, result.model_dump(mode="json"))
+            if persist:
+                _persist_forecast_result(
+                    settings=settings,
+                    blob_store=blob_store,
+                    market_client=market_client,
+                    run_id=run_id,
+                    result=result,
+                )
+            record = record_from_result(
+                experiment_id=experiment_config.experiment_id,
+                requested_ticker=spec.ticker,
+                run_id=run_id,
+                result=result,
+                label=spec.label,
+                domain=spec.domain,
+            )
+            write_jsonl_record(output_path, record)
+            records.append(record)
+        except (
+            KalshiClientError,
+            GeminiClientError,
+            ResearchGatheringError,
+            ToolExecutionError,
+            ValueError,
+        ) as exc:
+            failures.append(
+                EdgeAuditFailure(
+                    requested_ticker=spec.ticker,
+                    resolved_ticker=resolved_ticker,
+                    error_type=type(exc).__name__,
+                    message=str(exc),
+                )
+            )
+            typer.echo(f"  failed: {type(exc).__name__}: {exc}", err=True)
+    summary = build_experiment_summary(
+        experiment_id=experiment_config.experiment_id,
+        output_path=output_path,
+        records=records,
+        failures=failures,
+        min_valid_markets=experiment_config.min_valid_markets,
+    )
+    typer.echo(render_edge_audit_table(records, summary))
+    if not summary.success:
+        raise typer.Exit(1)
 
 
 def _build_market_client(
@@ -328,6 +472,31 @@ def _build_market_client(
         ),
         blob_store=blob_store,
     )
+
+
+def _persist_forecast_result(
+    *,
+    settings: Settings,
+    blob_store: BlobStore,
+    market_client: StaticMarketClient | LiveKalshiMarketClient,
+    run_id: str,
+    result: ForecastRunResult,
+) -> None:
+    engine = create_db_engine(settings.database.url)
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    config_snapshot = build_settings_snapshot(settings)
+    with session_scope(factory) as session:
+        config_hash = ConfigSnapshotRepository(session).save(config_snapshot)
+        if isinstance(market_client, LiveKalshiMarketClient):
+            snapshot_repository = MarketSnapshotRepository(session, blob_store)
+            for ingestion in market_client.ingestions:
+                snapshot_repository.save_ingestion(ingestion)
+        ForecastRunRepository(session, blob_store).save_result(
+            run_id=run_id,
+            config_hash=config_hash,
+            result=result,
+        )
 
 
 def _build_research_engine(

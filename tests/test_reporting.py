@@ -76,6 +76,8 @@ async def test_terminal_report_is_compact_and_readable() -> None:
     assert "PROBABILITY\n" in report
     assert "Raw blind:" in report
     assert "Final:" in report
+    assert "EDGE AUDIT\n" in report
+    assert "Shadow policies:" in report
     assert "AGENTS\n" in report
     assert "| Agent |" not in report
     assert "| Raw blind |" not in report

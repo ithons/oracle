@@ -63,6 +63,25 @@ class KalshiClient:
         payload = await self.get_orderbook_payload(ticker)
         return sha256_json(cast(JsonValue, payload))
 
+    async def get_markets_payload(
+        self,
+        *,
+        status: str | None = None,
+        series_ticker: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, JsonValue]:
+        params: QueryParams = {}
+        if status is not None:
+            params["status"] = status
+        if series_ticker is not None:
+            params["series_ticker"] = series_ticker
+        if limit is not None:
+            params["limit"] = limit
+        if cursor is not None:
+            params["cursor"] = cursor
+        return await self._get_json("/markets", params=params)
+
     async def _get_json(
         self,
         path: str,

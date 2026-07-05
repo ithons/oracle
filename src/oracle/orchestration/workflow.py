@@ -188,7 +188,12 @@ class OracleWorkflow:
         final_recommendation = self._run_sync_stage(
             "recommendation",
             ticker,
-            lambda: recommend(final_aggregation, reveal, self._recommendation_config),
+            lambda: recommend(
+                final_aggregation,
+                reveal,
+                self._recommendation_config,
+                raw_aggregation=raw_aggregation,
+            ),
         )
         return ForecastRunResult(
             question=question,

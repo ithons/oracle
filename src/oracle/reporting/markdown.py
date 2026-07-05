@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import textwrap
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from urllib.parse import urlparse
 
@@ -53,6 +53,7 @@ def render_terminal_report(result: ForecastRunResult, *, width: int = 100) -> st
         f"Conservative edge: {_format_signed_probability(result.recommendation.conservative_edge)}",
         f"Confidence: {_format_probability(result.recommendation.confidence)}",
         f"Liquidity: {result.recommendation.liquidity_note or 'not specified'}",
+        *_edge_audit_lines(result.recommendation.diagnostics),
         "",
         "RESEARCH",
         "-" * 8,
@@ -247,6 +248,80 @@ def _tool_summary_line(result: ForecastRunResult) -> str:
     return "Tools: " + "; ".join(parts)
 
 
+def _edge_audit_lines(diagnostics: dict[str, JsonValue]) -> list[str]:
+    audit = diagnostics.get("edge_audit")
+    if not isinstance(audit, dict):
+        return []
+    primary_reason = audit.get("primary_rejection_reason")
+    primary_side = audit.get("primary_blocked_side")
+    lines = ["", "EDGE AUDIT", "-" * 10]
+    if isinstance(primary_reason, str):
+        lines.append(
+            "NO EDGE because: "
+            + _friendly_rejection_reason(primary_reason)
+            + (f" {primary_side}" if isinstance(primary_side, str) else "")
+        )
+    else:
+        lines.append("NO EDGE because: not applicable, production found an actionable edge")
+    yes = audit.get("yes")
+    no = audit.get("no")
+    if isinstance(yes, dict):
+        lines.append(_side_audit_line("YES", yes))
+    if isinstance(no, dict):
+        lines.append(_side_audit_line("NO", no))
+    shadow = diagnostics.get("shadow_policies")
+    if isinstance(shadow, list):
+        lines.append("Shadow policies: " + _shadow_policy_line(shadow))
+    return lines
+
+
+def _side_audit_line(label: str, audit: dict[str, JsonValue]) -> str:
+    return (
+        f"{label}: point edge {_format_optional_signed_probability(audit.get('expected_edge'))}, "
+        "conservative edge "
+        f"{_format_optional_signed_probability(audit.get('conservative_edge'))}, "
+        "break-even "
+        f"{_format_optional_probability(audit.get('break_even_probability'))}, "
+        "actionable "
+        f"{_format_optional_probability(audit.get('actionable_probability'))}"
+    )
+
+
+def _shadow_policy_line(policies: Sequence[JsonValue]) -> str:
+    parts: list[str] = []
+    for item in policies:
+        if not isinstance(item, dict):
+            continue
+        policy_id = item.get("policy_id")
+        action = item.get("action")
+        if isinstance(policy_id, str) and isinstance(action, str):
+            parts.append(f"{_short_policy_id(policy_id)}={action}")
+    return ", ".join(parts) if parts else "none recorded"
+
+
+def _friendly_rejection_reason(reason: str) -> str:
+    labels = {
+        "NO_BELIEF_EDGE": "no belief edge",
+        "UNCERTAINTY_BLOCKED": "uncertainty blocked",
+        "SPREAD_FEE_BLOCKED": "spread or fee blocked",
+        "LIQUIDITY_BLOCKED": "liquidity blocked",
+        "MISSING_EXECUTABLE_PRICE": "missing executable price",
+        "MARKET_PULL_COLLAPSED_EDGE": "market pull collapsed edge",
+    }
+    return labels.get(reason, reason.lower().replace("_", " "))
+
+
+def _short_policy_id(policy_id: str) -> str:
+    labels = {
+        "current_conservative": "current",
+        "point_edge_only": "point",
+        "half_interval": "half",
+        "raw_blind_only": "raw",
+        "no_depth_allowed": "no-depth",
+    }
+    return labels.get(policy_id, policy_id)
+
+
 def _forecast_transition_block(
     forecast: ForecastEstimate,
     *,
@@ -423,6 +498,18 @@ def _format_probability(value: float | None) -> str:
 
 def _format_signed_probability(value: float) -> str:
     return f"{value:+.2%}"
+
+
+def _format_optional_signed_probability(value: object) -> str:
+    if not isinstance(value, int | float):
+        return "n/a"
+    return f"{float(value):+.2%}"
+
+
+def _format_optional_probability(value: object) -> str:
+    if not isinstance(value, int | float):
+        return "n/a"
+    return _format_probability(float(value))
 
 
 def _format_number(value: float | None) -> str:

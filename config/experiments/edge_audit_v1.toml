@@ -1,0 +1,103 @@
+experiment_id = "edge_audit_v1"
+output_dir = "data/experiments/edge_audit_v1"
+min_valid_markets = 12
+
+[[markets]]
+ticker = "KXPRESPERSON-28-GNEWS"
+label = "Politics long horizon"
+domain = "politics"
+series_ticker = "KXPRESPERSON"
+replacements = ["KXPRESPERSON-28-JOSS", "KXPRESPERSON-28-MKEL"]
+
+[[markets]]
+ticker = "KXMENWORLDCUP-26-FR"
+label = "World Cup outright France"
+domain = "sports"
+series_ticker = "KXMENWORLDCUP"
+replacements = ["KXMENWORLDCUP-26-PT", "KXMENWORLDCUP-26-US"]
+
+[[markets]]
+ticker = "KXMENWORLDCUP-26-PT"
+label = "World Cup outright Portugal"
+domain = "sports"
+series_ticker = "KXMENWORLDCUP"
+replacements = ["KXMENWORLDCUP-26-US", "KXMENWORLDCUP-26-MA"]
+
+[[markets]]
+ticker = "KXWCADVANCE-26JUL09FRAMAR-FRA"
+label = "World Cup advance France"
+domain = "sports"
+series_ticker = "KXWCADVANCE"
+replacements = ["KXWCADVANCE-26JUL06PORESP-ESP", "KXWCADVANCE-26JUL06PORESP-POR"]
+
+[[markets]]
+ticker = "KXWCADVANCE-26JUL09FRAMAR-MAR"
+label = "World Cup advance Morocco"
+domain = "sports"
+series_ticker = "KXWCADVANCE"
+replacements = ["KXWCADVANCE-26JUL06PORESP-POR", "KXWCADVANCE-26JUL06PORESP-ESP"]
+
+[[markets]]
+ticker = "KXLOWTATL-26JUL06-B75.5"
+label = "Atlanta low temperature below 75.5"
+domain = "weather"
+series_ticker = "KXLOWTATL"
+replacements = ["KXLOWTATL-26JUL06-B73.5", "KXLOWTATL-26JUL07-B75.5"]
+
+[[markets]]
+ticker = "KXLOWTATL-26JUL06-B73.5"
+label = "Atlanta low temperature below 73.5"
+domain = "weather"
+series_ticker = "KXLOWTATL"
+replacements = ["KXLOWTATL-26JUL06-B75.5", "KXLOWTATL-26JUL07-B73.5"]
+
+[[markets]]
+ticker = "KXATPMATCH-26JUL06FRIBUB-FRI"
+label = "ATP match FRI"
+domain = "sports"
+series_ticker = "KXATPMATCH"
+replacements = ["KXATPMATCH-26JUL06FRIBUB-BUB"]
+
+[[markets]]
+ticker = "KXATPMATCH-26JUL06FRIBUB-BUB"
+label = "ATP match BUB"
+domain = "sports"
+series_ticker = "KXATPMATCH"
+replacements = ["KXATPMATCH-26JUL06FRIBUB-FRI"]
+
+[[markets]]
+ticker = "KXETHMAXY-27JAN01-4000.00"
+label = "ETH yearly maximum above 4000"
+domain = "crypto"
+series_ticker = "KXETHMAXY"
+
+[[markets]]
+ticker = "KXWTIMIN-26DEC31-T60"
+label = "WTI oil minimum below 60"
+domain = "commodities"
+series_ticker = "KXWTIMIN"
+
+[[markets]]
+ticker = "KXDEFGDP-26OCT20-T5"
+label = "Deficit GDP share above 5"
+domain = "macro"
+series_ticker = "KXDEFGDP"
+
+[[markets]]
+ticker = "KXTESLAROADSTER-27"
+label = "Tesla Roadster by 2027"
+domain = "company"
+series_ticker = "KXTESLAROADSTER"
+
+[[markets]]
+ticker = "KXREACTOR-26DEC31"
+label = "Reactor regulatory science"
+domain = "regulatory"
+series_ticker = "KXREACTOR"
+
+[[markets]]
+ticker = "KXOSCARACTR-27-SAN"
+label = "Oscar actor"
+domain = "entertainment"
+series_ticker = "KXOSCARACTR"
+replacements = ["KXOSCARACTR-27-REN"]

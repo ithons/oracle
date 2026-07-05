@@ -1,0 +1,142 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from oracle.core.types import JsonValue, RecommendationAction
+from oracle.experiments.edge_audit import (
+    EdgeAuditExperimentConfig,
+    EdgeAuditMarketSpec,
+    build_experiment_summary,
+    record_from_result,
+    render_edge_audit_table,
+    resolve_edge_audit_ticker,
+    shadow_policy_return,
+    write_jsonl_record,
+)
+from oracle.market.schemas import KalshiMarket, PriceSnapshot
+from oracle.orchestration.local import (
+    DeterministicForecastingEngine,
+    DeterministicResearchEngine,
+    StaticMarketClient,
+)
+from oracle.orchestration.workflow import OracleWorkflow
+from oracle.recommendation.schemas import ShadowPolicyId, ShadowPolicyResult
+
+
+class FakeListingClient:
+    async def get_markets_payload(
+        self,
+        *,
+        status: str | None = None,
+        series_ticker: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, JsonValue]:
+        return {
+            "markets": [
+                {
+                    "ticker": "KXSERIES-ALT",
+                    "yes_bid": 40,
+                    "yes_ask": 45,
+                    "no_bid": 55,
+                    "no_ask": 60,
+                },
+                {
+                    "ticker": "KXSERIES-OTHER",
+                    "yes_bid": 0,
+                    "yes_ask": 1,
+                },
+            ]
+        }
+
+
+async def test_resolve_edge_audit_ticker_uses_open_replacement() -> None:
+    spec = EdgeAuditMarketSpec(
+        ticker="KXSERIES-CLOSED",
+        series_ticker="KXSERIES",
+        replacements=("KXSERIES-ALT",),
+    )
+
+    resolved = await resolve_edge_audit_ticker(spec, FakeListingClient())
+
+    assert resolved == "KXSERIES-ALT"
+
+
+async def test_edge_audit_record_jsonl_and_table(tmp_path: Path) -> None:
+    result = await OracleWorkflow(
+        market_client=StaticMarketClient(
+            KalshiMarket(
+                ticker="KXABC-26DEC31-T1",
+                event_ticker="KXABC",
+                title="Will the event happen?",
+                rules_primary="Resolves Yes if the event happens.",
+                settlement_sources=("Official source",),
+                price_snapshot=PriceSnapshot(
+                    yes_bid=0.4,
+                    yes_ask=0.44,
+                    no_bid=0.55,
+                    no_ask=0.6,
+                    liquidity=100.0,
+                ),
+            )
+        ),
+        research_engine=DeterministicResearchEngine(),
+        forecasting_engine=DeterministicForecastingEngine(),
+    ).run("KXABC-26DEC31-T1")
+    record = record_from_result(
+        experiment_id="edge_audit_test",
+        requested_ticker="KXABC-26DEC31-T1",
+        run_id="run_1",
+        result=result,
+        label="test market",
+        domain="test",
+    )
+    path = tmp_path / "audit.jsonl"
+
+    write_jsonl_record(path, record)
+    summary = build_experiment_summary(
+        experiment_id="edge_audit_test",
+        output_path=path,
+        records=(record,),
+        failures=(),
+        min_valid_markets=1,
+    )
+    table = render_edge_audit_table((record,), summary)
+
+    assert path.read_text(encoding="utf-8").count("\n") == 1
+    assert summary.success
+    assert "EDGE AUDIT EXPERIMENT" in table
+    assert "KXABC-26DEC31-T1" in table
+    assert "Shadow policy actions:" in table
+    assert "edge_audit" in record.recommendation_diagnostics
+
+
+def test_shadow_policy_return_scores_paper_trade() -> None:
+    buy_yes = ShadowPolicyResult(
+        policy_id=ShadowPolicyId.POINT_EDGE_ONLY,
+        action=RecommendationAction.BUY_YES,
+        executable_price=0.35,
+    )
+    buy_no = ShadowPolicyResult(
+        policy_id=ShadowPolicyId.POINT_EDGE_ONLY,
+        action=RecommendationAction.BUY_NO,
+        executable_price=0.4,
+    )
+    no_edge = ShadowPolicyResult(
+        policy_id=ShadowPolicyId.POINT_EDGE_ONLY,
+        action=RecommendationAction.NO_EDGE,
+    )
+
+    assert shadow_policy_return(buy_yes, outcome=True, fee_per_contract=0.01) == 0.64
+    assert shadow_policy_return(buy_yes, outcome=False, fee_per_contract=0.01) == -0.36
+    assert shadow_policy_return(buy_no, outcome=False) == 0.6
+    assert shadow_policy_return(no_edge, outcome=True) is None
+
+
+def test_edge_audit_config_requires_markets() -> None:
+    config = EdgeAuditExperimentConfig(
+        experiment_id="edge_audit_test",
+        markets=(EdgeAuditMarketSpec(ticker="KXABC-26DEC31-T1"),),
+    )
+
+    assert config.markets[0].ticker == "KXABC-26DEC31-T1"
