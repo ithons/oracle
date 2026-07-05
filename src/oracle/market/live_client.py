@@ -22,6 +22,7 @@ class LiveKalshiMarketClient:
         self._include_orderbook_on_reveal = include_orderbook_on_reveal
         self._reveal_orderbook_depth = reveal_orderbook_depth
         self._ingestions: list[MarketIngestionResult] = []
+        self._resolved_tickers: dict[str, str] = {}
 
     @property
     def ingestions(self) -> tuple[MarketIngestionResult, ...]:
@@ -34,11 +35,13 @@ class LiveKalshiMarketClient:
             include_orderbook=False,
         )
         self._ingestions.append(result)
+        self._resolved_tickers[ticker] = result.market.ticker
         return result.market
 
     async def reveal_market(self, ticker: str) -> MarketReveal:
+        resolved_ticker = self._resolved_tickers.get(ticker, ticker)
         result = await self._ingestion.ingest_live(
-            ticker=ticker,
+            ticker=resolved_ticker,
             client=self._client,
             include_orderbook=self._include_orderbook_on_reveal,
             orderbook_depth=self._reveal_orderbook_depth,

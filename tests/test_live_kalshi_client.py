@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from oracle.core.types import VisibilityPhase
-from oracle.market.kalshi_client import KalshiClient
+from oracle.market.kalshi_client import KalshiClient, KalshiClientError
 from oracle.market.live_client import LiveKalshiMarketClient
 from oracle.persistence.blob_store import BlobStore
 
@@ -80,3 +80,153 @@ async def test_live_kalshi_market_client_reveals_prices_after_market_fetch(
         VisibilityPhase.PRIVATE,
         VisibilityPhase.MARKET_VISIBLE,
     )
+
+
+async def test_kalshi_client_falls_back_to_single_market_event() -> None:
+    calls: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.path, request.url.params.get("with_nested_markets")))
+        if request.url.path.endswith("/markets/KXEVENT-26"):
+            return httpx.Response(status_code=404, json={"error": "not found"})
+        if request.url.path.endswith("/events/KXEVENT-26"):
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "event": {
+                        "event_ticker": "KXEVENT-26",
+                        "category": "Sports",
+                        "settlement_sources": [
+                            {"name": "Official source", "url": "https://example.test/rules"}
+                        ],
+                    },
+                    "markets": [
+                        {
+                            "ticker": "KXEVENT-26-YES",
+                            "event_ticker": "KXEVENT-26",
+                            "title": "Will the event happen?",
+                            "rules_primary": "Resolves Yes if the event happens.",
+                            "yes_bid": 40,
+                            "yes_ask": 45,
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(status_code=404, json={"error": "not found"})
+
+    client = KalshiClient(
+        base_url="https://kalshi.test/trade-api/v2",
+        transport=httpx.MockTransport(handler),
+    )
+
+    market = await client.get_market("KXEVENT-26")
+
+    assert market.ticker == "KXEVENT-26-YES"
+    assert market.category == "Sports"
+    assert market.settlement_sources == ("Official source: https://example.test/rules",)
+    assert calls == [
+        ("/trade-api/v2/markets/KXEVENT-26", None),
+        ("/trade-api/v2/events/KXEVENT-26", "true"),
+    ]
+
+
+async def test_kalshi_client_rejects_ambiguous_event_market_group() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/markets/KXEVENT-26"):
+            return httpx.Response(status_code=404, json={"error": "not found"})
+        if request.url.path.endswith("/events/KXEVENT-26"):
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "event": {
+                        "event_ticker": "KXEVENT-26",
+                        "markets": [
+                            {
+                                "ticker": "KXEVENT-26-A",
+                                "title": "Will A win?",
+                                "subtitle": "A wins",
+                            },
+                            {
+                                "ticker": "KXEVENT-26-B",
+                                "title": "Will B win?",
+                                "subtitle": "B wins",
+                            },
+                        ],
+                    },
+                    "markets": [],
+                },
+            )
+        return httpx.Response(status_code=404, json={"error": "not found"})
+
+    client = KalshiClient(
+        base_url="https://kalshi.test/trade-api/v2",
+        transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(KalshiClientError, match="contains 2 markets"):
+        await client.get_market("KXEVENT-26")
+
+
+async def test_live_client_reveals_resolved_event_market_ticker(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/markets/KXEVENT-26"):
+            return httpx.Response(status_code=404, json={"error": "not found"})
+        if request.url.path.endswith("/events/KXEVENT-26"):
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "event": {"event_ticker": "KXEVENT-26"},
+                    "markets": [
+                        {
+                            "ticker": "KXEVENT-26-YES",
+                            "event_ticker": "KXEVENT-26",
+                            "title": "Will the event happen?",
+                            "rules_primary": "Resolves Yes if the event happens.",
+                            "settlement_sources": "Official source",
+                            "yes_bid": 40,
+                            "yes_ask": 45,
+                        }
+                    ],
+                },
+            )
+        if request.url.path.endswith("/markets/KXEVENT-26-YES"):
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "market": {
+                        "ticker": "KXEVENT-26-YES",
+                        "event_ticker": "KXEVENT-26",
+                        "title": "Will the event happen?",
+                        "rules_primary": "Resolves Yes if the event happens.",
+                        "settlement_sources": "Official source",
+                        "yes_bid": 40,
+                        "yes_ask": 45,
+                    }
+                },
+            )
+        if request.url.path.endswith("/markets/KXEVENT-26-YES/orderbook"):
+            return httpx.Response(status_code=200, json={"orderbook": {"yes": [[40, 10]]}})
+        return httpx.Response(status_code=404, json={"error": "not found"})
+
+    client = LiveKalshiMarketClient(
+        client=KalshiClient(
+            base_url="https://kalshi.test/trade-api/v2",
+            transport=httpx.MockTransport(handler),
+        ),
+        blob_store=BlobStore(tmp_path),
+    )
+
+    market = await client.get_market("KXEVENT-26")
+    reveal = await client.reveal_market("KXEVENT-26")
+
+    assert market.ticker == "KXEVENT-26-YES"
+    assert reveal.market_ticker == "KXEVENT-26-YES"
+    assert calls == [
+        "/trade-api/v2/markets/KXEVENT-26",
+        "/trade-api/v2/events/KXEVENT-26",
+        "/trade-api/v2/markets/KXEVENT-26-YES",
+        "/trade-api/v2/markets/KXEVENT-26-YES/orderbook",
+    ]

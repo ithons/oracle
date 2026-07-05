@@ -13,7 +13,9 @@ QueryParams = dict[str, str | int | float | bool | None]
 
 
 class KalshiClientError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class KalshiClient:
@@ -33,7 +35,18 @@ class KalshiClient:
         return parse_kalshi_market(market_payload)
 
     async def get_market_payload(self, ticker: str) -> dict[str, JsonValue]:
-        return await self._get_json(f"/markets/{ticker}")
+        try:
+            return await self._get_json(f"/markets/{ticker}")
+        except KalshiClientError as exc:
+            if exc.status_code != 404:
+                raise
+        return await self._market_payload_from_event(ticker)
+
+    async def get_event_payload(self, event_ticker: str) -> dict[str, JsonValue]:
+        return await self._get_json(
+            f"/events/{event_ticker}",
+            params={"with_nested_markets": True},
+        )
 
     async def get_orderbook_payload(
         self,
@@ -60,8 +73,37 @@ class KalshiClient:
         async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client:
             response = await client.get(url, params=params)
         if response.status_code >= 400:
-            raise KalshiClientError(f"Kalshi request failed with {response.status_code}: {url}")
+            raise KalshiClientError(
+                f"Kalshi request failed with {response.status_code}: {url}",
+                status_code=response.status_code,
+            )
         return cast(dict[str, JsonValue], response.json())
+
+    async def _market_payload_from_event(self, event_ticker: str) -> dict[str, JsonValue]:
+        try:
+            payload = await self.get_event_payload(event_ticker)
+        except KalshiClientError as exc:
+            if exc.status_code == 404:
+                raise KalshiClientError(
+                    f"Kalshi ticker was not found as a market or event: {event_ticker}",
+                    status_code=404,
+                ) from exc
+            raise
+        markets = _event_markets(payload)
+        if len(markets) == 1:
+            return {"market": _market_with_event_defaults(markets[0], payload)}
+        if markets:
+            choices = ", ".join(_market_choice(market) for market in markets[:12])
+            suffix = " ..." if len(markets) > 12 else ""
+            raise KalshiClientError(
+                f"Kalshi event {event_ticker} contains {len(markets)} markets. "
+                f"Specify one market ticker instead. Available markets: {choices}{suffix}",
+                status_code=404,
+            )
+        raise KalshiClientError(
+            f"Kalshi event {event_ticker} has no markets",
+            status_code=404,
+        )
 
 
 def parse_kalshi_market(payload: dict[str, Any]) -> KalshiMarket:
@@ -89,6 +131,64 @@ def parse_kalshi_market(payload: dict[str, Any]) -> KalshiMarket:
         ),
         raw=cast(dict[str, JsonValue], payload),
     )
+
+
+def _event_markets(payload: dict[str, JsonValue]) -> tuple[dict[str, Any], ...]:
+    markets = payload.get("markets")
+    if isinstance(markets, list) and markets:
+        return tuple(cast(dict[str, Any], market) for market in markets if isinstance(market, dict))
+    event = payload.get("event")
+    markets = event.get("markets") if isinstance(event, dict) else None
+    if not isinstance(markets, list):
+        return ()
+    return tuple(cast(dict[str, Any], market) for market in markets if isinstance(market, dict))
+
+
+def _market_with_event_defaults(
+    market: dict[str, Any],
+    event_payload: dict[str, JsonValue],
+) -> dict[str, Any]:
+    event = event_payload.get("event")
+    if not isinstance(event, dict):
+        return market
+    enriched = dict(market)
+    if not enriched.get("category") and isinstance(event.get("category"), str):
+        enriched["category"] = event["category"]
+    if not enriched.get("settlement_sources"):
+        sources = _event_settlement_sources(event.get("settlement_sources"))
+        if sources:
+            enriched["settlement_sources"] = sources
+    return enriched
+
+
+def _event_settlement_sources(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value
+    if not isinstance(value, list):
+        return None
+    parts: list[str] = []
+    for source in value:
+        if not isinstance(source, dict):
+            continue
+        name = source.get("name")
+        url = source.get("url")
+        if isinstance(name, str) and isinstance(url, str):
+            parts.append(f"{name}: {url}")
+        elif isinstance(name, str):
+            parts.append(name)
+        elif isinstance(url, str):
+            parts.append(url)
+    return "\n".join(parts) if parts else None
+
+
+def _market_choice(market: dict[str, Any]) -> str:
+    ticker = market.get("ticker")
+    subtitle = market.get("subtitle") or market.get("yes_sub_title") or market.get("title")
+    if isinstance(ticker, str) and isinstance(subtitle, str) and subtitle.strip():
+        return f"{ticker} ({subtitle.strip()})"
+    if isinstance(ticker, str):
+        return ticker
+    return "<unknown>"
 
 
 def _required_str(payload: dict[str, Any], key: str) -> str:

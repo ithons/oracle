@@ -28,7 +28,7 @@ from oracle.llm.gemini import GeminiStructuredClient
 from oracle.llm.prompts import PromptRegistry
 from oracle.market.compiler import MarketCompiler
 from oracle.market.ingestion import MarketIngestionService
-from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
+from oracle.market.kalshi_client import KalshiClient, KalshiClientError, parse_kalshi_market
 from oracle.market.live_client import LiveKalshiMarketClient
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.orchestration.local import (
@@ -147,13 +147,16 @@ def ingest_market(
             base_url=settings.kalshi.base_url,
             timeout_seconds=settings.kalshi.timeout_seconds,
         )
-        result = asyncio.run(
-            service.ingest_live(
-                ticker=identifier.ticker,
-                client=client,
-                include_orderbook=include_orderbook,
+        try:
+            result = asyncio.run(
+                service.ingest_live(
+                    ticker=identifier.ticker,
+                    client=client,
+                    include_orderbook=include_orderbook,
+                )
             )
-        )
+        except KalshiClientError as exc:
+            raise typer.BadParameter(str(exc)) from exc
     if result.market.ticker != identifier.ticker:
         raise typer.BadParameter(
             f"ingested ticker {result.market.ticker} does not match requested {identifier.ticker}"
@@ -216,13 +219,20 @@ def forecast(
         settings=settings,
         blob_store=blob_store,
     )
-    result = asyncio.run(
-        OracleWorkflow(
-            market_client=market_client,
-            research_engine=_build_research_engine(research_engine_choice, settings, blob_store),
-            forecasting_engine=_build_forecasting_engine(forecast_engine_choice, settings),
-        ).run(identifier.ticker)
-    )
+    try:
+        result = asyncio.run(
+            OracleWorkflow(
+                market_client=market_client,
+                research_engine=_build_research_engine(
+                    research_engine_choice,
+                    settings,
+                    blob_store,
+                ),
+                forecasting_engine=_build_forecasting_engine(forecast_engine_choice, settings),
+            ).run(identifier.ticker)
+        )
+    except KalshiClientError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     if persist:
         engine = create_db_engine(settings.database.url)
         create_schema(engine)
