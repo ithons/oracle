@@ -134,6 +134,7 @@ def test_edge_audit_table_ranks_trade_candidates() -> None:
     table = render_edge_audit_table((weaker, stronger), summary)
 
     assert "2 paper candidates; BUY NO: 2" in table
+    assert "TRADE CANDIDA" not in table
     assert table.index("1. KXSTRONG-26DEC31-T1") < table.index("2. KXWEAK-26DEC31-T1")
 
 

@@ -189,7 +189,7 @@ def render_edge_audit_table(
         ("market", 7),
         ("action", 9),
         ("reason", 23),
-        ("candidate", 16),
+        ("candidate", 9),
         ("pt edge", 8),
         ("shadow actions", 32),
     ]
@@ -436,7 +436,7 @@ def _format_probability(value: float | None) -> str:
 def _candidate_action(record: EdgeAuditExperimentRecord) -> str:
     if record.trade_candidate is None:
         return "none"
-    return f"TRADE CANDIDATE {record.trade_candidate.action.value}"
+    return record.trade_candidate.action.value
 
 
 def _candidate_point_edge(record: EdgeAuditExperimentRecord) -> str:

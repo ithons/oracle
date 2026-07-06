@@ -165,7 +165,7 @@ class OpenMeteoForecastTool:
         self._endpoint = endpoint
 
     async def run(self, request: ToolRequest) -> ToolResultPayload:
-        params = _open_meteo_params(request.parameters)
+        params = _open_meteo_params(request)
         async with _client_context(self._client, timeout_seconds=self._timeout_seconds) as client:
             response = await client.get(self._endpoint, params=params, follow_redirects=True)
         response.raise_for_status()
@@ -897,11 +897,24 @@ def _cik_parameter(request: ToolRequest) -> str:
     return digits.zfill(10)
 
 
-def _open_meteo_params(parameters: dict[str, JsonValue]) -> dict[str, str | int | float]:
+def _open_meteo_params(request: ToolRequest) -> dict[str, str | int | float]:
+    parameters = request.parameters
+    inferred_location = _weather_location_from_request(request)
+    timezone_default = "UTC"
+    if parameters.get("latitude") is None and inferred_location is not None:
+        latitude = inferred_location[0]
+    else:
+        latitude = _float_parameter(parameters.get("latitude"), name="latitude")
+    if parameters.get("longitude") is None and inferred_location is not None:
+        longitude = inferred_location[1]
+    else:
+        longitude = _float_parameter(parameters.get("longitude"), name="longitude")
+    if inferred_location is not None:
+        timezone_default = inferred_location[2]
     params: dict[str, str | int | float] = {
-        "latitude": _float_parameter(parameters.get("latitude"), name="latitude"),
-        "longitude": _float_parameter(parameters.get("longitude"), name="longitude"),
-        "timezone": _str_parameter(parameters.get("timezone"), default="UTC"),
+        "latitude": latitude,
+        "longitude": longitude,
+        "timezone": _str_parameter(parameters.get("timezone"), default=timezone_default),
     }
     current = _series_parameter(parameters.get("current"), name="current")
     hourly = _series_parameter(parameters.get("hourly"), name="hourly")
@@ -918,6 +931,24 @@ def _open_meteo_params(parameters: dict[str, JsonValue]) -> dict[str, str | int 
     if forecast_days is not None:
         params["forecast_days"] = _int_parameter(forecast_days, name="forecast_days")
     return params
+
+
+_WEATHER_LOCATIONS: dict[str, tuple[float, float, str]] = {
+    "ATL": (33.749, -84.388, "America/New_York"),
+}
+
+
+def _weather_location_from_request(request: ToolRequest) -> tuple[float, float, str] | None:
+    ticker = request.parameters.get("market_ticker")
+    if isinstance(ticker, str):
+        series = ticker.split("-", maxsplit=1)[0].upper()
+        for code, location in _WEATHER_LOCATIONS.items():
+            if series.endswith(code):
+                return location
+    normalized_query = request.query.lower()
+    if "atlanta" in normalized_query:
+        return _WEATHER_LOCATIONS["ATL"]
+    return None
 
 
 def _str_parameter(value: JsonValue, *, default: str) -> str:

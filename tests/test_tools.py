@@ -633,6 +633,47 @@ async def test_open_meteo_weather_tool_fetches_forecast_json() -> None:
     }
 
 
+async def test_open_meteo_weather_tool_infers_kalshi_weather_location() -> None:
+    spec = ToolSpec(
+        tool_id="open_meteo_weather",
+        domain="weather",
+        aliases=("weather",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["latitude"] == "33.749"
+        assert request.url.params["longitude"] == "-84.388"
+        assert request.url.params["timezone"] == "America/New_York"
+        return httpx.Response(
+            200,
+            json={
+                "latitude": 33.749,
+                "longitude": -84.388,
+                "daily": {"time": ["2026-07-06"], "temperature_2m_min": [23.0]},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await OpenMeteoForecastTool(spec, client=client).run(
+            ToolRequest(
+                request_id="weather_1",
+                tool_id="open_meteo_weather",
+                phase=ForecastPhase.BLIND,
+                query="Will Atlanta low temperature be below 73.5?",
+                parameters={"market_ticker": "KXLOWTATL-26JUL06-B73.5"},
+            )
+        )
+
+    assert result.documents
+    parameters = result.raw_output["parameters"]
+    assert isinstance(parameters, dict)
+    assert parameters["latitude"] == 33.749
+    assert parameters["longitude"] == -84.388
+
+
 async def test_federal_register_search_tool_maps_results_to_documents() -> None:
     spec = ToolSpec(
         tool_id="federal_register_search",
