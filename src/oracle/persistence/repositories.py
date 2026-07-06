@@ -11,7 +11,13 @@ from sqlalchemy.sql.elements import ColumnElement
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
-from oracle.core.types import JsonValue, RunStatus, StageStatus
+from oracle.core.types import JsonValue, RecommendationAction, RunStatus, StageStatus
+from oracle.evaluation.policy import (
+    PRODUCTION_POLICY_ID,
+    TRADE_CANDIDATE_POLICY_ID,
+    PolicyDecision,
+    PolicyDecisionSource,
+)
 from oracle.evaluation.schemas import ForecastEvaluation, MarketOutcome
 from oracle.evaluation.service import evaluate_probability
 from oracle.evidence.schemas import EvidenceGraph
@@ -37,6 +43,7 @@ from oracle.persistence.models import (
     MarketRow,
     MarketSnapshotRow,
     OutcomeRow,
+    PolicyDecisionRow,
     RecommendationRow,
     ResearchTaskRow,
     RunStageRow,
@@ -44,7 +51,14 @@ from oracle.persistence.models import (
     SourceRow,
     ToolCallRow,
 )
-from oracle.recommendation.schemas import MarketReveal, Recommendation
+from oracle.recommendation.schemas import (
+    EdgeAuditRejectionReason,
+    MarketReveal,
+    Recommendation,
+    RecommendationSide,
+    ShadowPolicyResult,
+    TradeCandidate,
+)
 from oracle.research.schemas import ResearchPlan
 from oracle.tools.schemas import ToolExecutionResult
 
@@ -118,7 +132,14 @@ class ForecastRunRepository:
         self._save_market_reveal(run_id, result.market_reveal)
         self._save_forecasts(run_id, result.market_aware_revisions)
         self._save_aggregation(run_id, result.final_aggregation)
-        self._save_recommendation(run_id, result.recommendation)
+        self._save_recommendation(
+            run_id,
+            result.recommendation,
+            market_ticker=question.market_ticker,
+            domain=question.category,
+            decided_at=result.market_reveal.revealed_at,
+            fee_per_contract=result.market_reveal.fee_per_contract,
+        )
 
     def _save_stage(self, run_id: str, name: str, output: object) -> None:
         self._session.merge(
@@ -364,7 +385,16 @@ class ForecastRunRepository:
             )
         )
 
-    def _save_recommendation(self, run_id: str, recommendation: Recommendation) -> None:
+    def _save_recommendation(
+        self,
+        run_id: str,
+        recommendation: Recommendation,
+        *,
+        market_ticker: str,
+        domain: str | None,
+        decided_at: datetime,
+        fee_per_contract: float,
+    ) -> None:
         self._save_stage(run_id, "recommendation", recommendation.model_dump(mode="json"))
         self._session.add(
             RecommendationRow(
@@ -376,6 +406,15 @@ class ForecastRunRepository:
                 diagnostics=_json_object(recommendation.diagnostics),
             )
         )
+        for decision in _policy_decisions_from_recommendation(
+            run_id=run_id,
+            market_ticker=market_ticker,
+            domain=domain,
+            decided_at=decided_at,
+            fee_per_contract=fee_per_contract,
+            recommendation=recommendation,
+        ):
+            self._session.merge(_policy_decision_row(decision))
 
 
 class MarketSnapshotRepository:
@@ -687,6 +726,214 @@ def _tool_call_id(run_id: str, result: ToolExecutionResult) -> str:
     return f"toolcall_{digest[:24]}"
 
 
+def _policy_decisions_from_recommendation(
+    *,
+    run_id: str,
+    market_ticker: str,
+    domain: str | None,
+    decided_at: datetime,
+    fee_per_contract: float,
+    recommendation: Recommendation,
+) -> tuple[PolicyDecision, ...]:
+    diagnostics = recommendation.diagnostics
+    audit = diagnostics.get("edge_audit")
+    audit_payload = audit if isinstance(audit, dict) else {}
+    primary_reason = _edge_audit_reason(audit_payload)
+    decisions = [
+        PolicyDecision(
+            decision_id=_policy_decision_id(
+                run_id=run_id,
+                source=PolicyDecisionSource.PRODUCTION,
+                policy_id=PRODUCTION_POLICY_ID,
+            ),
+            run_id=run_id,
+            market_ticker=market_ticker,
+            policy_id=PRODUCTION_POLICY_ID,
+            source=PolicyDecisionSource.PRODUCTION,
+            action=recommendation.action,
+            side=_recommendation_side(recommendation.action, audit_payload),
+            executable_price=recommendation.executable_price,
+            fee_per_contract=fee_per_contract,
+            point_edge=recommendation.expected_edge,
+            conservative_edge=recommendation.conservative_edge,
+            primary_rejection_reason=primary_reason,
+            domain=domain,
+            decided_at=decided_at,
+            diagnostics=_json_diagnostics(recommendation.model_dump(mode="json")),
+        )
+    ]
+    decisions.extend(
+        _shadow_policy_decision(
+            run_id=run_id,
+            market_ticker=market_ticker,
+            domain=domain,
+            decided_at=decided_at,
+            fee_per_contract=fee_per_contract,
+            policy=policy,
+        )
+        for policy in _shadow_policy_results(diagnostics)
+    )
+    candidate = _trade_candidate(diagnostics)
+    if candidate is not None:
+        decisions.append(
+            PolicyDecision(
+                decision_id=_policy_decision_id(
+                    run_id=run_id,
+                    source=PolicyDecisionSource.TRADE_CANDIDATE,
+                    policy_id=TRADE_CANDIDATE_POLICY_ID,
+                ),
+                run_id=run_id,
+                market_ticker=market_ticker,
+                policy_id=TRADE_CANDIDATE_POLICY_ID,
+                source=PolicyDecisionSource.TRADE_CANDIDATE,
+                action=candidate.action,
+                side=candidate.side,
+                executable_price=candidate.executable_price,
+                fee_per_contract=fee_per_contract,
+                point_edge=candidate.point_edge,
+                conservative_edge=candidate.conservative_edge,
+                primary_rejection_reason=primary_reason,
+                domain=domain,
+                decided_at=decided_at,
+                diagnostics=_json_diagnostics(candidate.model_dump(mode="json")),
+            )
+        )
+    return tuple(decisions)
+
+
+def _shadow_policy_decision(
+    *,
+    run_id: str,
+    market_ticker: str,
+    domain: str | None,
+    decided_at: datetime,
+    fee_per_contract: float,
+    policy: ShadowPolicyResult,
+) -> PolicyDecision:
+    return PolicyDecision(
+        decision_id=_policy_decision_id(
+            run_id=run_id,
+            source=PolicyDecisionSource.SHADOW,
+            policy_id=policy.policy_id.value,
+        ),
+        run_id=run_id,
+        market_ticker=market_ticker,
+        policy_id=policy.policy_id.value,
+        source=PolicyDecisionSource.SHADOW,
+        action=policy.action,
+        side=policy.side,
+        executable_price=policy.executable_price,
+        fee_per_contract=fee_per_contract,
+        point_edge=policy.expected_edge,
+        conservative_edge=policy.conservative_edge,
+        primary_rejection_reason=policy.primary_rejection_reason,
+        domain=domain,
+        decided_at=decided_at,
+        diagnostics=_json_diagnostics(policy.model_dump(mode="json")),
+    )
+
+
+def _shadow_policy_results(
+    diagnostics: dict[str, JsonValue],
+) -> tuple[ShadowPolicyResult, ...]:
+    raw = diagnostics.get("shadow_policies")
+    if not isinstance(raw, list):
+        return ()
+    policies: list[ShadowPolicyResult] = []
+    for item in raw:
+        if isinstance(item, dict):
+            policies.append(ShadowPolicyResult.model_validate(item))
+    return tuple(policies)
+
+
+def _trade_candidate(diagnostics: dict[str, JsonValue]) -> TradeCandidate | None:
+    raw = diagnostics.get("trade_candidate")
+    if not isinstance(raw, dict):
+        return None
+    return TradeCandidate.model_validate(raw)
+
+
+def _edge_audit_reason(
+    audit_payload: dict[object, object],
+) -> EdgeAuditRejectionReason | None:
+    raw = audit_payload.get("primary_rejection_reason")
+    if not isinstance(raw, str):
+        return None
+    return EdgeAuditRejectionReason(raw)
+
+
+def _recommendation_side(
+    action: object,
+    audit_payload: dict[object, object],
+) -> RecommendationSide | None:
+    if action == "BUY YES" or action is RecommendationAction.BUY_YES:
+        return RecommendationSide.YES
+    if action == "BUY NO" or action is RecommendationAction.BUY_NO:
+        return RecommendationSide.NO
+    raw = audit_payload.get("primary_blocked_side")
+    if not isinstance(raw, str):
+        return None
+    return RecommendationSide(raw)
+
+
+def _policy_decision_id(
+    *,
+    run_id: str,
+    source: PolicyDecisionSource,
+    policy_id: str,
+) -> str:
+    digest = sha256_json({"run_id": run_id, "source": source.value, "policy_id": policy_id})
+    return f"policydec_{digest[:24]}"
+
+
+def _policy_decision_row(decision: PolicyDecision) -> PolicyDecisionRow:
+    return PolicyDecisionRow(
+        id=decision.decision_id,
+        run_id=decision.run_id,
+        market_ticker=decision.market_ticker,
+        policy_id=decision.policy_id,
+        source=decision.source.value,
+        action=decision.action.value,
+        side=decision.side.value if decision.side is not None else None,
+        executable_price=decision.executable_price,
+        fee_per_contract=decision.fee_per_contract,
+        point_edge=decision.point_edge,
+        conservative_edge=decision.conservative_edge,
+        primary_rejection_reason=(
+            decision.primary_rejection_reason.value
+            if decision.primary_rejection_reason is not None
+            else None
+        ),
+        domain=decision.domain,
+        decided_at=decision.decided_at,
+        diagnostics=_json_object(decision.diagnostics),
+    )
+
+
+def _policy_decision_from_row(row: PolicyDecisionRow) -> PolicyDecision:
+    return PolicyDecision(
+        decision_id=row.id,
+        run_id=row.run_id,
+        market_ticker=row.market_ticker,
+        policy_id=row.policy_id,
+        source=PolicyDecisionSource(row.source),
+        action=RecommendationAction(row.action),
+        side=RecommendationSide(row.side) if row.side is not None else None,
+        executable_price=row.executable_price,
+        fee_per_contract=row.fee_per_contract,
+        point_edge=row.point_edge,
+        conservative_edge=row.conservative_edge,
+        primary_rejection_reason=(
+            EdgeAuditRejectionReason(row.primary_rejection_reason)
+            if row.primary_rejection_reason is not None
+            else None
+        ),
+        domain=row.domain,
+        decided_at=row.decided_at,
+        diagnostics=_json_diagnostics(row.diagnostics),
+    )
+
+
 def _market_row_payload(market: MarketRow | None) -> dict[str, JsonValue] | None:
     if market is None:
         return None
@@ -764,3 +1011,7 @@ def _json_value(value: object) -> JsonValue:
 
 def _json_object(value: object) -> dict[str, object]:
     return cast(dict[str, object], value)
+
+
+def _json_diagnostics(value: object) -> dict[str, JsonValue]:
+    return cast(dict[str, JsonValue], value)

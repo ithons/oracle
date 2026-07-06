@@ -22,6 +22,7 @@ from oracle.persistence.models import (
     ForecastRunRow,
     MarketRow,
     MarketSnapshotRow,
+    PolicyDecisionRow,
     RecommendationRow,
     ToolCallRow,
 )
@@ -84,6 +85,7 @@ async def test_repository_persists_workflow_result() -> None:
         run = session.get(ForecastRunRow, run_id)
         aggregations = session.scalars(select(AggregationRow)).all()
         recommendations = session.scalars(select(RecommendationRow)).all()
+        policy_decisions = session.scalars(select(PolicyDecisionRow)).all()
 
     assert run is not None
     assert run.market_ticker == "KXABC-26DEC31-T1"
@@ -91,6 +93,9 @@ async def test_repository_persists_workflow_result() -> None:
     assert len(recommendations) == 1
     assert "edge_audit" in recommendations[0].diagnostics
     assert "shadow_policies" in recommendations[0].diagnostics
+    assert {decision.source for decision in policy_decisions} >= {"production", "shadow"}
+    assert "production_conservative" in {decision.policy_id for decision in policy_decisions}
+    assert "current_conservative" in {decision.policy_id for decision in policy_decisions}
 
 
 async def test_repository_persists_duplicate_market_ingestions_in_one_transaction(

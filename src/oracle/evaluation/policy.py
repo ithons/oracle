@@ -27,6 +27,10 @@ class PolicyDecisionSource(StrEnum):
     TRADE_CANDIDATE = "trade_candidate"
 
 
+PRODUCTION_POLICY_ID = "production_conservative"
+TRADE_CANDIDATE_POLICY_ID = "paper_candidate"
+
+
 class PolicyDecision(OracleModel):
     decision_id: str
     run_id: str

@@ -217,6 +217,51 @@ class RecommendationRow(Base):
     diagnostics: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
 
 
+class PolicyDecisionRow(Base):
+    __tablename__ = "policy_decisions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
+    market_ticker: Mapped[str] = mapped_column(ForeignKey("markets.ticker"), index=True)
+    policy_id: Mapped[str] = mapped_column(String(64), index=True)
+    source: Mapped[str] = mapped_column(String(32), index=True)
+    action: Mapped[str] = mapped_column(String(32), index=True)
+    side: Mapped[str | None] = mapped_column(String(16))
+    executable_price: Mapped[float | None] = mapped_column(Float)
+    fee_per_contract: Mapped[float] = mapped_column(Float, default=0.0)
+    point_edge: Mapped[float | None] = mapped_column(Float)
+    conservative_edge: Mapped[float | None] = mapped_column(Float)
+    primary_rejection_reason: Mapped[str | None] = mapped_column(String(64), index=True)
+    domain: Mapped[str | None] = mapped_column(String(128), index=True)
+    decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    diagnostics: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
+
+
+class PolicyEvaluationRow(Base):
+    __tablename__ = "policy_evaluations"
+
+    decision_id: Mapped[str] = mapped_column(
+        ForeignKey("policy_decisions.id"),
+        primary_key=True,
+    )
+    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
+    market_ticker: Mapped[str] = mapped_column(ForeignKey("markets.ticker"), index=True)
+    policy_id: Mapped[str] = mapped_column(String(64), index=True)
+    source: Mapped[str] = mapped_column(String(32), index=True)
+    action: Mapped[str] = mapped_column(String(32), index=True)
+    side: Mapped[str | None] = mapped_column(String(16))
+    outcome: Mapped[int] = mapped_column(Integer)
+    resolved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    executable_price: Mapped[float | None] = mapped_column(Float)
+    fee_per_contract: Mapped[float] = mapped_column(Float, default=0.0)
+    point_edge: Mapped[float | None] = mapped_column(Float)
+    conservative_edge: Mapped[float | None] = mapped_column(Float)
+    primary_rejection_reason: Mapped[str | None] = mapped_column(String(64), index=True)
+    realized_return: Mapped[float | None] = mapped_column(Float)
+    hit: Mapped[int | None] = mapped_column(Integer)
+
+
 class OutcomeRow(Base):
     __tablename__ = "outcomes"
 
