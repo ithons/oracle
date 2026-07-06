@@ -949,7 +949,7 @@ def _trade_candidate(diagnostics: dict[str, JsonValue]) -> TradeCandidate | None
 
 
 def _edge_audit_reason(
-    audit_payload: dict[object, object],
+    audit_payload: dict[str, JsonValue],
 ) -> EdgeAuditRejectionReason | None:
     raw = audit_payload.get("primary_rejection_reason")
     if not isinstance(raw, str):
@@ -959,7 +959,7 @@ def _edge_audit_reason(
 
 def _recommendation_side(
     action: object,
-    audit_payload: dict[object, object],
+    audit_payload: dict[str, JsonValue],
 ) -> RecommendationSide | None:
     if action == "BUY YES" or action is RecommendationAction.BUY_YES:
         return RecommendationSide.YES

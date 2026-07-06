@@ -4,9 +4,9 @@ from collections import Counter
 from collections.abc import Sequence
 
 from oracle.evaluation.policy import (
+    TRADE_CANDIDATE_POLICY_ID,
     PolicyDecisionEvaluation,
     PolicyPerformanceSummary,
-    TRADE_CANDIDATE_POLICY_ID,
 )
 from oracle.recommendation.schemas import EdgeAuditRejectionReason
 
@@ -95,7 +95,8 @@ def _uncertainty_blocked_lines(
         lines.append(
             "- "
             f"{policy_id}: {len(rows)} actions, {wins} wins, "
-            f"return {_format_signed(sum(returns))}, ROI {_format_signed(_ratio(sum(returns), staked))}"
+            f"return {_format_signed(sum(returns))}, "
+            f"ROI {_format_signed(_ratio(sum(returns), staked))}"
         )
     return lines
 
@@ -112,13 +113,21 @@ def _paper_candidate_lines(
     if not candidates:
         return ["No resolved paper candidates yet."]
     actions = Counter(evaluation.action.value for evaluation in candidates)
-    returns = [evaluation.realized_return for evaluation in candidates if evaluation.realized_return is not None]
+    returns = [
+        evaluation.realized_return
+        for evaluation in candidates
+        if evaluation.realized_return is not None
+    ]
     wins = sum(1 for evaluation in candidates if evaluation.hit is True)
-    staked = sum((evaluation.executable_price or 0.0) + evaluation.fee_per_contract for evaluation in candidates)
+    staked = sum(
+        (evaluation.executable_price or 0.0) + evaluation.fee_per_contract
+        for evaluation in candidates
+    )
     return [
         (
             f"{len(candidates)} resolved candidates, {wins} wins, "
-            f"return {_format_signed(sum(returns))}, ROI {_format_signed(_ratio(sum(returns), staked))}"
+            f"return {_format_signed(sum(returns))}, "
+            f"ROI {_format_signed(_ratio(sum(returns), staked))}"
         ),
         "Actions: " + ", ".join(f"{action}: {count}" for action, count in sorted(actions.items())),
     ]

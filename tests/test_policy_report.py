@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 
+from pytest import MonkeyPatch
 from typer.testing import CliRunner
 
 from oracle.cli.main import app
@@ -12,8 +14,8 @@ from oracle.evaluation.policy import (
     evaluate_policy_decision,
     summarize_all_policies,
 )
-from oracle.reporting.policy import render_policy_report
 from oracle.recommendation.schemas import EdgeAuditRejectionReason, RecommendationSide
+from oracle.reporting.policy import render_policy_report
 
 
 def test_policy_report_renders_policy_and_uncertainty_sections() -> None:
@@ -46,7 +48,7 @@ def test_policy_report_renders_policy_and_uncertainty_sections() -> None:
     assert "1 resolved candidates" in report
 
 
-def test_policy_report_cli_handles_empty_database(tmp_path, monkeypatch) -> None:
+def test_policy_report_cli_handles_empty_database(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     database_url = f"sqlite+pysqlite:///{tmp_path / 'oracle.sqlite3'}"

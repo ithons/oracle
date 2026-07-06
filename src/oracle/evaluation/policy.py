@@ -134,9 +134,7 @@ def policy_realized_return(decision: PolicyDecision, *, outcome: bool) -> float 
     cost = decision.executable_price + decision.fee_per_contract
     if decision.action is RecommendationAction.BUY_YES:
         return 1.0 - cost if outcome else -cost
-    if decision.action is RecommendationAction.BUY_NO:
-        return 1.0 - cost if not outcome else -cost
-    return None
+    return 1.0 - cost if not outcome else -cost
 
 
 def summarize_policy_performance(
@@ -162,7 +160,11 @@ def summarize_policy_performance(
         for evaluation in selected_evaluations
         if evaluation.realized_return is not None
     ]
-    returns = [evaluation.realized_return for evaluation in action_evaluations]
+    returns = [
+        evaluation.realized_return
+        for evaluation in action_evaluations
+        if evaluation.realized_return is not None
+    ]
     total_staked = sum(
         (evaluation.executable_price or 0.0) + evaluation.fee_per_contract
         for evaluation in action_evaluations
@@ -230,9 +232,7 @@ def _policy_hit(decision: PolicyDecision, *, outcome: bool) -> bool | None:
         return None
     if decision.action is RecommendationAction.BUY_YES:
         return outcome
-    if decision.action is RecommendationAction.BUY_NO:
-        return not outcome
-    return None
+    return not outcome
 
 
 def _ratio(numerator: float, denominator: float) -> float | None:
