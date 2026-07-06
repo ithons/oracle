@@ -45,14 +45,15 @@ def render_terminal_report(result: ForecastRunResult, *, width: int = 100) -> st
             f"Staleness {_format_number(result.market_reveal.staleness_seconds)}s"
         ),
         "",
-        "RECOMMENDATION",
-        "-" * 14,
+        "PRODUCTION RECOMMENDATION",
+        "-" * 25,
         f"Action: {result.recommendation.action.value}",
         f"Executable price: {_format_probability(result.recommendation.executable_price)}",
         f"Expected edge: {_format_signed_probability(result.recommendation.expected_edge)}",
         f"Conservative edge: {_format_signed_probability(result.recommendation.conservative_edge)}",
         f"Confidence: {_format_probability(result.recommendation.confidence)}",
         f"Liquidity: {result.recommendation.liquidity_note or 'not specified'}",
+        *_paper_candidate_lines(result.recommendation.diagnostics),
         *_edge_audit_lines(result.recommendation.diagnostics),
         "",
         "RESEARCH",
@@ -254,7 +255,7 @@ def _edge_audit_lines(diagnostics: dict[str, JsonValue]) -> list[str]:
         return []
     primary_reason = audit.get("primary_rejection_reason")
     primary_side = audit.get("primary_blocked_side")
-    lines = ["", "EDGE AUDIT", "-" * 10]
+    lines = ["", "EDGE DETAILS", "-" * 12]
     if isinstance(primary_reason, str):
         lines.append(
             "NO EDGE because: "
@@ -263,18 +264,22 @@ def _edge_audit_lines(diagnostics: dict[str, JsonValue]) -> list[str]:
         )
     else:
         lines.append("NO EDGE because: not applicable, production found an actionable edge")
-    candidate = diagnostics.get("trade_candidate")
-    if isinstance(candidate, dict):
-        lines.append(_trade_candidate_line(candidate))
     yes = audit.get("yes")
     no = audit.get("no")
     if isinstance(yes, dict):
         lines.append(_side_audit_line("YES", yes))
     if isinstance(no, dict):
         lines.append(_side_audit_line("NO", no))
-    shadow = diagnostics.get("shadow_policies")
-    if isinstance(shadow, list):
-        lines.append("Shadow policies: " + _shadow_policy_line(shadow))
+    return lines
+
+
+def _paper_candidate_lines(diagnostics: dict[str, JsonValue]) -> list[str]:
+    candidate = diagnostics.get("trade_candidate")
+    lines = ["", "PAPER CANDIDATES", "-" * 16]
+    if not isinstance(candidate, dict):
+        lines.append("None.")
+        return lines
+    lines.append(_trade_candidate_line(candidate))
     return lines
 
 

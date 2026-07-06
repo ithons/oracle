@@ -20,6 +20,7 @@ from oracle.evaluation.backtest import (
     run_backtest,
     validate_backtest_dataset,
 )
+from oracle.evaluation.policy import summarize_all_policies
 from oracle.evaluation.schemas import MarketOutcome
 from oracle.evaluation.watcher import KalshiOutcomeProvider, watch_resolved_outcomes
 from oracle.experiments.edge_audit import (
@@ -67,6 +68,7 @@ from oracle.persistence.session import (
     session_scope,
 )
 from oracle.reporting.markdown import render_terminal_report
+from oracle.reporting.policy import render_policy_report
 from oracle.research.gathering import ResearchGatheringError
 from oracle.research.llm import StructuredLLMResearchEngine
 from oracle.research.source_cache import SourceCache
@@ -760,6 +762,29 @@ def watch_outcomes(
         )
     )
     typer.echo(result.model_dump_json(indent=2))
+
+
+@app.command("policy-report")
+def policy_report(
+    limit: Annotated[
+        int | None,
+        typer.Option(
+            "--limit",
+            min=1,
+            help="Limit policy decisions and evaluations included in the report.",
+        ),
+    ] = None,
+) -> None:
+    settings = load_settings()
+    engine = create_db_engine(settings.database.url)
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        repository = EvaluationRepository(session)
+        decisions = repository.list_policy_decisions(limit=limit)
+        evaluations = repository.list_policy_evaluations(limit=limit)
+        summaries = summarize_all_policies(decisions, evaluations)
+    typer.echo(render_policy_report(summaries, evaluations))
 
 
 @app.command("backtest")
