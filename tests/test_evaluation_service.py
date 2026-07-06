@@ -14,7 +14,7 @@ from oracle.orchestration.local import (
     StaticMarketClient,
 )
 from oracle.orchestration.workflow import OracleWorkflow
-from oracle.persistence.models import EvaluationRow
+from oracle.persistence.models import EvaluationRow, PolicyEvaluationRow
 from oracle.persistence.repositories import EvaluationRepository, ForecastRunRepository
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
 
@@ -75,11 +75,16 @@ async def test_evaluation_repository_scores_run_idempotently() -> None:
         )
         first = repository.evaluate_run(run_id)
         second = repository.evaluate_run(run_id)
+        policy_evaluations = repository.list_policy_evaluations(run_id=run_id)
 
     with session_scope(factory) as session:
         rows = session.scalars(select(EvaluationRow)).all()
+        policy_rows = session.scalars(select(PolicyEvaluationRow)).all()
 
     assert len(first) == 2
     assert len(second) == 2
     assert len(rows) == 2
     assert {row.phase for row in rows} == {"blind_revision", "market_aware"}
+    assert len(policy_evaluations) == len(policy_rows)
+    assert len(policy_rows) >= 6
+    assert any(row.realized_return is not None for row in policy_rows)

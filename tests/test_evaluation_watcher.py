@@ -15,7 +15,7 @@ from oracle.orchestration.local import (
     StaticMarketClient,
 )
 from oracle.orchestration.workflow import OracleWorkflow
-from oracle.persistence.models import EvaluationRow, OutcomeRow
+from oracle.persistence.models import EvaluationRow, OutcomeRow, PolicyEvaluationRow
 from oracle.persistence.repositories import ForecastRunRepository
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
 
@@ -53,13 +53,16 @@ async def test_watch_resolved_outcomes_records_and_evaluates_completed_runs() ->
     with session_scope(factory) as session:
         outcomes = session.scalars(select(OutcomeRow)).all()
         evaluations = session.scalars(select(EvaluationRow)).all()
+        policy_evaluations = session.scalars(select(PolicyEvaluationRow)).all()
 
     assert summary.checked_runs == 1
     assert summary.resolved_markets == ("KXABC-26DEC31-T1",)
     assert summary.evaluated_runs == 1
     assert summary.evaluations_written == 2
+    assert summary.policy_evaluations_written == len(policy_evaluations)
     assert len(outcomes) == 1
     assert len(evaluations) == 2
+    assert len(policy_evaluations) >= 6
 
 
 async def test_kalshi_outcome_provider_parses_resolved_payload() -> None:

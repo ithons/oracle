@@ -16,7 +16,11 @@ from oracle.evaluation.policy import (
     PRODUCTION_POLICY_ID,
     TRADE_CANDIDATE_POLICY_ID,
     PolicyDecision,
+    PolicyDecisionEvaluation,
     PolicyDecisionSource,
+    PolicyPerformanceSummary,
+    evaluate_policy_decision,
+    summarize_all_policies,
 )
 from oracle.evaluation.schemas import ForecastEvaluation, MarketOutcome
 from oracle.evaluation.service import evaluate_probability
@@ -44,6 +48,7 @@ from oracle.persistence.models import (
     MarketSnapshotRow,
     OutcomeRow,
     PolicyDecisionRow,
+    PolicyEvaluationRow,
     RecommendationRow,
     ResearchTaskRow,
     RunStageRow,
@@ -521,7 +526,85 @@ class EvaluationRepository:
             for aggregation in aggregation_rows
         )
         self._replace_evaluations(run_id, evaluations)
+        self._replace_policy_evaluations(
+            run_id,
+            tuple(
+                evaluate_policy_decision(
+                    decision,
+                    outcome=outcome.outcome,
+                    resolved_at=outcome.resolved_at,
+                )
+                for decision in self.list_policy_decisions(run_id=run_id)
+            ),
+        )
         return evaluations
+
+    def evaluate_policy_decisions(self, run_id: str) -> tuple[PolicyDecisionEvaluation, ...]:
+        self._session.flush()
+        run = self._session.get(ForecastRunRow, run_id)
+        if run is None:
+            raise ValueError(f"unknown forecast run: {run_id}")
+        outcome_row = self._session.get(OutcomeRow, run.market_ticker)
+        if outcome_row is None:
+            raise ValueError(f"no outcome recorded for market: {run.market_ticker}")
+        outcome = MarketOutcome(
+            market_ticker=outcome_row.market_ticker,
+            resolved_at=outcome_row.resolved_at,
+            outcome=bool(outcome_row.outcome),
+            settlement_payload=_json_value(outcome_row.settlement_payload),
+        )
+        evaluations = tuple(
+            evaluate_policy_decision(
+                decision,
+                outcome=outcome.outcome,
+                resolved_at=outcome.resolved_at,
+            )
+            for decision in self.list_policy_decisions(run_id=run_id)
+        )
+        self._replace_policy_evaluations(run_id, evaluations)
+        return evaluations
+
+    def list_policy_decisions(
+        self,
+        *,
+        run_id: str | None = None,
+        limit: int | None = None,
+    ) -> tuple[PolicyDecision, ...]:
+        self._session.flush()
+        statement = select(PolicyDecisionRow).order_by(PolicyDecisionRow.decided_at)
+        if run_id is not None:
+            statement = statement.where(PolicyDecisionRow.run_id == run_id)
+        if limit is not None:
+            if limit <= 0:
+                raise ValueError("limit must be positive")
+            statement = statement.limit(limit)
+        return tuple(
+            _policy_decision_from_row(row) for row in self._session.scalars(statement)
+        )
+
+    def list_policy_evaluations(
+        self,
+        *,
+        run_id: str | None = None,
+        limit: int | None = None,
+    ) -> tuple[PolicyDecisionEvaluation, ...]:
+        self._session.flush()
+        statement = select(PolicyEvaluationRow).order_by(PolicyEvaluationRow.decided_at)
+        if run_id is not None:
+            statement = statement.where(PolicyEvaluationRow.run_id == run_id)
+        if limit is not None:
+            if limit <= 0:
+                raise ValueError("limit must be positive")
+            statement = statement.limit(limit)
+        return tuple(
+            _policy_evaluation_from_row(row) for row in self._session.scalars(statement)
+        )
+
+    def summarize_policy_performance(self) -> tuple[PolicyPerformanceSummary, ...]:
+        return summarize_all_policies(
+            self.list_policy_decisions(),
+            self.list_policy_evaluations(),
+        )
 
     def _replace_evaluations(
         self,
@@ -541,6 +624,18 @@ class EvaluationRepository:
                     payload=_json_object(evaluation.model_dump(mode="json")),
                 )
             )
+
+    def _replace_policy_evaluations(
+        self,
+        run_id: str,
+        evaluations: tuple[PolicyDecisionEvaluation, ...],
+    ) -> None:
+        self._session.flush()
+        self._session.execute(
+            delete(PolicyEvaluationRow).where(PolicyEvaluationRow.run_id == run_id)
+        )
+        for evaluation in evaluations:
+            self._session.add(_policy_evaluation_row(evaluation))
 
 
 class InspectionRepository:
@@ -931,6 +1026,58 @@ def _policy_decision_from_row(row: PolicyDecisionRow) -> PolicyDecision:
         domain=row.domain,
         decided_at=row.decided_at,
         diagnostics=_json_diagnostics(row.diagnostics),
+    )
+
+
+def _policy_evaluation_row(evaluation: PolicyDecisionEvaluation) -> PolicyEvaluationRow:
+    return PolicyEvaluationRow(
+        decision_id=evaluation.decision_id,
+        run_id=evaluation.run_id,
+        market_ticker=evaluation.market_ticker,
+        policy_id=evaluation.policy_id,
+        source=evaluation.source.value,
+        action=evaluation.action.value,
+        side=evaluation.side.value if evaluation.side is not None else None,
+        outcome=int(evaluation.outcome),
+        resolved_at=evaluation.resolved_at,
+        decided_at=evaluation.decided_at,
+        executable_price=evaluation.executable_price,
+        fee_per_contract=evaluation.fee_per_contract,
+        point_edge=evaluation.point_edge,
+        conservative_edge=evaluation.conservative_edge,
+        primary_rejection_reason=(
+            evaluation.primary_rejection_reason.value
+            if evaluation.primary_rejection_reason is not None
+            else None
+        ),
+        realized_return=evaluation.realized_return,
+        hit=int(evaluation.hit) if evaluation.hit is not None else None,
+    )
+
+
+def _policy_evaluation_from_row(row: PolicyEvaluationRow) -> PolicyDecisionEvaluation:
+    return PolicyDecisionEvaluation(
+        decision_id=row.decision_id,
+        run_id=row.run_id,
+        market_ticker=row.market_ticker,
+        policy_id=row.policy_id,
+        source=PolicyDecisionSource(row.source),
+        action=RecommendationAction(row.action),
+        side=RecommendationSide(row.side) if row.side is not None else None,
+        outcome=bool(row.outcome),
+        resolved_at=row.resolved_at,
+        decided_at=row.decided_at,
+        executable_price=row.executable_price,
+        fee_per_contract=row.fee_per_contract,
+        point_edge=row.point_edge,
+        conservative_edge=row.conservative_edge,
+        primary_rejection_reason=(
+            EdgeAuditRejectionReason(row.primary_rejection_reason)
+            if row.primary_rejection_reason is not None
+            else None
+        ),
+        realized_return=row.realized_return,
+        hit=bool(row.hit) if row.hit is not None else None,
     )
 
 

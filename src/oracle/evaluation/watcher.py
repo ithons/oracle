@@ -25,6 +25,7 @@ class OutcomeWatchResult(OracleModel):
     unresolved_markets: tuple[str, ...]
     evaluated_runs: int
     evaluations_written: int
+    policy_evaluations_written: int
 
 
 async def watch_resolved_outcomes(
@@ -41,6 +42,7 @@ async def watch_resolved_outcomes(
     unresolved_markets: set[str] = set()
     evaluated_runs = 0
     evaluations_written = 0
+    policy_evaluations_written = 0
     for candidate in candidates:
         if candidate.market_ticker not in outcome_cache:
             outcome_cache[candidate.market_ticker] = await provider.get_outcome(
@@ -60,8 +62,12 @@ async def watch_resolved_outcomes(
             repository = EvaluationRepository(session)
             repository.save_outcome(outcome)
             evaluations = repository.evaluate_run(candidate.run_id)
+            policy_evaluations = repository.list_policy_evaluations(
+                run_id=candidate.run_id,
+            )
         evaluated_runs += 1
         evaluations_written += len(evaluations)
+        policy_evaluations_written += len(policy_evaluations)
 
     return OutcomeWatchResult(
         checked_runs=len(candidates),
@@ -69,6 +75,7 @@ async def watch_resolved_outcomes(
         unresolved_markets=tuple(sorted(unresolved_markets)),
         evaluated_runs=evaluated_runs,
         evaluations_written=evaluations_written,
+        policy_evaluations_written=policy_evaluations_written,
     )
 
 
