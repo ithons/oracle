@@ -47,6 +47,24 @@ def test_prompt_render_requires_all_context_keys() -> None:
         registry.get("blind_forecast").render({"agent_json": "{}"})
 
 
+def test_forecast_draft_normalizes_percent_scale_probabilities() -> None:
+    draft = ForecastDraft(
+        probability=67,
+        interval_lower=55,
+        interval_upper=80,
+        confidence="70%",
+        effective_sample_size=4,
+        reasoning_summary="Returned values on a percent scale.",
+        estimated_calibration=62,
+    )
+
+    assert draft.probability == 0.67
+    assert draft.interval_lower == 0.55
+    assert draft.interval_upper == 0.8
+    assert draft.confidence == 0.7
+    assert draft.estimated_calibration == 0.62
+
+
 async def test_structured_llm_forecasting_engine_controls_ids_and_phases() -> None:
     client = FakeStructuredLLMClient()
     agent = AgentSpec(

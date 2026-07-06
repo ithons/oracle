@@ -4,7 +4,8 @@ import re
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlparse
 
-TICKER_RE = re.compile(r"^[A-Z0-9]+(?:-[A-Z0-9]+)+$")
+_TICKER_SEGMENT = r"[A-Z0-9]+(?:\.[A-Z0-9]+)*"
+TICKER_RE = re.compile(rf"^[A-Z0-9]+(?:-{_TICKER_SEGMENT})+$")
 
 
 @dataclass(frozen=True)
@@ -42,7 +43,7 @@ def _parse_url(raw: str) -> MarketIdentifier:
 
     candidates: list[str] = []
     for segment in parsed.path.split("/"):
-        cleaned = re.sub(r"[^A-Za-z0-9-]", "", segment).upper()
+        cleaned = re.sub(r"[^A-Za-z0-9.-]", "", segment).upper()
         if TICKER_RE.match(cleaned):
             candidates.append(cleaned)
     if candidates:

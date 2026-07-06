@@ -21,6 +21,23 @@ def test_parse_url_ticker_from_query() -> None:
     assert identifier.ticker == "KXABC-26DEC31-T1"
 
 
+def test_parse_decimal_ticker_segments() -> None:
+    assert parse_market_identifier("KXLOWTATL-26JUL06-B75.5").ticker == (
+        "KXLOWTATL-26JUL06-B75.5"
+    )
+    assert parse_market_identifier("KXETHMAXY-27JAN01-4000.00").ticker == (
+        "KXETHMAXY-27JAN01-4000.00"
+    )
+
+
+def test_parse_decimal_ticker_from_url_path() -> None:
+    identifier = parse_market_identifier(
+        "https://kalshi.com/markets/kxethmaxy/kxethmaxy-27jan01-4000.00"
+    )
+
+    assert identifier.ticker == "KXETHMAXY-27JAN01-4000.00"
+
+
 def test_parse_invalid_identifier() -> None:
     with pytest.raises(MarketIdentifierError):
         parse_market_identifier("not a ticker")
