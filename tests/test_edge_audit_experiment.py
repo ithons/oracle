@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, RecommendationAction
 from oracle.experiments.edge_audit import (
     EdgeAuditExperimentConfig,
+    EdgeAuditExperimentRecord,
     EdgeAuditMarketSpec,
     build_experiment_summary,
     record_from_result,
@@ -20,7 +22,13 @@ from oracle.orchestration.local import (
     StaticMarketClient,
 )
 from oracle.orchestration.workflow import OracleWorkflow
-from oracle.recommendation.schemas import ShadowPolicyId, ShadowPolicyResult
+from oracle.recommendation.schemas import (
+    EdgeAuditRejectionReason,
+    RecommendationSide,
+    ShadowPolicyId,
+    ShadowPolicyResult,
+    TradeCandidate,
+)
 
 
 class FakeListingClient:
@@ -108,7 +116,25 @@ async def test_edge_audit_record_jsonl_and_table(tmp_path: Path) -> None:
     assert "EDGE AUDIT EXPERIMENT" in table
     assert "KXABC-26DEC31-T1" in table
     assert "Shadow policy actions:" in table
+    assert "Trade candidates:" in table
     assert "edge_audit" in record.recommendation_diagnostics
+
+
+def test_edge_audit_table_ranks_trade_candidates() -> None:
+    stronger = _candidate_record("KXSTRONG-26DEC31-T1", point_edge=0.09)
+    weaker = _candidate_record("KXWEAK-26DEC31-T1", point_edge=0.04)
+    summary = build_experiment_summary(
+        experiment_id="edge_audit_test",
+        output_path=Path("audit.jsonl"),
+        records=(weaker, stronger),
+        failures=(),
+        min_valid_markets=1,
+    )
+
+    table = render_edge_audit_table((weaker, stronger), summary)
+
+    assert "2 paper candidates; BUY NO: 2" in table
+    assert table.index("1. KXSTRONG-26DEC31-T1") < table.index("2. KXWEAK-26DEC31-T1")
 
 
 def test_shadow_policy_return_scores_paper_trade() -> None:
@@ -140,3 +166,36 @@ def test_edge_audit_config_requires_markets() -> None:
     )
 
     assert config.markets[0].ticker == "KXABC-26DEC31-T1"
+
+
+def _candidate_record(ticker: str, *, point_edge: float) -> EdgeAuditExperimentRecord:
+    candidate = TradeCandidate(
+        action=RecommendationAction.BUY_NO,
+        side=RecommendationSide.NO,
+        executable_price=0.4,
+        probability=0.5 + point_edge,
+        conservative_probability=0.35,
+        point_edge=point_edge,
+        conservative_edge=-0.05,
+        conservative_shortfall=0.07,
+        uncertainty_gap=point_edge + 0.05,
+        break_even_probability=0.4,
+        actionable_probability=0.43,
+        note="paper test",
+    )
+    return EdgeAuditExperimentRecord(
+        experiment_id="edge_audit_test",
+        requested_ticker=ticker,
+        market_ticker=ticker,
+        run_id=f"run_{ticker}",
+        created_at=utc_now(),
+        raw_probability=0.5,
+        final_probability=0.5,
+        market_probability=0.45,
+        production_action=RecommendationAction.NO_EDGE,
+        primary_rejection_reason=EdgeAuditRejectionReason.UNCERTAINTY_BLOCKED,
+        shadow_actions={},
+        shadow_policies=(),
+        trade_candidate=candidate,
+        recommendation_diagnostics={"trade_candidate": candidate.model_dump(mode="json")},
+    )

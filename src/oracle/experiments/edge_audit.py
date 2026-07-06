@@ -16,6 +16,7 @@ from oracle.recommendation.schemas import (
     EdgeAuditRejectionReason,
     ShadowPolicyId,
     ShadowPolicyResult,
+    TradeCandidate,
 )
 
 
@@ -49,6 +50,7 @@ class EdgeAuditExperimentRecord(OracleModel):
     primary_rejection_reason: EdgeAuditRejectionReason | None
     shadow_actions: dict[str, str]
     shadow_policies: tuple[ShadowPolicyResult, ...]
+    trade_candidate: TradeCandidate | None = None
     recommendation_diagnostics: dict[str, JsonValue]
 
 
@@ -67,6 +69,8 @@ class EdgeAuditExperimentSummary(OracleModel):
     rejection_reason_counts: dict[str, int]
     production_action_counts: dict[str, int]
     shadow_action_counts: dict[str, dict[str, int]]
+    trade_candidate_count: int
+    trade_candidate_action_counts: dict[str, int]
     success: bool
 
 
@@ -139,6 +143,7 @@ def record_from_result(
             policy.policy_id.value: policy.action.value for policy in shadow_policies
         },
         shadow_policies=shadow_policies,
+        trade_candidate=_trade_candidate(diagnostics),
         recommendation_diagnostics=diagnostics,
     )
 
@@ -167,6 +172,8 @@ def build_experiment_summary(
             record.production_action.value for record in records
         ),
         shadow_action_counts=_shadow_action_counts(records),
+        trade_candidate_count=sum(1 for record in records if record.trade_candidate is not None),
+        trade_candidate_action_counts=_candidate_action_counts(records),
         success=len(records) >= min_valid_markets and _no_edge_reasons_are_complete(records),
     )
 
@@ -182,7 +189,9 @@ def render_edge_audit_table(
         ("market", 7),
         ("action", 9),
         ("reason", 23),
-        ("shadow actions", 42),
+        ("candidate", 16),
+        ("pt edge", 8),
+        ("shadow actions", 32),
     ]
     lines = [
         "EDGE AUDIT EXPERIMENT",
@@ -208,6 +217,8 @@ def render_edge_audit_table(
                         if record.primary_rejection_reason is not None
                         else "ACTIONABLE"
                     ),
+                    _candidate_action(record),
+                    _candidate_point_edge(record),
                     _shadow_action_summary(record),
                 ],
                 [width for _, width in columns],
@@ -224,6 +235,13 @@ def render_edge_audit_table(
             "",
             "Shadow policy actions:",
             *_shadow_count_lines(summary.shadow_action_counts),
+            "",
+            "Trade candidates:",
+            (
+                f"{summary.trade_candidate_count} paper candidates; "
+                f"{_count_summary(summary.trade_candidate_action_counts)}"
+            ),
+            *_candidate_rank_lines(records),
         ]
     )
     if summary.failures:
@@ -328,6 +346,13 @@ def _shadow_policy_results(
     return tuple(policies)
 
 
+def _trade_candidate(diagnostics: dict[str, JsonValue]) -> TradeCandidate | None:
+    raw = diagnostics.get("trade_candidate")
+    if not isinstance(raw, dict):
+        return None
+    return TradeCandidate.model_validate(raw)
+
+
 def _primary_rejection_reason(
     diagnostics: dict[str, JsonValue],
 ) -> EdgeAuditRejectionReason | None:
@@ -368,6 +393,14 @@ def _shadow_action_counts(
     }
 
 
+def _candidate_action_counts(records: Sequence[EdgeAuditExperimentRecord]) -> dict[str, int]:
+    return _action_counts(
+        record.trade_candidate.action.value
+        for record in records
+        if record.trade_candidate is not None
+    )
+
+
 def _action_counts(actions: Iterable[str]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for action in actions:
@@ -400,6 +433,18 @@ def _format_probability(value: float | None) -> str:
     return f"{value:.1%}"
 
 
+def _candidate_action(record: EdgeAuditExperimentRecord) -> str:
+    if record.trade_candidate is None:
+        return "none"
+    return f"TRADE CANDIDATE {record.trade_candidate.action.value}"
+
+
+def _candidate_point_edge(record: EdgeAuditExperimentRecord) -> str:
+    if record.trade_candidate is None:
+        return "n/a"
+    return _format_signed_probability(record.trade_candidate.point_edge)
+
+
 def _shadow_action_summary(record: EdgeAuditExperimentRecord) -> str:
     labels = {
         ShadowPolicyId.CURRENT_CONSERVATIVE.value: "cur",
@@ -413,6 +458,36 @@ def _shadow_action_summary(record: EdgeAuditExperimentRecord) -> str:
         for policy_id, action in record.shadow_actions.items()
     ]
     return ", ".join(parts)
+
+
+def _candidate_rank_lines(records: Sequence[EdgeAuditExperimentRecord]) -> list[str]:
+    candidates = sorted(
+        (record for record in records if record.trade_candidate is not None),
+        key=lambda record: record.trade_candidate.point_edge
+        if record.trade_candidate is not None
+        else float("-inf"),
+        reverse=True,
+    )
+    if not candidates:
+        return ["- none"]
+    lines: list[str] = []
+    for index, record in enumerate(candidates[:10], start=1):
+        candidate = record.trade_candidate
+        if candidate is None:
+            continue
+        lines.append(
+            "- "
+            f"{index}. {record.market_ticker}: {candidate.action.value}, "
+            f"point {_format_signed_probability(candidate.point_edge)}, "
+            f"conservative {_format_signed_probability(candidate.conservative_edge)}, "
+            f"shortfall {_format_probability(candidate.conservative_shortfall)}, "
+            f"price {_format_probability(candidate.executable_price)}"
+        )
+    return lines
+
+
+def _format_signed_probability(value: float) -> str:
+    return f"{value:+.2%}"
 
 
 def _count_summary(counts: dict[str, int]) -> str:

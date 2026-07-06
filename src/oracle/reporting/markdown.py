@@ -263,6 +263,9 @@ def _edge_audit_lines(diagnostics: dict[str, JsonValue]) -> list[str]:
         )
     else:
         lines.append("NO EDGE because: not applicable, production found an actionable edge")
+    candidate = diagnostics.get("trade_candidate")
+    if isinstance(candidate, dict):
+        lines.append(_trade_candidate_line(candidate))
     yes = audit.get("yes")
     no = audit.get("no")
     if isinstance(yes, dict):
@@ -273,6 +276,20 @@ def _edge_audit_lines(diagnostics: dict[str, JsonValue]) -> list[str]:
     if isinstance(shadow, list):
         lines.append("Shadow policies: " + _shadow_policy_line(shadow))
     return lines
+
+
+def _trade_candidate_line(candidate: dict[str, JsonValue]) -> str:
+    action = candidate.get("action")
+    point_edge = _format_optional_signed_probability(candidate.get("point_edge"))
+    conservative_edge = _format_optional_signed_probability(candidate.get("conservative_edge"))
+    shortfall = _format_optional_probability(candidate.get("conservative_shortfall"))
+    price = _format_optional_probability(candidate.get("executable_price"))
+    if not isinstance(action, str):
+        action = "unknown"
+    return (
+        f"TRADE CANDIDATE: {action} paper only, point edge {point_edge}, "
+        f"conservative edge {conservative_edge}, shortfall {shortfall}, price {price}"
+    )
 
 
 def _side_audit_line(label: str, audit: dict[str, JsonValue]) -> str:

@@ -14,6 +14,7 @@ from oracle.recommendation.schemas import (
     ShadowPolicyId,
     ShadowPolicyResult,
     SideEdgeAudit,
+    TradeCandidate,
 )
 
 
@@ -54,6 +55,11 @@ def recommend(
         "shadow_policies": [
             policy.model_dump(mode="json") for policy in shadow_policies
         ],
+        "trade_candidate": (
+            audit.trade_candidate.model_dump(mode="json")
+            if audit.trade_candidate is not None
+            else None
+        ),
     }
     if action is RecommendationAction.BUY_YES:
         return Recommendation(
@@ -411,6 +417,7 @@ def _edge_audit(
         yes=_side_audit(edge_set.yes, config=config, reveal=reveal),
         no=_side_audit(edge_set.no, config=config, reveal=reveal),
         shadow_policies=shadow_policies,
+        trade_candidate=_trade_candidate(edge_set, action=action, config=config),
     )
 
 
@@ -475,6 +482,56 @@ def _primary_rejection_reason(
     if best_audit.liquidity_blocked:
         return EdgeAuditRejectionReason.LIQUIDITY_BLOCKED
     return EdgeAuditRejectionReason.NO_BELIEF_EDGE
+
+
+def _trade_candidate(
+    edge_set: _EdgeSet,
+    *,
+    action: RecommendationAction,
+    config: RecommendationConfig,
+) -> TradeCandidate | None:
+    if action is not RecommendationAction.NO_EDGE:
+        return None
+    candidates = [
+        edge
+        for edge in (edge_set.yes, edge_set.no)
+        if edge.point_edge_clears(config.min_edge)
+        and not edge.conservative_edge_clears(config.min_edge)
+        and edge.executable_price is not None
+        and edge.expected is not None
+        and edge.conservative is not None
+        and edge.break_even_probability is not None
+        and edge.actionable_probability is not None
+    ]
+    if not candidates:
+        return None
+    selected = max(candidates, key=lambda edge: _edge_or_negative_inf(edge.expected))
+    assert selected.executable_price is not None
+    assert selected.expected is not None
+    assert selected.conservative is not None
+    assert selected.break_even_probability is not None
+    assert selected.actionable_probability is not None
+    return TradeCandidate(
+        action=(
+            RecommendationAction.BUY_YES
+            if selected.side is RecommendationSide.YES
+            else RecommendationAction.BUY_NO
+        ),
+        side=selected.side,
+        executable_price=selected.executable_price,
+        probability=selected.probability,
+        conservative_probability=selected.conservative_probability,
+        point_edge=selected.expected,
+        conservative_edge=selected.conservative,
+        conservative_shortfall=max(0.0, config.min_edge - selected.conservative),
+        uncertainty_gap=max(0.0, selected.expected - selected.conservative),
+        break_even_probability=selected.break_even_probability,
+        actionable_probability=selected.actionable_probability,
+        note=(
+            "Production rejected this as NO EDGE because the point estimate cleared "
+            "the edge threshold, but the conservative uncertainty-adjusted edge did not."
+        ),
+    )
 
 
 def _interpolate_conservative_probability(

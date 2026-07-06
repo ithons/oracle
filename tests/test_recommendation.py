@@ -48,6 +48,7 @@ def test_recommend_buy_yes_when_conservative_edge_clears_threshold() -> None:
     assert result.executable_price == 0.55
     audit = cast(dict[str, object], result.diagnostics["edge_audit"])
     assert audit["primary_rejection_reason"] is None
+    assert result.diagnostics["trade_candidate"] is None
 
 
 def test_recommend_no_edge_when_uncertainty_blocks_trade() -> None:
@@ -68,6 +69,11 @@ def test_recommend_no_edge_when_uncertainty_blocks_trade() -> None:
     audit = cast(dict[str, object], result.diagnostics["edge_audit"])
     assert audit["primary_rejection_reason"] == EdgeAuditRejectionReason.UNCERTAINTY_BLOCKED
     assert audit["primary_blocked_side"] == "YES"
+    candidate = cast(dict[str, object], result.diagnostics["trade_candidate"])
+    assert candidate["action"] == "BUY YES"
+    assert candidate["paper_trade"] is True
+    assert candidate["point_edge"] == pytest.approx(0.02)
+    assert candidate["conservative_shortfall"] == pytest.approx(0.08)
 
 
 def test_recommend_records_edge_audit_formulas() -> None:
@@ -114,6 +120,8 @@ def test_shadow_policies_do_not_change_production_action() -> None:
     assert shadows[ShadowPolicyId.CURRENT_CONSERVATIVE]["action"] == "NO EDGE"
     assert shadows[ShadowPolicyId.POINT_EDGE_ONLY]["action"] == "BUY YES"
     assert result.executable_price is None
+    candidate = cast(dict[str, object], result.diagnostics["trade_candidate"])
+    assert candidate["action"] == "BUY YES"
 
 
 def test_raw_blind_shadow_policy_uses_raw_aggregation() -> None:

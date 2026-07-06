@@ -85,12 +85,29 @@ class ShadowPolicyResult(OracleModel):
     note: str | None = None
 
 
+class TradeCandidate(OracleModel):
+    action: RecommendationAction
+    side: RecommendationSide
+    executable_price: Probability
+    probability: Probability
+    conservative_probability: Probability
+    point_edge: float
+    conservative_edge: float
+    conservative_shortfall: float
+    uncertainty_gap: float
+    break_even_probability: float
+    actionable_probability: float
+    paper_trade: bool = True
+    note: str
+
+
 class EdgeAudit(OracleModel):
     primary_rejection_reason: EdgeAuditRejectionReason | None
     primary_blocked_side: RecommendationSide | None
     yes: SideEdgeAudit
     no: SideEdgeAudit
     shadow_policies: tuple[ShadowPolicyResult, ...]
+    trade_candidate: TradeCandidate | None = None
 
 
 class Recommendation(OracleModel):
