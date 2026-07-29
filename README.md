@@ -1,198 +1,76 @@
 # Oracle
 
-*A research-grade forecasting pipeline for Kalshi prediction markets.*
+A forecasting pipeline for Kalshi prediction markets, built around one problem: the market already publishes the answer, and if any of it reaches the model then you are not forecasting, you are paraphrasing the crowd. Six LLM agents each forecast a question stripped of every price-bearing field, critique each other, revise, and get pooled in log-odds space. Only then is the price revealed, for a single movement-capped revision and a fee-aware BUY YES / BUY NO / NO EDGE call.
 
-## Simple Use
-
-1. Install the local environment:
-
-```bash
-uv sync --all-groups
-```
-
-2. Check the app can load its config:
-
-```bash
-uv run oracle doctor
-```
-
-3. Configure real forecast mode.
-
-Authenticate with Vertex AI through Application Default Credentials:
-
-```bash
-gcloud auth application-default login
-export GOOGLE_VERTEX_PROJECT=your-project-id
-export GOOGLE_VERTEX_LOCATION=global
-```
-
-If your ADC user credential requires a quota project, set this too:
-
-```bash
-export GOOGLE_VERTEX_QUOTA_PROJECT=your-project-id
-```
-
-If these variables are exported from your shell profile, `uv run oracle ...` reads
-them directly. You do not need to re-authenticate per project after ADC is set up,
-as long as `gcloud auth application-default print-access-token` works.
-
-Then edit `config/default.toml` so bootstrap fallback is off, the provider is
-Vertex, and at least one live research tool class is on:
-
-```toml
-[llm]
-provider = "vertex"
-vertex_project_env = "GOOGLE_VERTEX_PROJECT"
-vertex_location = "global"
-vertex_location_env = "GOOGLE_VERTEX_LOCATION"
-
-[tools]
-bootstrap_enabled = false
-live_api_enabled = true
-live_web_enabled = true
-```
-
-4. Run a real forecast from a Kalshi ticker or URL:
-
-```bash
-uv run oracle forecast KXEXAMPLE-26JUN30-YES
-```
-
-Oracle refuses to emit a normal forecast if it would use deterministic or bootstrap
-components. For a plumbing smoke test only:
-
-```bash
-uv run oracle forecast KXEXAMPLE-26JUN30-YES --smoke-test
-```
-
-For a local Kalshi market JSON fixture:
-
-```bash
-uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
-```
-
-5. Save a forecast run to the local SQLite database:
-
-```bash
-uv run oracle forecast KXEXAMPLE-26JUN30-YES --persist
-```
-
-6. Run the edge-audit experiment:
-
-```bash
-uv run oracle experiment edge-audit config/experiments/edge_audit_v1.toml --persist
-```
-
-This runs the normal forecast pipeline on a basket of markets, keeps the
-production recommendation unchanged, records shadow policies, and writes JSONL
-results under `data/experiments/edge_audit_v1/`. Use `--limit 3` for a shorter
-trial run.
-
-7. Inspect saved runs in the local API:
-
-```bash
-uv run uvicorn oracle.api.app:app --reload
-```
-
-Then open `http://127.0.0.1:8000/`.
-
-By default, Oracle stores local state under `data/` and uses `data/oracle.sqlite3`.
-No Docker service is required.
-
-## Current implementation
-
-This repo now contains the v1 architecture foundation:
-
-- typed Pydantic domain schemas
-- Kalshi identifier parsing and market-question compilation
-- price quarantine checks for blind forecasting stages
-- structured evidence and forecasting output models
-- structured LLM research planner and evidence extractor, opt-in behind the CLI research switch
-- domain-aware deterministic research planning for specialized tool routing
-- versioned prompt templates and provider-neutral structured LLM forecasting engine
-- Vertex AI Gemini structured-output adapter using gcloud ADC access tokens
-- CLI-wired registry-based tool policy, blind-stage enforcement, local tool-result caching, and durable tool-call traces
-- MCP research tool adapter with JSON-RPC stdio transport and blind-stage price-leak checks
-- opt-in local MCP server profiles in `config/mcp.toml`
-- opt-in HTTP-backed web fetch and JSON search tools with mocked test coverage
-- opt-in price-redacted Kalshi metadata research tool for blind stages
-- opt-in Wikipedia, Open-Meteo, Federal Register, arXiv, SEC, and ESPN domain research tools
-- robust log-odds forecast aggregation
-- fee-aware recommendation math
-- edge-audit diagnostics and shadow recommendation policies
-- fixed edge-audit experiment basket with runtime market replacement
-- deterministic backtest replay from JSONL files, manifests, or shard directories
-- replay dataset metadata in backtest summaries for calibration provenance
-- backtest dataset validation for duplicates, scoreability, and temporal leakage
-- SQLAlchemy persistence schema
-- sanitized immutable config snapshots for persisted runs
-- content-addressed blob store
-- optional workflow stage telemetry for timing and failure diagnostics
-- read-only FastAPI inspection endpoints for runs, evaluations, and outcomes
-- structured markdown reports with evidence, source, uncertainty, and edge diagnostics
-- calibration-weighted aggregation hooks for future historical agent scoring
-- backtest summaries with per-agent, per-phase Brier and log-loss scoring
-- learned calibration weights generated from backtest agent scores
-- outcome watcher command for resolved-market evaluation
-- configurable TOML agent rosters with aggregation prior weights
-- local read-only HTML inspection UI for persisted runs
-- CLI scaffolding
-- unit tests for the critical invariants
+The interesting part is not the forecasting, it is the paranoia around it. Price leakage is blocked at four independent layers, and the engine treats the model as an unreliable narrator about its own certainty: self-reported confidence, calibration, and effective sample size are all capped before any of them can move a weight.
 
 ## Setup
 
 ```bash
 uv sync --all-groups
-```
-
-The default database is `data/oracle.sqlite3`; no Docker service is required.
-
-## Checks
-
-Inside this sandbox, use the workspace cache:
-
-```bash
-UV_CACHE_DIR=.uv-cache uv run --no-sync pytest
-UV_CACHE_DIR=.uv-cache uv run --no-sync ruff check
-UV_CACHE_DIR=.uv-cache uv run --no-sync mypy src tests
-```
-
-## CLI
-
-```bash
 uv run oracle doctor
+```
+
+Forecasts run on Vertex AI Gemini through Application Default Credentials. There is no Google SDK dependency; the client shells out to `gcloud auth application-default print-access-token` and speaks REST.
+
+```bash
+gcloud auth application-default login
+export GOOGLE_VERTEX_PROJECT=your-project-id
+export GOOGLE_VERTEX_LOCATION=global
+export GOOGLE_VERTEX_QUOTA_PROJECT=your-project-id   # only if your ADC credential needs one
+```
+
+The committed `config/default.toml` is already set for live mode, so there is nothing to edit before a first run. Local state lives under `data/`, in `data/oracle.sqlite3`. No Docker.
+
+## Running it
+
+```bash
 uv run oracle parse KXEXAMPLE-26JUN30-YES
 uv run oracle compile-question path/to/kalshi_market.json
-uv run oracle ingest-market KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
-uv run oracle forecast KXEXAMPLE-26JUN30-YES
-uv run oracle forecast KXEXAMPLE-26JUN30-YES --smoke-test
-uv run oracle forecast KXEXAMPLE-26JUN30-YES --market-json path/to/kalshi_market.json
-uv run oracle forecast KXEXAMPLE-26JUN30-YES --engine llm --research-engine llm
-uv run oracle experiment edge-audit config/experiments/edge_audit_v1.toml --persist
-uv run oracle experiment edge-audit config/experiments/edge_audit_v1.toml --limit 3
+uv run oracle forecast KXEXAMPLE-26JUN30-YES --persist
 uv run oracle record-outcome KXEXAMPLE-26JUN30-YES yes
 uv run oracle evaluate-run <run-id>
 uv run oracle watch-outcomes
-uv run oracle make-backtest-record path/to/kalshi_market.json --case-id example --as-of 2026-01-01T00:00:00Z --outcome yes --resolved-at 2026-01-02T00:00:00Z
-uv run oracle validate-backtest path/to/replay_manifest.toml
-uv run oracle validate-backtest examples/backtests/synthetic/manifest.toml
-uv run oracle backtest path/to/backtest_records.jsonl
-uv run oracle backtest path/to/replay_manifest.toml --summary-json data/backtests/summary.json
+uv run oracle policy-report --limit 50
+uv run oracle backtest path/to/records.jsonl --summary-json data/backtests/summary.json
 ```
 
-## API
+Oracle refuses to emit a normal forecast if it would fall back to deterministic or bootstrap components, so a run either used the real pipeline or it failed. `--smoke-test` bypasses that for plumbing checks only, and `--market-json` takes a local fixture instead of hitting Kalshi.
+
+`uv run oracle experiment edge-audit config/experiments/edge_audit_v1.toml --persist` runs the whole pipeline across a fixed basket of 15 markets in 10 domains, leaves the production recommendation untouched, and records shadow policies alongside it. `--limit 3` for a short trial.
+
+A read-only inspection UI (server-rendered, no JavaScript) covers persisted runs, evaluations, and outcomes:
 
 ```bash
-uv run uvicorn oracle.api.app:app --reload
+uv run uvicorn oracle.api.app:app --reload   # http://127.0.0.1:8000/
 ```
 
-```text
-GET /health
-GET /
-GET /markets/parse?value=KXEXAMPLE-26JUN30-YES
-GET /runs
-GET /runs/{run_id}
-GET /ui/runs/{run_id}
-GET /runs/{run_id}/evaluations
-GET /markets/{market_ticker}/outcome
+## The quarantine
+
+`config/tools.toml` declares 14 tools, exactly one of which (`kalshi_market_prices`) is `price_bearing = true` and `blind_allowed = false`. The blind stage checks tool declarations, scans payloads against 17 price-key fragments, re-checks at the MCP adapter boundary for external research tools, and checks the assembled context again. Four layers for one invariant is deliberate. A research tool that helpfully returns "current odds: 63%" defeats the entire experiment, and it does it silently, so one check being correct is not good enough.
+
+Every domain model is a frozen Pydantic model with `extra="forbid"`. An untyped dict crossing a stage boundary is exactly how a price ends up somewhere it should not be.
+
+## Aggregation
+
+Pooling is a trimmed log-odds mean (trim 0.15) over per-agent prior weights and calibration weights derived from historical Brier and log-loss, shrunk toward 1.0 with a 20-observation count and clamped to [0.25, 4.0]. Consensus is penalized when agents share sources, when they cite no evidence, and when they have already seen the market. The market-aware revision is capped at 0.30 influence without evidence depth and 0.50 with it, so a price can inform a forecast but cannot overwrite it.
+
+Recommendations need a post-fee edge above `min_edge` (0.02) plus a 0.01 uncertainty buffer. Rejected-but-close trades are recorded as paper candidates so the gate itself can be evaluated without money behind it.
+
+## What it has not shown yet
+
+There is no accuracy or ROI number here, and I am not going to invent one. Across every live edge-audit record so far the recommendation was NO EDGE, 40 out of 40. The conservative gate has never once cleared on a real market. The machinery is built and tested; the evidence that it beats the market is not in.
+
+`oracle backtest` is also not yet what its name suggests. `_run_case` hardcodes the deterministic research and forecasting engines, so replay never invokes the LLM, and the per-agent Brier and log-loss scores it produces describe that stub rather than the real pipeline. The replay, leakage validation, and calibration weighting all work. They are just not currently scoring the thing you would want scored. Wiring the live engines into replay is the next piece of work.
+
+## Checks
+
+```bash
+uv run pytest        # 134 tests
+uv run ruff check
+uv run mypy src tests
 ```
+
+## License
+
+MIT
