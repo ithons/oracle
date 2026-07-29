@@ -1,17 +1,6 @@
 # Oracle
 
 *A research-grade forecasting pipeline for Kalshi prediction markets.*
-*Python · FastAPI · Pydantic · SQLAlchemy — [github](https://github.com/ithons/oracle)*
-
-The hard part of forecasting with language models isn't the model. It's not fooling yourself.
-
-Every prediction market publishes a live price, and that price is the crowd's answer to the exact question you're asking. If any of it reaches the model — through the prompt, a retrieved article, a tool call that quietly returns the current odds — the model isn't forecasting anymore, it's paraphrasing the market. The result looks brilliant in a backtest and means nothing.
-
-Oracle is built so that can't happen. It enforces a blind-forecasting quarantine at two layers: the model layer and the tool layer. The forecasting stage never sees a market's current price before it commits a probability, and the research tools the model calls are wrapped so they can't leak it either. The commitment is logged before any resolution data exists, so a backtest replays exactly what the model knew at decision time and nothing more.
-
-Around that core it's a real pipeline, not a notebook. Typed Pydantic schemas end to end, log-odds aggregation across independent agents and runs, calibration-weighted combination (Brier and log-loss), fee-aware recommendation math so a "good" forecast that loses money after Kalshi's fees is correctly called a pass, and a deterministic backtest replay persisted through SQLAlchemy. A FastAPI service and a local UI let me inspect any run end to end.
-
-It grew out of a research result worth stating plainly: on 822 resolved markets, the best single-model forecaster earned +4.0% ROI against the human crowd's −0.5%, at statistically indistinguishable accuracy (77.9% vs. 79.9%, p = 0.004) — and filtering to markets with medium crowd disagreement doubled that to +9.1%. Oracle is the engineering that makes a claim like that reproducible instead of lucky.
 
 ## Simple Use
 
