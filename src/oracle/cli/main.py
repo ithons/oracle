@@ -67,6 +67,7 @@ from oracle.persistence.session import (
     create_session_factory,
     session_scope,
 )
+from oracle.recommendation.schemas import RecommendationConfig
 from oracle.reporting.markdown import render_terminal_report
 from oracle.reporting.policy import render_policy_report
 from oracle.research.gathering import ResearchGatheringError
@@ -282,6 +283,7 @@ def forecast(
                     blob_store,
                 ),
                 forecasting_engine=_build_forecasting_engine(forecast_engine_choice, settings),
+                recommendation_config=_build_recommendation_config(settings),
                 telemetry_sink=ConsoleTelemetrySink() if not json_output else None,
             ).run(identifier.ticker)
         )
@@ -399,6 +401,7 @@ def edge_audit_experiment(
                         forecast_engine_choice,
                         settings,
                     ),
+                    recommendation_config=_build_recommendation_config(settings),
                     telemetry_sink=ConsoleTelemetrySink() if verbose else None,
                 ).run(resolved_ticker)
             )
@@ -936,6 +939,18 @@ def _build_forecasting_engine(
             agents=agents,
         )
     raise typer.BadParameter(f"unknown forecasting engine: {choice}")
+
+
+def _build_recommendation_config(settings: Settings) -> RecommendationConfig:
+    """Carry the [forecasting] edge gate from config into the recommendation engine.
+
+    These were declared in config/default.toml but never read: the workflow fell back
+    to RecommendationConfig's own defaults, so editing either knob did nothing.
+    """
+    return RecommendationConfig(
+        min_edge=settings.forecasting.min_recommendation_edge,
+        uncertainty_buffer=settings.forecasting.uncertainty_buffer,
+    )
 
 
 def _build_llm_client(settings: Settings) -> StructuredLLMClient:

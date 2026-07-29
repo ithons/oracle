@@ -30,10 +30,8 @@ vertex_quota_project_env = "GOOGLE_VERTEX_QUOTA_PROJECT"
 timeout_seconds = 120.0
 max_retries = 2
 retry_base_delay_seconds = 0.5
-reasoning_effort = "maximum"
 temperature = 0.2
 
 [forecasting]
 min_recommendation_edge = 0.02
 uncertainty_buffer = 0.01
-max_parallel_research_tasks = 12

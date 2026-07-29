@@ -73,7 +73,6 @@ model = "gemini-test"
 [forecasting]
 min_recommendation_edge = 0.02
 uncertainty_buffer = 0.01
-max_parallel_research_tasks = 12
 """.strip()
         + "\n",
         encoding="utf-8",

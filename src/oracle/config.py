@@ -48,14 +48,12 @@ class LLMSettings(OracleModel):
     timeout_seconds: PositiveFloat = 120.0
     max_retries: int = Field(default=2, ge=0)
     retry_base_delay_seconds: NonNegativeFloat = 0.5
-    reasoning_effort: str = "maximum"
     temperature: NonNegativeFloat = 0.2
 
 
 class ForecastingSettings(OracleModel):
     min_recommendation_edge: float = Field(default=0.02, ge=0.0, le=1.0)
     uncertainty_buffer: float = Field(default=0.01, ge=0.0, le=1.0)
-    max_parallel_research_tasks: int = Field(default=12, ge=1)
     agent_registry_path: Path = Path("config/agents.toml")
 
 
