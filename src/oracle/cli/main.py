@@ -2,20 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import shutil
-from dataclasses import dataclass
 from datetime import datetime
-from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from sqlalchemy.engine import make_url
 
-from oracle.config import Settings, build_settings_snapshot, load_settings
+from oracle.config import Settings, load_settings
 from oracle.core.time import utc_now
-from oracle.core.types import ForecastPhase, JsonValue
+from oracle.core.types import JsonValue
 from oracle.evaluation.backtest import (
     BacktestLeakageError,
     build_backtest_record_payload,
@@ -35,33 +31,17 @@ from oracle.experiments.edge_audit import (
     resolve_edge_audit_ticker,
     write_jsonl_record,
 )
-from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
-from oracle.forecasting.roster import load_agent_roster
-from oracle.llm.gemini import (
-    GeminiClientError,
-    VertexGeminiStructuredClient,
-    vertex_project_from_settings,
-)
-from oracle.llm.prompts import PromptRegistry
-from oracle.llm.provider import LLMTraceProvider, StructuredLLMClient
+from oracle.llm.gemini import GeminiClientError
 from oracle.market.compiler import MarketCompiler
 from oracle.market.ingestion import MarketIngestionService
 from oracle.market.kalshi_client import KalshiClient, KalshiClientError, parse_kalshi_market
-from oracle.market.live_client import LiveKalshiMarketClient
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.observability.telemetry import StageTelemetryEvent
-from oracle.orchestration.local import (
-    DeterministicForecastingEngine,
-    DeterministicResearchEngine,
-    StaticMarketClient,
-)
-from oracle.orchestration.workflow import ForecastRunResult, OracleWorkflow
+from oracle.orchestration.workflow import OracleWorkflow
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.migrations import current_schema_version
 from oracle.persistence.repositories import (
-    ConfigSnapshotRepository,
     EvaluationRepository,
-    ForecastRunRepository,
     MarketSnapshotRepository,
     build_run_id,
 )
@@ -71,49 +51,36 @@ from oracle.persistence.session import (
     create_session_factory,
     session_scope,
 )
-from oracle.recommendation.schemas import RecommendationConfig
 from oracle.reporting.markdown import render_terminal_report
 from oracle.reporting.policy import render_policy_report
 from oracle.research.gathering import ResearchGatheringError
-from oracle.research.llm import StructuredLLMResearchEngine
-from oracle.research.source_cache import SourceCache
-from oracle.tools.bootstrap import BootstrapResearchTool
-from oracle.tools.cache import LocalToolCache
-from oracle.tools.domain import (
-    ArxivSearchTool,
-    ESPNScoreboardTool,
-    FederalRegisterSearchTool,
-    GoogleNewsRssTool,
-    OpenMeteoForecastTool,
-    SECCompanyFactsTool,
-    WikipediaSummaryTool,
+from oracle.services.forecasting import (
+    ForecastRequest,
+    ForecastRequestError,
+    ForecastService,
+    build_market_client,
+    persist_forecast_result,
 )
-from oracle.tools.executor import ResearchTool, ToolExecutionError, ToolExecutor
-from oracle.tools.kalshi import KalshiMarketMetadataTool
-from oracle.tools.mcp_profiles import MCPProfileRegistry
-from oracle.tools.registry import ToolRegistry, ToolSpec
-from oracle.tools.web import JsonWebSearchTool, WebFetchTool
+from oracle.services.readiness import (
+    ForecastModeError,
+    ReadinessService,
+    validate_real_forecast_mode,
+)
+from oracle.services.runtime import (
+    ForecastEngineChoice,
+    ResearchEngineChoice,
+    RuntimeConfigurationError,
+    build_forecasting_engine,
+    build_llm_client,
+    build_recommendation_config,
+    build_research_engine,
+    trace_provider,
+)
+from oracle.tools.executor import ToolExecutionError
 
 app = typer.Typer(no_args_is_help=True)
 experiment_app = typer.Typer(no_args_is_help=True)
 app.add_typer(experiment_app, name="experiment")
-
-
-class ForecastEngineChoice(StrEnum):
-    DETERMINISTIC = "deterministic"
-    LLM = "llm"
-
-
-class ResearchEngineChoice(StrEnum):
-    DETERMINISTIC = "deterministic"
-    LLM = "llm"
-
-
-@dataclass(frozen=True, slots=True)
-class DoctorCheck:
-    name: str
-    status: str
-    detail: str
 
 
 class ConsoleTelemetrySink:
@@ -134,11 +101,10 @@ class ConsoleTelemetrySink:
 
 @app.command()
 def doctor() -> None:
-    settings = load_settings()
-    checks = _doctor_checks(settings)
-    for check in checks:
+    report = ReadinessService(load_settings()).inspect()
+    for check in report.checks:
         typer.echo(f"{check.status.upper():4} {check.name}: {check.detail}")
-    if any(check.status == "fail" for check in checks):
+    if not report.ready:
         raise typer.Exit(1)
 
 
@@ -286,88 +252,43 @@ def forecast(
         ),
     ] = False,
 ) -> None:
-    try:
-        identifier = parse_market_identifier(value)
-    except MarketIdentifierError as exc:
-        raise typer.BadParameter(str(exc)) from exc
     settings = load_settings()
-    if smoke_test:
-        forecast_engine_choice = ForecastEngineChoice.DETERMINISTIC
-        research_engine_choice = ResearchEngineChoice.DETERMINISTIC
-    else:
-        _validate_real_forecast_mode(
-            forecast_engine_choice=forecast_engine_choice,
-            research_engine_choice=research_engine_choice,
-            settings=settings,
-        )
-    blob_store = BlobStore(settings.storage.blob_dir)
-    market_client = _build_market_client(
-        identifier_ticker=identifier.ticker,
-        market_json=market_json,
-        settings=settings,
-        blob_store=blob_store,
-    )
-    run_id = (
-        _start_persisted_run(settings=settings, market_ticker=identifier.ticker)
-        if persist
-        else None
-    )
-    workflow: OracleWorkflow | None = None
-    llm_client: StructuredLLMClient | None = None
     try:
-        llm_client = (
-            _build_llm_client(settings)
-            if forecast_engine_choice is ForecastEngineChoice.LLM
-            else None
-        )
-        workflow = OracleWorkflow(
-            market_client=market_client,
-            research_engine=_build_research_engine(
-                research_engine_choice,
-                settings,
-                blob_store,
-                llm_client=llm_client,
-            ),
-            forecasting_engine=_build_forecasting_engine(
-                forecast_engine_choice,
-                settings,
-                llm_client=llm_client,
-            ),
-            recommendation_config=_build_recommendation_config(settings),
-            telemetry_sink=ConsoleTelemetrySink() if not json_output else None,
-            llm_trace_provider=_trace_provider(llm_client),
-        )
-        result = asyncio.run(workflow.run(identifier.ticker))
-    except Exception as exc:
-        if run_id is not None:
-            _persist_forecast_failure(
-                settings=settings,
-                run_id=run_id,
-                workflow=workflow,
-                llm_client=llm_client,
-                exc=exc,
+        response = asyncio.run(
+            ForecastService(settings).run(
+                ForecastRequest(
+                    market=value,
+                    market_json=market_json,
+                    persist=persist,
+                    forecast_engine=forecast_engine_choice,
+                    research_engine=research_engine_choice,
+                    smoke_test=smoke_test,
+                    telemetry_sink=ConsoleTelemetrySink() if not json_output else None,
+                )
             )
+        )
+    except Exception as exc:
         if isinstance(
             exc,
-            (KalshiClientError, GeminiClientError, ResearchGatheringError, ToolExecutionError),
+            (
+                MarketIdentifierError,
+                ForecastRequestError,
+                ForecastModeError,
+                RuntimeConfigurationError,
+                KalshiClientError,
+                GeminiClientError,
+                ResearchGatheringError,
+                ToolExecutionError,
+            ),
         ):
             raise typer.BadParameter(str(exc)) from exc
         raise
-    if persist:
-        if run_id is None:
-            raise RuntimeError("persisted forecast run was not initialized")
-        _persist_forecast_result(
-            settings=settings,
-            blob_store=blob_store,
-            market_client=market_client,
-            run_id=run_id,
-            result=result,
-        )
-        typer.echo(f"persisted run: {run_id}", err=json_output)
+    if response.run_id is not None:
+        typer.echo(f"persisted run: {response.run_id}", err=json_output)
     if json_output:
-        typer.echo(result.model_dump_json(indent=2))
+        typer.echo(response.result.model_dump_json(indent=2))
     else:
-        typer.echo(render_terminal_report(result))
+        typer.echo(render_terminal_report(response.result))
 
 
 @experiment_app.command("edge-audit")
@@ -441,39 +362,39 @@ def edge_audit_experiment(
         resolved_ticker: str | None = None
         try:
             resolved_ticker = asyncio.run(resolve_edge_audit_ticker(spec, lister))
-            market_client = _build_market_client(
+            market_client = build_market_client(
                 identifier_ticker=resolved_ticker,
                 market_json=None,
                 settings=settings,
                 blob_store=blob_store,
             )
             llm_client = (
-                _build_llm_client(settings)
+                build_llm_client(settings)
                 if forecast_engine_choice is ForecastEngineChoice.LLM
                 else None
             )
             result = asyncio.run(
                 OracleWorkflow(
                     market_client=market_client,
-                    research_engine=_build_research_engine(
+                    research_engine=build_research_engine(
                         research_engine_choice,
                         settings,
                         blob_store,
                         llm_client=llm_client,
                     ),
-                    forecasting_engine=_build_forecasting_engine(
+                    forecasting_engine=build_forecasting_engine(
                         forecast_engine_choice,
                         settings,
                         llm_client=llm_client,
                     ),
-                    recommendation_config=_build_recommendation_config(settings),
+                    recommendation_config=build_recommendation_config(settings),
                     telemetry_sink=ConsoleTelemetrySink() if verbose else None,
-                    llm_trace_provider=_trace_provider(llm_client),
+                    llm_trace_provider=trace_provider(llm_client),
                 ).run(resolved_ticker)
             )
             run_id = build_run_id(resolved_ticker, result.model_dump(mode="json"))
             if persist:
-                _persist_forecast_result(
+                persist_forecast_result(
                     settings=settings,
                     blob_store=blob_store,
                     market_client=market_client,
@@ -518,377 +439,20 @@ def edge_audit_experiment(
         raise typer.Exit(1)
 
 
-def _build_market_client(
-    *,
-    identifier_ticker: str,
-    market_json: Path | None,
-    settings: Settings,
-    blob_store: BlobStore,
-) -> StaticMarketClient | LiveKalshiMarketClient:
-    if market_json is not None:
-        payload = json.loads(market_json.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
-            raise typer.BadParameter("market_json must contain a JSON object")
-        market = parse_kalshi_market(payload)
-        if market.ticker != identifier_ticker:
-            raise typer.BadParameter(
-                f"market_json ticker {market.ticker} does not match requested {identifier_ticker}"
-            )
-        return StaticMarketClient(market)
-
-    return LiveKalshiMarketClient(
-        client=KalshiClient(
-            base_url=settings.kalshi.base_url,
-            timeout_seconds=settings.kalshi.timeout_seconds,
-        ),
-        blob_store=blob_store,
-    )
-
-
-def _persist_forecast_result(
-    *,
-    settings: Settings,
-    blob_store: BlobStore,
-    market_client: StaticMarketClient | LiveKalshiMarketClient,
-    run_id: str,
-    result: ForecastRunResult,
-) -> None:
-    engine = create_db_engine(settings.database.url)
-    create_schema(engine)
-    factory = create_session_factory(engine)
-    config_snapshot = build_settings_snapshot(settings)
-    with session_scope(factory) as session:
-        config_hash = ConfigSnapshotRepository(session).save(config_snapshot)
-        if isinstance(market_client, LiveKalshiMarketClient):
-            snapshot_repository = MarketSnapshotRepository(session, blob_store)
-            for ingestion in market_client.ingestions:
-                snapshot_repository.save_ingestion(ingestion)
-        ForecastRunRepository(session, blob_store).save_result(
-            run_id=run_id,
-            config_hash=config_hash,
-            result=result,
-        )
-
-
-def _start_persisted_run(*, settings: Settings, market_ticker: str) -> str:
-    engine = create_db_engine(settings.database.url)
-    create_schema(engine)
-    factory = create_session_factory(engine)
-    config_snapshot = build_settings_snapshot(settings)
-    run_id = build_run_id(market_ticker, config_snapshot)
-    with session_scope(factory) as session:
-        config_hash = ConfigSnapshotRepository(session).save(config_snapshot)
-        ForecastRunRepository(session).start_run(
-            run_id=run_id,
-            requested_market=market_ticker,
-            config_hash=config_hash,
-            started_at=utc_now(),
-        )
-    return run_id
-
-
-def _persist_forecast_failure(
-    *,
-    settings: Settings,
-    run_id: str,
-    workflow: OracleWorkflow | None,
-    llm_client: StructuredLLMClient | None,
-    exc: Exception,
-) -> None:
-    engine = create_db_engine(settings.database.url)
-    create_schema(engine)
-    factory = create_session_factory(engine)
-    trace_provider = _trace_provider(llm_client)
-    with session_scope(factory) as session:
-        ForecastRunRepository(session).mark_failed(
-            run_id=run_id,
-            failed_at=utc_now(),
-            error_type=type(exc).__name__,
-            error_message=str(exc)[:2000],
-            stage_events=workflow.stage_events if workflow is not None else (),
-            llm_calls=(trace_provider.llm_call_records if trace_provider is not None else ()),
-        )
-
-
-def _build_research_engine(
-    choice: ResearchEngineChoice,
-    settings: Settings,
-    blob_store: BlobStore,
-    *,
-    llm_client: StructuredLLMClient | None = None,
-) -> DeterministicResearchEngine | StructuredLLMResearchEngine:
-    tool_executor = _build_tool_executor(settings, blob_store)
-    source_cache = SourceCache(blob_store)
-    if choice == ResearchEngineChoice.DETERMINISTIC:
-        return DeterministicResearchEngine(
-            source_cache=source_cache,
-            tool_executor=tool_executor,
-            allow_bootstrap_fallback=True,
-        )
-    if choice == ResearchEngineChoice.LLM:
-        return StructuredLLMResearchEngine(
-            client=llm_client or _build_llm_client(settings),
-            prompts=PromptRegistry.from_dir(Path("prompts")),
-            source_cache=source_cache,
-            tool_executor=tool_executor,
-            allow_bootstrap_fallback=settings.tools.bootstrap_enabled,
-        )
-    raise typer.BadParameter(f"unknown research engine: {choice}")
-
-
 def _validate_real_forecast_mode(
     *,
     forecast_engine_choice: ForecastEngineChoice,
     research_engine_choice: ResearchEngineChoice,
     settings: Settings,
 ) -> None:
-    blockers = _real_forecast_mode_blockers(
-        forecast_engine_choice=forecast_engine_choice,
-        research_engine_choice=research_engine_choice,
-        settings=settings,
-    )
-    if not blockers:
-        return
-    raise typer.BadParameter(
-        "Refusing to run a real forecast until setup is complete: "
-        f"{'; '.join(blockers)}. "
-        "For Vertex, set GOOGLE_VERTEX_PROJECT or llm.vertex_project. "
-        "GOOGLE_CLOUD_PROJECT is also accepted as a fallback. Disable "
-        "tools.bootstrap_enabled, configure web_search or an MCP search profile, "
-        "or pass --smoke-test for plumbing output only."
-    )
-
-
-def _real_forecast_mode_blockers(
-    *,
-    forecast_engine_choice: ForecastEngineChoice,
-    research_engine_choice: ResearchEngineChoice,
-    settings: Settings,
-) -> tuple[str, ...]:
-    blockers: list[str] = []
-    if forecast_engine_choice is not ForecastEngineChoice.LLM:
-        blockers.append("forecasting engine is deterministic")
-    if research_engine_choice is not ResearchEngineChoice.LLM:
-        blockers.append("research engine is deterministic")
-    if settings.tools.bootstrap_enabled:
-        blockers.append("bootstrap research fallback is enabled")
-    if not _has_live_research_tool(settings):
-        blockers.append("no general research search tool is runnable")
-    if settings.llm.provider == "vertex" and vertex_project_from_settings(settings.llm) is None:
-        blockers.append(
-            "missing Vertex project in llm.vertex_project, "
-            f"{settings.llm.vertex_project_env}, or GOOGLE_CLOUD_PROJECT"
-        )
-    if settings.llm.provider != "vertex":
-        blockers.append(f"unsupported LLM provider for this project: {settings.llm.provider}")
-    return tuple(blockers)
-
-
-def _has_live_research_tool(settings: Settings) -> bool:
     try:
-        registry = ToolRegistry.from_toml(settings.tools.registry_path)
-        specs = registry.allowed_for_phase(ForecastPhase.BLIND)
-        tool_ids = {tool.spec.tool_id for tool in _build_research_tools(settings, specs)}
-        return bool(tool_ids & {"web_search", "mcp_web_search"})
-    except (OSError, ValueError):
-        return False
-
-
-def _doctor_checks(settings: Settings) -> tuple[DoctorCheck, ...]:
-    checks: list[DoctorCheck] = []
-    project = vertex_project_from_settings(settings.llm)
-    if settings.llm.provider != "vertex":
-        checks.append(
-            DoctorCheck("llm", "fail", f"unsupported provider {settings.llm.provider}")
+        validate_real_forecast_mode(
+            forecast_engine_choice=forecast_engine_choice,
+            research_engine_choice=research_engine_choice,
+            settings=settings,
         )
-    elif project is None:
-        checks.append(DoctorCheck("llm", "fail", "Vertex project is not configured"))
-    else:
-        checks.append(
-            DoctorCheck(
-                "llm",
-                "ok",
-                f"vertex/{settings.llm.model} in project {project}",
-            )
-        )
-
-    if shutil.which("gcloud") is None:
-        checks.append(DoctorCheck("credentials", "fail", "gcloud executable was not found"))
-    else:
-        checks.append(
-            DoctorCheck(
-                "credentials",
-                "warn",
-                "gcloud is available; ADC token retrieval is not exercised by doctor",
-            )
-        )
-
-    checks.extend(_doctor_tool_checks(settings))
-    checks.append(_doctor_database_check(settings))
-    checks.append(_doctor_file_check("prompts", Path("prompts"), expect_directory=True))
-    checks.append(
-        _doctor_file_check(
-            "agent roster",
-            settings.forecasting.agent_registry_path,
-            expect_directory=False,
-        )
-    )
-    return tuple(checks)
-
-
-def _doctor_tool_checks(settings: Settings) -> tuple[DoctorCheck, ...]:
-    try:
-        registry = ToolRegistry.from_toml(settings.tools.registry_path)
-        specs = registry.allowed_for_phase(ForecastPhase.BLIND)
-        tools = _build_research_tools(settings, specs)
-    except (OSError, ValueError) as exc:
-        return (DoctorCheck("research tools", "fail", str(exc)),)
-    if not tools:
-        return (DoctorCheck("research tools", "fail", "no blind-safe tools are runnable"),)
-    tool_ids = tuple(sorted(tool.spec.tool_id for tool in tools))
-    checks = [DoctorCheck("research tools", "ok", ", ".join(tool_ids))]
-    if not {"web_search", "mcp_web_search"} & set(tool_ids):
-        checks.append(
-            DoctorCheck(
-                "web search",
-                "fail",
-                "generic search is unavailable; configure web_search or an MCP search profile",
-            )
-        )
-    return tuple(checks)
-
-
-def _doctor_database_check(settings: Settings) -> DoctorCheck:
-    try:
-        url = make_url(settings.database.url)
-    except ValueError as exc:
-        return DoctorCheck("database", "fail", str(exc))
-    if not url.drivername.startswith("sqlite"):
-        return DoctorCheck("database", "warn", f"connectivity not tested for {url.drivername}")
-    if not url.database or url.database == ":memory:":
-        return DoctorCheck("database", "ok", "in-memory SQLite")
-    database_path = Path(url.database)
-    parent = database_path.parent
-    if not parent.exists():
-        return DoctorCheck("database", "fail", f"parent directory does not exist: {parent}")
-    if not os.access(parent, os.W_OK):
-        return DoctorCheck("database", "fail", f"parent directory is not writable: {parent}")
-    state = "exists" if database_path.exists() else "will be created on first write"
-    return DoctorCheck("database", "ok", f"{database_path} {state}")
-
-
-def _doctor_file_check(
-    name: str,
-    path: Path,
-    *,
-    expect_directory: bool,
-) -> DoctorCheck:
-    exists = path.is_dir() if expect_directory else path.is_file()
-    kind = "directory" if expect_directory else "file"
-    if not exists:
-        return DoctorCheck(name, "fail", f"missing {kind}: {path}")
-    return DoctorCheck(name, "ok", str(path))
-
-
-def _build_tool_executor(
-    settings: Settings,
-    blob_store: BlobStore,
-) -> ToolExecutor:
-    registry = ToolRegistry.from_toml(settings.tools.registry_path)
-    tool_specs = registry.allowed_for_phase(ForecastPhase.BLIND)
-    tools = _build_research_tools(settings, tool_specs)
-    return ToolExecutor(
-        registry=registry,
-        tools=tools,
-        cache=LocalToolCache(
-            root=settings.tools.cache_dir,
-            blob_store=blob_store,
-        ),
-    )
-
-
-def _build_research_tools(
-    settings: Settings,
-    tool_specs: tuple[ToolSpec, ...],
-) -> tuple[ResearchTool, ...]:
-    tools: list[ResearchTool] = []
-    mcp_profiles = (
-        MCPProfileRegistry.from_toml(settings.tools.mcp_profiles_path)
-        if settings.tools.live_mcp_enabled
-        else None
-    )
-    for spec in tool_specs:
-        live_tool = _build_live_tool(settings, spec)
-        if live_tool is None and mcp_profiles is not None:
-            live_tool = mcp_profiles.enabled_tool(spec)
-        if live_tool is not None:
-            tools.append(live_tool)
-        elif settings.tools.bootstrap_enabled:
-            tools.append(BootstrapResearchTool(spec))
-    return tuple(tools)
-
-
-def _build_live_tool(settings: Settings, spec: ToolSpec) -> ResearchTool | None:
-    if settings.tools.live_api_enabled and spec.tool_id == "kalshi_market_metadata":
-        return KalshiMarketMetadataTool(
-            spec,
-            client=KalshiClient(
-                base_url=settings.kalshi.base_url,
-                timeout_seconds=settings.kalshi.timeout_seconds,
-            ),
-        )
-    if not settings.tools.live_web_enabled:
-        return None
-    if spec.tool_id == "web_fetch":
-        return WebFetchTool(spec, timeout_seconds=settings.kalshi.timeout_seconds)
-    if spec.tool_id == "web_search" and settings.tools.web_search_endpoint:
-        api_key = (
-            os.getenv(settings.tools.web_search_api_key_env)
-            if settings.tools.web_search_api_key_env
-            else None
-        )
-        return JsonWebSearchTool(
-            spec,
-            endpoint=settings.tools.web_search_endpoint,
-            api_key=api_key,
-            timeout_seconds=settings.kalshi.timeout_seconds,
-        )
-    if spec.tool_id == "wikipedia_summary":
-        return WikipediaSummaryTool(
-            spec,
-            timeout_seconds=settings.kalshi.timeout_seconds,
-        )
-    if spec.tool_id == "google_news_rss":
-        return GoogleNewsRssTool(
-            spec,
-            timeout_seconds=settings.kalshi.timeout_seconds,
-        )
-    if spec.tool_id == "open_meteo_weather":
-        return OpenMeteoForecastTool(
-            spec,
-            timeout_seconds=settings.kalshi.timeout_seconds,
-        )
-    if spec.tool_id == "federal_register_search":
-        return FederalRegisterSearchTool(
-            spec,
-            timeout_seconds=settings.kalshi.timeout_seconds,
-        )
-    if spec.tool_id == "arxiv_search":
-        return ArxivSearchTool(
-            spec,
-            timeout_seconds=settings.kalshi.timeout_seconds,
-        )
-    if spec.tool_id == "sec_company_facts":
-        return SECCompanyFactsTool(
-            spec,
-            timeout_seconds=settings.kalshi.timeout_seconds,
-        )
-    if spec.tool_id == "espn_scoreboard":
-        return ESPNScoreboardTool(
-            spec,
-            timeout_seconds=settings.kalshi.timeout_seconds,
-        )
-    return None
+    except ForecastModeError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command("record-outcome")
@@ -1134,43 +698,3 @@ def _json_value(value: object) -> JsonValue:
     if isinstance(value, dict):
         return {str(key): _json_value(item) for key, item in value.items()}
     return str(value)
-
-
-def _build_forecasting_engine(
-    choice: ForecastEngineChoice,
-    settings: Settings,
-    *,
-    llm_client: StructuredLLMClient | None = None,
-) -> DeterministicForecastingEngine | StructuredLLMForecastingEngine:
-    agents = load_agent_roster(settings.forecasting.agent_registry_path)
-    if choice == ForecastEngineChoice.DETERMINISTIC:
-        return DeterministicForecastingEngine(agents=agents)
-    if choice == ForecastEngineChoice.LLM:
-        return StructuredLLMForecastingEngine(
-            client=llm_client or _build_llm_client(settings),
-            prompts=PromptRegistry.from_dir(Path("prompts")),
-            agents=agents,
-        )
-    raise typer.BadParameter(f"unknown forecasting engine: {choice}")
-
-
-def _build_recommendation_config(settings: Settings) -> RecommendationConfig:
-    """Carry configured decision and execution gates into the recommendation engine."""
-    return RecommendationConfig(
-        min_edge=settings.forecasting.min_recommendation_edge,
-        uncertainty_buffer=settings.forecasting.uncertainty_buffer,
-        order_quantity=settings.forecasting.order_quantity,
-        max_quote_age_seconds=settings.forecasting.max_quote_age_seconds,
-        kalshi_member_type=settings.forecasting.kalshi_member_type,
-    )
-
-
-def _build_llm_client(settings: Settings) -> StructuredLLMClient:
-    llm_settings = settings.llm
-    if llm_settings.provider == "vertex":
-        return VertexGeminiStructuredClient.from_settings(llm_settings)
-    raise typer.BadParameter(f"unsupported LLM provider for this project: {llm_settings.provider}")
-
-
-def _trace_provider(client: StructuredLLMClient | None) -> LLMTraceProvider | None:
-    return client if isinstance(client, LLMTraceProvider) else None

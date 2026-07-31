@@ -1,0 +1,165 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+from pytest import MonkeyPatch
+
+from oracle.config import (
+    DatabaseSettings,
+    ForecastingSettings,
+    KalshiSettings,
+    LLMSettings,
+    Settings,
+    StorageSettings,
+    ToolSettings,
+)
+from oracle.observability.telemetry import InMemoryTelemetrySink
+from oracle.persistence.models import ForecastRunRow
+from oracle.persistence.session import create_db_engine, create_session_factory, session_scope
+from oracle.services import forecasting as forecasting_service
+from oracle.services.forecasting import (
+    ForecastRequest,
+    ForecastRequestError,
+    ForecastRunConflictError,
+    ForecastService,
+)
+from oracle.services.readiness import ReadinessService
+
+
+async def test_forecast_service_runs_smoke_test_without_cli(tmp_path: Path) -> None:
+    telemetry = InMemoryTelemetrySink()
+    response = await ForecastService(_settings(tmp_path)).run(
+        ForecastRequest(
+            market="KXABC-26DEC31-T1",
+            market_json=Path("tests/fixtures/kalshi_market.json"),
+            smoke_test=True,
+            telemetry_sink=telemetry,
+        )
+    )
+
+    assert response.market_ticker == "KXABC-26DEC31-T1"
+    assert response.run_id is None
+    assert not response.persisted
+    assert response.result.question.market_ticker == response.market_ticker
+    assert response.result.stage_events == telemetry.events
+    assert telemetry.events[-1].stage_name == "recommendation"
+    assert telemetry.events[-1].status == "completed"
+
+
+async def test_forecast_service_rejects_mismatched_fixture(tmp_path: Path) -> None:
+    with pytest.raises(ForecastRequestError, match="does not match requested"):
+        await ForecastService(_settings(tmp_path)).run(
+            ForecastRequest(
+                market="KXOTHER-26DEC31-T1",
+                market_json=Path("tests/fixtures/kalshi_market.json"),
+                smoke_test=True,
+            )
+        )
+
+
+def test_readiness_service_returns_structured_failures(tmp_path: Path) -> None:
+    report = ReadinessService(_settings(tmp_path)).inspect()
+
+    assert not report.ready
+    checks = {check.name: check for check in report.checks}
+    assert checks["research tools"].status == "fail"
+    assert checks["research tools"].detail == "no blind-safe tools are runnable"
+    assert checks["database"].status == "ok"
+
+
+def test_prepare_reuses_caller_supplied_running_run_id(tmp_path: Path) -> None:
+    settings = _persistent_settings(tmp_path)
+    service = ForecastService(settings)
+    request = ForecastRequest(
+        market="KXABC-26DEC31-T1",
+        market_json=Path("tests/fixtures/kalshi_market.json"),
+        persist=True,
+        smoke_test=True,
+    )
+
+    first = service.prepare(request, run_id="run:operation-1")
+    repeated = service.prepare(request, run_id="run:operation-1")
+
+    assert first.run_id == "run:operation-1"
+    assert first.run_created
+    assert repeated.run_id == first.run_id
+    assert not repeated.run_created
+
+    with pytest.raises(ForecastRunConflictError, match="owned by another execution"):
+        asyncio.run(service.execute(repeated))
+
+
+async def test_execute_persists_cancelled_run_failure(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    settings = _persistent_settings(tmp_path)
+    monkeypatch.setattr(forecasting_service, "OracleWorkflow", BlockingWorkflow)
+    service = ForecastService(settings)
+    prepared = service.prepare(
+        ForecastRequest(
+            market="KXABC-26DEC31-T1",
+            market_json=Path("tests/fixtures/kalshi_market.json"),
+            persist=True,
+            smoke_test=True,
+        ),
+        run_id="run:cancelled-operation",
+    )
+
+    task = asyncio.create_task(service.execute(prepared))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    engine = create_db_engine(settings.database.url)
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        row = session.get(ForecastRunRow, "run:cancelled-operation")
+
+    assert row is not None
+    assert row.status == "failed"
+    assert row.error_type == "CancelledError"
+    assert row.error_message == "Forecast execution was cancelled before completion."
+
+
+def _settings(tmp_path: Path) -> Settings:
+    registry_path = tmp_path / "tools.toml"
+    registry_path.write_text("tools = []\n", encoding="utf-8")
+    return Settings(
+        database=DatabaseSettings(url="sqlite+pysqlite:///:memory:"),
+        storage=StorageSettings(blob_dir=tmp_path / "blobs"),
+        tools=ToolSettings(
+            registry_path=registry_path,
+            cache_dir=tmp_path / "tool-cache",
+            bootstrap_enabled=True,
+        ),
+        kalshi=KalshiSettings(
+            base_url="https://kalshi.test/trade-api/v2",
+            demo_base_url="https://kalshi-demo.test/trade-api/v2",
+        ),
+        llm=LLMSettings(),
+        forecasting=ForecastingSettings(agent_registry_path=Path("config/agents.toml")),
+    )
+
+
+def _persistent_settings(tmp_path: Path) -> Settings:
+    return _settings(tmp_path).model_copy(
+        update={
+            "database": DatabaseSettings(
+                url=f"sqlite+pysqlite:///{tmp_path / 'oracle.sqlite3'}"
+            )
+        }
+    )
+
+
+class BlockingWorkflow:
+    def __init__(self, **kwargs: object) -> None:
+        del kwargs
+        self.stage_events = ()
+
+    async def run(self, market_ticker: str) -> None:
+        del market_ticker
+        await asyncio.Event().wait()

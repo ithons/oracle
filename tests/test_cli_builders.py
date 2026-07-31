@@ -6,15 +6,6 @@ from pytest import MonkeyPatch
 from typer.testing import CliRunner
 
 import oracle.cli.main as cli_main
-from oracle.cli.main import (
-    ForecastEngineChoice,
-    ResearchEngineChoice,
-    _build_forecasting_engine,
-    _build_recommendation_config,
-    _build_research_engine,
-    _build_research_tools,
-    _real_forecast_mode_blockers,
-)
 from oracle.config import (
     DatabaseSettings,
     ForecastingSettings,
@@ -29,6 +20,15 @@ from oracle.market.schemas import ForecastQuestion
 from oracle.persistence.blob_store import BlobStore
 from oracle.recommendation.fees import KalshiMemberType
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
+from oracle.services.readiness import real_forecast_mode_blockers
+from oracle.services.runtime import (
+    ForecastEngineChoice,
+    ResearchEngineChoice,
+    build_forecasting_engine,
+    build_recommendation_config,
+    build_research_engine,
+    build_research_tools,
+)
 from oracle.tools.domain import (
     ArxivSearchTool,
     ESPNScoreboardTool,
@@ -58,7 +58,7 @@ cache_ttl_seconds = 300
         encoding="utf-8",
     )
     settings = _settings(tmp_path=tmp_path, registry_path=registry_path)
-    engine = _build_research_engine(
+    engine = build_research_engine(
         ResearchEngineChoice.DETERMINISTIC,
         settings,
         BlobStore(settings.storage.blob_dir),
@@ -103,7 +103,7 @@ weight = 0.7
         registry_path=registry_path,
         agent_registry_path=agents_path,
     )
-    engine = _build_forecasting_engine(ForecastEngineChoice.DETERMINISTIC, settings)
+    engine = build_forecasting_engine(ForecastEngineChoice.DETERMINISTIC, settings)
 
     forecasts = await engine.blind_forecasts(
         ForecastQuestion(
@@ -136,7 +136,7 @@ def test_build_recommendation_config_carries_execution_settings(tmp_path: Path) 
         }
     )
 
-    recommendation_config = _build_recommendation_config(settings)
+    recommendation_config = build_recommendation_config(settings)
 
     assert recommendation_config.min_edge == 0.03
     assert recommendation_config.uncertainty_buffer == 0.015
@@ -166,7 +166,7 @@ def test_init_db_is_explicit_and_idempotent(
 
     assert first.exit_code == 0
     assert second.exit_code == 0
-    assert "schema 2" in first.output
+    assert "schema 3" in first.output
     assert database_path.is_file()
 
 
@@ -180,7 +180,7 @@ def test_real_forecast_mode_blocks_smoke_test_components(
     registry_path.write_text("tools = []\n", encoding="utf-8")
     settings = _settings(tmp_path=tmp_path, registry_path=registry_path)
 
-    blockers = _real_forecast_mode_blockers(
+    blockers = real_forecast_mode_blockers(
         forecast_engine_choice=ForecastEngineChoice.DETERMINISTIC,
         research_engine_choice=ResearchEngineChoice.DETERMINISTIC,
         settings=settings,
@@ -210,7 +210,7 @@ def test_real_forecast_mode_rejects_enabled_but_unregistered_live_tools(
         live_api_enabled=True,
     )
 
-    blockers = _real_forecast_mode_blockers(
+    blockers = real_forecast_mode_blockers(
         forecast_engine_choice=ForecastEngineChoice.LLM,
         research_engine_choice=ResearchEngineChoice.LLM,
         settings=settings,
@@ -245,7 +245,7 @@ cache_ttl_seconds = 300
         web_search_endpoint="https://search.test/api",
     )
 
-    blockers = _real_forecast_mode_blockers(
+    blockers = real_forecast_mode_blockers(
         forecast_engine_choice=ForecastEngineChoice.LLM,
         research_engine_choice=ResearchEngineChoice.LLM,
         settings=settings,
@@ -339,7 +339,7 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(tmp_path: Path) -
         ),
     )
 
-    tools = _build_research_tools(settings, specs)
+    tools = build_research_tools(settings, specs)
 
     assert [type(tool) for tool in tools] == [
         KalshiMarketMetadataTool,
@@ -385,7 +385,7 @@ command = ["python", "-m", "server"]
         ),
     )
 
-    tools = _build_research_tools(settings, specs)
+    tools = build_research_tools(settings, specs)
 
     assert [type(tool) for tool in tools] == [MCPResearchTool]
 
