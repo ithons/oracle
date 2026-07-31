@@ -755,6 +755,7 @@ async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metada
             )
 
     document = result.documents[0]
+    assert_price_blind(result)
     assert document.uri == "https://example.test/report"
     assert document.title == "Official Report"
     assert document.publisher == "example.test"
@@ -850,7 +851,7 @@ async def test_firecrawl_scrape_fails_closed_on_invalid_reported_cost(
         assert receipt.observed_usage.firecrawl_unresolved_credits_max is None
 
 
-async def test_firecrawl_search_tool_maps_price_blind_results_and_costs() -> None:
+async def test_firecrawl_search_executor_maps_blind_results_and_costs() -> None:
     spec = ToolSpec(
         tool_id="web_search",
         domain="general",
@@ -914,13 +915,18 @@ async def test_firecrawl_search_tool_maps_price_blind_results_and_costs() -> Non
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await FirecrawlSearchTool(
-            spec,
-            api_key="test-key",
-            endpoint="https://firecrawl.test/v2/search",
-            client=client,
-            provider_journal=RecordingProviderJournal(),
-        ).run(
+        execution = await ToolExecutor(
+            registry=ToolRegistry((spec,)),
+            tools=(
+                FirecrawlSearchTool(
+                    spec,
+                    api_key="test-key",
+                    endpoint="https://firecrawl.test/v2/search",
+                    client=client,
+                    provider_journal=RecordingProviderJournal(),
+                ),
+            ),
+        ).execute(
             ToolRequest(
                 request_id="search_1",
                 tool_id="web_search",
@@ -930,6 +936,9 @@ async def test_firecrawl_search_tool_maps_price_blind_results_and_costs() -> Non
             )
         )
 
+    assert execution.succeeded
+    result = execution.payload
+    assert_price_blind(result)
     assert len(result.documents) == 1
     assert result.documents[0].uri == "https://example.test/source"
     assert result.documents[0].content == "Evidence snippet."
@@ -937,7 +946,7 @@ async def test_firecrawl_search_tool_maps_price_blind_results_and_costs() -> Non
     assert result.documents[0].metadata["search_id"] == "search-job-1"
     assert "raw_result" not in result.documents[0].metadata
     assert result.raw_output["credits_used"] == 2
-    assert result.raw_output["price_rejected_result_count"] == 1
+    assert result.raw_output["blind_quarantine_rejected_result_count"] == 1
     assert result.raw_output["blocked_domain_result_count"] == 1
     assert result.raw_output["discarded_result_count"] == 1
 

@@ -558,7 +558,7 @@ def _search_result_from_payload(
             "returned_result_count": len(raw_results),
             "usable_result_count": len(documents),
             "discarded_result_count": discarded_count,
-            "price_rejected_result_count": price_rejected_count,
+            "blind_quarantine_rejected_result_count": price_rejected_count,
             "blocked_domain_result_count": blocked_domain_count,
             "warning": warning,
             "warning_redacted": warning_redacted,
