@@ -419,6 +419,7 @@ class OperationRepository:
         *,
         new_operation_id: str,
         idempotency_key: str,
+        request: Mapping[str, JsonValue] | None = None,
         created_at: datetime | None = None,
     ) -> OperationRecord:
         _require_nonempty("operation ID", new_operation_id)
@@ -431,9 +432,18 @@ class OperationRepository:
         if idempotency_key == source.idempotency_key:
             raise OperationStateError("a retry requires a fresh idempotency key")
 
+        request_payload = (
+            dict(request)
+            if request is not None
+            else _json_diagnostics(source.request_payload)
+        )
+        request_hash = sha256_json(request_payload)
         existing = self._operation_for_idempotency_key(idempotency_key)
         if existing is not None:
-            if existing.retry_of_operation_id != source.id:
+            if (
+                existing.retry_of_operation_id != source.id
+                or existing.request_hash != request_hash
+            ):
                 raise OperationStateError(
                     f"idempotency key {idempotency_key!r} was already used for "
                     "a different operation"
@@ -454,8 +464,8 @@ class OperationRepository:
             kind=source.kind,
             status=OperationStatus.QUEUED.value,
             idempotency_key=idempotency_key,
-            request_hash=source.request_hash,
-            request_payload=_json_object(_json_diagnostics(source.request_payload)),
+            request_hash=request_hash,
+            request_payload=_json_object(request_payload),
             result_payload=None,
             run_id=None,
             current_stage=None,

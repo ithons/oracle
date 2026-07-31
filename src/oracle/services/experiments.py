@@ -14,7 +14,6 @@ from oracle.core.hashing import sha256_json, sha256_text
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, OracleModel
 from oracle.experiments.edge_audit import (
-    EdgeAuditBasketExecution,
     EdgeAuditCompletedMarket,
     EdgeAuditExperimentConfig,
     EdgeAuditExperimentRecord,
@@ -239,13 +238,7 @@ class ForecastServiceMarketRunner:
         self._agents = agents
 
     def run_id_for(self, market_ticker: str) -> str:
-        digest = sha256_json(
-            {
-                "operation_id": self._operation_id,
-                "market_ticker": market_ticker,
-            }
-        )
-        return f"run_exp_{digest[:48]}"
+        return experiment_run_id(self._operation_id, market_ticker)
 
     async def run_market(
         self,
@@ -428,9 +421,14 @@ class EdgeAuditExperimentService:
         *,
         expected_config_fingerprint: str,
         expected_authorization_fingerprint: str,
+        expected_preflight_hash: str | None = None,
         on_progress: Callable[[EdgeAuditProgress], None] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> ExperimentExecutionResult:
+        if expected_preflight_hash is not None and not _is_sha256(
+            expected_preflight_hash
+        ):
+            raise ValueError("expected experiment preflight hash must be a SHA-256 digest")
         prepared = self._catalog._load_for_execution(catalog_id)
         if prepared.entry.config_fingerprint != expected_config_fingerprint:
             raise ExperimentConfigChangedError(
@@ -450,6 +448,14 @@ class EdgeAuditExperimentService:
             details = "; ".join(preflight.blockers) or "validation failed"
             raise ExperimentBasketUnavailableError(
                 f"experiment {catalog_id!r} is not available: {details}"
+            )
+        if (
+            expected_preflight_hash is not None
+            and sha256_json(preflight.model_dump(mode="json"))
+            != expected_preflight_hash
+        ):
+            raise ExperimentAuthorizationChangedError(
+                f"experiment {catalog_id!r} exact preflight changed after confirmation"
             )
         if preflight.authorization_fingerprint != expected_authorization_fingerprint:
             raise ExperimentAuthorizationChangedError(
@@ -476,8 +482,11 @@ class EdgeAuditExperimentService:
                 if market.available
             ),
         )
-        observed_usage = _observed_usage(execution)
-        _validate_observed_usage(
+        observed_usage = derive_observed_usage(
+            completed=execution.completed,
+            failures=execution.failures,
+        )
+        validate_observed_usage(
             preflight=preflight,
             observed=observed_usage,
         )
@@ -733,15 +742,29 @@ def _is_sha256(value: str) -> bool:
     return len(value) == 64 and all(character in "0123456789abcdef" for character in value)
 
 
-def _observed_usage(execution: EdgeAuditBasketExecution) -> ExperimentObservedUsage:
+def experiment_run_id(operation_id: str, market_ticker: str) -> str:
+    digest = sha256_json(
+        {
+            "operation_id": operation_id,
+            "market_ticker": market_ticker,
+        }
+    )
+    return f"run_exp_{digest[:48]}"
+
+
+def derive_observed_usage(
+    *,
+    completed: tuple[EdgeAuditCompletedMarket, ...],
+    failures: tuple[EdgeAuditFailure, ...],
+) -> ExperimentObservedUsage:
     gemini_calls = 0
     gemini_provider_requests = 0
     search_requests = 0
     scrape_requests = 0
     firecrawl_credits = 0
-    usage_complete = not execution.failures
-    for completed in execution.completed:
-        result = completed.execution.result
+    usage_complete = not failures
+    for completed_market in completed:
+        result = completed_market.execution.result
         gemini_calls += len(result.llm_calls)
         gemini_provider_requests += sum(1 + call.retry_count for call in result.llm_calls)
         for tool_result in result.tool_results:
@@ -771,7 +794,7 @@ def _observed_usage(execution: EdgeAuditBasketExecution) -> ExperimentObservedUs
     )
 
 
-def _validate_observed_usage(
+def validate_observed_usage(
     *,
     preflight: ExperimentPreflight,
     observed: ExperimentObservedUsage,

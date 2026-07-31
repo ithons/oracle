@@ -53,6 +53,18 @@ class ForecastPreflightRequest(OracleModel):
 class OperationRetryRequest(OracleModel):
     idempotency_key: str = Field(min_length=8, max_length=128)
     confirm_live_cost: bool
+    config_fingerprint: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+    authorization_fingerprint: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+    preflight_hash: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+    )
 
 
 class OutcomeSyncRequest(OracleModel):
@@ -367,7 +379,7 @@ def _sanitize_value(value: JsonValue) -> JsonValue:
 
 def _is_sensitive_key(key: str) -> bool:
     normalized = key.casefold().replace("-", "_")
-    if normalized.endswith("_env"):
+    if normalized.endswith(("_env", "_fingerprint")):
         return False
     compact = "".join(character for character in normalized if character.isalnum())
     authorization_like = (

@@ -10,6 +10,13 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session, sessionmaker
 
+from oracle.api.experiment_operations import (
+    ExperimentOperationCoordinator,
+    ExperimentServiceFactory,
+    LiveExperimentServiceFactory,
+    OperationExperimentSink,
+    VerifiedExperimentSummary,
+)
 from oracle.config import Settings
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
@@ -38,6 +45,12 @@ from oracle.services.execution import (
     OperationBusyError,
     execution_lease_path,
 )
+from oracle.services.experiments import (
+    ExperimentCatalogEntry,
+    ExperimentCatalogError,
+    ExperimentPreflight,
+    ExperimentProviderContractError,
+)
 from oracle.services.forecasting import (
     ForecastRequest,
     ForecastRequestError,
@@ -48,7 +61,7 @@ from oracle.services.preflight import (
     FIRECRAWL_CREDIT_CEILING,
     LIVE_COST_CONFIRMATION_TEXT,
 )
-from oracle.services.readiness import ForecastModeError
+from oracle.services.readiness import ForecastModeError, ReadinessService
 from oracle.services.replay import (
     ReplayCatalog,
     ReplayCatalogEntry,
@@ -58,6 +71,7 @@ from oracle.services.replay import (
     ReplayPreflight,
     ReplayService,
 )
+from oracle.services.runtime import ForecastEngineChoice, ResearchEngineChoice
 
 logger = logging.getLogger(__name__)
 
@@ -105,8 +119,10 @@ class ForecastOperationManager:
         session_factory: sessionmaker[Session],
         outcome_sync_service: OutcomeSyncRunner | None = None,
         replay_service: ReplayOperationRunner | None = None,
+        experiment_service_factory: ExperimentServiceFactory | None = None,
         repository_root: Path | None = None,
     ) -> None:
+        self._settings = settings
         self._repository_root = (repository_root or _repository_root()).resolve()
         self._service = ForecastService(settings)
         self._session_factory = session_factory
@@ -122,6 +138,16 @@ class ForecastOperationManager:
         self._replay_service = replay_service or ReplayService(
             catalog=ReplayCatalog(self._repository_root),
             blob_store=self._blob_store,
+        )
+        experiment_factory = experiment_service_factory or LiveExperimentServiceFactory(
+            settings=settings,
+            repository_root=self._repository_root,
+            blob_store=self._blob_store,
+        )
+        self._experiment_operations = ExperimentOperationCoordinator(
+            session_factory=session_factory,
+            blob_store=self._blob_store,
+            service_factory=experiment_factory,
         )
         self._lease = FileExecutionLease(execution_lease_path(settings))
         self._wake = asyncio.Event()
@@ -206,6 +232,7 @@ class ForecastOperationManager:
                     idempotency_key=idempotency_key,
                     request=request,
                 )
+            self._require_live_readiness("Forecast")
             if repository.list_active_operations(limit=1):
                 raise OperationBusyError(
                     "Oracle is already running work. Wait for it to finish or cancel it."
@@ -341,6 +368,70 @@ class ForecastOperationManager:
         self._wake.set()
         return operation
 
+    def list_experiments(self) -> tuple[ExperimentCatalogEntry, ...]:
+        return self._experiment_operations.list_experiments()
+
+    async def preflight_experiment(self, catalog_id: str) -> ExperimentPreflight:
+        return await self._experiment_operations.preflight(catalog_id)
+
+    async def submit_experiment(
+        self,
+        *,
+        catalog_id: str,
+        expected_config_fingerprint: str,
+        expected_authorization_fingerprint: str,
+        expected_preflight_hash: str,
+        idempotency_key: str,
+        confirm_live_cost: bool,
+    ) -> OperationRecord:
+        if self._stopping:
+            raise OperationManagerClosedError(
+                "Oracle is shutting down and cannot start work."
+            )
+        operation = await self._experiment_operations.submit(
+            catalog_id=catalog_id,
+            expected_config_fingerprint=expected_config_fingerprint,
+            expected_authorization_fingerprint=expected_authorization_fingerprint,
+            expected_preflight_hash=expected_preflight_hash,
+            idempotency_key=idempotency_key,
+            confirm_live_cost=confirm_live_cost,
+            before_new_operation=lambda: self._require_live_readiness("Experiment"),
+        )
+        self._wake.set()
+        return operation
+
+    async def retry_experiment(
+        self,
+        operation_id: str,
+        *,
+        expected_config_fingerprint: str,
+        expected_authorization_fingerprint: str,
+        expected_preflight_hash: str,
+        idempotency_key: str,
+        confirm_live_cost: bool,
+    ) -> OperationRecord:
+        if self._stopping:
+            raise OperationManagerClosedError(
+                "Oracle is shutting down and cannot start work."
+            )
+        operation = await self._experiment_operations.retry(
+            operation_id,
+            expected_config_fingerprint=expected_config_fingerprint,
+            expected_authorization_fingerprint=expected_authorization_fingerprint,
+            expected_preflight_hash=expected_preflight_hash,
+            idempotency_key=idempotency_key,
+            confirm_live_cost=confirm_live_cost,
+            before_new_operation=lambda: self._require_live_readiness("Experiment retry"),
+        )
+        self._wake.set()
+        return operation
+
+    def read_experiment_summary(
+        self,
+        operation_id: str,
+    ) -> VerifiedExperimentSummary:
+        return self._experiment_operations.read_summary(operation_id)
+
     def get(self, operation_id: str) -> OperationRecord | None:
         with session_scope(self._session_factory) as session:
             return OperationRepository(session).get(operation_id)
@@ -385,12 +476,18 @@ class ForecastOperationManager:
                 raise OperationStateError(
                     "forecast retries require a new confirmation of live provider cost"
                 )
+            if source.kind is OperationKind.EXPERIMENT:
+                raise OperationStateError(
+                    "experiment retries require a fresh experiment preflight"
+                )
             if self._handler_for(source.kind) is None:
                 raise OperationStateError(
                     f"manual retries for {source.kind.value} operations are not available"
                 )
 
             existing = repository.get_by_idempotency_key(idempotency_key)
+            if existing is None and source.kind is OperationKind.FORECAST:
+                self._require_live_readiness("Forecast retry")
             if existing is None and repository.list_active_operations(limit=1):
                 raise OperationBusyError(
                     "Oracle is already running work. Wait for it to finish or cancel it."
@@ -402,6 +499,14 @@ class ForecastOperationManager:
             )
         self._wake.set()
         return operation
+
+    def _require_live_readiness(self, label: str) -> None:
+        blockers = ReadinessService(self._settings).real_forecast_blockers(
+            forecast_engine=ForecastEngineChoice.LLM,
+            research_engine=ResearchEngineChoice.LLM,
+        )
+        if blockers:
+            raise OperationStateError(f"{label} blocked: {'; '.join(blockers)}")
 
     async def _worker_loop(self) -> None:
         while not self._stopping:
@@ -461,6 +566,7 @@ class ForecastOperationManager:
             OperationKind.FORECAST: self._execute_forecast,
             OperationKind.OUTCOME_SYNC: self._execute_outcome_sync,
             OperationKind.REPLAY: self._execute_replay,
+            OperationKind.EXPERIMENT: self._execute_experiment,
         }
         return handlers.get(kind)
 
@@ -660,6 +766,42 @@ class ForecastOperationManager:
             )
             logger.error(
                 "Replay operation %s failed with %s",
+                operation.operation_id,
+                error_type,
+            )
+            with session_scope(self._session_factory) as session:
+                OperationRepository(session).mark_failed(
+                    operation.operation_id,
+                    error_type=error_type,
+                    error_message=error_message,
+                )
+
+    async def _execute_experiment(self, operation: OperationRecord) -> None:
+        sink = OperationExperimentSink(
+            session_factory=self._session_factory,
+            operation_id=operation.operation_id,
+        )
+        try:
+            result = await self._experiment_operations.execute(
+                operation,
+                on_progress=sink,
+                is_cancelled=lambda: self._cancellation_requested(
+                    operation.operation_id
+                ),
+            )
+            self._experiment_operations.complete(operation, result)
+        except asyncio.CancelledError:
+            if self._stopping:
+                raise
+            with session_scope(self._session_factory) as session:
+                OperationRepository(session).mark_cancelled(operation.operation_id)
+        except Exception as exc:
+            error_type, error_message = _public_error(
+                exc,
+                repository_root=self._repository_root,
+            )
+            logger.error(
+                "Experiment operation %s failed with %s",
                 operation.operation_id,
                 error_type,
             )
@@ -896,6 +1038,13 @@ def _public_error(
         if repository_root is not None:
             message = message.replace(str(repository_root), ".")
         return type(exc).__name__, message[:1000]
+    if isinstance(exc, ExperimentCatalogError):
+        message = str(exc)
+        if repository_root is not None:
+            message = message.replace(str(repository_root), ".")
+        return type(exc).__name__, message[:1000]
+    if isinstance(exc, ExperimentProviderContractError):
+        return type(exc).__name__, str(exc)[:1000]
     return (
         type(exc).__name__,
         "Operation execution failed. Inspect the local Oracle process for the failure type.",

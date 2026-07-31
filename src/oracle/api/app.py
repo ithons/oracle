@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from oracle import __version__
 from oracle.api.evaluation_cohorts import create_evaluation_cohort_router
+from oracle.api.experiment_routes import create_experiment_router
 from oracle.api.jobs import (
     ForecastOperationManager,
     OperationManagerClosedError,
@@ -64,6 +65,10 @@ from oracle.persistence.repositories import (
 )
 from oracle.persistence.session import create_db_engine, create_session_factory, session_scope
 from oracle.services.execution import OperationBusyError
+from oracle.services.experiments import (
+    ExperimentCatalogError,
+    ExperimentProviderContractError,
+)
 from oracle.services.preflight import (
     LIVE_COST_CONFIRMATION_TEXT,
     ForecastPreflight,
@@ -76,7 +81,6 @@ from oracle.services.replay import (
     ReplayDatasetChangedError,
     ReplayService,
 )
-from oracle.services.runtime import ForecastEngineChoice, ResearchEngineChoice
 
 
 class DatabaseNotReadyError(RuntimeError):
@@ -188,6 +192,13 @@ def create_app(
     def replay_error_detail(exc: ReplayCatalogError) -> str:
         root = (repository_root or _repository_root()).resolve()
         return str(exc).replace(str(root), ".")
+
+    app.include_router(
+        create_experiment_router(
+            manager_provider=require_manager,
+            repository_root=(repository_root or _repository_root()).resolve(),
+        )
+    )
 
     @app.get("/api/v1/health", response_model=None)
     async def health() -> dict[str, str] | JSONResponse:
@@ -317,15 +328,6 @@ def create_app(
                     "Confirm the live Gemini forecast cost before starting. "
                     f"{LIVE_COST_CONFIRMATION_TEXT}"
                 ),
-            )
-        blockers = ReadinessService(get_settings()).real_forecast_blockers(
-            forecast_engine=ForecastEngineChoice.LLM,
-            research_engine=ResearchEngineChoice.LLM,
-        )
-        if blockers:
-            raise HTTPException(
-                status_code=409,
-                detail="Forecast blocked: " + "; ".join(blockers),
             )
         try:
             operation = require_manager().submit_forecast(
@@ -602,24 +604,59 @@ def create_app(
                 status_code=409,
                 detail="a retry requires a fresh idempotency key",
             )
-        if source.kind is OperationKind.FORECAST:
+        if source.kind is OperationKind.EXPERIMENT:
             if not request.confirm_live_cost:
                 raise HTTPException(
                     status_code=422,
                     detail=(
-                        "Confirm the live Gemini forecast cost again before retrying. "
-                        f"{LIVE_COST_CONFIRMATION_TEXT}"
+                        "Confirm the exact live Gemini and Firecrawl cost again "
+                        "before retrying."
                     ),
                 )
-            blockers = ReadinessService(get_settings()).real_forecast_blockers(
-                forecast_engine=ForecastEngineChoice.LLM,
-                research_engine=ResearchEngineChoice.LLM,
-            )
-            if blockers:
+            if (
+                request.config_fingerprint is None
+                or request.authorization_fingerprint is None
+                or request.preflight_hash is None
+            ):
                 raise HTTPException(
-                    status_code=409,
-                    detail="Forecast retry blocked: " + "; ".join(blockers),
+                    status_code=422,
+                    detail=(
+                        "Experiment retries require fresh config and authorization "
+                        "fingerprints and preflight hash from a new preflight."
+                    ),
                 )
+            try:
+                operation = await require_manager().retry_experiment(
+                    operation_id,
+                    expected_config_fingerprint=request.config_fingerprint,
+                    expected_authorization_fingerprint=(
+                        request.authorization_fingerprint
+                    ),
+                    expected_preflight_hash=request.preflight_hash,
+                    idempotency_key=request.idempotency_key,
+                    confirm_live_cost=request.confirm_live_cost,
+                )
+            except ExperimentCatalogError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except ExperimentProviderContractError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except OperationBusyError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except OperationManagerClosedError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except OperationStateError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            return OperationRetryPayload(
+                operation=OperationPayload.from_record(operation)
+            )
+        if source.kind is OperationKind.FORECAST and not request.confirm_live_cost:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Confirm the live Gemini forecast cost again before retrying. "
+                    f"{LIVE_COST_CONFIRMATION_TEXT}"
+                ),
+            )
         try:
             operation = require_manager().retry_operation(
                 operation_id,

@@ -36,9 +36,12 @@ _CSRF_TOKEN = "jobs-test-csrf-token"
 _MARKET = "KXABC-26DEC31-T1"
 
 
-def test_manager_submission_is_idempotent_and_rejects_competing_work() -> None:
+def test_manager_submission_is_idempotent_and_rejects_competing_work(
+    monkeypatch: MonkeyPatch,
+) -> None:
     factory = _sqlite_memory_factory()
     manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+    monkeypatch.setattr(ReadinessService, "real_forecast_blockers", _no_blockers)
 
     with pytest.raises(OperationStateError, match="live cost confirmation"):
         manager.submit_forecast(
@@ -149,9 +152,12 @@ def test_telemetry_sink_persists_stage_events_for_browser_consumers() -> None:
     assert payload.message == "completed"
 
 
-def test_manager_retries_only_after_fresh_cost_confirmation() -> None:
+def test_manager_retries_only_after_fresh_cost_confirmation(
+    monkeypatch: MonkeyPatch,
+) -> None:
     factory = _sqlite_memory_factory()
     manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+    monkeypatch.setattr(ReadinessService, "real_forecast_blockers", _no_blockers)
     with session_scope(factory) as session:
         repository = OperationRepository(session)
         repository.submit(
@@ -316,6 +322,7 @@ async def test_worker_recovers_an_unhandled_operation_failure(
         raise RuntimeError("terminal handler failed")
 
     monkeypatch.setattr(manager, "_execute_forecast", fail_execution)
+    monkeypatch.setattr(ReadinessService, "real_forecast_blockers", _no_blockers)
     await manager.start()
     submitted = manager.submit_forecast(
         market=_MARKET,
@@ -383,7 +390,13 @@ def test_forecast_api_matches_browser_contract_without_live_execution(
 
     with _client(factory, manager=manager) as client:
         submitted = client.post("/api/v1/forecasts", json=body, headers=headers)
+        monkeypatch.setattr(ReadinessService, "real_forecast_blockers", _blocked)
         repeated = client.post("/api/v1/forecasts", json=body, headers=headers)
+        blocked_new = client.post(
+            "/api/v1/forecasts",
+            json={**body, "idempotency_key": "browser-forecast-two"},
+            headers=headers,
+        )
         listed = client.get("/api/v1/operations")
         cancelled = client.post(
             f"/api/v1/operations/{submitted.json()['operation']['id']}/cancel",
@@ -393,6 +406,8 @@ def test_forecast_api_matches_browser_contract_without_live_execution(
 
     assert submitted.status_code == 202
     assert repeated.status_code == 202
+    assert blocked_new.status_code == 409
+    assert "credentials disappeared" in blocked_new.json()["detail"]
     submitted_operation = submitted.json()["operation"]
     assert repeated.json()["operation"]["id"] == submitted_operation["id"]
     assert submitted_operation["kind"] == "forecast"
@@ -470,6 +485,7 @@ def test_operation_detail_acknowledgement_and_retry_api(
             json=retry_body,
             headers=headers,
         )
+        monkeypatch.setattr(ReadinessService, "real_forecast_blockers", _blocked)
         repeated = client.post(
             "/api/v1/operations/terminal-for-browser/retry",
             json=retry_body,
@@ -605,6 +621,16 @@ def _no_blockers(
 ) -> tuple[str, ...]:
     del forecast_engine, research_engine
     return ()
+
+
+def _blocked(
+    _: ReadinessService,
+    *,
+    forecast_engine: ForecastEngineChoice,
+    research_engine: ResearchEngineChoice,
+) -> tuple[str, ...]:
+    del forecast_engine, research_engine
+    return ("credentials disappeared",)
 
 
 def _client(

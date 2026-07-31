@@ -6,7 +6,7 @@ import tomllib
 from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, Protocol, cast
+from typing import Annotated, Literal, Protocol, cast
 
 from pydantic import Field, field_validator, model_validator
 
@@ -22,6 +22,7 @@ from oracle.recommendation.schemas import (
 )
 
 _MAX_MARKET_LISTING_PAGES = 100
+NonNegativeCount = Annotated[int, Field(ge=0)]
 
 
 class EdgeAuditMarketSpec(OracleModel):
@@ -92,13 +93,13 @@ class EdgeAuditFailure(OracleModel):
 class EdgeAuditExperimentSummary(OracleModel):
     experiment_id: str
     output_path: Path | None
-    valid_records: int
+    valid_records: NonNegativeCount
     failures: tuple[EdgeAuditFailure, ...]
-    rejection_reason_counts: dict[str, int]
-    production_action_counts: dict[str, int]
-    shadow_action_counts: dict[str, dict[str, int]]
-    trade_candidate_count: int
-    trade_candidate_action_counts: dict[str, int]
+    rejection_reason_counts: dict[str, NonNegativeCount]
+    production_action_counts: dict[str, NonNegativeCount]
+    shadow_action_counts: dict[str, dict[str, NonNegativeCount]]
+    trade_candidate_count: NonNegativeCount
+    trade_candidate_action_counts: dict[str, NonNegativeCount]
     cohort_complete: bool
 
 

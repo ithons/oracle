@@ -290,6 +290,34 @@ async def test_execution_rejects_changed_cost_authorization_before_paid_calls(
     assert listing.calls == 2
 
 
+async def test_execution_rejects_a_stale_exact_preflight_before_paid_calls(
+    tmp_path: Path,
+) -> None:
+    ticker = "KXONE-26DEC31-T1"
+    _write_config(tmp_path, tickers=(ticker,))
+    listing = FakeListingClient({ticker})
+    runner = FakeMarketRunner()
+    service = _service(tmp_path, listing=listing, runner=runner)
+    entry = service.list_experiments()[0]
+    assert entry.config_fingerprint is not None
+    preflight = await service.preflight(entry.catalog_id)
+    assert preflight.authorization_fingerprint is not None
+
+    with pytest.raises(
+        ExperimentAuthorizationChangedError,
+        match="exact preflight changed",
+    ):
+        await service.execute(
+            entry.catalog_id,
+            expected_config_fingerprint=entry.config_fingerprint,
+            expected_authorization_fingerprint=preflight.authorization_fingerprint,
+            expected_preflight_hash="0" * 64,
+        )
+
+    assert listing.calls == 2
+    assert runner.calls == []
+
+
 async def test_execution_accounts_for_retries_and_firecrawl_requests(
     tmp_path: Path,
 ) -> None:
