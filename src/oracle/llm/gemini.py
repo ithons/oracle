@@ -6,13 +6,15 @@ import subprocess
 from asyncio import sleep, to_thread
 from collections.abc import Mapping
 from time import monotonic
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import httpx
 from pydantic import BaseModel, ValidationError
 
 from oracle.config import LLMSettings
+from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
+from oracle.llm.provider import LLMCallRecord
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -32,7 +34,9 @@ _STRIPPED_SCHEMA_KEYS = frozenset(
 
 
 class GeminiClientError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, retry_count: int = 0) -> None:
+        super().__init__(message)
+        self.retry_count = retry_count
 
 
 class AccessTokenProvider:
@@ -144,6 +148,11 @@ class VertexGeminiStructuredClient:
         self._retry_base_delay_seconds = max(0.0, retry_base_delay_seconds)
         self._token_provider = token_provider or GCloudADCAccessTokenProvider()
         self._transport = transport
+        self._llm_call_records: list[LLMCallRecord] = []
+
+    @property
+    def llm_call_records(self) -> tuple[LLMCallRecord, ...]:
+        return tuple(self._llm_call_records)
 
     @classmethod
     def from_settings(
@@ -181,42 +190,119 @@ class VertexGeminiStructuredClient:
         response_model: type[T],
         metadata: Mapping[str, JsonValue],
     ) -> T:
-        del metadata
+        started_monotonic = monotonic()
         payload = self._build_payload(messages=messages, response_model=response_model)
+        input_hash = sha256_json(
+            {
+                "prompt_name": prompt_name,
+                "prompt_version": prompt_version,
+                "metadata": dict(metadata),
+                "request": payload,
+            }
+        )
         url = (
             f"{self._base_url}/projects/{self._project}/locations/{self._location}"
             f"/publishers/google/models/{self._model}:generateContent"
         )
-        token = await self._token_provider.token()
-        headers = {"Authorization": f"Bearer {token}"}
-        if self._quota_project is not None:
-            headers["X-Goog-User-Project"] = self._quota_project
-        response = await self._post_with_retries(
-            url=url,
-            headers=headers,
-            payload=payload,
+        output_hash: str | None = None
+        token_input: int | None = None
+        token_output: int | None = None
+        retry_count = 0
+        try:
+            token = await self._token_provider.token()
+            headers = {"Authorization": f"Bearer {token}"}
+            if self._quota_project is not None:
+                headers["X-Goog-User-Project"] = self._quota_project
+            response, retry_count = await self._post_with_retries(
+                url=url,
+                headers=headers,
+                payload=payload,
+                prompt_name=prompt_name,
+                prompt_version=prompt_version,
+            )
+
+            try:
+                response_payload = response.json()
+            except json.JSONDecodeError as exc:
+                raise GeminiClientError("Vertex Gemini response was not valid JSON") from exc
+            output_hash = sha256_json(response_payload)
+            token_input, token_output = _usage_counts(response_payload)
+            text = _extract_text(response_payload)
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise GeminiClientError(
+                    f"Vertex Gemini returned invalid JSON for {prompt_name}@{prompt_version}"
+                ) from exc
+            try:
+                result = response_model.model_validate(parsed)
+            except ValidationError as exc:
+                raise GeminiClientError(
+                    f"Vertex Gemini JSON did not match {response_model.__name__} for "
+                    f"{prompt_name}@{prompt_version}: {_validation_error_summary(exc)}"
+                ) from exc
+        except Exception as exc:
+            retry_count = max(retry_count, getattr(exc, "retry_count", 0))
+            self._record_call(
+                prompt_name=prompt_name,
+                prompt_version=prompt_version,
+                input_hash=input_hash,
+                output_hash=output_hash,
+                latency_ms=_elapsed_ms(started_monotonic),
+                token_input=token_input,
+                token_output=token_output,
+                retry_count=retry_count,
+                status="failed",
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+            )
+            raise
+        self._record_call(
             prompt_name=prompt_name,
             prompt_version=prompt_version,
+            input_hash=input_hash,
+            output_hash=output_hash,
+            latency_ms=_elapsed_ms(started_monotonic),
+            token_input=token_input,
+            token_output=token_output,
+            retry_count=retry_count,
+            status="completed",
         )
+        return result
 
-        try:
-            response_payload = response.json()
-        except json.JSONDecodeError as exc:
-            raise GeminiClientError("Vertex Gemini response was not valid JSON") from exc
-        text = _extract_text(response_payload)
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise GeminiClientError(
-                f"Vertex Gemini returned invalid JSON for {prompt_name}@{prompt_version}"
-            ) from exc
-        try:
-            return response_model.model_validate(parsed)
-        except ValidationError as exc:
-            raise GeminiClientError(
-                f"Vertex Gemini JSON did not match {response_model.__name__} for "
-                f"{prompt_name}@{prompt_version}: {_validation_error_summary(exc)}"
-            ) from exc
+    def _record_call(
+        self,
+        *,
+        prompt_name: str,
+        prompt_version: str,
+        input_hash: str,
+        output_hash: str | None,
+        latency_ms: int,
+        token_input: int | None,
+        token_output: int | None,
+        retry_count: int,
+        status: Literal["completed", "failed"],
+        error_type: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
+        self._llm_call_records.append(
+            LLMCallRecord(
+                sequence=len(self._llm_call_records) + 1,
+                prompt_name=prompt_name,
+                prompt_version=prompt_version,
+                provider="vertex-gemini",
+                model=self._model,
+                input_hash=input_hash,
+                output_hash=output_hash,
+                latency_ms=latency_ms,
+                token_input=token_input,
+                token_output=token_output,
+                retry_count=retry_count,
+                status=status,
+                error_type=error_type,
+                error_message=error_message,
+            )
+        )
 
     def _build_payload(
         self,
@@ -246,7 +332,7 @@ class VertexGeminiStructuredClient:
         payload: JsonValue,
         prompt_name: str,
         prompt_version: str,
-    ) -> httpx.Response:
+    ) -> tuple[httpx.Response, int]:
         attempts = self._max_retries + 1
         async with httpx.AsyncClient(
             timeout=self._timeout,
@@ -256,26 +342,29 @@ class VertexGeminiStructuredClient:
                 try:
                     response = await client.post(url, headers=headers, json=payload)
                     response.raise_for_status()
-                    return response
+                    return response, attempt_index
                 except httpx.HTTPStatusError as exc:
                     exhausted = attempt_index >= attempts - 1
                     if not _retryable_status(exc.response.status_code) or exhausted:
                         detail = _http_error_detail(exc.response)
                         raise GeminiClientError(
                             f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
-                            f"HTTP {exc.response.status_code}{detail}"
+                            f"HTTP {exc.response.status_code}{detail}",
+                            retry_count=attempt_index,
                         ) from exc
                     await self._retry_delay(attempt_index)
                 except httpx.HTTPError as exc:
                     if not _retryable_http_error(exc) or attempt_index >= attempts - 1:
                         raise GeminiClientError(
                             f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
-                            f"{_http_exception_detail(exc)}"
+                            f"{_http_exception_detail(exc)}",
+                            retry_count=attempt_index,
                         ) from exc
                     await self._retry_delay(attempt_index)
         raise GeminiClientError(
             f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
-            "retry loop exited unexpectedly"
+            "retry loop exited unexpectedly",
+            retry_count=self._max_retries,
         )
 
     async def _retry_delay(self, attempt_index: int) -> None:
@@ -357,6 +446,28 @@ def _extract_text(payload: JsonValue) -> str:
     if not part_texts:
         raise GeminiClientError("Gemini response did not contain text")
     return "".join(part_texts)
+
+
+def _usage_counts(payload: JsonValue) -> tuple[int | None, int | None]:
+    if not isinstance(payload, dict):
+        return None, None
+    usage = payload.get("usageMetadata")
+    if not isinstance(usage, dict):
+        return None, None
+    return (
+        _non_negative_int(usage.get("promptTokenCount")),
+        _non_negative_int(usage.get("candidatesTokenCount")),
+    )
+
+
+def _non_negative_int(value: JsonValue) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _elapsed_ms(started_monotonic: float) -> int:
+    return max(0, round((monotonic() - started_monotonic) * 1000))
 
 
 def _http_error_detail(response: httpx.Response) -> str:

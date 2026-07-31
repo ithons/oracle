@@ -19,7 +19,7 @@ from oracle.research.drafts import (
     ResearchTaskDraft,
 )
 from oracle.research.llm import StructuredLLMResearchEngine
-from oracle.research.schemas import SourcePriority
+from oracle.research.schemas import ResearchTaskStatus, SourcePriority
 from oracle.research.source_cache import SourceCache
 from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
@@ -71,6 +71,10 @@ async def test_structured_llm_research_engine_plans_extracts_and_tracks_tools(
     assert graph.claims[0].text == "The cached source contains direct current evidence."
     assert graph.claims[0].stance is EvidenceStance.SUPPORTS
     assert graph.sources
+    assert graph.research_coverage is not None
+    assert graph.research_coverage.degraded
+    assert graph.research_coverage.tasks[0].status is ResearchTaskStatus.DEGRADED
+    assert graph.research_coverage.tasks[0].bootstrap_used
     assert len(engine.tool_results) == 1
     assert [call.prompt_name for call in client.calls] == [
         "research_plan",

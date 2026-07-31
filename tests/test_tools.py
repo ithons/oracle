@@ -5,13 +5,18 @@ from pathlib import Path
 import httpx
 import pytest
 
-from oracle.core.types import ForecastPhase
+from oracle.core.types import ForecastPhase, VisibilityPhase
 from oracle.market.kalshi_client import KalshiClient
-from oracle.market.quarantine import assert_price_blind
+from oracle.market.quarantine import PriceLeakageError, assert_price_blind
 from oracle.orchestration.local import DeterministicResearchEngine
 from oracle.persistence.blob_store import BlobStore
 from oracle.research.gathering import ResearchDocumentGatherer, ResearchGatheringError
-from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
+from oracle.research.schemas import (
+    ResearchPlan,
+    ResearchTask,
+    ResearchTaskStatus,
+    SourcePriority,
+)
 from oracle.research.source_cache import SourceCache, SourceDocument
 from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
@@ -147,6 +152,76 @@ async def test_tool_executor_records_failed_tool_results(tmp_path: Path) -> None
     assert result.payload.raw_output["error"] == "RuntimeError: search unavailable"
 
 
+async def test_tool_executor_rejects_semantic_price_leaks_from_generic_tools(
+    tmp_path: Path,
+) -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+    executor = ToolExecutor(
+        registry=ToolRegistry((spec,)),
+        tools=(SemanticPriceLeakTool(spec),),
+        cache=LocalToolCache(
+            root=tmp_path / "tool-cache",
+            blob_store=BlobStore(tmp_path / "blobs"),
+        ),
+    )
+
+    with pytest.raises(PriceLeakageError, match="price-bearing fields or text"):
+        await executor.execute(
+            ToolRequest(
+                request_id="request_1",
+                tool_id="web_search",
+                phase=ForecastPhase.BLIND,
+                query="Find current evidence",
+            )
+        )
+
+
+async def test_tool_executor_rechecks_blind_cache_hits_for_price_leaks(
+    tmp_path: Path,
+) -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+    cache = LocalToolCache(
+        root=tmp_path / "tool-cache",
+        blob_store=BlobStore(tmp_path / "blobs"),
+    )
+    executor = ToolExecutor(
+        registry=ToolRegistry((spec,)),
+        tools=(FakeTool(spec),),
+        cache=cache,
+    )
+    request = ToolRequest(
+        request_id="request_1",
+        tool_id="web_search",
+        phase=ForecastPhase.BLIND,
+        query="Find current evidence",
+    )
+    first = await executor.execute(request)
+    cache.put(
+        key=first.cache_key,
+        namespace=spec.tool_id,
+        visibility=VisibilityPhase.BLIND,
+        payload=ToolResultPayload(raw_output={"body": '{"yes_bid": 63}'}),
+        ttl_seconds=300,
+    )
+
+    with pytest.raises(PriceLeakageError, match="price-bearing fields or text"):
+        await executor.execute(request)
+
+
 async def test_research_engine_uses_tool_executor_cache(tmp_path: Path) -> None:
     spec = ToolSpec(
         tool_id="web_search",
@@ -192,6 +267,60 @@ async def test_research_engine_uses_tool_executor_cache(tmp_path: Path) -> None:
     assert (
         first.fetches[0].metadata["tool_cache_key"]
         == second.fetches[0].metadata["tool_cache_key"]
+    )
+    assert first.fetches[0].fetched_at == second.fetches[0].fetched_at
+
+
+async def test_research_gatherer_reports_per_task_partial_coverage(tmp_path: Path) -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+    gatherer = ResearchDocumentGatherer(
+        ToolExecutor(
+            registry=ToolRegistry((spec,)),
+            tools=(FakeTool(spec),),
+            cache=LocalToolCache(
+                root=tmp_path / "tool-cache",
+                blob_store=BlobStore(tmp_path / "tool-blobs"),
+            ),
+        ),
+        allow_bootstrap_fallback=False,
+    )
+    plan = ResearchPlan(
+        market_ticker="KXABC-26DEC31-T1",
+        tasks=(
+            ResearchTask(
+                task_id="covered",
+                question="Find current evidence.",
+                priority=SourcePriority.PRIMARY,
+                tool_domains=("web",),
+                dedup_key="KXABC-26DEC31-T1:covered",
+            ),
+            ResearchTask(
+                task_id="missing",
+                question="Find unavailable records.",
+                priority=SourcePriority.PRIMARY,
+                tool_domains=("unregistered-domain",),
+                dedup_key="KXABC-26DEC31-T1:missing",
+            ),
+        ),
+    )
+
+    documents = await gatherer.gather_documents(plan)
+
+    assert len(documents) == 1
+    assert gatherer.coverage.degraded
+    assert [task.status for task in gatherer.coverage.tasks] == [
+        ResearchTaskStatus.COMPLETED,
+        ResearchTaskStatus.FAILED,
+    ]
+    assert gatherer.coverage.tasks[1].errors == (
+        "no registered blind-safe tools matched this task",
     )
 
 
@@ -1043,3 +1172,12 @@ class EmptyTool:
     async def run(self, request: ToolRequest) -> ToolResultPayload:
         del request
         return ToolResultPayload()
+
+
+class SemanticPriceLeakTool:
+    def __init__(self, spec: ToolSpec) -> None:
+        self.spec = spec
+
+    async def run(self, request: ToolRequest) -> ToolResultPayload:
+        del request
+        return ToolResultPayload(raw_output={"body": '{"yes_bid": 63}'})

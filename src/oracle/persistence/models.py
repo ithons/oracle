@@ -2,7 +2,18 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -39,11 +50,14 @@ class ForecastRunRow(Base):
     __tablename__ = "forecast_runs"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    market_ticker: Mapped[str] = mapped_column(ForeignKey("markets.ticker"), index=True)
+    requested_market: Mapped[str] = mapped_column(String(512))
+    market_ticker: Mapped[str | None] = mapped_column(ForeignKey("markets.ticker"), index=True)
     status: Mapped[str] = mapped_column(String(32), index=True)
     config_hash: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error_type: Mapped[str | None] = mapped_column(String(256))
+    error_message: Mapped[str | None] = mapped_column(Text)
 
 
 class RunStageRow(Base):
@@ -59,6 +73,9 @@ class RunStageRow(Base):
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    error_type: Mapped[str | None] = mapped_column(String(256))
+    error_message: Mapped[str | None] = mapped_column(Text)
 
 
 class ArtifactRow(Base):
@@ -83,6 +100,9 @@ class SourceRow(Base):
 class SourceFetchRow(Base):
     __tablename__ = "source_fetches"
 
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("forecast_runs.id"), primary_key=True, index=True
+    )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     source_id: Mapped[str] = mapped_column(ForeignKey("sources.id"), index=True)
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
@@ -95,8 +115,10 @@ class SourceFetchRow(Base):
 class ResearchTaskRow(Base):
     __tablename__ = "research_tasks"
 
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("forecast_runs.id"), primary_key=True, index=True
+    )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
     question: Mapped[str] = mapped_column(Text)
     tool_policy: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(32), index=True)
@@ -105,11 +127,20 @@ class ResearchTaskRow(Base):
 
 class EvidenceClaimRow(Base):
     __tablename__ = "evidence_claims"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("run_id", "fetch_id"),
+            ("source_fetches.run_id", "source_fetches.id"),
+            name="fk_evidence_claim_fetch",
+        ),
+    )
 
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("forecast_runs.id"), primary_key=True, index=True
+    )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
     source_id: Mapped[str] = mapped_column(ForeignKey("sources.id"), index=True)
-    fetch_id: Mapped[str | None] = mapped_column(ForeignKey("source_fetches.id"))
+    fetch_id: Mapped[str | None] = mapped_column(String(64))
     text: Mapped[str] = mapped_column(Text)
     stance: Mapped[str] = mapped_column(String(32), index=True)
     confidence: Mapped[float] = mapped_column(Float)
@@ -121,10 +152,23 @@ class EvidenceClaimRow(Base):
 
 class EvidenceEdgeRow(Base):
     __tablename__ = "evidence_edges"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("run_id", "source_claim_id"),
+            ("evidence_claims.run_id", "evidence_claims.id"),
+            name="fk_evidence_edge_source_claim",
+        ),
+        ForeignKeyConstraint(
+            ("run_id", "target_claim_id"),
+            ("evidence_claims.run_id", "evidence_claims.id"),
+            name="fk_evidence_edge_target_claim",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    source_claim_id: Mapped[str] = mapped_column(ForeignKey("evidence_claims.id"), index=True)
-    target_claim_id: Mapped[str] = mapped_column(ForeignKey("evidence_claims.id"), index=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
+    source_claim_id: Mapped[str] = mapped_column(String(64), index=True)
+    target_claim_id: Mapped[str] = mapped_column(String(64), index=True)
     edge_type: Mapped[str] = mapped_column(String(32))
     confidence: Mapped[float] = mapped_column(Float)
 
@@ -141,8 +185,10 @@ class AgentRow(Base):
 class AgentRunRow(Base):
     __tablename__ = "agent_runs"
 
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("forecast_runs.id"), primary_key=True, index=True
+    )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
     agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), index=True)
     phase: Mapped[str] = mapped_column(String(64), index=True)
     input_hash: Mapped[str] = mapped_column(String(64))
@@ -153,10 +199,19 @@ class AgentRunRow(Base):
 
 class ForecastRow(Base):
     __tablename__ = "forecasts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("run_id", "agent_run_id"),
+            ("agent_runs.run_id", "agent_runs.id"),
+            name="fk_forecast_agent_run",
+        ),
+    )
 
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("forecast_runs.id"), primary_key=True, index=True
+    )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
-    agent_run_id: Mapped[str] = mapped_column(ForeignKey("agent_runs.id"), index=True)
+    agent_run_id: Mapped[str] = mapped_column(String(64), index=True)
     phase: Mapped[str] = mapped_column(String(64), index=True)
     probability: Mapped[float] = mapped_column(Float)
     interval_lower: Mapped[float] = mapped_column(Float)
@@ -168,12 +223,51 @@ class ForecastRow(Base):
 
 class CritiqueRow(Base):
     __tablename__ = "critiques"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("run_id", "target_forecast_id"),
+            ("forecasts.run_id", "forecasts.id"),
+            name="fk_critique_target_forecast",
+        ),
+    )
 
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("forecast_runs.id"), primary_key=True, index=True
+    )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
     critic_agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), index=True)
-    target_forecast_id: Mapped[str] = mapped_column(ForeignKey("forecasts.id"), index=True)
+    target_forecast_id: Mapped[str] = mapped_column(String(64), index=True)
     payload: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
+
+
+class LLMCallRow(Base):
+    __tablename__ = "llm_calls"
+    __table_args__ = (
+        CheckConstraint("sequence > 0", name="ck_llm_call_sequence_positive"),
+        CheckConstraint("latency_ms >= 0", name="ck_llm_call_latency_nonnegative"),
+        CheckConstraint("input_tokens IS NULL OR input_tokens >= 0", name="ck_llm_input_tokens"),
+        CheckConstraint("output_tokens IS NULL OR output_tokens >= 0", name="ck_llm_output_tokens"),
+        CheckConstraint("retry_count >= 0", name="ck_llm_retry_count_nonnegative"),
+    )
+
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("forecast_runs.id"), primary_key=True, index=True
+    )
+    sequence: Mapped[int] = mapped_column(Integer, primary_key=True)
+    prompt_name: Mapped[str] = mapped_column(String(256))
+    prompt_version: Mapped[str] = mapped_column(String(128))
+    provider: Mapped[str] = mapped_column(String(128))
+    model: Mapped[str] = mapped_column(String(256))
+    input_hash: Mapped[str] = mapped_column(String(64))
+    output_hash: Mapped[str | None] = mapped_column(String(64))
+    latency_ms: Mapped[int] = mapped_column(Integer)
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(32), index=True)
+    error_type: Mapped[str | None] = mapped_column(String(256))
+    error_message: Mapped[str | None] = mapped_column(Text)
+    raw_artifact_hash: Mapped[str | None] = mapped_column(String(64))
 
 
 class AggregationRow(Base):
@@ -195,6 +289,11 @@ class MarketRevealRow(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
+    purpose: Mapped[str] = mapped_column(
+        String(32),
+        default="forecast",
+        server_default="forecast",
+    )
     revealed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     yes_bid: Mapped[float | None] = mapped_column(Float)
     yes_ask: Mapped[float | None] = mapped_column(Float)

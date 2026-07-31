@@ -62,7 +62,7 @@ async def test_watch_resolved_outcomes_records_and_evaluates_completed_runs() ->
     assert summary.policy_evaluations_written == len(policy_evaluations)
     assert len(outcomes) == 1
     assert len(evaluations) == 2
-    assert len(policy_evaluations) >= 6
+    assert len(policy_evaluations) == 5
 
 
 async def test_kalshi_outcome_provider_parses_resolved_payload() -> None:
@@ -73,8 +73,9 @@ async def test_kalshi_outcome_provider_parses_resolved_payload() -> None:
             json={
                 "market": {
                     "ticker": "KXABC-26DEC31-T1",
+                    "status": "finalized",
                     "result": "yes",
-                    "settled_time": "2026-01-02T00:00:00Z",
+                    "settlement_ts": "2026-01-02T00:00:00Z",
                 }
             },
         )
@@ -92,6 +93,67 @@ async def test_kalshi_outcome_provider_parses_resolved_payload() -> None:
     assert outcome.outcome is True
     assert outcome.resolved_at.isoformat() == "2026-01-02T00:00:00+00:00"
     assert outcome.settlement_payload["result"] == "yes"
+
+
+async def test_kalshi_outcome_provider_ignores_determined_result() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/markets/KXABC-26DEC31-T1")
+        return httpx.Response(
+            200,
+            json={
+                "market": {
+                    "ticker": "KXABC-26DEC31-T1",
+                    "status": "determined",
+                    "result": "yes",
+                    "settlement_ts": "2026-01-02T00:00:00Z",
+                }
+            },
+        )
+
+    provider = KalshiOutcomeProvider(
+        KalshiClient(
+            base_url="https://kalshi.test/trade-api/v2",
+            transport=httpx.MockTransport(handler),
+        )
+    )
+
+    assert await provider.get_outcome("KXABC-26DEC31-T1") is None
+
+
+async def test_kalshi_outcome_provider_falls_back_to_historical_market() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/historical/markets/KXABC-26DEC31-T1"):
+            return httpx.Response(
+                200,
+                json={
+                    "market": {
+                        "ticker": "KXABC-26DEC31-T1",
+                        "status": "finalized",
+                        "result": "no",
+                        "settlement_ts": "2026-01-02T00:00:00Z",
+                    }
+                },
+            )
+        return httpx.Response(404, json={"error": "not found"})
+
+    provider = KalshiOutcomeProvider(
+        KalshiClient(
+            base_url="https://kalshi.test/trade-api/v2",
+            transport=httpx.MockTransport(handler),
+        )
+    )
+
+    outcome = await provider.get_outcome("KXABC-26DEC31-T1")
+
+    assert outcome is not None
+    assert outcome.outcome is False
+    assert calls == [
+        "/trade-api/v2/markets/KXABC-26DEC31-T1",
+        "/trade-api/v2/historical/markets/KXABC-26DEC31-T1",
+    ]
 
 
 class FakeOutcomeProvider:

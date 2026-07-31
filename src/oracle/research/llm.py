@@ -4,9 +4,10 @@ from pydantic import BaseModel
 
 from oracle.core.hashing import sha256_text
 from oracle.core.time import utc_now
-from oracle.evidence.schemas import EvidenceClaim, EvidenceGraph
+from oracle.evidence.schemas import EvidenceClaim, EvidenceGraph, ResearchCoverage
 from oracle.llm.prompts import PromptRegistry
 from oracle.llm.provider import StructuredLLMClient
+from oracle.market.quarantine import assert_price_blind
 from oracle.market.schemas import ForecastQuestion
 from oracle.research.drafts import EvidenceGraphDraft, ResearchPlanDraft, ResearchTaskDraft
 from oracle.research.gathering import ResearchDocumentGatherer
@@ -28,6 +29,7 @@ class StructuredLLMResearchPlanner:
         self._prompts = prompts
 
     async def plan(self, question: ForecastQuestion) -> ResearchPlan:
+        assert_price_blind(question)
         rendered = self._prompts.get("research_plan").render(
             {
                 "current_date": _current_date(),
@@ -44,11 +46,13 @@ class StructuredLLMResearchPlanner:
                 "input_hash": rendered.input_hash,
             },
         )
-        return ResearchPlan(
+        plan = ResearchPlan(
             market_ticker=question.market_ticker,
             tasks=tuple(_task_from_draft(question, task) for task in draft.tasks),
             notes=draft.notes,
         )
+        assert_price_blind(plan)
+        return plan
 
 
 class StructuredLLMResearchEngine:
@@ -77,9 +81,14 @@ class StructuredLLMResearchEngine:
         return await self._planner.plan(question)
 
     async def gather(self, plan: ResearchPlan) -> EvidenceGraph:
+        assert_price_blind(plan)
         documents = await self._gatherer.gather_documents(plan)
         cached_documents = self._source_cache.put_many(documents)
-        return await self._extractor.extract(plan=plan, documents=cached_documents)
+        return await self._extractor.extract(
+            plan=plan,
+            documents=cached_documents,
+            coverage=self._gatherer.coverage,
+        )
 
 
 class StructuredLLMEvidenceExtractor:
@@ -97,7 +106,14 @@ class StructuredLLMEvidenceExtractor:
         *,
         plan: ResearchPlan,
         documents: tuple[CachedSourceDocument, ...],
+        coverage: ResearchCoverage | None = None,
     ) -> EvidenceGraph:
+        assert_price_blind(
+            {
+                "plan": plan,
+                "documents": documents,
+            }
+        )
         rendered = self._prompts.get("evidence_extract").render(
             {
                 "current_date": _current_date(),
@@ -119,7 +135,7 @@ class StructuredLLMEvidenceExtractor:
                 "input_hash": rendered.input_hash,
             },
         )
-        return EvidenceGraph(
+        graph = EvidenceGraph(
             claims=tuple(
                 EvidenceClaim(
                     claim_id=_claim_id(claim.source_id, claim.fetch_id, claim.text),
@@ -143,7 +159,10 @@ class StructuredLLMEvidenceExtractor:
             fetches=tuple(
                 {document.fetch.fetch_id: document.fetch for document in documents}.values()
             ),
+            research_coverage=coverage,
         )
+        assert_price_blind(graph)
+        return graph
 
 
 def _task_from_draft(question: ForecastQuestion, draft: ResearchTaskDraft) -> ResearchTask:

@@ -89,9 +89,9 @@ class PolicyPerformanceSummary(OracleModel):
     action_rate: float | None
     hit_count: int
     hit_rate: float | None
-    total_staked: float
+    total_quote_cost: float
     total_return: float
-    roi: float | None
+    return_on_cost: float | None
     average_expected_edge: float | None
     average_realized_edge: float | None
     max_drawdown: float
@@ -165,15 +165,15 @@ def summarize_policy_performance(
         for evaluation in action_evaluations
         if evaluation.realized_return is not None
     ]
-    total_staked = sum(
+    total_quote_cost = sum(
         (evaluation.executable_price or 0.0) + evaluation.fee_per_contract
         for evaluation in action_evaluations
     )
     hit_count = sum(1 for evaluation in action_evaluations if evaluation.hit is True)
     point_edges = [
-        decision.point_edge
-        for decision in selected_decisions
-        if decision.action is not RecommendationAction.NO_EDGE and decision.point_edge is not None
+        evaluation.point_edge
+        for evaluation in action_evaluations
+        if evaluation.point_edge is not None
     ]
     return PolicyPerformanceSummary(
         policy_id=policy_id,
@@ -189,9 +189,9 @@ def summarize_policy_performance(
         action_rate=_ratio(len(action_evaluations), resolved_count),
         hit_count=hit_count,
         hit_rate=_ratio(hit_count, len(action_evaluations)),
-        total_staked=total_staked,
+        total_quote_cost=total_quote_cost,
         total_return=sum(returns),
-        roi=_ratio(sum(returns), total_staked),
+        return_on_cost=_ratio(sum(returns), total_quote_cost),
         average_expected_edge=_mean(point_edges),
         average_realized_edge=_mean(returns),
         max_drawdown=max_drawdown(action_evaluations),

@@ -5,13 +5,7 @@ from enum import StrEnum
 from pydantic import Field
 
 from oracle.core.types import OracleModel
-
-
-class ResearchTaskStatus(StrEnum):
-    PENDING = "pending"
-    RUNNING = "running"
-    COMPLETED = "completed"
-    FAILED = "failed"
+from oracle.evidence.schemas import ResearchTaskStatus as ResearchTaskStatus
 
 
 class SourcePriority(StrEnum):

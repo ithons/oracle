@@ -7,6 +7,7 @@ from typing import cast
 from pydantic import Field
 
 from oracle.core.types import JsonValue, NonNegativeFloat, OracleModel, PositiveFloat
+from oracle.recommendation.fees import KalshiMemberType
 
 
 class DatabaseSettings(OracleModel):
@@ -54,6 +55,9 @@ class LLMSettings(OracleModel):
 class ForecastingSettings(OracleModel):
     min_recommendation_edge: float = Field(default=0.02, ge=0.0, le=1.0)
     uncertainty_buffer: float = Field(default=0.01, ge=0.0, le=1.0)
+    order_quantity: PositiveFloat = 1.0
+    max_quote_age_seconds: PositiveFloat = 60.0
+    kalshi_member_type: KalshiMemberType = KalshiMemberType.NON_DIRECT
     agent_registry_path: Path = Path("config/agents.toml")
 
 

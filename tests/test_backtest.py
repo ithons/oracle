@@ -27,6 +27,7 @@ async def test_backtest_replays_jsonl_records_and_scores_outcomes(tmp_path: Path
             {
                 "case_id": "case-a",
                 "as_of": "2026-01-01T00:00:00Z",
+                "snapshot_at": "2026-01-01T00:00:00Z",
                 "resolved_at": "2026-01-02T00:00:00Z",
                 "outcome": True,
                 "market": _market_payload(),
@@ -50,6 +51,8 @@ async def test_backtest_replays_jsonl_records_and_scores_outcomes(tmp_path: Path
     assert summary.dataset == dataset
     assert summary.total_cases == 1
     assert summary.scored_cases == 1
+    assert summary.mode == "deterministic_pipeline_replay"
+    assert summary.mean_market_brier is not None
     assert summary.mean_raw_brier is not None
     assert summary.mean_final_brier is not None
     assert summary.mean_raw_log_loss is not None
@@ -58,10 +61,12 @@ async def test_backtest_replays_jsonl_records_and_scores_outcomes(tmp_path: Path
     assert summary.cases[0].market_ticker == "KXABC-26DEC31-T1"
     assert 0.0 <= summary.cases[0].raw_probability <= 1.0
     assert 0.0 <= summary.cases[0].final_probability <= 1.0
+    assert summary.cases[0].market_probability == pytest.approx(0.42)
+    assert summary.cases[0].market_evaluation is not None
+    assert summary.cases[0].raw_brier_improvement is not None
+    assert summary.cases[0].final_brier_improvement is not None
     assert len(summary.cases[0].agent_evaluations) == 12
     assert len(summary.agent_scores) == 12
-    assert summary.agent_calibration_weights
-    assert "integrator" in summary.agent_calibration_weights
     assert {
         (score.agent_id, score.phase, score.count)
         for score in summary.agent_scores
@@ -76,12 +81,53 @@ async def test_backtest_rejects_outcome_known_before_replay_time(tmp_path: Path)
     record = BacktestInputRecord(
         case_id="leaky",
         as_of="2026-01-02T00:00:00Z",
+        snapshot_at="2026-01-02T00:00:00Z",
         resolved_at="2026-01-01T00:00:00Z",
         outcome=True,
         raw_market=_market_payload(),
     )
 
     with pytest.raises(BacktestLeakageError, match="resolves before replay as_of"):
+        await run_backtest((record,), blob_store=BlobStore(tmp_path / "blobs"))
+
+
+async def test_backtest_requires_snapshot_provenance(tmp_path: Path) -> None:
+    record = BacktestInputRecord(
+        case_id="missing-provenance",
+        as_of="2026-01-01T00:00:00Z",
+        raw_market=_market_payload(),
+    )
+
+    with pytest.raises(BacktestLeakageError, match="snapshot_at provenance"):
+        await run_backtest((record,), blob_store=BlobStore(tmp_path / "blobs"))
+
+
+async def test_replay_treats_legacy_one_as_one_cent(tmp_path: Path) -> None:
+    market = _market_payload()
+    market.update({"yes_bid": 1, "yes_ask": 2})
+    record = BacktestInputRecord(
+        case_id="one-cent",
+        as_of="2026-01-01T00:00:00Z",
+        snapshot_at="2026-01-01T00:00:00Z",
+        raw_market=market,
+    )
+
+    summary = await run_backtest((record,), blob_store=BlobStore(tmp_path / "blobs"))
+
+    assert summary.cases[0].market_probability == pytest.approx(0.015)
+
+
+async def test_replay_rejects_fractional_legacy_cents(tmp_path: Path) -> None:
+    market = _market_payload()
+    market.update({"yes_bid": 1.01, "yes_ask": 2.01})
+    record = BacktestInputRecord(
+        case_id="ambiguous-cents",
+        as_of="2026-01-01T00:00:00Z",
+        snapshot_at="2026-01-01T00:00:00Z",
+        raw_market=market,
+    )
+
+    with pytest.raises(BacktestLeakageError, match="no usable market probability"):
         await run_backtest((record,), blob_store=BlobStore(tmp_path / "blobs"))
 
 
@@ -130,6 +176,25 @@ def test_load_backtest_dataset_reads_directory_shards_in_sorted_order(tmp_path: 
     assert [record.case_id for record in records] == ["case-a", "case-b"]
 
 
+def test_dataset_fingerprint_depends_on_contents_not_path(tmp_path: Path) -> None:
+    first = tmp_path / "first" / "records.jsonl"
+    second = tmp_path / "second" / "records.jsonl"
+    first.parent.mkdir()
+    second.parent.mkdir()
+    _write_backtest_record(first, "same-case")
+    second.write_bytes(first.read_bytes())
+
+    first_dataset = load_backtest_dataset_bundle(first)
+    second_dataset = load_backtest_dataset_bundle(second)
+
+    assert first_dataset.metadata.dataset_id == second_dataset.metadata.dataset_id
+    assert first_dataset.metadata.content_hash == second_dataset.metadata.content_hash
+
+    _write_backtest_record(second, "changed-case")
+    changed_dataset = load_backtest_dataset_bundle(second)
+    assert changed_dataset.metadata.content_hash != first_dataset.metadata.content_hash
+
+
 def test_validate_backtest_dataset_allows_warning_only_records(tmp_path: Path) -> None:
     _write_backtest_record(tmp_path / "records.jsonl", "case-a")
     dataset = load_backtest_dataset_bundle(tmp_path / "records.jsonl")
@@ -153,6 +218,7 @@ def test_validate_backtest_dataset_rejects_duplicates_and_temporal_leakage(
                 {
                     "case_id": "duplicate",
                     "as_of": "2026-01-02T00:00:00Z",
+                    "snapshot_at": "2026-01-01T00:00:00Z",
                     "resolved_at": "2026-01-03T00:00:00Z",
                     "outcome": True,
                     "market": _market_payload(),
@@ -160,6 +226,7 @@ def test_validate_backtest_dataset_rejects_duplicates_and_temporal_leakage(
                 {
                     "case_id": "duplicate",
                     "as_of": "2026-01-02T00:00:00Z",
+                    "snapshot_at": "2026-01-01T00:00:00Z",
                     "resolved_at": "2026-01-01T00:00:00Z",
                     "outcome": False,
                     "market": _market_payload(),
@@ -200,6 +267,7 @@ def test_build_backtest_record_payload_emits_loadable_jsonl_record(tmp_path: Pat
         raw_orderbook={"orderbook": {"yes": [[40, 10]]}},
         case_id="curated-case",
         as_of="2026-01-01T00:00:00Z",
+        snapshot_at="2026-01-01T00:00:00Z",
         outcome=True,
         resolved_at="2026-01-02T00:00:00Z",
     )
@@ -209,13 +277,20 @@ def test_build_backtest_record_payload_emits_loadable_jsonl_record(tmp_path: Pat
     records = load_backtest_records(records_path)
 
     assert records[0].case_id == "curated-case"
+    assert records[0].snapshot_at == "2026-01-01T00:00:00Z"
     assert records[0].outcome is True
     assert records[0].raw_orderbook == {"orderbook": {"yes": [[40, 10]]}}
 
 
 def _write_backtest_record(path: Path, case_id: str) -> None:
+    payload = {
+        "case_id": case_id,
+        "as_of": "2026-01-01T00:00:00Z",
+        "snapshot_at": "2026-01-01T00:00:00Z",
+        "market": _market_payload(),
+    }
     path.write_text(
-        f"{json.dumps({'case_id': case_id, 'market': _market_payload()})}\n",
+        f"{json.dumps(payload)}\n",
         encoding="utf-8",
     )
 

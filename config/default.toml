@@ -35,3 +35,6 @@ temperature = 0.2
 [forecasting]
 min_recommendation_edge = 0.02
 uncertainty_buffer = 0.01
+order_quantity = 1.0
+max_quote_age_seconds = 60.0
+kalshi_member_type = "non_direct"

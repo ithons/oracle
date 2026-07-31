@@ -5,6 +5,7 @@ from typing import Protocol
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import ForecastPhase, VisibilityPhase
+from oracle.market.quarantine import PriceLeakageError, assert_price_blind
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.registry import ToolRegistry, ToolSpec
 from oracle.tools.schemas import ToolExecutionResult, ToolRequest, ToolResultPayload
@@ -55,6 +56,7 @@ class ToolExecutor:
         if self._cache is not None and spec.cache_ttl_seconds > 0:
             hit = self._cache.get(cache_key)
             if hit is not None:
+                _assert_blind_safe(request, hit.payload)
                 return ToolExecutionResult(
                     request=request,
                     visibility=visibility,
@@ -70,6 +72,9 @@ class ToolExecutor:
         started = perf_counter()
         try:
             payload = await tool.run(request)
+            _assert_blind_safe(request, payload)
+        except PriceLeakageError:
+            raise
         except Exception as exc:
             latency_ms = int((perf_counter() - started) * 1000)
             error = f"{type(exc).__name__}: {exc}"
@@ -135,3 +140,8 @@ def build_tool_cache_key(
         }
     )
     return f"tool_{digest[:40]}"
+
+
+def _assert_blind_safe(request: ToolRequest, payload: ToolResultPayload) -> None:
+    if request.phase in {ForecastPhase.BLIND, ForecastPhase.BLIND_REVISION}:
+        assert_price_blind(payload)

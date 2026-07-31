@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, RecommendationAction
 from oracle.experiments.edge_audit import (
@@ -58,11 +60,20 @@ class FakeListingClient:
         }
 
 
-async def test_resolve_edge_audit_ticker_uses_open_replacement() -> None:
+async def test_resolve_edge_audit_ticker_refuses_implicit_replacement() -> None:
     spec = EdgeAuditMarketSpec(
         ticker="KXSERIES-CLOSED",
         series_ticker="KXSERIES",
-        replacements=("KXSERIES-ALT",),
+    )
+
+    with pytest.raises(ValueError, match="update the experiment basket explicitly"):
+        await resolve_edge_audit_ticker(spec, FakeListingClient())
+
+
+async def test_resolve_edge_audit_ticker_keeps_exact_open_market() -> None:
+    spec = EdgeAuditMarketSpec(
+        ticker="KXSERIES-ALT",
+        series_ticker="KXSERIES",
     )
 
     resolved = await resolve_edge_audit_ticker(spec, FakeListingClient())
@@ -112,12 +123,12 @@ async def test_edge_audit_record_jsonl_and_table(tmp_path: Path) -> None:
     table = render_edge_audit_table((record,), summary)
 
     assert path.read_text(encoding="utf-8").count("\n") == 1
-    assert summary.success
+    assert summary.cohort_complete
     assert "EDGE AUDIT EXPERIMENT" in table
     assert "KXABC-26DEC31-T1" in table
     assert "Shadow policy actions:" in table
     assert "Trade candidates:" in table
-    assert "edge_audit" in record.recommendation_diagnostics
+    assert record.shadow_policies
 
 
 def test_edge_audit_table_ranks_trade_candidates() -> None:
@@ -195,8 +206,6 @@ def _candidate_record(ticker: str, *, point_edge: float) -> EdgeAuditExperimentR
         market_probability=0.45,
         production_action=RecommendationAction.NO_EDGE,
         primary_rejection_reason=EdgeAuditRejectionReason.UNCERTAINTY_BLOCKED,
-        shadow_actions={},
         shadow_policies=(),
         trade_candidate=candidate,
-        recommendation_diagnostics={"trade_candidate": candidate.model_dump(mode="json")},
     )

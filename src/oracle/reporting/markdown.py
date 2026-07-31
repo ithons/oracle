@@ -326,7 +326,6 @@ def _friendly_rejection_reason(reason: str) -> str:
         "NO_BELIEF_EDGE": "no belief edge",
         "UNCERTAINTY_BLOCKED": "uncertainty blocked",
         "SPREAD_FEE_BLOCKED": "spread or fee blocked",
-        "LIQUIDITY_BLOCKED": "liquidity blocked",
         "MISSING_EXECUTABLE_PRICE": "missing executable price",
         "MARKET_PULL_COLLAPSED_EDGE": "market pull collapsed edge",
     }

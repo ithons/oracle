@@ -3,12 +3,15 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
 import typer
+from sqlalchemy.engine import make_url
 
 from oracle.config import Settings, build_settings_snapshot, load_settings
 from oracle.core.time import utc_now
@@ -40,7 +43,7 @@ from oracle.llm.gemini import (
     vertex_project_from_settings,
 )
 from oracle.llm.prompts import PromptRegistry
-from oracle.llm.provider import StructuredLLMClient
+from oracle.llm.provider import LLMTraceProvider, StructuredLLMClient
 from oracle.market.compiler import MarketCompiler
 from oracle.market.ingestion import MarketIngestionService
 from oracle.market.kalshi_client import KalshiClient, KalshiClientError, parse_kalshi_market
@@ -54,6 +57,7 @@ from oracle.orchestration.local import (
 )
 from oracle.orchestration.workflow import ForecastRunResult, OracleWorkflow
 from oracle.persistence.blob_store import BlobStore
+from oracle.persistence.migrations import current_schema_version
 from oracle.persistence.repositories import (
     ConfigSnapshotRepository,
     EvaluationRepository,
@@ -105,6 +109,13 @@ class ResearchEngineChoice(StrEnum):
     LLM = "llm"
 
 
+@dataclass(frozen=True, slots=True)
+class DoctorCheck:
+    name: str
+    status: str
+    detail: str
+
+
 class ConsoleTelemetrySink:
     def emit_stage(self, event: StageTelemetryEvent) -> None:
         label = event.stage_name.replace("_", " ")
@@ -124,7 +135,24 @@ class ConsoleTelemetrySink:
 @app.command()
 def doctor() -> None:
     settings = load_settings()
-    typer.echo(f"config ok: llm={settings.llm.provider}/{settings.llm.model}")
+    checks = _doctor_checks(settings)
+    for check in checks:
+        typer.echo(f"{check.status.upper():4} {check.name}: {check.detail}")
+    if any(check.status == "fail" for check in checks):
+        raise typer.Exit(1)
+
+
+@app.command("init-db")
+def init_db() -> None:
+    """Create or migrate the configured database after an explicit request."""
+    settings = load_settings()
+    engine = create_db_engine(settings.database.url)
+    create_schema(engine)
+    with engine.connect() as connection:
+        version = current_schema_version(connection)
+    database = make_url(settings.database.url).database or settings.database.url
+    engine.dispose()
+    typer.echo(f"database ready: {database} (schema {version})")
 
 
 @app.command("parse")
@@ -171,7 +199,10 @@ def ingest_market(
         ),
     ] = False,
 ) -> None:
-    identifier = parse_market_identifier(value)
+    try:
+        identifier = parse_market_identifier(value)
+    except MarketIdentifierError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     settings = load_settings()
     blob_store = BlobStore(settings.storage.blob_dir)
     service = MarketIngestionService(blob_store=blob_store)
@@ -255,7 +286,10 @@ def forecast(
         ),
     ] = False,
 ) -> None:
-    identifier = parse_market_identifier(value)
+    try:
+        identifier = parse_market_identifier(value)
+    except MarketIdentifierError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     settings = load_settings()
     if smoke_test:
         forecast_engine_choice = ForecastEngineChoice.DETERMINISTIC
@@ -273,29 +307,55 @@ def forecast(
         settings=settings,
         blob_store=blob_store,
     )
+    run_id = (
+        _start_persisted_run(settings=settings, market_ticker=identifier.ticker)
+        if persist
+        else None
+    )
+    workflow: OracleWorkflow | None = None
+    llm_client: StructuredLLMClient | None = None
     try:
-        result = asyncio.run(
-            OracleWorkflow(
-                market_client=market_client,
-                research_engine=_build_research_engine(
-                    research_engine_choice,
-                    settings,
-                    blob_store,
-                ),
-                forecasting_engine=_build_forecasting_engine(forecast_engine_choice, settings),
-                recommendation_config=_build_recommendation_config(settings),
-                telemetry_sink=ConsoleTelemetrySink() if not json_output else None,
-            ).run(identifier.ticker)
+        llm_client = (
+            _build_llm_client(settings)
+            if forecast_engine_choice is ForecastEngineChoice.LLM
+            else None
         )
-    except (
-        KalshiClientError,
-        GeminiClientError,
-        ResearchGatheringError,
-        ToolExecutionError,
-    ) as exc:
-        raise typer.BadParameter(str(exc)) from exc
+        workflow = OracleWorkflow(
+            market_client=market_client,
+            research_engine=_build_research_engine(
+                research_engine_choice,
+                settings,
+                blob_store,
+                llm_client=llm_client,
+            ),
+            forecasting_engine=_build_forecasting_engine(
+                forecast_engine_choice,
+                settings,
+                llm_client=llm_client,
+            ),
+            recommendation_config=_build_recommendation_config(settings),
+            telemetry_sink=ConsoleTelemetrySink() if not json_output else None,
+            llm_trace_provider=_trace_provider(llm_client),
+        )
+        result = asyncio.run(workflow.run(identifier.ticker))
+    except Exception as exc:
+        if run_id is not None:
+            _persist_forecast_failure(
+                settings=settings,
+                run_id=run_id,
+                workflow=workflow,
+                llm_client=llm_client,
+                exc=exc,
+            )
+        if isinstance(
+            exc,
+            (KalshiClientError, GeminiClientError, ResearchGatheringError, ToolExecutionError),
+        ):
+            raise typer.BadParameter(str(exc)) from exc
+        raise
     if persist:
-        run_id = build_run_id(identifier.ticker, result.model_dump(mode="json"))
+        if run_id is None:
+            raise RuntimeError("persisted forecast run was not initialized")
         _persist_forecast_result(
             settings=settings,
             blob_store=blob_store,
@@ -303,7 +363,7 @@ def forecast(
             run_id=run_id,
             result=result,
         )
-        typer.echo(f"persisted run: {run_id}")
+        typer.echo(f"persisted run: {run_id}", err=json_output)
     if json_output:
         typer.echo(result.model_dump_json(indent=2))
     else:
@@ -381,13 +441,16 @@ def edge_audit_experiment(
         resolved_ticker: str | None = None
         try:
             resolved_ticker = asyncio.run(resolve_edge_audit_ticker(spec, lister))
-            if resolved_ticker != spec.ticker:
-                typer.echo(f"  using open substitute: {resolved_ticker}", err=True)
             market_client = _build_market_client(
                 identifier_ticker=resolved_ticker,
                 market_json=None,
                 settings=settings,
                 blob_store=blob_store,
+            )
+            llm_client = (
+                _build_llm_client(settings)
+                if forecast_engine_choice is ForecastEngineChoice.LLM
+                else None
             )
             result = asyncio.run(
                 OracleWorkflow(
@@ -396,13 +459,16 @@ def edge_audit_experiment(
                         research_engine_choice,
                         settings,
                         blob_store,
+                        llm_client=llm_client,
                     ),
                     forecasting_engine=_build_forecasting_engine(
                         forecast_engine_choice,
                         settings,
+                        llm_client=llm_client,
                     ),
                     recommendation_config=_build_recommendation_config(settings),
                     telemetry_sink=ConsoleTelemetrySink() if verbose else None,
+                    llm_trace_provider=_trace_provider(llm_client),
                 ).run(resolved_ticker)
             )
             run_id = build_run_id(resolved_ticker, result.model_dump(mode="json"))
@@ -448,7 +514,7 @@ def edge_audit_experiment(
         min_valid_markets=experiment_config.min_valid_markets,
     )
     typer.echo(render_edge_audit_table(records, summary))
-    if not summary.success:
+    if not summary.cohort_complete:
         raise typer.Exit(1)
 
 
@@ -504,10 +570,52 @@ def _persist_forecast_result(
         )
 
 
+def _start_persisted_run(*, settings: Settings, market_ticker: str) -> str:
+    engine = create_db_engine(settings.database.url)
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    config_snapshot = build_settings_snapshot(settings)
+    run_id = build_run_id(market_ticker, config_snapshot)
+    with session_scope(factory) as session:
+        config_hash = ConfigSnapshotRepository(session).save(config_snapshot)
+        ForecastRunRepository(session).start_run(
+            run_id=run_id,
+            requested_market=market_ticker,
+            config_hash=config_hash,
+            started_at=utc_now(),
+        )
+    return run_id
+
+
+def _persist_forecast_failure(
+    *,
+    settings: Settings,
+    run_id: str,
+    workflow: OracleWorkflow | None,
+    llm_client: StructuredLLMClient | None,
+    exc: Exception,
+) -> None:
+    engine = create_db_engine(settings.database.url)
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    trace_provider = _trace_provider(llm_client)
+    with session_scope(factory) as session:
+        ForecastRunRepository(session).mark_failed(
+            run_id=run_id,
+            failed_at=utc_now(),
+            error_type=type(exc).__name__,
+            error_message=str(exc)[:2000],
+            stage_events=workflow.stage_events if workflow is not None else (),
+            llm_calls=(trace_provider.llm_call_records if trace_provider is not None else ()),
+        )
+
+
 def _build_research_engine(
     choice: ResearchEngineChoice,
     settings: Settings,
     blob_store: BlobStore,
+    *,
+    llm_client: StructuredLLMClient | None = None,
 ) -> DeterministicResearchEngine | StructuredLLMResearchEngine:
     tool_executor = _build_tool_executor(settings, blob_store)
     source_cache = SourceCache(blob_store)
@@ -519,7 +627,7 @@ def _build_research_engine(
         )
     if choice == ResearchEngineChoice.LLM:
         return StructuredLLMResearchEngine(
-            client=_build_llm_client(settings),
+            client=llm_client or _build_llm_client(settings),
             prompts=PromptRegistry.from_dir(Path("prompts")),
             source_cache=source_cache,
             tool_executor=tool_executor,
@@ -546,8 +654,8 @@ def _validate_real_forecast_mode(
         f"{'; '.join(blockers)}. "
         "For Vertex, set GOOGLE_VERTEX_PROJECT or llm.vertex_project. "
         "GOOGLE_CLOUD_PROJECT is also accepted as a fallback. Disable "
-        "tools.bootstrap_enabled, enable at least one live research tool in "
-        "config/default.toml, or pass --smoke-test for plumbing output only."
+        "tools.bootstrap_enabled, configure web_search or an MCP search profile, "
+        "or pass --smoke-test for plumbing output only."
     )
 
 
@@ -565,7 +673,7 @@ def _real_forecast_mode_blockers(
     if settings.tools.bootstrap_enabled:
         blockers.append("bootstrap research fallback is enabled")
     if not _has_live_research_tool(settings):
-        blockers.append("no live research tools are enabled")
+        blockers.append("no general research search tool is runnable")
     if settings.llm.provider == "vertex" and vertex_project_from_settings(settings.llm) is None:
         blockers.append(
             "missing Vertex project in llm.vertex_project, "
@@ -577,11 +685,109 @@ def _real_forecast_mode_blockers(
 
 
 def _has_live_research_tool(settings: Settings) -> bool:
-    return (
-        settings.tools.live_api_enabled
-        or settings.tools.live_web_enabled
-        or settings.tools.live_mcp_enabled
+    try:
+        registry = ToolRegistry.from_toml(settings.tools.registry_path)
+        specs = registry.allowed_for_phase(ForecastPhase.BLIND)
+        tool_ids = {tool.spec.tool_id for tool in _build_research_tools(settings, specs)}
+        return bool(tool_ids & {"web_search", "mcp_web_search"})
+    except (OSError, ValueError):
+        return False
+
+
+def _doctor_checks(settings: Settings) -> tuple[DoctorCheck, ...]:
+    checks: list[DoctorCheck] = []
+    project = vertex_project_from_settings(settings.llm)
+    if settings.llm.provider != "vertex":
+        checks.append(
+            DoctorCheck("llm", "fail", f"unsupported provider {settings.llm.provider}")
+        )
+    elif project is None:
+        checks.append(DoctorCheck("llm", "fail", "Vertex project is not configured"))
+    else:
+        checks.append(
+            DoctorCheck(
+                "llm",
+                "ok",
+                f"vertex/{settings.llm.model} in project {project}",
+            )
+        )
+
+    if shutil.which("gcloud") is None:
+        checks.append(DoctorCheck("credentials", "fail", "gcloud executable was not found"))
+    else:
+        checks.append(
+            DoctorCheck(
+                "credentials",
+                "warn",
+                "gcloud is available; ADC token retrieval is not exercised by doctor",
+            )
+        )
+
+    checks.extend(_doctor_tool_checks(settings))
+    checks.append(_doctor_database_check(settings))
+    checks.append(_doctor_file_check("prompts", Path("prompts"), expect_directory=True))
+    checks.append(
+        _doctor_file_check(
+            "agent roster",
+            settings.forecasting.agent_registry_path,
+            expect_directory=False,
+        )
     )
+    return tuple(checks)
+
+
+def _doctor_tool_checks(settings: Settings) -> tuple[DoctorCheck, ...]:
+    try:
+        registry = ToolRegistry.from_toml(settings.tools.registry_path)
+        specs = registry.allowed_for_phase(ForecastPhase.BLIND)
+        tools = _build_research_tools(settings, specs)
+    except (OSError, ValueError) as exc:
+        return (DoctorCheck("research tools", "fail", str(exc)),)
+    if not tools:
+        return (DoctorCheck("research tools", "fail", "no blind-safe tools are runnable"),)
+    tool_ids = tuple(sorted(tool.spec.tool_id for tool in tools))
+    checks = [DoctorCheck("research tools", "ok", ", ".join(tool_ids))]
+    if not {"web_search", "mcp_web_search"} & set(tool_ids):
+        checks.append(
+            DoctorCheck(
+                "web search",
+                "fail",
+                "generic search is unavailable; configure web_search or an MCP search profile",
+            )
+        )
+    return tuple(checks)
+
+
+def _doctor_database_check(settings: Settings) -> DoctorCheck:
+    try:
+        url = make_url(settings.database.url)
+    except ValueError as exc:
+        return DoctorCheck("database", "fail", str(exc))
+    if not url.drivername.startswith("sqlite"):
+        return DoctorCheck("database", "warn", f"connectivity not tested for {url.drivername}")
+    if not url.database or url.database == ":memory:":
+        return DoctorCheck("database", "ok", "in-memory SQLite")
+    database_path = Path(url.database)
+    parent = database_path.parent
+    if not parent.exists():
+        return DoctorCheck("database", "fail", f"parent directory does not exist: {parent}")
+    if not os.access(parent, os.W_OK):
+        return DoctorCheck("database", "fail", f"parent directory is not writable: {parent}")
+    state = "exists" if database_path.exists() else "will be created on first write"
+    return DoctorCheck("database", "ok", f"{database_path} {state}")
+
+
+def _doctor_file_check(
+    name: str,
+    path: Path,
+    *,
+    expect_directory: bool,
+) -> DoctorCheck:
+    exists = path.is_dir() if expect_directory else path.is_file()
+    kind = "directory" if expect_directory else "file"
+    if not exists:
+        return DoctorCheck(name, "fail", f"missing {kind}: {path}")
+    return DoctorCheck(name, "ok", str(path))
 
 
 def _build_tool_executor(
@@ -790,17 +996,17 @@ def policy_report(
     typer.echo(render_policy_report(summaries, evaluations))
 
 
-@app.command("backtest")
-def backtest(
+@app.command("replay")
+def replay(
     records_path: Annotated[
         Path,
-        typer.Argument(help="Backtest JSONL file, manifest, or directory of JSONL shards."),
+        typer.Argument(help="Replay JSONL file, manifest, or directory of JSONL shards."),
     ],
     summary_json: Annotated[
         Path | None,
         typer.Option(
             "--summary-json",
-            help="Write the backtest summary JSON to this path.",
+            help="Write the replay summary JSON to this path.",
         ),
     ] = None,
 ) -> None:
@@ -823,11 +1029,11 @@ def backtest(
     typer.echo(payload)
 
 
-@app.command("validate-backtest")
-def validate_backtest(
+@app.command("validate-replay")
+def validate_replay(
     records_path: Annotated[
         Path,
-        typer.Argument(help="Backtest JSONL file, manifest, or directory of JSONL shards."),
+        typer.Argument(help="Replay JSONL file, manifest, or directory of JSONL shards."),
     ],
 ) -> None:
     try:
@@ -840,11 +1046,23 @@ def validate_backtest(
         raise typer.Exit(1)
 
 
-@app.command("make-backtest-record")
-def make_backtest_record(
+@app.command("make-replay-record")
+def make_replay_record(
     market_json: Annotated[
         Path,
         typer.Argument(help="Kalshi market JSON snapshot."),
+    ],
+    case_id: Annotated[
+        str,
+        typer.Option("--case-id", help="Stable replay case id."),
+    ],
+    as_of: Annotated[
+        str,
+        typer.Option("--as-of", help="Replay timestamp when this snapshot was knowable."),
+    ],
+    snapshot_at: Annotated[
+        str,
+        typer.Option("--snapshot-at", help="Timestamp when the snapshot was captured."),
     ],
     orderbook_json: Annotated[
         Path | None,
@@ -852,14 +1070,6 @@ def make_backtest_record(
             "--orderbook-json",
             help="Optional Kalshi orderbook JSON snapshot.",
         ),
-    ] = None,
-    case_id: Annotated[
-        str | None,
-        typer.Option("--case-id", help="Stable replay case id."),
-    ] = None,
-    as_of: Annotated[
-        str | None,
-        typer.Option("--as-of", help="Replay timestamp when this snapshot was knowable."),
     ] = None,
     outcome: Annotated[
         str | None,
@@ -885,6 +1095,7 @@ def make_backtest_record(
             ),
             case_id=case_id,
             as_of=as_of,
+            snapshot_at=snapshot_at,
             outcome=parsed_outcome,
             resolved_at=resolved_at,
         )
@@ -928,13 +1139,15 @@ def _json_value(value: object) -> JsonValue:
 def _build_forecasting_engine(
     choice: ForecastEngineChoice,
     settings: Settings,
+    *,
+    llm_client: StructuredLLMClient | None = None,
 ) -> DeterministicForecastingEngine | StructuredLLMForecastingEngine:
     agents = load_agent_roster(settings.forecasting.agent_registry_path)
     if choice == ForecastEngineChoice.DETERMINISTIC:
         return DeterministicForecastingEngine(agents=agents)
     if choice == ForecastEngineChoice.LLM:
         return StructuredLLMForecastingEngine(
-            client=_build_llm_client(settings),
+            client=llm_client or _build_llm_client(settings),
             prompts=PromptRegistry.from_dir(Path("prompts")),
             agents=agents,
         )
@@ -942,14 +1155,13 @@ def _build_forecasting_engine(
 
 
 def _build_recommendation_config(settings: Settings) -> RecommendationConfig:
-    """Carry the [forecasting] edge gate from config into the recommendation engine.
-
-    These were declared in config/default.toml but never read: the workflow fell back
-    to RecommendationConfig's own defaults, so editing either knob did nothing.
-    """
+    """Carry configured decision and execution gates into the recommendation engine."""
     return RecommendationConfig(
         min_edge=settings.forecasting.min_recommendation_edge,
         uncertainty_buffer=settings.forecasting.uncertainty_buffer,
+        order_quantity=settings.forecasting.order_quantity,
+        max_quote_age_seconds=settings.forecasting.max_quote_age_seconds,
+        kalshi_member_type=settings.forecasting.kalshi_member_type,
     )
 
 
@@ -958,3 +1170,7 @@ def _build_llm_client(settings: Settings) -> StructuredLLMClient:
     if llm_settings.provider == "vertex":
         return VertexGeminiStructuredClient.from_settings(llm_settings)
     raise typer.BadParameter(f"unsupported LLM provider for this project: {llm_settings.provider}")
+
+
+def _trace_provider(client: StructuredLLMClient | None) -> LLMTraceProvider | None:
+    return client if isinstance(client, LLMTraceProvider) else None

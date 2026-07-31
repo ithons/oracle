@@ -6,7 +6,7 @@ from pydantic import BaseModel
 
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.hashing import sha256_text
-from oracle.core.probability import clamp_probability
+from oracle.core.probability import clamp_probability, validate_interval
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase
 from oracle.evidence.schemas import EvidenceGraph
@@ -19,8 +19,13 @@ from oracle.forecasting.schemas import (
 )
 from oracle.llm.prompts import PromptRegistry
 from oracle.llm.provider import StructuredLLMClient
+from oracle.market.quarantine import assert_price_blind
 from oracle.market.schemas import ForecastQuestion
 from oracle.recommendation.schemas import MarketReveal
+
+
+class ForecastEvidenceError(ValueError):
+    pass
 
 
 class StructuredLLMForecastingEngine:
@@ -38,6 +43,7 @@ class StructuredLLMForecastingEngine:
     async def blind_forecasts(
         self, question: ForecastQuestion, evidence: EvidenceGraph
     ) -> tuple[ForecastEstimate, ...]:
+        _assert_research_context_price_blind(question, evidence)
         forecasts: list[ForecastEstimate] = []
         for agent in self._agents:
             forecasts.append(
@@ -45,6 +51,7 @@ class StructuredLLMForecastingEngine:
                     prompt_name="blind_forecast",
                     phase=ForecastPhase.BLIND,
                     agent=agent,
+                    evidence=evidence,
                     context={
                         "current_date": _current_date(),
                         "agent_json": _json(agent),
@@ -61,8 +68,11 @@ class StructuredLLMForecastingEngine:
         evidence: EvidenceGraph,
         forecasts: tuple[ForecastEstimate, ...],
     ) -> tuple[Critique, ...]:
+        _assert_research_context_price_blind(question, evidence)
         critiques: list[Critique] = []
         for forecast in forecasts:
+            _validate_existing_forecast_provenance(forecast, evidence)
+            _assert_forecast_text_blind(forecast)
             rendered = self._prompts.get("critique").render(
                 {
                     "question_json": _json(question),
@@ -84,20 +94,27 @@ class StructuredLLMForecastingEngine:
                     },
                 )
             except RuntimeError as exc:
-                critiques.append(_fallback_critique(forecast, rendered.input_hash, exc))
+                fallback = _fallback_critique(forecast, rendered.input_hash, exc)
+                _assert_critique_text_blind(fallback)
+                critiques.append(fallback)
                 continue
-            critiques.append(
-                Critique(
-                    critique_id=_stable_id("critique", forecast.forecast_id, rendered.input_hash),
-                    critic_agent_id=f"critic:{forecast.agent_id}",
-                    target_forecast_id=forecast.forecast_id,
-                    issues=draft.issues,
-                    missed_evidence_ids=draft.missed_evidence_ids,
-                    overconfidence_risk=draft.overconfidence_risk,
-                    settlement_rule_risk=draft.settlement_rule_risk,
-                    recommended_revision=draft.recommended_revision,
-                )
+            _validated_evidence_source_ids(
+                evidence,
+                draft.missed_evidence_ids,
+                reference_owner=f"critique for {forecast.forecast_id}",
             )
+            critique = Critique(
+                critique_id=_stable_id("critique", forecast.forecast_id, rendered.input_hash),
+                critic_agent_id=f"critic:{forecast.agent_id}",
+                target_forecast_id=forecast.forecast_id,
+                issues=draft.issues,
+                missed_evidence_ids=draft.missed_evidence_ids,
+                overconfidence_risk=draft.overconfidence_risk,
+                settlement_rule_risk=draft.settlement_rule_risk,
+                recommended_revision=draft.recommended_revision,
+            )
+            _assert_critique_text_blind(critique)
+            critiques.append(critique)
         return tuple(critiques)
 
     async def blind_revisions(
@@ -107,14 +124,25 @@ class StructuredLLMForecastingEngine:
         forecasts: tuple[ForecastEstimate, ...],
         critiques: tuple[Critique, ...],
     ) -> tuple[ForecastEstimate, ...]:
+        _assert_research_context_price_blind(question, evidence)
         by_forecast_id = _critiques_by_forecast_id(critiques)
         revisions: list[ForecastEstimate] = []
         for forecast in forecasts:
+            _validate_existing_forecast_provenance(forecast, evidence)
+            _assert_forecast_text_blind(forecast)
+            for critique in by_forecast_id.get(forecast.forecast_id, ()):
+                _validated_evidence_source_ids(
+                    evidence,
+                    critique.missed_evidence_ids,
+                    reference_owner=f"critique {critique.critique_id}",
+                )
+                _assert_critique_text_blind(critique)
             revisions.append(
                 await self._forecast(
                     prompt_name="blind_revision",
                     phase=ForecastPhase.BLIND_REVISION,
                     agent=_agent_for(self._agents, forecast.agent_id),
+                    evidence=evidence,
                     context={
                         "current_date": _current_date(),
                         "agent_json": _json(_agent_for(self._agents, forecast.agent_id)),
@@ -134,6 +162,7 @@ class StructuredLLMForecastingEngine:
         raw_aggregation: AggregationResult,
         reveal: MarketReveal,
     ) -> tuple[ForecastEstimate, ...]:
+        _assert_research_context_price_blind(question, evidence)
         forecasts: list[ForecastEstimate] = []
         for agent in self._agents:
             forecasts.append(
@@ -141,6 +170,7 @@ class StructuredLLMForecastingEngine:
                     prompt_name="market_aware_revision",
                     phase=ForecastPhase.MARKET_AWARE,
                     agent=agent,
+                    evidence=evidence,
                     context={
                         "current_date": _current_date(),
                         "agent_json": _json(agent),
@@ -159,6 +189,7 @@ class StructuredLLMForecastingEngine:
         prompt_name: str,
         phase: ForecastPhase,
         agent: AgentSpec,
+        evidence: EvidenceGraph,
         context: Mapping[str, str],
     ) -> ForecastEstimate:
         rendered = self._prompts.get(prompt_name).render(context)
@@ -184,11 +215,17 @@ class StructuredLLMForecastingEngine:
         interval_lower, interval_upper = _sanitized_interval(
             phase=phase,
             probability=probability,
+            proposed_probability=draft.probability,
             interval_lower=draft.interval_lower,
             interval_upper=draft.interval_upper,
             raw_aggregation=raw_aggregation,
         )
-        return ForecastEstimate(
+        evidence_source_ids = _validated_evidence_source_ids(
+            evidence,
+            draft.evidence_ids,
+            reference_owner=f"forecast draft for {agent.agent_id}",
+        )
+        estimate = ForecastEstimate(
             forecast_id=_stable_id("forecast", agent.agent_id, phase.value, rendered.input_hash),
             agent_id=agent.agent_id,
             role=agent.role,
@@ -214,8 +251,12 @@ class StructuredLLMForecastingEngine:
             ),
             estimated_calibration=draft.estimated_calibration,
             evidence_ids=draft.evidence_ids,
+            evidence_source_ids=evidence_source_ids,
             locked=True,
-    )
+        )
+        if phase in {ForecastPhase.BLIND, ForecastPhase.BLIND_REVISION}:
+            _assert_forecast_text_blind(estimate)
+        return estimate
 
 
 def _fallback_critique(
@@ -235,6 +276,70 @@ def _fallback_critique(
             "Treat the missing peer critique as an uncertainty source. Recheck settlement "
             "rules and widen the interval unless the evidence is unusually strong."
         ),
+    )
+
+
+def _validated_evidence_source_ids(
+    evidence: EvidenceGraph,
+    evidence_ids: tuple[str, ...],
+    *,
+    reference_owner: str,
+) -> tuple[str, ...]:
+    known_claim_ids = {claim.claim_id for claim in evidence.claims}
+    unknown_ids = tuple(
+        claim_id for claim_id in evidence_ids if claim_id not in known_claim_ids
+    )
+    if unknown_ids:
+        formatted = ", ".join(unknown_ids)
+        raise ForecastEvidenceError(
+            f"{reference_owner} references unknown evidence claims: {formatted}"
+        )
+    return tuple(sorted(evidence.source_overlap(evidence_ids)))
+
+
+def _validate_existing_forecast_provenance(
+    forecast: ForecastEstimate,
+    evidence: EvidenceGraph,
+) -> None:
+    expected_source_ids = _validated_evidence_source_ids(
+        evidence,
+        forecast.evidence_ids,
+        reference_owner=f"forecast {forecast.forecast_id}",
+    )
+    if forecast.evidence_source_ids != expected_source_ids:
+        raise ForecastEvidenceError(
+            f"forecast {forecast.forecast_id} has evidence source IDs that do not match "
+            "its cited claims"
+        )
+
+
+def _assert_research_context_price_blind(
+    question: ForecastQuestion,
+    evidence: EvidenceGraph,
+) -> None:
+    assert_price_blind({"question": question, "evidence": evidence})
+
+
+def _assert_forecast_text_blind(forecast: ForecastEstimate) -> None:
+    assert_price_blind(
+        {
+            "major_assumptions": forecast.major_assumptions,
+            "key_uncertainties": forecast.key_uncertainties,
+            "strongest_supporting_evidence": forecast.strongest_supporting_evidence,
+            "strongest_opposing_evidence": forecast.strongest_opposing_evidence,
+            "failure_modes": forecast.failure_modes,
+            "important_unknowns": forecast.important_unknowns,
+            "reasoning_summary": forecast.reasoning_summary,
+        }
+    )
+
+
+def _assert_critique_text_blind(critique: Critique) -> None:
+    assert_price_blind(
+        {
+            "issues": critique.issues,
+            "recommended_revision": critique.recommended_revision,
+        }
     )
 
 
@@ -340,10 +445,12 @@ def _sanitized_interval(
     *,
     phase: ForecastPhase,
     probability: float,
+    proposed_probability: float,
     interval_lower: float,
     interval_upper: float,
     raw_aggregation: AggregationResult | None,
 ) -> tuple[float, float]:
+    validate_interval(interval_lower, proposed_probability, interval_upper)
     lower = interval_lower
     upper = interval_upper
     if phase is ForecastPhase.MARKET_AWARE and raw_aggregation is not None:

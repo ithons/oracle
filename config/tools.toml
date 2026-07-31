@@ -104,11 +104,3 @@ aliases = ["espn", "scoreboard", "sport"]
 blind_allowed = true
 market_visible_allowed = true
 cache_ttl_seconds = 300
-
-[[tools]]
-id = "python_analysis"
-domain = "analysis"
-aliases = ["python"]
-blind_allowed = true
-market_visible_allowed = true
-cache_ttl_seconds = 0

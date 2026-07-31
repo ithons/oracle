@@ -2,7 +2,13 @@ from __future__ import annotations
 
 from oracle.core.hashing import sha256_text
 from oracle.core.time import utc_now
-from oracle.evidence.schemas import EvidenceClaim, EvidenceGraph, EvidenceStance
+from oracle.evidence.schemas import (
+    EvidenceClaim,
+    EvidenceGraph,
+    EvidenceStance,
+    ResearchCoverage,
+)
+from oracle.market.quarantine import assert_price_blind
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 from oracle.research.source_cache import CachedSourceDocument
 
@@ -13,7 +19,9 @@ class DeterministicEvidenceExtractor:
         *,
         plan: ResearchPlan,
         documents: tuple[CachedSourceDocument, ...],
+        coverage: ResearchCoverage | None = None,
     ) -> EvidenceGraph:
+        assert_price_blind({"plan": plan, "documents": documents})
         claims: list[EvidenceClaim] = []
         for task in plan.tasks:
             for cached in _documents_for_task(task, documents):
@@ -33,7 +41,7 @@ class DeterministicEvidenceExtractor:
                         extracted_at=utc_now(),
                     )
                 )
-        return EvidenceGraph(
+        graph = EvidenceGraph(
             claims=tuple(claims),
             sources=tuple(
                 {document.source.source_id: document.source for document in documents}.values()
@@ -41,7 +49,10 @@ class DeterministicEvidenceExtractor:
             fetches=tuple(
                 {document.fetch.fetch_id: document.fetch for document in documents}.values()
             ),
+            research_coverage=coverage,
         )
+        assert_price_blind(graph)
+        return graph
 
 
 def _documents_for_task(

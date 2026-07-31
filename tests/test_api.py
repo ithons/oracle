@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 from fastapi.testclient import TestClient
+from pytest import MonkeyPatch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+import oracle.api.app as api_app
 from oracle.api.app import create_app
+from oracle.config import DatabaseSettings, load_settings
 from oracle.core.time import utc_now
 from oracle.evaluation.schemas import MarketOutcome
 from oracle.market.schemas import KalshiMarket, PriceSnapshot
@@ -35,20 +39,27 @@ def test_api_inspects_persisted_run_evaluations_and_outcome() -> None:
         index_response = client.get("/")
         runs_response = client.get("/runs")
         ui_detail_response = client.get(f"/ui/runs/{run_id}")
+        market_response = client.get("/ui/markets/KXABC-26DEC31-T1")
         run_response = client.get(f"/runs/{run_id}")
         evaluations_response = client.get(f"/runs/{run_id}/evaluations")
         outcome_response = client.get("/markets/KXABC-26DEC31-T1/outcome")
 
     assert index_response.status_code == 200
-    assert "Oracle Runs" in index_response.text
+    assert "What deserves belief?" in index_response.text
+    assert "Forecast ledger" in index_response.text
     assert "Will the event happen?" in index_response.text
 
     assert runs_response.status_code == 200
     assert runs_response.json()["runs"][0]["id"] == run_id
 
     assert ui_detail_response.status_code == 200
-    assert "Aggregations" in ui_detail_response.text
-    assert "Evaluations" in ui_detail_response.text
+    assert "Blind evidence" in ui_detail_response.text
+    assert "Price-aware conclusion" in ui_detail_response.text
+    assert "Recommendation gate" in ui_detail_response.text
+    assert "Evidence ledger" in ui_detail_response.text
+
+    assert market_response.status_code == 200
+    assert "Cohort comparison" in market_response.text
 
     assert run_response.status_code == 200
     run_payload = run_response.json()
@@ -79,6 +90,42 @@ def test_api_returns_404_for_missing_run() -> None:
         response = client.get("/runs/missing")
 
     assert response.status_code == 404
+
+
+def test_api_rejects_invalid_inputs() -> None:
+    app = create_app(_sqlite_memory_factory())
+
+    with TestClient(app) as client:
+        invalid_limit = client.get("/runs?limit=0")
+        invalid_market = client.get(
+            "/markets/parse",
+            params={"value": "https://example.com/foo"},
+        )
+
+    assert invalid_limit.status_code == 422
+    assert invalid_market.status_code == 422
+
+
+def test_default_ui_does_not_create_or_migrate_database(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    database_path = tmp_path / "missing" / "oracle.sqlite3"
+    settings = load_settings().model_copy(
+        update={
+            "database": DatabaseSettings(
+                url=f"sqlite+pysqlite:///{database_path}",
+            )
+        }
+    )
+    monkeypatch.setattr(api_app, "load_settings", lambda: settings)
+
+    with TestClient(create_app()) as client:
+        response = client.get("/")
+
+    assert response.status_code == 503
+    assert "uv run oracle init-db" in response.text
+    assert not database_path.exists()
 
 
 def _sqlite_memory_factory() -> sessionmaker[Session]:

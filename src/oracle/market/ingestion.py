@@ -64,13 +64,19 @@ class MarketIngestionService:
         raw_orderbook = None
         if include_orderbook:
             raw_orderbook = await client.get_orderbook_payload(ticker, depth=orderbook_depth)
-        return self.ingest_payload(raw_market=raw_market, raw_orderbook=raw_orderbook)
+        fetched_at = utc_now()
+        return self.ingest_payload(
+            raw_market=raw_market,
+            raw_orderbook=raw_orderbook,
+            fetched_at=fetched_at,
+        )
 
     def ingest_payload(
         self,
         *,
         raw_market: dict[str, JsonValue],
         raw_orderbook: dict[str, JsonValue] | None = None,
+        fetched_at: datetime | None = None,
     ) -> MarketIngestionResult:
         market_payload = _unwrap_market_payload(raw_market)
         raw_market_hash = self._blob_store.put_json(cast(JsonValue, raw_market))
@@ -91,7 +97,7 @@ class MarketIngestionService:
         return MarketIngestionResult(
             market=market,
             question=question,
-            fetched_at=utc_now(),
+            fetched_at=fetched_at or utc_now(),
             raw_market_hash=raw_market_hash,
             raw_orderbook_hash=raw_orderbook_hash,
             raw_market_payload=raw_market,

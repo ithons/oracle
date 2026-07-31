@@ -3,13 +3,14 @@ from __future__ import annotations
 import json
 import tomllib
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Protocol
 
 from pydantic import Field, model_validator
 
-from oracle.core.hashing import sha256_json
+from oracle.core.hashing import sha256_bytes, sha256_json
 from oracle.core.types import JsonValue, OracleModel
-from oracle.evaluation.calibration import calibration_weights_from_agent_scores
 from oracle.evaluation.schemas import AgentForecastEvaluation, ForecastEvaluation, MarketOutcome
 from oracle.evaluation.service import evaluate_agent_forecast, evaluate_probability
 from oracle.forecasting.schemas import ForecastEstimate
@@ -19,7 +20,7 @@ from oracle.orchestration.local import (
     DeterministicResearchEngine,
     StaticMarketClient,
 )
-from oracle.orchestration.workflow import OracleWorkflow
+from oracle.orchestration.workflow import ForecastRunResult, OracleWorkflow
 from oracle.persistence.blob_store import BlobStore
 from oracle.recommendation.schemas import Recommendation
 from oracle.research.source_cache import SourceCache
@@ -34,6 +35,7 @@ class BacktestInputRecord(OracleModel):
     raw_orderbook: dict[str, JsonValue] | None = None
     case_id: str | None = None
     as_of: str | None = None
+    snapshot_at: str | None = None
     outcome: bool | None = None
     resolved_at: str | None = None
 
@@ -62,6 +64,7 @@ class BacktestDatasetManifest(OracleModel):
 
 class BacktestDatasetMetadata(OracleModel):
     dataset_id: str
+    content_hash: str | None = None
     source_path: str
     name: str | None = None
     description: str | None = None
@@ -97,9 +100,13 @@ class BacktestCaseResult(OracleModel):
     market_ticker: str
     raw_probability: float
     final_probability: float
+    market_probability: float
     recommendation: Recommendation
+    market_evaluation: ForecastEvaluation | None = None
     raw_evaluation: ForecastEvaluation | None = None
     final_evaluation: ForecastEvaluation | None = None
+    raw_brier_improvement: float | None = None
+    final_brier_improvement: float | None = None
     agent_evaluations: tuple[AgentForecastEvaluation, ...] = ()
 
 
@@ -112,16 +119,48 @@ class AgentBacktestScore(OracleModel):
 
 
 class BacktestSummary(OracleModel):
+    mode: str = "deterministic_pipeline_replay"
     dataset: BacktestDatasetMetadata | None = None
     total_cases: int
     scored_cases: int
+    mean_market_brier: float | None = None
     mean_raw_brier: float | None = None
     mean_final_brier: float | None = None
+    mean_raw_brier_improvement: float | None = None
+    mean_final_brier_improvement: float | None = None
+    mean_market_log_loss: float | None = None
     mean_raw_log_loss: float | None = None
     mean_final_log_loss: float | None = None
     agent_scores: tuple[AgentBacktestScore, ...] = ()
-    agent_calibration_weights: dict[str, float] = Field(default_factory=dict)
     cases: tuple[BacktestCaseResult, ...]
+
+
+class ReplayRunner(Protocol):
+    async def run(
+        self,
+        record: BacktestInputRecord,
+        *,
+        blob_store: BlobStore,
+    ) -> ForecastRunResult:
+        raise NotImplementedError
+
+
+class DeterministicPipelineReplayRunner:
+    async def run(
+        self,
+        record: BacktestInputRecord,
+        *,
+        blob_store: BlobStore,
+    ) -> ForecastRunResult:
+        ingestion = MarketIngestionService(blob_store=blob_store).ingest_payload(
+            raw_market=record.raw_market,
+            raw_orderbook=record.raw_orderbook,
+        )
+        return await OracleWorkflow(
+            market_client=StaticMarketClient(ingestion.market),
+            research_engine=DeterministicResearchEngine(source_cache=SourceCache(blob_store)),
+            forecasting_engine=DeterministicForecastingEngine(),
+        ).run(ingestion.market.ticker)
 
 
 def load_backtest_records(path: Path) -> tuple[BacktestInputRecord, ...]:
@@ -144,6 +183,7 @@ def build_backtest_record_payload(
     raw_orderbook: dict[str, JsonValue] | None = None,
     case_id: str | None = None,
     as_of: str | None = None,
+    snapshot_at: str | None = None,
     outcome: bool | None = None,
     resolved_at: str | None = None,
 ) -> dict[str, JsonValue]:
@@ -152,6 +192,7 @@ def build_backtest_record_payload(
         raw_orderbook=raw_orderbook,
         case_id=case_id,
         as_of=as_of,
+        snapshot_at=snapshot_at,
         outcome=outcome,
         resolved_at=resolved_at,
     )
@@ -209,7 +250,7 @@ def validate_backtest_dataset(dataset: BacktestDataset) -> BacktestDatasetValida
         if record.case_id is None:
             issues.append(
                 _validation_issue(
-                    "warning",
+                    "error",
                     "record is missing case_id",
                     record_index=index,
                     case_id=None,
@@ -239,6 +280,16 @@ def validate_backtest_dataset(dataset: BacktestDataset) -> BacktestDatasetValida
         else:
             scored_records += 1
 
+        if _market_probability(record.raw_market) is None:
+            issues.append(
+                _validation_issue(
+                    "error",
+                    "record has no usable market probability baseline",
+                    record_index=index,
+                    case_id=record.case_id,
+                )
+            )
+
         issues.extend(_temporal_validation_issues(record, index=index))
 
     return BacktestDatasetValidation(
@@ -255,22 +306,42 @@ async def run_backtest(
     *,
     blob_store: BlobStore,
     dataset: BacktestDatasetMetadata | None = None,
+    runner: ReplayRunner | None = None,
 ) -> BacktestSummary:
+    validation_dataset = BacktestDataset(
+        metadata=dataset or _in_memory_dataset_metadata(records),
+        records=records,
+    )
+    validation = validate_backtest_dataset(validation_dataset)
+    errors = tuple(issue.message for issue in validation.issues if issue.severity == "error")
+    if errors:
+        raise BacktestLeakageError(f"invalid replay dataset: {'; '.join(errors)}")
+
+    replay_runner = runner or DeterministicPipelineReplayRunner()
     cases: list[BacktestCaseResult] = []
     for index, record in enumerate(records):
-        _assert_no_temporal_leakage(record)
-        cases.append(await _run_case(record, index=index, blob_store=blob_store))
+        cases.append(
+            await _run_case(
+                record,
+                index=index,
+                blob_store=blob_store,
+                runner=replay_runner,
+            )
+        )
     agent_scores = _agent_scores(cases)
     return BacktestSummary(
         dataset=dataset,
         total_cases=len(cases),
         scored_cases=sum(1 for case in cases if case.final_evaluation is not None),
+        mean_market_brier=_mean_evaluation_metric(cases, "market", "brier_score"),
         mean_raw_brier=_mean_evaluation_metric(cases, "raw", "brier_score"),
         mean_final_brier=_mean_evaluation_metric(cases, "final", "brier_score"),
+        mean_raw_brier_improvement=_mean_case_metric(cases, "raw_brier_improvement"),
+        mean_final_brier_improvement=_mean_case_metric(cases, "final_brier_improvement"),
+        mean_market_log_loss=_mean_evaluation_metric(cases, "market", "log_loss"),
         mean_raw_log_loss=_mean_evaluation_metric(cases, "raw", "log_loss"),
         mean_final_log_loss=_mean_evaluation_metric(cases, "final", "log_loss"),
         agent_scores=agent_scores,
-        agent_calibration_weights=calibration_weights_from_agent_scores(agent_scores),
         cases=tuple(cases),
     )
 
@@ -326,6 +397,7 @@ def _dataset_metadata(
         dataset_id = _dataset_id(path=path, record_files=record_files)
     return BacktestDatasetMetadata(
         dataset_id=dataset_id,
+        content_hash=_dataset_content_hash(record_files),
         source_path=str(path),
         name=manifest.name if manifest is not None else name,
         description=manifest.description if manifest is not None else None,
@@ -337,13 +409,33 @@ def _dataset_metadata(
 
 
 def _dataset_id(*, path: Path, record_files: tuple[str, ...]) -> str:
-    digest = sha256_json(
+    del path
+    digest = _dataset_content_hash(record_files)
+    return f"dataset_{digest[:24]}"
+
+
+def _dataset_content_hash(record_files: tuple[str, ...]) -> str:
+    return sha256_json(
         {
-            "source_path": str(path),
-            "record_files": list(record_files),
+            "record_content_hashes": [
+                sha256_bytes(Path(record_file).read_bytes()) for record_file in record_files
+            ],
         }
     )
-    return f"dataset_{digest[:24]}"
+
+
+def _in_memory_dataset_metadata(
+    records: tuple[BacktestInputRecord, ...],
+) -> BacktestDatasetMetadata:
+    digest = sha256_json(
+        [record.model_dump(mode="json", by_alias=True) for record in records]
+    )
+    return BacktestDatasetMetadata(
+        dataset_id=f"dataset_{digest[:24]}",
+        content_hash=digest,
+        source_path="<memory>",
+        name="in-memory replay",
+    )
 
 
 def _temporal_validation_issues(
@@ -355,7 +447,7 @@ def _temporal_validation_issues(
     if record.as_of is None:
         issues.append(
             _validation_issue(
-                "warning",
+                "error",
                 "record has no as_of timestamp for temporal leakage checks",
                 record_index=index,
                 case_id=record.case_id,
@@ -374,6 +466,48 @@ def _temporal_validation_issues(
             )
         )
         return tuple(issues)
+    if record.snapshot_at is None:
+        issues.append(
+            _validation_issue(
+                "error",
+                "record has no snapshot_at provenance timestamp",
+                record_index=index,
+                case_id=record.case_id,
+            )
+        )
+    else:
+        try:
+            snapshot_at = _parse_iso_datetime(record.snapshot_at)
+        except ValueError:
+            issues.append(
+                _validation_issue(
+                    "error",
+                    "record has invalid snapshot_at timestamp",
+                    record_index=index,
+                    case_id=record.case_id,
+                )
+            )
+        else:
+            if snapshot_at > as_of:
+                issues.append(
+                    _validation_issue(
+                        "error",
+                        "record snapshot was captured after replay as_of",
+                        record_index=index,
+                        case_id=record.case_id,
+                    )
+                )
+
+    leaked_fields = _resolved_market_fields(record.raw_market)
+    if leaked_fields:
+        issues.append(
+            _validation_issue(
+                "error",
+                f"record market payload contains resolution fields: {', '.join(leaked_fields)}",
+                record_index=index,
+                case_id=record.case_id,
+            )
+        )
     if record.resolved_at is None:
         return tuple(issues)
     try:
@@ -420,32 +554,35 @@ async def _run_case(
     *,
     index: int,
     blob_store: BlobStore,
+    runner: ReplayRunner,
 ) -> BacktestCaseResult:
-    ingestion = MarketIngestionService(blob_store=blob_store).ingest_payload(
-        raw_market=record.raw_market,
-        raw_orderbook=record.raw_orderbook,
-    )
-    result = await OracleWorkflow(
-        market_client=StaticMarketClient(ingestion.market),
-        research_engine=DeterministicResearchEngine(source_cache=SourceCache(blob_store)),
-        forecasting_engine=DeterministicForecastingEngine(),
-    ).run(ingestion.market.ticker)
-    run_id = _backtest_run_id(record, index=index, market_ticker=ingestion.market.ticker)
-    outcome = _outcome_for(record, ingestion.market.ticker)
+    result = await runner.run(record, blob_store=blob_store)
+    market_ticker = result.question.market_ticker
+    market_probability = _required_market_probability(record.raw_market)
+    run_id = _backtest_run_id(record, index=index, market_ticker=market_ticker)
+    outcome = _outcome_for(record, market_ticker)
+    market_evaluation = None
     raw_evaluation = None
     final_evaluation = None
     agent_evaluations: tuple[AgentForecastEvaluation, ...] = ()
     if outcome is not None:
+        market_evaluation = evaluate_probability(
+            run_id=run_id,
+            market_ticker=market_ticker,
+            phase="market_baseline",
+            probability=market_probability,
+            outcome=outcome,
+        )
         raw_evaluation = evaluate_probability(
             run_id=run_id,
-            market_ticker=ingestion.market.ticker,
+            market_ticker=market_ticker,
             phase=result.raw_aggregation.phase.value,
             probability=result.raw_aggregation.probability,
             outcome=outcome,
         )
         final_evaluation = evaluate_probability(
             run_id=run_id,
-            market_ticker=ingestion.market.ticker,
+            market_ticker=market_ticker,
             phase=result.final_aggregation.phase.value,
             probability=result.final_aggregation.probability,
             outcome=outcome,
@@ -453,13 +590,13 @@ async def _run_case(
         agent_evaluations = (
             *_agent_evaluations_for(
                 run_id=run_id,
-                market_ticker=ingestion.market.ticker,
+                market_ticker=market_ticker,
                 forecasts=result.blind_revisions,
                 outcome=outcome,
             ),
             *_agent_evaluations_for(
                 run_id=run_id,
-                market_ticker=ingestion.market.ticker,
+                market_ticker=market_ticker,
                 forecasts=result.market_aware_revisions,
                 outcome=outcome,
             ),
@@ -467,12 +604,16 @@ async def _run_case(
     return BacktestCaseResult(
         case_id=record.case_id or f"case-{index + 1}",
         run_id=run_id,
-        market_ticker=ingestion.market.ticker,
+        market_ticker=market_ticker,
         raw_probability=result.raw_aggregation.probability,
         final_probability=result.final_aggregation.probability,
+        market_probability=market_probability,
         recommendation=result.recommendation,
+        market_evaluation=market_evaluation,
         raw_evaluation=raw_evaluation,
         final_evaluation=final_evaluation,
+        raw_brier_improvement=_brier_improvement(market_evaluation, raw_evaluation),
+        final_brier_improvement=_brier_improvement(market_evaluation, final_evaluation),
         agent_evaluations=agent_evaluations,
     )
 
@@ -485,17 +626,6 @@ def _outcome_for(record: BacktestInputRecord, market_ticker: str) -> MarketOutco
         resolved_at=_parse_iso_datetime(record.resolved_at),
         outcome=record.outcome,
     )
-
-
-def _assert_no_temporal_leakage(record: BacktestInputRecord) -> None:
-    if record.as_of is None or record.resolved_at is None:
-        return
-    as_of = _parse_iso_datetime(record.as_of)
-    resolved_at = _parse_iso_datetime(record.resolved_at)
-    if resolved_at <= as_of:
-        raise BacktestLeakageError(
-            f"backtest record {record.case_id or '<unknown>'} resolves before replay as_of"
-        )
 
 
 def _backtest_run_id(record: BacktestInputRecord, *, index: int, market_ticker: str) -> str:
@@ -513,7 +643,91 @@ def _backtest_run_id(record: BacktestInputRecord, *, index: int, market_ticker: 
 
 
 def _parse_iso_datetime(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("replay timestamps must include a UTC offset")
+    return parsed
+
+
+def _resolved_market_fields(raw_market: dict[str, JsonValue]) -> tuple[str, ...]:
+    resolution_fields = (
+        "result",
+        "settlement_ts",
+        "settlement_value",
+        "settlement_value_dollars",
+    )
+    fields = [
+        field
+        for field in resolution_fields
+        if raw_market.get(field) not in (None, "", "not_determined")
+    ]
+    status = raw_market.get("status")
+    if isinstance(status, str) and status.lower() in {
+        "determined",
+        "disputed",
+        "amended",
+        "finalized",
+        "settled",
+    }:
+        fields.append("status")
+    return tuple(fields)
+
+
+def _market_probability(raw_market: dict[str, JsonValue]) -> float | None:
+    yes_bid = _market_price(raw_market, "yes_bid_dollars", "yes_bid")
+    yes_ask = _market_price(raw_market, "yes_ask_dollars", "yes_ask")
+    if yes_bid is not None and yes_ask is not None:
+        return (yes_bid + yes_ask) / 2.0
+    last = _market_price(raw_market, "last_price_dollars", "last_price")
+    return last if last is not None else yes_ask if yes_ask is not None else yes_bid
+
+
+def _required_market_probability(raw_market: dict[str, JsonValue]) -> float:
+    probability = _market_probability(raw_market)
+    if probability is None:
+        raise BacktestLeakageError("replay record has no usable market probability baseline")
+    return probability
+
+
+def _market_price(
+    raw_market: dict[str, JsonValue],
+    fixed_point_key: str,
+    legacy_cent_key: str,
+) -> float | None:
+    fixed_point = raw_market.get(fixed_point_key)
+    if fixed_point is not None:
+        return _probability_value(fixed_point, legacy_cents=False)
+    legacy = raw_market.get(legacy_cent_key)
+    if legacy is not None:
+        return _probability_value(legacy, legacy_cents=True)
+    return None
+
+
+def _probability_value(value: JsonValue, *, legacy_cents: bool) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, str | int | float):
+        return None
+    try:
+        parsed = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    if not parsed.is_finite():
+        return None
+    if legacy_cents:
+        if parsed != parsed.to_integral_value():
+            return None
+        parsed /= Decimal(100)
+    if not Decimal(0) <= parsed <= Decimal(1):
+        return None
+    return float(parsed)
+
+
+def _brier_improvement(
+    baseline: ForecastEvaluation | None,
+    candidate: ForecastEvaluation | None,
+) -> float | None:
+    if baseline is None or candidate is None:
+        return None
+    return baseline.brier_score - candidate.brier_score
 
 
 def _mean_evaluation_metric(
@@ -523,11 +737,25 @@ def _mean_evaluation_metric(
 ) -> float | None:
     values: list[float] = []
     for case in cases:
-        evaluation = case.raw_evaluation if phase == "raw" else case.final_evaluation
+        if phase == "market":
+            evaluation = case.market_evaluation
+        elif phase == "raw":
+            evaluation = case.raw_evaluation
+        else:
+            evaluation = case.final_evaluation
         if evaluation is None:
             continue
         values.append(float(getattr(evaluation, metric)))
     return _mean(tuple(values))
+
+
+def _mean_case_metric(cases: list[BacktestCaseResult], metric: str) -> float | None:
+    values = tuple(
+        float(value)
+        for case in cases
+        if (value := getattr(case, metric)) is not None
+    )
+    return _mean(values)
 
 
 def _agent_evaluations_for(

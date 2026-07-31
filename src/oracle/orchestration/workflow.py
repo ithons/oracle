@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from time import perf_counter
-from typing import Protocol, TypeVar, runtime_checkable
+from typing import Protocol, TypeVar, cast, runtime_checkable
 
 from oracle.aggregation.aggregator import AggregatorConfig, aggregate_forecasts
 from oracle.aggregation.schemas import AggregationResult
@@ -11,7 +11,9 @@ from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, OracleModel
 from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.schemas import Critique, ForecastEstimate
+from oracle.llm.provider import LLMCallRecord, LLMTraceProvider
 from oracle.market.compiler import MarketCompiler
+from oracle.market.live_client import RecommendationMarketRefresher
 from oracle.market.schemas import ForecastQuestion, KalshiMarket
 from oracle.market.urls import parse_market_identifier
 from oracle.observability.telemetry import StageTelemetryEvent, TelemetrySink
@@ -89,9 +91,16 @@ class ForecastRunResult(OracleModel):
     blind_revisions: tuple[ForecastEstimate, ...]
     raw_aggregation: AggregationResult
     market_reveal: MarketReveal
+    decision_market_reveal: MarketReveal | None = None
     market_aware_revisions: tuple[ForecastEstimate, ...]
     final_aggregation: AggregationResult
     recommendation: Recommendation
+    stage_events: tuple[StageTelemetryEvent, ...] = ()
+    llm_calls: tuple[LLMCallRecord, ...] = ()
+
+    @property
+    def recommendation_reveal(self) -> MarketReveal:
+        return self.decision_market_reveal or self.market_reveal
 
 
 class OracleWorkflow:
@@ -105,6 +114,7 @@ class OracleWorkflow:
         recommendation_config: RecommendationConfig | None = None,
         aggregator_config: AggregatorConfig | None = None,
         telemetry_sink: TelemetrySink | None = None,
+        llm_trace_provider: LLMTraceProvider | None = None,
     ) -> None:
         self._market_client = market_client
         self._research_engine = research_engine
@@ -113,8 +123,20 @@ class OracleWorkflow:
         self._recommendation_config = recommendation_config or RecommendationConfig()
         self._aggregator_config = aggregator_config
         self._telemetry_sink = telemetry_sink
+        self._llm_trace_provider = llm_trace_provider
+        self._stage_events: list[StageTelemetryEvent] = []
+
+    @property
+    def stage_events(self) -> tuple[StageTelemetryEvent, ...]:
+        return tuple(self._stage_events)
 
     async def run(self, market_input: str) -> ForecastRunResult:
+        self._stage_events = []
+        llm_call_offset = (
+            len(self._llm_trace_provider.llm_call_records)
+            if self._llm_trace_provider is not None
+            else 0
+        )
         identifier = parse_market_identifier(market_input)
         ticker = identifier.ticker
         market = await self._run_async_stage(
@@ -185,12 +207,21 @@ class OracleWorkflow:
                 self._aggregator_config,
             ),
         )
+        decision_reveal = None
+        if isinstance(self._market_client, RecommendationMarketRefresher):
+            refresher = cast(RecommendationMarketRefresher, self._market_client)
+            decision_reveal = await self._run_async_stage(
+                "recommendation_market_refresh",
+                ticker,
+                lambda: refresher.refresh_market_for_recommendation(ticker),
+            )
+        recommendation_reveal = decision_reveal or reveal
         final_recommendation = self._run_sync_stage(
             "recommendation",
             ticker,
             lambda: recommend(
                 final_aggregation,
-                reveal,
+                recommendation_reveal,
                 self._recommendation_config,
                 raw_aggregation=raw_aggregation,
             ),
@@ -205,9 +236,16 @@ class OracleWorkflow:
             blind_revisions=blind_revisions,
             raw_aggregation=raw_aggregation,
             market_reveal=reveal,
+            decision_market_reveal=decision_reveal,
             market_aware_revisions=market_aware,
             final_aggregation=final_aggregation,
             recommendation=final_recommendation,
+            stage_events=tuple(self._stage_events),
+            llm_calls=(
+                self._llm_trace_provider.llm_call_records[llm_call_offset:]
+                if self._llm_trace_provider is not None
+                else ()
+            ),
         )
 
     async def _run_async_stage(
@@ -298,6 +336,7 @@ class OracleWorkflow:
         )
 
     def _emit_stage(self, event: StageTelemetryEvent) -> None:
+        self._stage_events.append(event)
         if self._telemetry_sink is None:
             return
         self._telemetry_sink.emit_stage(event)

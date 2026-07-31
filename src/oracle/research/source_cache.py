@@ -19,6 +19,7 @@ class SourceDocument(OracleModel):
     publisher: str | None = None
     content_type: str = "text/plain"
     published_at: datetime | None = None
+    fetched_at: datetime | None = None
     credibility: Probability = 0.5
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
 
@@ -51,7 +52,7 @@ class SourceCache:
             fetch=SourceFetch(
                 fetch_id=fetch_id,
                 source_id=source_id,
-                fetched_at=utc_now(),
+                fetched_at=normalized_document.fetched_at or utc_now(),
                 published_at=normalized_document.published_at,
                 content_hash=content_hash,
                 raw_artifact_hash=raw_artifact_hash,

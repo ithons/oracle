@@ -7,7 +7,7 @@ import pytest
 
 from oracle.core.types import VisibilityPhase
 from oracle.market.kalshi_client import KalshiClient, KalshiClientError
-from oracle.market.live_client import LiveKalshiMarketClient
+from oracle.market.live_client import LiveKalshiMarketClient, RecommendationMarketRefresher
 from oracle.persistence.blob_store import BlobStore
 
 
@@ -23,7 +23,17 @@ async def test_live_kalshi_market_client_reveals_prices_after_market_fetch(
             depths.append(request.url.params.get("depth"))
             return httpx.Response(
                 status_code=200,
-                json={"orderbook": {"yes": [[41, 10]], "no": [[55, 12]]}},
+                json={
+                    "orderbook_fp": {
+                        "yes_dollars": [["0.4100", "10.50"]],
+                        "no_dollars": [["0.5500", "12.25"]],
+                    }
+                },
+            )
+        if request.url.path.endswith("/series/KXABC"):
+            return httpx.Response(
+                status_code=200,
+                json={"series": {"ticker": "KXABC", "fee_multiplier": 0.5}},
             )
         if request.url.path.endswith("/markets/KXABC-26DEC31-T1"):
             return httpx.Response(
@@ -32,11 +42,13 @@ async def test_live_kalshi_market_client_reveals_prices_after_market_fetch(
                     "market": {
                         "ticker": "KXABC-26DEC31-T1",
                         "event_ticker": "KXABC",
+                        "series_ticker": "KXABC",
+                        "status": "active",
                         "title": "Will the event happen?",
                         "rules_primary": "Resolves Yes if the event happens.",
                         "settlement_sources": "Official source",
                         "yes_bid": 41,
-                        "yes_ask": 45,
+                        "yes_ask": 99,
                         "no_bid": 54,
                         "no_ask": 59,
                         "last_price": 43,
@@ -56,6 +68,7 @@ async def test_live_kalshi_market_client_reveals_prices_after_market_fetch(
         blob_store=BlobStore(tmp_path),
         reveal_orderbook_depth=5,
     )
+    assert isinstance(client, RecommendationMarketRefresher)
 
     market = await client.get_market("KXABC-26DEC31-T1")
     reveal = await client.reveal_market("KXABC-26DEC31-T1")
@@ -65,16 +78,23 @@ async def test_live_kalshi_market_client_reveals_prices_after_market_fetch(
     assert reveal.yes_bid == 0.41
     assert reveal.yes_ask == 0.45
     assert reveal.spread == pytest.approx(0.04)
-    assert reveal.depth == 300.0
+    assert reveal.yes_ask_quantity == 12.25
+    assert reveal.no_ask_quantity == 10.5
+    assert reveal.depth is None
+    assert reveal.quoted_at == reveal.revealed_at
+    assert reveal.market_status == "active"
+    assert reveal.fee_multiplier == 0.5
     assert reveal.diagnostics["last_price"] == 0.43
     assert reveal.diagnostics["raw_market_hash"]
     assert reveal.diagnostics["raw_orderbook_hash"]
     assert reveal.diagnostics["visibility"] == "market_visible"
+    assert reveal.diagnostics["fee_multiplier_source"] == "series:KXABC"
     assert depths == ["5"]
     assert calls == [
         "/trade-api/v2/markets/KXABC-26DEC31-T1",
         "/trade-api/v2/markets/KXABC-26DEC31-T1",
         "/trade-api/v2/markets/KXABC-26DEC31-T1/orderbook",
+        "/trade-api/v2/series/KXABC",
     ]
     assert tuple(ingestion.visibility for ingestion in client.ingestions) == (
         VisibilityPhase.PRIVATE,
@@ -178,11 +198,13 @@ async def test_live_client_reveals_resolved_event_market_ticker(tmp_path: Path) 
             return httpx.Response(
                 status_code=200,
                 json={
-                    "event": {"event_ticker": "KXEVENT-26"},
+                    "event": {"event_ticker": "KXEVENT-26", "series_ticker": "KXEVENT"},
                     "markets": [
                         {
                             "ticker": "KXEVENT-26-YES",
                             "event_ticker": "KXEVENT-26",
+                            "series_ticker": "KXEVENT",
+                            "status": "active",
                             "title": "Will the event happen?",
                             "rules_primary": "Resolves Yes if the event happens.",
                             "settlement_sources": "Official source",
@@ -199,6 +221,8 @@ async def test_live_client_reveals_resolved_event_market_ticker(tmp_path: Path) 
                     "market": {
                         "ticker": "KXEVENT-26-YES",
                         "event_ticker": "KXEVENT-26",
+                        "series_ticker": "KXEVENT",
+                        "status": "active",
                         "title": "Will the event happen?",
                         "rules_primary": "Resolves Yes if the event happens.",
                         "settlement_sources": "Official source",
@@ -209,6 +233,11 @@ async def test_live_client_reveals_resolved_event_market_ticker(tmp_path: Path) 
             )
         if request.url.path.endswith("/markets/KXEVENT-26-YES/orderbook"):
             return httpx.Response(status_code=200, json={"orderbook": {"yes": [[40, 10]]}})
+        if request.url.path.endswith("/series/KXEVENT"):
+            return httpx.Response(
+                status_code=200,
+                json={"series": {"ticker": "KXEVENT", "fee_multiplier": 1.0}},
+            )
         return httpx.Response(status_code=404, json={"error": "not found"})
 
     client = LiveKalshiMarketClient(
@@ -229,6 +258,7 @@ async def test_live_client_reveals_resolved_event_market_ticker(tmp_path: Path) 
         "/trade-api/v2/events/KXEVENT-26",
         "/trade-api/v2/markets/KXEVENT-26-YES",
         "/trade-api/v2/markets/KXEVENT-26-YES/orderbook",
+        "/trade-api/v2/series/KXEVENT",
     ]
 
 

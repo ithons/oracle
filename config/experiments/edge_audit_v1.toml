@@ -7,63 +7,54 @@ ticker = "KXPRESPERSON-28-GNEWS"
 label = "Politics long horizon"
 domain = "politics"
 series_ticker = "KXPRESPERSON"
-replacements = ["KXPRESPERSON-28-JOSS", "KXPRESPERSON-28-MKEL"]
 
 [[markets]]
 ticker = "KXMENWORLDCUP-26-FR"
 label = "World Cup outright France"
 domain = "sports"
 series_ticker = "KXMENWORLDCUP"
-replacements = ["KXMENWORLDCUP-26-PT", "KXMENWORLDCUP-26-US"]
 
 [[markets]]
 ticker = "KXMENWORLDCUP-26-PT"
 label = "World Cup outright Portugal"
 domain = "sports"
 series_ticker = "KXMENWORLDCUP"
-replacements = ["KXMENWORLDCUP-26-US", "KXMENWORLDCUP-26-MA"]
 
 [[markets]]
 ticker = "KXWCADVANCE-26JUL09FRAMAR-FRA"
 label = "World Cup advance France"
 domain = "sports"
 series_ticker = "KXWCADVANCE"
-replacements = ["KXWCADVANCE-26JUL06PORESP-ESP", "KXWCADVANCE-26JUL06PORESP-POR"]
 
 [[markets]]
 ticker = "KXWCADVANCE-26JUL09FRAMAR-MAR"
 label = "World Cup advance Morocco"
 domain = "sports"
 series_ticker = "KXWCADVANCE"
-replacements = ["KXWCADVANCE-26JUL06PORESP-POR", "KXWCADVANCE-26JUL06PORESP-ESP"]
 
 [[markets]]
 ticker = "KXLOWTATL-26JUL06-B75.5"
 label = "Atlanta low temperature below 75.5"
 domain = "weather"
 series_ticker = "KXLOWTATL"
-replacements = ["KXLOWTATL-26JUL06-B73.5", "KXLOWTATL-26JUL07-B75.5"]
 
 [[markets]]
 ticker = "KXLOWTATL-26JUL06-B73.5"
 label = "Atlanta low temperature below 73.5"
 domain = "weather"
 series_ticker = "KXLOWTATL"
-replacements = ["KXLOWTATL-26JUL06-B75.5", "KXLOWTATL-26JUL07-B73.5"]
 
 [[markets]]
 ticker = "KXATPMATCH-26JUL06FRIBUB-FRI"
 label = "ATP match FRI"
 domain = "sports"
 series_ticker = "KXATPMATCH"
-replacements = ["KXATPMATCH-26JUL06FRIBUB-BUB"]
 
 [[markets]]
 ticker = "KXATPMATCH-26JUL06FRIBUB-BUB"
 label = "ATP match BUB"
 domain = "sports"
 series_ticker = "KXATPMATCH"
-replacements = ["KXATPMATCH-26JUL06FRIBUB-FRI"]
 
 [[markets]]
 ticker = "KXETHMAXY-27JAN01-4000.00"
@@ -100,4 +91,3 @@ ticker = "KXOSCARACTR-27-SAN"
 label = "Oscar actor"
 domain = "entertainment"
 series_ticker = "KXOSCARACTR"
-replacements = ["KXOSCARACTR-27-REN"]

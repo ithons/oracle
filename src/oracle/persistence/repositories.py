@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from math import isfinite
 from typing import cast
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
-from oracle.core.types import JsonValue, RecommendationAction, RunStatus, StageStatus
+from oracle.core.types import ForecastPhase, JsonValue, RecommendationAction, RunStatus, StageStatus
 from oracle.evaluation.policy import (
     PRODUCTION_POLICY_ID,
     TRADE_CANDIDATE_POLICY_ID,
@@ -26,8 +28,10 @@ from oracle.evaluation.schemas import ForecastEvaluation, MarketOutcome
 from oracle.evaluation.service import evaluate_probability
 from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.schemas import Critique, ForecastEstimate
+from oracle.llm.provider import LLMCallRecord
 from oracle.market.ingestion import MarketIngestionResult
 from oracle.market.schemas import KalshiMarket, PriceSnapshot
+from oracle.observability.telemetry import StageTelemetryEvent
 from oracle.orchestration.workflow import ForecastRunResult
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.models import (
@@ -43,6 +47,7 @@ from oracle.persistence.models import (
     EvidenceEdgeRow,
     ForecastRow,
     ForecastRunRow,
+    LLMCallRow,
     MarketRevealRow,
     MarketRow,
     MarketSnapshotRow,
@@ -80,13 +85,14 @@ class ConfigSnapshotRepository:
 
     def save(self, payload: dict[str, JsonValue]) -> str:
         digest = build_config_hash(payload)
-        self._session.merge(
-            ConfigSnapshotRow(
-                hash=digest,
-                payload=_json_object(payload),
-                created_at=utc_now(),
+        if self._session.get(ConfigSnapshotRow, digest) is None:
+            self._session.add(
+                ConfigSnapshotRow(
+                    hash=digest,
+                    payload=_json_object(payload),
+                    created_at=utc_now(),
+                )
             )
-        )
         return digest
 
 
@@ -95,6 +101,7 @@ class ForecastRunRepository:
         self._session = session
         self._blob_store = blob_store
         self._saved_agent_ids: set[str] = set()
+        self._saved_source_ids: set[str] = set()
 
     def save_result(
         self,
@@ -104,7 +111,24 @@ class ForecastRunRepository:
         result: ForecastRunResult,
     ) -> None:
         now = utc_now()
+        created_at, completed_at = _run_timestamps(result, fallback=now)
         question = result.question
+        run = self._run_for_id(run_id)
+        if run is None:
+            self.start_run(
+                run_id=run_id,
+                requested_market=question.market_ticker,
+                config_hash=config_hash,
+                started_at=created_at,
+            )
+            run = self._require_running_run(run_id)
+        elif run.status != RunStatus.RUNNING.value:
+            raise ValueError(
+                f"forecast run {run_id!r} is already {run.status}; run traces are immutable"
+            )
+        elif run.config_hash != config_hash:
+            raise ValueError(f"forecast run {run_id!r} cannot change config hash")
+
         _save_market_row(
             self._session,
             ticker=question.market_ticker,
@@ -116,17 +140,17 @@ class ForecastRunRepository:
             close_time=question.close_time,
             expected_expiration_time=question.expected_expiration_time,
         )
-        self._session.merge(
-            ForecastRunRow(
-                id=run_id,
-                market_ticker=question.market_ticker,
-                status=RunStatus.COMPLETED.value,
-                config_hash=config_hash,
-                created_at=now,
-                completed_at=now,
-            )
+        run.market_ticker = question.market_ticker
+        run.status = RunStatus.COMPLETED.value
+        run.completed_at = completed_at
+        run.error_type = None
+        run.error_message = None
+        self._session.flush()
+        self.save_stage_events(
+            run_id=run_id,
+            events=result.stage_events,
+            output_hashes=_stage_output_hashes(result),
         )
-        self._save_stage(run_id, "question_compilation", result.question.model_dump(mode="json"))
         self._save_research_plan(run_id, result.research_plan)
         self._save_evidence(run_id, result.evidence)
         self._save_tool_results(run_id, result.tool_results)
@@ -134,7 +158,13 @@ class ForecastRunRepository:
         self._save_critiques(run_id, result.critiques)
         self._save_forecasts(run_id, result.blind_revisions)
         self._save_aggregation(run_id, result.raw_aggregation)
-        self._save_market_reveal(run_id, result.market_reveal)
+        self._save_market_reveal(run_id, result.market_reveal, purpose="forecast")
+        if result.decision_market_reveal is not None:
+            self._save_market_reveal(
+                run_id,
+                result.decision_market_reveal,
+                purpose="decision",
+            )
         self._save_forecasts(run_id, result.market_aware_revisions)
         self._save_aggregation(run_id, result.final_aggregation)
         self._save_recommendation(
@@ -142,31 +172,173 @@ class ForecastRunRepository:
             result.recommendation,
             market_ticker=question.market_ticker,
             domain=question.category,
-            decided_at=result.market_reveal.revealed_at,
-            fee_per_contract=result.market_reveal.fee_per_contract,
+            decided_at=result.recommendation_reveal.revealed_at,
         )
+        self.save_llm_calls(run_id=run_id, calls=result.llm_calls)
 
-    def _save_stage(self, run_id: str, name: str, output: object) -> None:
-        self._session.merge(
-            RunStageRow(
-                run_id=run_id,
-                name=name,
-                status=StageStatus.COMPLETED.value,
-                input_hash=None,
-                output_hash=sha256_json(_json_value(output)),
-                retry_count=0,
-                started_at=utc_now(),
-                completed_at=utc_now(),
+    def start_run(
+        self,
+        *,
+        run_id: str,
+        requested_market: str,
+        config_hash: str,
+        started_at: datetime,
+    ) -> None:
+        self._ensure_new_run(run_id)
+        self._session.add(
+            ForecastRunRow(
+                id=run_id,
+                requested_market=requested_market,
+                market_ticker=None,
+                status=RunStatus.RUNNING.value,
+                config_hash=config_hash,
+                created_at=started_at,
+                completed_at=None,
+                error_type=None,
+                error_message=None,
             )
         )
+        self._session.flush()
+
+    def mark_failed(
+        self,
+        *,
+        run_id: str,
+        failed_at: datetime,
+        error_type: str,
+        error_message: str,
+        stage_events: tuple[StageTelemetryEvent, ...] = (),
+        llm_calls: tuple[LLMCallRecord, ...] = (),
+    ) -> None:
+        run = self._require_running_run(run_id)
+        run.status = RunStatus.FAILED.value
+        run.completed_at = failed_at
+        run.error_type = error_type
+        run.error_message = error_message
+        self.save_stage_events(run_id=run_id, events=stage_events)
+        self.save_llm_calls(run_id=run_id, calls=llm_calls)
+
+    def save_stage_events(
+        self,
+        *,
+        run_id: str,
+        events: tuple[StageTelemetryEvent, ...],
+        output_hashes: Mapping[str, str] | None = None,
+    ) -> None:
+        if self._run_for_id(run_id) is None:
+            raise ValueError(f"unknown forecast run: {run_id}")
+        hashes = output_hashes or {}
+        saved_names: set[str] = set()
+        for event in events:
+            if event.status == "started":
+                continue
+            if event.stage_name in saved_names or self._stage_exists(run_id, event.stage_name):
+                raise ValueError(f"duplicate terminal stage event {event.stage_name!r}")
+            saved_names.add(event.stage_name)
+            self._session.add(
+                RunStageRow(
+                    run_id=run_id,
+                    name=event.stage_name,
+                    status=event.status,
+                    input_hash=None,
+                    output_hash=(
+                        hashes.get(event.stage_name)
+                        if event.status == StageStatus.COMPLETED.value
+                        else None
+                    ),
+                    retry_count=0,
+                    started_at=event.started_at,
+                    completed_at=event.completed_at,
+                    duration_ms=event.duration_ms,
+                    error_type=event.error_type,
+                    error_message=event.error_message,
+                )
+            )
+
+    def save_llm_calls(self, *, run_id: str, calls: tuple[LLMCallRecord, ...]) -> None:
+        if self._run_for_id(run_id) is None:
+            raise ValueError(f"unknown forecast run: {run_id}")
+        sequences: set[int] = set()
+        for call in calls:
+            if call.sequence in sequences or self._llm_call_exists(run_id, call.sequence):
+                raise ValueError(f"duplicate LLM call sequence {call.sequence} for run {run_id!r}")
+            sequences.add(call.sequence)
+            self._session.add(
+                LLMCallRow(
+                    run_id=run_id,
+                    sequence=call.sequence,
+                    prompt_name=call.prompt_name,
+                    prompt_version=call.prompt_version,
+                    provider=call.provider,
+                    model=call.model,
+                    input_hash=call.input_hash,
+                    output_hash=call.output_hash,
+                    latency_ms=call.latency_ms,
+                    input_tokens=call.token_input,
+                    output_tokens=call.token_output,
+                    retry_count=call.retry_count,
+                    status=call.status,
+                    error_type=call.error_type,
+                    error_message=call.error_message,
+                    raw_artifact_hash=call.raw_artifact_hash,
+                )
+            )
+
+    def _ensure_new_run(self, run_id: str) -> None:
+        if self._run_for_id(run_id) is not None:
+            raise ValueError(f"forecast run {run_id!r} already exists; run traces are immutable")
+
+    def _run_for_id(self, run_id: str) -> ForecastRunRow | None:
+        pending = next(
+            (
+                row
+                for row in self._session.new
+                if isinstance(row, ForecastRunRow) and row.id == run_id
+            ),
+            None,
+        )
+        return pending or self._session.get(ForecastRunRow, run_id)
+
+    def _require_running_run(self, run_id: str) -> ForecastRunRow:
+        run = self._run_for_id(run_id)
+        if run is None:
+            raise ValueError(f"unknown forecast run: {run_id}")
+        if run.status != RunStatus.RUNNING.value:
+            raise ValueError(
+                f"forecast run {run_id!r} is already {run.status}; run traces are immutable"
+            )
+        return run
+
+    def _stage_exists(self, run_id: str, stage_name: str) -> bool:
+        pending = any(
+            isinstance(row, RunStageRow) and row.run_id == run_id and row.name == stage_name
+            for row in self._session.new
+        )
+        if pending:
+            return True
+        return (
+            self._session.scalar(
+                select(RunStageRow.id).where(
+                    RunStageRow.run_id == run_id,
+                    RunStageRow.name == stage_name,
+                )
+            )
+            is not None
+        )
+
+    def _llm_call_exists(self, run_id: str, sequence: int) -> bool:
+        pending = any(
+            isinstance(row, LLMCallRow) and row.run_id == run_id and row.sequence == sequence
+            for row in self._session.new
+        )
+        return pending or self._session.get(LLMCallRow, (run_id, sequence)) is not None
 
     def _save_research_plan(self, run_id: str, plan: ResearchPlan) -> None:
-        self._save_stage(run_id, "research_planning", plan.model_dump(mode="json"))
         for task in plan.tasks:
-            self._session.merge(
+            self._session.add(
                 ResearchTaskRow(
-                    id=task.task_id,
                     run_id=run_id,
+                    id=task.task_id,
                     question=task.question,
                     tool_policy={
                         "priority": task.priority.value,
@@ -180,21 +352,20 @@ class ForecastRunRepository:
             )
 
     def _save_evidence(self, run_id: str, graph: EvidenceGraph) -> None:
-        self._save_stage(run_id, "evidence_gathering", graph.model_dump(mode="json"))
         for source in graph.sources:
-            self._session.merge(
-                SourceRow(
-                    id=source.source_id,
-                    canonical_uri=source.uri,
-                    publisher=source.publisher,
-                    title=source.title,
-                    credibility_prior=source.credibility,
-                )
+            self._save_source(
+                source_id=source.source_id,
+                canonical_uri=source.uri,
+                publisher=source.publisher,
+                title=source.title,
+                credibility_prior=source.credibility,
             )
+        self._session.flush()
         for fetch in graph.fetches:
             self._save_artifact_if_available(fetch.raw_artifact_hash, "application/json")
-            self._session.merge(
+            self._session.add(
                 SourceFetchRow(
+                    run_id=run_id,
                     id=fetch.fetch_id,
                     source_id=fetch.source_id,
                     fetched_at=fetch.fetched_at,
@@ -204,8 +375,9 @@ class ForecastRunRepository:
                     metadata_json=_json_object(fetch.metadata),
                 )
             )
+        self._session.flush()
         for claim in graph.claims:
-            self._session.merge(
+            self._session.add(
                 EvidenceClaimRow(
                     id=claim.claim_id,
                     run_id=run_id,
@@ -220,9 +392,11 @@ class ForecastRunRepository:
                     extracted_at=claim.extracted_at,
                 )
             )
+        self._session.flush()
         for edge in graph.edges:
             self._session.add(
                 EvidenceEdgeRow(
+                    run_id=run_id,
                     source_claim_id=edge.source_claim_id,
                     target_claim_id=edge.target_claim_id,
                     edge_type=edge.edge_type.value,
@@ -237,15 +411,10 @@ class ForecastRunRepository:
     ) -> None:
         if not results:
             return
-        self._save_stage(
-            run_id,
-            "tool_execution",
-            [result.model_dump(mode="json") for result in results],
-        )
         for result in results:
             output_payload = result.payload.model_dump(mode="json")
             output_hash = sha256_json(_json_value(output_payload))
-            self._session.merge(
+            self._session.add(
                 ToolCallRow(
                     id=_tool_call_id(run_id, result),
                     run_id=run_id,
@@ -278,12 +447,14 @@ class ForecastRunRepository:
                 name=forecast.agent_id.replace("_", " ").title(),
                 role=forecast.role.value,
             )
+        self._session.flush()
+        for forecast in forecasts:
             agent_run_id = f"agent-run:{forecast.forecast_id}"
             payload = forecast.model_dump(mode="json")
-            self._session.merge(
+            self._session.add(
                 AgentRunRow(
-                    id=agent_run_id,
                     run_id=run_id,
+                    id=agent_run_id,
                     agent_id=forecast.agent_id,
                     phase=forecast.phase.value,
                     input_hash=sha256_json(_json_value(forecast.evidence_ids)),
@@ -292,10 +463,14 @@ class ForecastRunRepository:
                     latency_ms=0,
                 )
             )
-            self._session.merge(
+        self._session.flush()
+        for forecast in forecasts:
+            agent_run_id = f"agent-run:{forecast.forecast_id}"
+            payload = forecast.model_dump(mode="json")
+            self._session.add(
                 ForecastRow(
-                    id=forecast.forecast_id,
                     run_id=run_id,
+                    id=forecast.forecast_id,
                     agent_run_id=agent_run_id,
                     phase=forecast.phase.value,
                     probability=forecast.probability,
@@ -306,23 +481,21 @@ class ForecastRunRepository:
                     locked=int(forecast.locked),
                 )
             )
+        self._session.flush()
 
     def _save_critiques(self, run_id: str, critiques: tuple[Critique, ...]) -> None:
-        self._save_stage(
-            run_id,
-            "peer_critique",
-            [critique.model_dump(mode="json") for critique in critiques],
-        )
         for critique in critiques:
             self._save_agent(
                 agent_id=critique.critic_agent_id,
                 name=critique.critic_agent_id.replace("_", " ").title(),
                 role="critic",
             )
-            self._session.merge(
+        self._session.flush()
+        for critique in critiques:
+            self._session.add(
                 CritiqueRow(
-                    id=critique.critique_id,
                     run_id=run_id,
+                    id=critique.critique_id,
                     critic_agent_id=critique.critic_agent_id,
                     target_forecast_id=critique.target_forecast_id,
                     payload=_json_object(critique.model_dump(mode="json")),
@@ -333,7 +506,9 @@ class ForecastRunRepository:
         if agent_id in self._saved_agent_ids:
             return
         self._saved_agent_ids.add(agent_id)
-        self._session.merge(
+        if self._session.get(AgentRow, agent_id) is not None:
+            return
+        self._session.add(
             AgentRow(
                 id=agent_id,
                 name=name,
@@ -342,10 +517,42 @@ class ForecastRunRepository:
             )
         )
 
+    def _save_source(
+        self,
+        *,
+        source_id: str,
+        canonical_uri: str,
+        publisher: str | None,
+        title: str | None,
+        credibility_prior: float,
+    ) -> None:
+        if source_id in self._saved_source_ids:
+            return
+        self._saved_source_ids.add(source_id)
+        existing = self._session.get(SourceRow, source_id)
+        if existing is not None:
+            if existing.canonical_uri != canonical_uri:
+                raise ValueError(
+                    f"source {source_id!r} changed canonical URI from "
+                    f"{existing.canonical_uri!r} to {canonical_uri!r}"
+                )
+            return
+        self._session.add(
+            SourceRow(
+                id=source_id,
+                canonical_uri=canonical_uri,
+                publisher=publisher,
+                title=title,
+                credibility_prior=credibility_prior,
+            )
+        )
+
     def _save_artifact_if_available(self, digest: str, content_type: str) -> None:
         if self._blob_store is None:
             return
-        self._session.merge(
+        if self._session.get(ArtifactRow, digest) is not None:
+            return
+        self._session.add(
             ArtifactRow(
                 sha256=digest,
                 content_type=content_type,
@@ -353,14 +560,8 @@ class ForecastRunRepository:
                 created_at=utc_now(),
             )
         )
-        self._session.flush()
 
     def _save_aggregation(self, run_id: str, aggregation: AggregationResult) -> None:
-        self._save_stage(
-            run_id,
-            f"{aggregation.phase.value}_aggregation",
-            aggregation.model_dump(mode="json"),
-        )
         self._session.add(
             AggregationRow(
                 run_id=run_id,
@@ -374,11 +575,17 @@ class ForecastRunRepository:
             )
         )
 
-    def _save_market_reveal(self, run_id: str, reveal: MarketReveal) -> None:
-        self._save_stage(run_id, "market_reveal", reveal.model_dump(mode="json"))
+    def _save_market_reveal(
+        self,
+        run_id: str,
+        reveal: MarketReveal,
+        *,
+        purpose: str,
+    ) -> None:
         self._session.add(
             MarketRevealRow(
                 run_id=run_id,
+                purpose=purpose,
                 revealed_at=reveal.revealed_at,
                 yes_bid=reveal.yes_bid,
                 yes_ask=reveal.yes_ask,
@@ -398,9 +605,7 @@ class ForecastRunRepository:
         market_ticker: str,
         domain: str | None,
         decided_at: datetime,
-        fee_per_contract: float,
     ) -> None:
-        self._save_stage(run_id, "recommendation", recommendation.model_dump(mode="json"))
         self._session.add(
             RecommendationRow(
                 run_id=run_id,
@@ -416,10 +621,9 @@ class ForecastRunRepository:
             market_ticker=market_ticker,
             domain=domain,
             decided_at=decided_at,
-            fee_per_contract=fee_per_contract,
             recommendation=recommendation,
         ):
-            self._session.merge(_policy_decision_row(decision))
+            self._session.add(_policy_decision_row(decision))
 
 
 class MarketSnapshotRepository:
@@ -494,6 +698,7 @@ class EvaluationRepository:
         return tuple(
             RunOutcomeCandidate(run_id=run_id, market_ticker=market_ticker)
             for run_id, market_ticker in rows
+            if market_ticker is not None
         )
 
     def evaluate_run(self, run_id: str) -> tuple[ForecastEvaluation, ...]:
@@ -501,9 +706,12 @@ class EvaluationRepository:
         run = self._session.get(ForecastRunRow, run_id)
         if run is None:
             raise ValueError(f"unknown forecast run: {run_id}")
-        outcome_row = self._session.get(OutcomeRow, run.market_ticker)
+        market_ticker = run.market_ticker
+        if market_ticker is None:
+            raise ValueError(f"forecast run {run_id} has no resolved market")
+        outcome_row = self._session.get(OutcomeRow, market_ticker)
         if outcome_row is None:
-            raise ValueError(f"no outcome recorded for market: {run.market_ticker}")
+            raise ValueError(f"no outcome recorded for market: {market_ticker}")
         outcome = MarketOutcome(
             market_ticker=outcome_row.market_ticker,
             resolved_at=outcome_row.resolved_at,
@@ -511,14 +719,12 @@ class EvaluationRepository:
             settlement_payload=_json_value(outcome_row.settlement_payload),
         )
         aggregation_rows = tuple(
-            self._session.scalars(
-                select(AggregationRow).where(AggregationRow.run_id == run_id)
-            )
+            self._session.scalars(select(AggregationRow).where(AggregationRow.run_id == run_id))
         )
         evaluations = tuple(
             evaluate_probability(
                 run_id=run_id,
-                market_ticker=run.market_ticker,
+                market_ticker=market_ticker,
                 phase=aggregation.phase,
                 probability=aggregation.probability,
                 outcome=outcome,
@@ -544,9 +750,12 @@ class EvaluationRepository:
         run = self._session.get(ForecastRunRow, run_id)
         if run is None:
             raise ValueError(f"unknown forecast run: {run_id}")
-        outcome_row = self._session.get(OutcomeRow, run.market_ticker)
+        market_ticker = run.market_ticker
+        if market_ticker is None:
+            raise ValueError(f"forecast run {run_id} has no resolved market")
+        outcome_row = self._session.get(OutcomeRow, market_ticker)
         if outcome_row is None:
-            raise ValueError(f"no outcome recorded for market: {run.market_ticker}")
+            raise ValueError(f"no outcome recorded for market: {market_ticker}")
         outcome = MarketOutcome(
             market_ticker=outcome_row.market_ticker,
             resolved_at=outcome_row.resolved_at,
@@ -578,9 +787,7 @@ class EvaluationRepository:
             if limit <= 0:
                 raise ValueError("limit must be positive")
             statement = statement.limit(limit)
-        return tuple(
-            _policy_decision_from_row(row) for row in self._session.scalars(statement)
-        )
+        return tuple(_policy_decision_from_row(row) for row in self._session.scalars(statement))
 
     def list_policy_evaluations(
         self,
@@ -596,9 +803,7 @@ class EvaluationRepository:
             if limit <= 0:
                 raise ValueError("limit must be positive")
             statement = statement.limit(limit)
-        return tuple(
-            _policy_evaluation_from_row(row) for row in self._session.scalars(statement)
-        )
+        return tuple(_policy_evaluation_from_row(row) for row in self._session.scalars(statement))
 
     def summarize_policy_performance(self) -> tuple[PolicyPerformanceSummary, ...]:
         return summarize_all_policies(
@@ -646,7 +851,30 @@ class InspectionRepository:
         if limit <= 0:
             raise ValueError("limit must be positive")
         rows = self._session.scalars(
-            select(ForecastRunRow).order_by(ForecastRunRow.created_at.desc()).limit(limit)
+            select(ForecastRunRow)
+            .order_by(ForecastRunRow.created_at.desc(), ForecastRunRow.id.desc())
+            .limit(limit)
+        )
+        return tuple(self._run_summary_payload(run) for run in rows)
+
+    def list_market_runs(
+        self,
+        market_ticker: str,
+        *,
+        limit: int = 50,
+    ) -> tuple[dict[str, JsonValue], ...]:
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        rows = self._session.scalars(
+            select(ForecastRunRow)
+            .where(
+                or_(
+                    ForecastRunRow.market_ticker == market_ticker,
+                    ForecastRunRow.requested_market == market_ticker,
+                )
+            )
+            .order_by(ForecastRunRow.created_at.desc(), ForecastRunRow.id.desc())
+            .limit(limit)
         )
         return tuple(self._run_summary_payload(run) for run in rows)
 
@@ -654,15 +882,77 @@ class InspectionRepository:
         run = self._session.get(ForecastRunRow, run_id)
         if run is None:
             return None
-        market = self._session.get(MarketRow, run.market_ticker)
+        market = (
+            self._session.get(MarketRow, run.market_ticker)
+            if run.market_ticker is not None
+            else None
+        )
         config_snapshot = self._session.get(ConfigSnapshotRow, run.config_hash)
         recommendation = self._session.scalar(
-            select(RecommendationRow).where(RecommendationRow.run_id == run_id)
+            select(RecommendationRow)
+            .where(RecommendationRow.run_id == run_id)
+            .order_by(RecommendationRow.id.desc())
         )
+        market_reveals = self._session.scalars(
+            select(MarketRevealRow)
+            .where(MarketRevealRow.run_id == run_id)
+            .order_by(MarketRevealRow.revealed_at, MarketRevealRow.id)
+        ).all()
+        forecasts = self._session.scalars(
+            select(ForecastRow)
+            .where(ForecastRow.run_id == run_id)
+            .order_by(ForecastRow.phase, ForecastRow.id)
+        ).all()
+        evidence = (
+            self._session.execute(
+                select(EvidenceClaimRow, SourceRow, SourceFetchRow)
+                .join(SourceRow, SourceRow.id == EvidenceClaimRow.source_id)
+                .outerjoin(
+                    SourceFetchRow,
+                    (SourceFetchRow.run_id == EvidenceClaimRow.run_id)
+                    & (SourceFetchRow.id == EvidenceClaimRow.fetch_id),
+                )
+                .where(EvidenceClaimRow.run_id == run_id)
+                .order_by(EvidenceClaimRow.extracted_at, EvidenceClaimRow.id)
+            )
+            .tuples()
+            .all()
+        )
+        tool_calls = self._session.scalars(
+            select(ToolCallRow)
+            .where(ToolCallRow.run_id == run_id)
+            .order_by(ToolCallRow.phase, ToolCallRow.tool_id, ToolCallRow.id)
+        ).all()
+        llm_calls = self._session.scalars(
+            select(LLMCallRow).where(LLMCallRow.run_id == run_id).order_by(LLMCallRow.sequence)
+        ).all()
+        policy_decisions = self._session.scalars(
+            select(PolicyDecisionRow)
+            .where(PolicyDecisionRow.run_id == run_id)
+            .order_by(
+                PolicyDecisionRow.decided_at,
+                PolicyDecisionRow.source,
+                PolicyDecisionRow.policy_id,
+                PolicyDecisionRow.id,
+            )
+        ).all()
+        outcome = (
+            self._session.get(OutcomeRow, run.market_ticker)
+            if run.market_ticker is not None
+            else None
+        )
+        research_task_count = self._count(ResearchTaskRow.run_id == run_id)
+        research_failure_count = self._count(
+            (ResearchTaskRow.run_id == run_id) & (ResearchTaskRow.status == "failed")
+        )
+        evaluation_count = self._count(EvaluationRow.run_id == run_id)
         return {
             "id": run.id,
+            "requested_market": run.requested_market,
             "market_ticker": run.market_ticker,
             "status": run.status,
+            "error_type": run.error_type,
+            "error_message": run.error_message,
             "config_hash": run.config_hash,
             "config_snapshot": (
                 _config_snapshot_row_payload(config_snapshot)
@@ -677,7 +967,7 @@ class InspectionRepository:
                 for stage in self._session.scalars(
                     select(RunStageRow)
                     .where(RunStageRow.run_id == run_id)
-                    .order_by(RunStageRow.id)
+                    .order_by(RunStageRow.started_at, RunStageRow.id)
                 )
             ],
             "aggregations": [
@@ -689,14 +979,29 @@ class InspectionRepository:
                 )
             ],
             "recommendation": (
-                _recommendation_row_payload(recommendation)
-                if recommendation is not None
-                else None
+                _recommendation_row_payload(recommendation) if recommendation is not None else None
             ),
+            "market_reveals": [_market_reveal_row_payload(row) for row in market_reveals],
+            "forecasts": [_forecast_row_payload(row) for row in forecasts],
+            "evidence_claims": [
+                _evidence_claim_row_payload(claim, source, fetch)
+                for claim, source, fetch in evidence
+            ],
+            "tool_calls": [_tool_call_row_payload(row) for row in tool_calls],
+            "llm_calls": [_llm_call_row_payload(row) for row in llm_calls],
+            "policy_decisions": [_policy_decision_row_payload(row) for row in policy_decisions],
+            "outcome": _outcome_row_payload(outcome) if outcome is not None else None,
             "counts": {
-                "forecasts": self._count(ForecastRow.run_id == run_id),
-                "evidence_claims": self._count(EvidenceClaimRow.run_id == run_id),
-                "tool_calls": self._count(ToolCallRow.run_id == run_id),
+                "research_tasks": research_task_count,
+                "research_failures": research_failure_count,
+                "forecasts": len(forecasts),
+                "evidence_claims": len(evidence),
+                "tool_calls": len(tool_calls),
+                "tool_failures": sum(row.error is not None for row in tool_calls),
+                "llm_calls": len(llm_calls),
+                "llm_failures": sum(row.status == "failed" for row in llm_calls),
+                "policy_decisions": len(policy_decisions),
+                "evaluations": evaluation_count,
             },
         }
 
@@ -706,7 +1011,7 @@ class InspectionRepository:
         rows = self._session.scalars(
             select(EvaluationRow)
             .where(EvaluationRow.run_id == run_id)
-            .order_by(EvaluationRow.id)
+            .order_by(EvaluationRow.phase, EvaluationRow.id)
         )
         return tuple(_evaluation_row_payload(row) for row in rows)
 
@@ -714,38 +1019,82 @@ class InspectionRepository:
         outcome = self._session.get(OutcomeRow, market_ticker)
         if outcome is None:
             return None
-        return {
-            "market_ticker": outcome.market_ticker,
-            "resolved_at": _iso_or_none(outcome.resolved_at),
-            "outcome": bool(outcome.outcome),
-            "settlement_payload": _json_value(outcome.settlement_payload),
-        }
+        return _outcome_row_payload(outcome)
 
     def _count(self, criterion: ColumnElement[bool]) -> int:
         count = self._session.scalar(select(func.count()).where(criterion))
         return int(count or 0)
 
     def _run_summary_payload(self, run: ForecastRunRow) -> dict[str, JsonValue]:
-        market = self._session.get(MarketRow, run.market_ticker)
+        market = (
+            self._session.get(MarketRow, run.market_ticker)
+            if run.market_ticker is not None
+            else None
+        )
         final_aggregation = self._session.scalar(
             select(AggregationRow)
-            .where(AggregationRow.run_id == run.id)
+            .where(
+                AggregationRow.run_id == run.id,
+                AggregationRow.phase == ForecastPhase.MARKET_AWARE.value,
+            )
+            .order_by(AggregationRow.id.desc())
+        )
+        raw_aggregation = self._session.scalar(
+            select(AggregationRow)
+            .where(
+                AggregationRow.run_id == run.id,
+                AggregationRow.phase == ForecastPhase.BLIND_REVISION.value,
+            )
             .order_by(AggregationRow.id.desc())
         )
         recommendation = self._session.scalar(
-            select(RecommendationRow).where(RecommendationRow.run_id == run.id)
+            select(RecommendationRow)
+            .where(RecommendationRow.run_id == run.id)
+            .order_by(RecommendationRow.id.desc())
         )
+        outcome = (
+            self._session.get(OutcomeRow, run.market_ticker)
+            if run.market_ticker is not None
+            else None
+        )
+        research_task_count = self._count(ResearchTaskRow.run_id == run.id)
+        evidence_claim_count = self._count(EvidenceClaimRow.run_id == run.id)
+        tool_call_count = self._count(ToolCallRow.run_id == run.id)
+        evaluation_count = self._count(EvaluationRow.run_id == run.id)
         return {
             "id": run.id,
+            "requested_market": run.requested_market,
             "market_ticker": run.market_ticker,
-            "title": market.title if market is not None else run.market_ticker,
+            "title": market.title if market is not None else run.requested_market,
             "status": run.status,
+            "error_type": run.error_type,
             "created_at": _iso_or_none(run.created_at),
             "completed_at": _iso_or_none(run.completed_at),
+            "raw_blind_probability": (
+                raw_aggregation.probability if raw_aggregation is not None else None
+            ),
             "final_probability": (
                 final_aggregation.probability if final_aggregation is not None else None
             ),
             "recommendation": recommendation.action if recommendation is not None else None,
+            "recommendation_rejection_reason": (
+                _recommendation_rejection_reason(recommendation)
+                if recommendation is not None
+                else None
+            ),
+            "research_failure_count": self._count(
+                (ResearchTaskRow.run_id == run.id) & (ResearchTaskRow.status == "failed")
+            ),
+            "research_task_count": research_task_count,
+            "evidence_claim_count": evidence_claim_count,
+            "tool_call_count": tool_call_count,
+            "tool_failure_count": self._count(
+                (ToolCallRow.run_id == run.id) & ToolCallRow.error.is_not(None)
+            ),
+            "outcome_available": outcome is not None,
+            "outcome": bool(outcome.outcome) if outcome is not None else None,
+            "evaluation_available": evaluation_count > 0,
+            "evaluation_count": evaluation_count,
         }
 
 
@@ -761,6 +1110,47 @@ def build_run_id(market_ticker: str, payload: object) -> str:
 
 def build_config_hash(config: object) -> str:
     return sha256_json(_json_value(config))
+
+
+def _run_timestamps(
+    result: ForecastRunResult,
+    *,
+    fallback: datetime,
+) -> tuple[datetime, datetime]:
+    started_at = min(
+        (event.started_at for event in result.stage_events),
+        default=fallback,
+    )
+    completed_at = max(
+        (event.completed_at for event in result.stage_events if event.completed_at is not None),
+        default=fallback,
+    )
+    return started_at, completed_at
+
+
+def _stage_output_hashes(result: ForecastRunResult) -> dict[str, str]:
+    outputs: dict[str, object] = {
+        "question_compilation": result.question.model_dump(mode="json"),
+        "research_planning": result.research_plan.model_dump(mode="json"),
+        "evidence_gathering": result.evidence.model_dump(mode="json"),
+        "blind_forecasting": [
+            forecast.model_dump(mode="json") for forecast in result.blind_forecasts
+        ],
+        "peer_critique": [critique.model_dump(mode="json") for critique in result.critiques],
+        "blind_revision": [forecast.model_dump(mode="json") for forecast in result.blind_revisions],
+        "raw_aggregation": result.raw_aggregation.model_dump(mode="json"),
+        "market_reveal": result.market_reveal.model_dump(mode="json"),
+        "market_aware_revision": [
+            forecast.model_dump(mode="json") for forecast in result.market_aware_revisions
+        ],
+        "final_aggregation": result.final_aggregation.model_dump(mode="json"),
+        "recommendation": result.recommendation.model_dump(mode="json"),
+    }
+    if result.decision_market_reveal is not None:
+        outputs["recommendation_market_refresh"] = result.decision_market_reveal.model_dump(
+            mode="json"
+        )
+    return {name: sha256_json(_json_value(output)) for name, output in outputs.items()}
 
 
 def _market_rules(market: KalshiMarket) -> str | None:
@@ -827,13 +1217,13 @@ def _policy_decisions_from_recommendation(
     market_ticker: str,
     domain: str | None,
     decided_at: datetime,
-    fee_per_contract: float,
     recommendation: Recommendation,
 ) -> tuple[PolicyDecision, ...]:
     diagnostics = recommendation.diagnostics
     audit = diagnostics.get("edge_audit")
     audit_payload = audit if isinstance(audit, dict) else {}
     primary_reason = _edge_audit_reason(audit_payload)
+    production_side = _recommendation_side(recommendation.action, audit_payload)
     decisions = [
         PolicyDecision(
             decision_id=_policy_decision_id(
@@ -846,9 +1236,13 @@ def _policy_decisions_from_recommendation(
             policy_id=PRODUCTION_POLICY_ID,
             source=PolicyDecisionSource.PRODUCTION,
             action=recommendation.action,
-            side=_recommendation_side(recommendation.action, audit_payload),
+            side=production_side,
             executable_price=recommendation.executable_price,
-            fee_per_contract=fee_per_contract,
+            fee_per_contract=_selected_fee_per_contract(
+                audit_payload,
+                side=production_side,
+                action=recommendation.action,
+            ),
             point_edge=recommendation.expected_edge,
             conservative_edge=recommendation.conservative_edge,
             primary_rejection_reason=primary_reason,
@@ -863,7 +1257,11 @@ def _policy_decisions_from_recommendation(
             market_ticker=market_ticker,
             domain=domain,
             decided_at=decided_at,
-            fee_per_contract=fee_per_contract,
+            fee_per_contract=_selected_fee_per_contract(
+                audit_payload,
+                side=policy.side,
+                action=policy.action,
+            ),
             policy=policy,
         )
         for policy in _shadow_policy_results(diagnostics)
@@ -884,7 +1282,11 @@ def _policy_decisions_from_recommendation(
                 action=candidate.action,
                 side=candidate.side,
                 executable_price=candidate.executable_price,
-                fee_per_contract=fee_per_contract,
+                fee_per_contract=_selected_fee_per_contract(
+                    audit_payload,
+                    side=candidate.side,
+                    action=candidate.action,
+                ),
                 point_edge=candidate.point_edge,
                 conservative_edge=candidate.conservative_edge,
                 primary_rejection_reason=primary_reason,
@@ -969,6 +1371,32 @@ def _recommendation_side(
     if not isinstance(raw, str):
         return None
     return RecommendationSide(raw)
+
+
+def _selected_fee_per_contract(
+    audit_payload: dict[str, JsonValue],
+    *,
+    side: RecommendationSide | None,
+    action: RecommendationAction,
+) -> float:
+    if side is None:
+        if action is not RecommendationAction.NO_EDGE:
+            raise ValueError("a buy policy decision is missing its selected side")
+        return 0.0
+    raw_side = audit_payload.get(side.value.lower())
+    if not isinstance(raw_side, dict):
+        if action is RecommendationAction.NO_EDGE:
+            return 0.0
+        raise ValueError(f"recommendation edge audit is missing the {side.value} side")
+    raw_fee = raw_side.get("fee_per_contract")
+    if raw_fee is None and action is RecommendationAction.NO_EDGE:
+        return 0.0
+    if isinstance(raw_fee, bool) or not isinstance(raw_fee, int | float):
+        raise ValueError(f"recommendation edge audit has an invalid {side.value} fee")
+    fee = float(raw_fee)
+    if not isfinite(fee) or fee < 0.0:
+        raise ValueError(f"recommendation edge audit has an invalid {side.value} fee")
+    return fee
 
 
 def _policy_decision_id(
@@ -1105,6 +1533,9 @@ def _stage_row_payload(row: RunStageRow) -> dict[str, JsonValue]:
         "retry_count": row.retry_count,
         "started_at": _iso_or_none(row.started_at),
         "completed_at": _iso_or_none(row.completed_at),
+        "duration_ms": row.duration_ms,
+        "error_type": row.error_type,
+        "error_message": row.error_message,
     }
 
 
@@ -1120,6 +1551,129 @@ def _aggregation_row_payload(row: AggregationRow) -> dict[str, JsonValue]:
     }
 
 
+def _market_reveal_row_payload(row: MarketRevealRow) -> dict[str, JsonValue]:
+    return {
+        "id": row.id,
+        "purpose": row.purpose,
+        "revealed_at": _iso_or_none(row.revealed_at),
+        "yes_bid": row.yes_bid,
+        "yes_ask": row.yes_ask,
+        "no_bid": row.no_bid,
+        "no_ask": row.no_ask,
+        "depth": row.depth,
+        "spread": row.spread,
+        "payload": _json_value(row.payload),
+    }
+
+
+def _forecast_row_payload(row: ForecastRow) -> dict[str, JsonValue]:
+    return {
+        "id": row.id,
+        "agent_run_id": row.agent_run_id,
+        "phase": row.phase,
+        "probability": row.probability,
+        "interval_lower": row.interval_lower,
+        "interval_upper": row.interval_upper,
+        "confidence": row.confidence,
+        "locked": bool(row.locked),
+        "payload": _json_value(row.payload),
+    }
+
+
+def _evidence_claim_row_payload(
+    claim: EvidenceClaimRow,
+    source: SourceRow,
+    fetch: SourceFetchRow | None,
+) -> dict[str, JsonValue]:
+    return {
+        "id": claim.id,
+        "source_id": claim.source_id,
+        "fetch_id": claim.fetch_id,
+        "text": claim.text,
+        "stance": claim.stance,
+        "confidence": claim.confidence,
+        "credibility": claim.credibility,
+        "recency": claim.recency,
+        "importance": claim.importance,
+        "extracted_at": _iso_or_none(claim.extracted_at),
+        "source": _source_row_payload(source),
+        "fetch": _source_fetch_row_payload(fetch) if fetch is not None else None,
+    }
+
+
+def _source_row_payload(row: SourceRow) -> dict[str, JsonValue]:
+    return {
+        "id": row.id,
+        "canonical_uri": row.canonical_uri,
+        "publisher": row.publisher,
+        "title": row.title,
+        "credibility_prior": row.credibility_prior,
+    }
+
+
+def _source_fetch_row_payload(row: SourceFetchRow) -> dict[str, JsonValue]:
+    return {
+        "id": row.id,
+        "source_id": row.source_id,
+        "fetched_at": _iso_or_none(row.fetched_at),
+        "published_at": _iso_or_none(row.published_at),
+        "content_hash": row.content_hash,
+        "raw_artifact_hash": row.raw_artifact_hash,
+        "metadata": _json_value(row.metadata_json),
+    }
+
+
+def _tool_call_row_payload(row: ToolCallRow) -> dict[str, JsonValue]:
+    return {
+        "id": row.id,
+        "tool_id": row.tool_id,
+        "phase": row.phase,
+        "input_hash": row.input_hash,
+        "output_hash": row.output_hash,
+        "error": row.error,
+        "latency_ms": row.latency_ms,
+    }
+
+
+def _llm_call_row_payload(row: LLMCallRow) -> dict[str, JsonValue]:
+    return {
+        "sequence": row.sequence,
+        "prompt_name": row.prompt_name,
+        "prompt_version": row.prompt_version,
+        "provider": row.provider,
+        "model": row.model,
+        "input_hash": row.input_hash,
+        "output_hash": row.output_hash,
+        "latency_ms": row.latency_ms,
+        "input_tokens": row.input_tokens,
+        "output_tokens": row.output_tokens,
+        "retry_count": row.retry_count,
+        "status": row.status,
+        "error_type": row.error_type,
+        "error_message": row.error_message,
+        "raw_artifact_hash": row.raw_artifact_hash,
+    }
+
+
+def _policy_decision_row_payload(row: PolicyDecisionRow) -> dict[str, JsonValue]:
+    return {
+        "id": row.id,
+        "market_ticker": row.market_ticker,
+        "policy_id": row.policy_id,
+        "source": row.source,
+        "action": row.action,
+        "side": row.side,
+        "executable_price": row.executable_price,
+        "fee_per_contract": row.fee_per_contract,
+        "point_edge": row.point_edge,
+        "conservative_edge": row.conservative_edge,
+        "primary_rejection_reason": row.primary_rejection_reason,
+        "domain": row.domain,
+        "decided_at": _iso_or_none(row.decided_at),
+        "diagnostics": _json_value(row.diagnostics),
+    }
+
+
 def _recommendation_row_payload(row: RecommendationRow) -> dict[str, JsonValue]:
     return {
         "action": row.action,
@@ -1127,6 +1681,23 @@ def _recommendation_row_payload(row: RecommendationRow) -> dict[str, JsonValue]:
         "expected_edge": row.expected_edge,
         "conservative_edge": row.conservative_edge,
         "diagnostics": _json_value(row.diagnostics),
+    }
+
+
+def _recommendation_rejection_reason(row: RecommendationRow) -> str | None:
+    audit = row.diagnostics.get("edge_audit")
+    if not isinstance(audit, dict):
+        return None
+    reason = audit.get("primary_rejection_reason")
+    return reason if isinstance(reason, str) else None
+
+
+def _outcome_row_payload(row: OutcomeRow) -> dict[str, JsonValue]:
+    return {
+        "market_ticker": row.market_ticker,
+        "resolved_at": _iso_or_none(row.resolved_at),
+        "outcome": bool(row.outcome),
+        "settlement_payload": _json_value(row.settlement_payload),
     }
 
 

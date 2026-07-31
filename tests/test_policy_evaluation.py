@@ -82,8 +82,8 @@ def test_policy_summary_excludes_unresolved_decisions_from_realized_metrics() ->
     assert summary.no_edge_count == 1
     assert summary.action_rate == pytest.approx(0.5)
     assert summary.hit_rate == pytest.approx(1.0)
-    assert summary.roi == pytest.approx(0.7 / 0.3)
-    assert summary.average_expected_edge == pytest.approx(0.05)
+    assert summary.return_on_cost == pytest.approx(0.7 / 0.3)
+    assert summary.average_expected_edge == pytest.approx(0.06)
     assert summary.rejection_reason_counts == {"UNCERTAINTY_BLOCKED": 1}
 
 

@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 
 from oracle.aggregation.schemas import AggregationResult
+from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, RecommendationAction
+from oracle.market.schemas import MarketStatus
+from oracle.recommendation.fees import CURRENT_KALSHI_FEE_SCHEDULE, KalshiMemberType
 from oracle.recommendation.schemas import (
     EdgeAudit,
     EdgeAuditRejectionReason,
@@ -26,7 +31,8 @@ def recommend(
     raw_aggregation: AggregationResult | None = None,
 ) -> Recommendation:
     config = config or RecommendationConfig()
-    edge_set = _edge_set(aggregation, reveal, config)
+    decision_time = utc_now()
+    edge_set = _edge_set(aggregation, reveal, config, decision_time=decision_time)
     yes = edge_set.yes
     no = edge_set.no
     action, selected = _production_action(edge_set, config)
@@ -37,6 +43,7 @@ def recommend(
         raw_aggregation=raw_aggregation,
         reveal=reveal,
         config=config,
+        decision_time=decision_time,
     )
     audit = _edge_audit(
         edge_set,
@@ -51,6 +58,22 @@ def recommend(
         "no_expected_edge": _json_float(no.expected),
         "no_conservative_edge": _json_float(no.conservative),
         "min_edge": config.min_edge,
+        "order_quantity": config.order_quantity,
+        "market_status": reveal.market_status.value if reveal.market_status is not None else None,
+        "quote_age_seconds": _json_float(edge_set.yes.quote_age_seconds),
+        "max_quote_age_seconds": config.max_quote_age_seconds,
+        "fee_schedule_id": CURRENT_KALSHI_FEE_SCHEDULE.schedule_id,
+        "fee_multiplier": reveal.fee_multiplier,
+        "kalshi_member_type": config.kalshi_member_type.value,
+        "fee_fill_assumption": "single_fill",
+        "yes_trade_fee": _json_float(yes.trade_fee),
+        "yes_rounding_fee": _json_float(yes.rounding_fee),
+        "yes_order_fee": _json_float(yes.order_fee),
+        "yes_fee_per_contract": _json_float(yes.fee_per_contract),
+        "no_trade_fee": _json_float(no.trade_fee),
+        "no_rounding_fee": _json_float(no.rounding_fee),
+        "no_order_fee": _json_float(no.order_fee),
+        "no_fee_per_contract": _json_float(no.fee_per_contract),
         "edge_audit": audit.model_dump(mode="json"),
         "shadow_policies": [
             policy.model_dump(mode="json") for policy in shadow_policies
@@ -68,7 +91,7 @@ def recommend(
             expected_edge=_edge_or_negative_inf(yes.expected),
             conservative_edge=_edge_or_negative_inf(yes.conservative),
             confidence=aggregation.consensus_level,
-            liquidity_note=_liquidity_note(reveal),
+            liquidity_note=_execution_note(yes),
             diagnostics=diagnostics,
         )
     if action is RecommendationAction.BUY_NO:
@@ -78,7 +101,7 @@ def recommend(
             expected_edge=_edge_or_negative_inf(no.expected),
             conservative_edge=_edge_or_negative_inf(no.conservative),
             confidence=aggregation.consensus_level,
-            liquidity_note=_liquidity_note(reveal),
+            liquidity_note=_execution_note(no),
             diagnostics=diagnostics,
         )
     best_expected = max(_edge_or_negative_inf(yes.expected), _edge_or_negative_inf(no.expected))
@@ -92,7 +115,7 @@ def recommend(
         expected_edge=best_expected,
         conservative_edge=best_conservative,
         confidence=aggregation.consensus_level,
-        liquidity_note=_liquidity_note(reveal),
+        liquidity_note=_execution_note(edge_set.best_by_expected()),
         diagnostics=diagnostics,
     )
 
@@ -108,10 +131,30 @@ class _Edge:
     conservative: float | None
     break_even_probability: float | None
     actionable_probability: float | None
+    available_quantity: float | None
+    required_quantity: float
+    trade_fee: float | None
+    rounding_fee: float | None
+    order_fee: float | None
+    fee_per_contract: float | None
+    market_active: bool
+    quote_fresh: bool
+    quote_age_seconds: float | None
+
+    def has_sufficient_quantity(self) -> bool:
+        return (
+            self.available_quantity is not None
+            and self.available_quantity >= self.required_quantity
+        )
+
+    def execution_eligible(self) -> bool:
+        return self.market_active and self.quote_fresh and self.has_sufficient_quantity()
 
     def is_actionable(self, min_edge: float) -> bool:
         return (
-            self.expected is not None
+            self.execution_eligible()
+            and self.executable_price is not None
+            and self.expected is not None
             and self.conservative is not None
             and self.expected >= min_edge
             and self.conservative >= min_edge
@@ -154,7 +197,16 @@ def _edge_set(
     config: RecommendationConfig,
     *,
     interval_fraction: float = 1.0,
+    decision_time: datetime,
 ) -> _EdgeSet:
+    if reveal.fee_schedule_id != CURRENT_KALSHI_FEE_SCHEDULE.schedule_id:
+        raise ValueError(f"unsupported Kalshi fee schedule: {reveal.fee_schedule_id}")
+    quote_age_seconds = _quote_age_seconds(reveal, decision_time)
+    market_active = reveal.market_status is MarketStatus.ACTIVE
+    quote_fresh = (
+        quote_age_seconds is not None
+        and quote_age_seconds <= config.max_quote_age_seconds
+    )
     yes_conservative_probability = _interpolate_conservative_probability(
         point_probability=aggregation.probability,
         full_conservative_probability=aggregation.interval_lower,
@@ -174,7 +226,13 @@ def _edge_set(
             conservative_probability=yes_conservative_probability,
             executable_price=reveal.yes_ask,
             midpoint_price=_midpoint(reveal.yes_bid, reveal.yes_ask),
-            fee=reveal.fee_per_contract,
+            available_quantity=reveal.yes_ask_quantity,
+            required_quantity=config.order_quantity,
+            fee_multiplier=reveal.fee_multiplier,
+            member_type=config.kalshi_member_type,
+            market_active=market_active,
+            quote_fresh=quote_fresh,
+            quote_age_seconds=quote_age_seconds,
             buffer=config.uncertainty_buffer,
             min_edge=config.min_edge,
         ),
@@ -184,7 +242,13 @@ def _edge_set(
             conservative_probability=no_conservative_probability,
             executable_price=reveal.no_ask,
             midpoint_price=_midpoint(reveal.no_bid, reveal.no_ask),
-            fee=reveal.fee_per_contract,
+            available_quantity=reveal.no_ask_quantity,
+            required_quantity=config.order_quantity,
+            fee_multiplier=reveal.fee_multiplier,
+            member_type=config.kalshi_member_type,
+            market_active=market_active,
+            quote_fresh=quote_fresh,
+            quote_age_seconds=quote_age_seconds,
             buffer=config.uncertainty_buffer,
             min_edge=config.min_edge,
         ),
@@ -198,10 +262,32 @@ def _side_edge(
     conservative_probability: float,
     executable_price: float | None,
     midpoint_price: float | None,
-    fee: float,
+    available_quantity: float | None,
+    required_quantity: float,
+    fee_multiplier: float,
+    member_type: KalshiMemberType,
+    market_active: bool,
+    quote_fresh: bool,
+    quote_age_seconds: float | None,
     buffer: float,
     min_edge: float,
 ) -> _Edge:
+    fee_quote = (
+        None
+        if executable_price is None
+        else CURRENT_KALSHI_FEE_SCHEDULE.quote(
+            price=Decimal(str(executable_price)),
+            quantity=Decimal(str(required_quantity)),
+            fee_multiplier=Decimal(str(fee_multiplier)),
+            member_type=member_type,
+        )
+    )
+    order_fee = float(fee_quote.order_fee) if fee_quote is not None else None
+    trade_fee = float(fee_quote.trade_fee) if fee_quote is not None else None
+    rounding_fee = float(fee_quote.rounding_fee) if fee_quote is not None else None
+    fee_per_contract = (
+        float(fee_quote.fee_per_contract) if fee_quote is not None else None
+    )
     if executable_price is None:
         return _Edge(
             side=side,
@@ -213,9 +299,21 @@ def _side_edge(
             conservative=None,
             break_even_probability=None,
             actionable_probability=None,
+            available_quantity=available_quantity,
+            required_quantity=required_quantity,
+            trade_fee=trade_fee,
+            rounding_fee=rounding_fee,
+            order_fee=order_fee,
+            fee_per_contract=fee_per_contract,
+            market_active=market_active,
+            quote_fresh=quote_fresh,
+            quote_age_seconds=quote_age_seconds,
         )
-    expected = probability - executable_price - fee
-    conservative = conservative_probability - executable_price - fee - buffer
+    assert fee_per_contract is not None
+    expected = probability - executable_price - fee_per_contract
+    conservative = (
+        conservative_probability - executable_price - fee_per_contract - buffer
+    )
     return _Edge(
         side=side,
         probability=probability,
@@ -224,8 +322,17 @@ def _side_edge(
         midpoint_price=midpoint_price,
         expected=expected,
         conservative=conservative,
-        break_even_probability=executable_price + fee,
-        actionable_probability=executable_price + fee + buffer + min_edge,
+        break_even_probability=executable_price + fee_per_contract,
+        actionable_probability=executable_price + fee_per_contract + buffer + min_edge,
+        available_quantity=available_quantity,
+        required_quantity=required_quantity,
+        trade_fee=trade_fee,
+        rounding_fee=rounding_fee,
+        order_fee=order_fee,
+        fee_per_contract=fee_per_contract,
+        market_active=market_active,
+        quote_fresh=quote_fresh,
+        quote_age_seconds=quote_age_seconds,
     )
 
 
@@ -249,9 +356,21 @@ def _shadow_policies(
     raw_aggregation: AggregationResult | None,
     reveal: MarketReveal,
     config: RecommendationConfig,
+    decision_time: datetime,
 ) -> tuple[ShadowPolicyResult, ...]:
-    final_edges = _edge_set(aggregation, reveal, config)
-    half_interval_edges = _edge_set(aggregation, reveal, config, interval_fraction=0.5)
+    final_edges = _edge_set(
+        aggregation,
+        reveal,
+        config,
+        decision_time=decision_time,
+    )
+    half_interval_edges = _edge_set(
+        aggregation,
+        reveal,
+        config,
+        interval_fraction=0.5,
+        decision_time=decision_time,
+    )
     policies = [
         _policy_result(
             policy_id=ShadowPolicyId.CURRENT_CONSERVATIVE,
@@ -278,18 +397,11 @@ def _shadow_policies(
             conservative_required=True,
             reveal=reveal,
         ),
-        _raw_blind_policy(raw_aggregation, reveal, config),
-        _policy_result(
-            policy_id=ShadowPolicyId.NO_DEPTH_ALLOWED,
-            action=production_action,
-            selected=selected,
-            rejection_reason=_primary_rejection_reason(
-                final_edges,
-                action=production_action,
-                config=config,
-                reveal=reveal,
-            ),
-            note="Equivalent to production until a hard depth gate is introduced.",
+        _raw_blind_policy(
+            raw_aggregation,
+            reveal,
+            config,
+            decision_time=decision_time,
         ),
     ]
     return tuple(policies)
@@ -333,6 +445,8 @@ def _raw_blind_policy(
     raw_aggregation: AggregationResult | None,
     reveal: MarketReveal,
     config: RecommendationConfig,
+    *,
+    decision_time: datetime,
 ) -> ShadowPolicyResult:
     if raw_aggregation is None:
         return ShadowPolicyResult(
@@ -344,7 +458,12 @@ def _raw_blind_policy(
         )
     return _policy_result_from_edges(
         policy_id=ShadowPolicyId.RAW_BLIND_ONLY,
-        edge_set=_edge_set(raw_aggregation, reveal, config),
+        edge_set=_edge_set(
+            raw_aggregation,
+            reveal,
+            config,
+            decision_time=decision_time,
+        ),
         config=config,
         conservative_required=True,
         reveal=reveal,
@@ -361,7 +480,8 @@ def _best_shadow_edge(
     actionable = [
         edge
         for edge in candidates
-        if edge.point_edge_clears(config.min_edge)
+        if edge.execution_eligible()
+        and edge.point_edge_clears(config.min_edge)
         and (
             not conservative_required
             or edge.conservative_edge_clears(config.min_edge)
@@ -431,8 +551,8 @@ def _side_audit(
     conservative_edge_clears = edge.conservative_edge_clears(config.min_edge)
     midpoint_edge = (
         None
-        if edge.midpoint_price is None
-        else edge.probability - edge.midpoint_price - reveal.fee_per_contract
+        if edge.midpoint_price is None or edge.fee_per_contract is None
+        else edge.probability - edge.midpoint_price - edge.fee_per_contract
     )
     spread_fee_blocked = (
         edge.expected is not None
@@ -450,10 +570,18 @@ def _side_audit(
         conservative_edge=edge.conservative,
         break_even_probability=edge.break_even_probability,
         actionable_probability=edge.actionable_probability,
+        available_quantity=edge.available_quantity,
+        required_quantity=edge.required_quantity,
+        trade_fee=edge.trade_fee,
+        rounding_fee=edge.rounding_fee,
+        order_fee=edge.order_fee,
+        fee_per_contract=edge.fee_per_contract,
+        market_active=edge.market_active,
+        quote_fresh=edge.quote_fresh,
         missing_executable_price=edge.executable_price is None,
         spread_fee_blocked=spread_fee_blocked,
         uncertainty_blocked=point_edge_clears and not conservative_edge_clears,
-        liquidity_blocked=reveal.depth is None or reveal.depth <= 0,
+        liquidity_blocked=not edge.has_sufficient_quantity(),
         point_edge_clears=point_edge_clears,
         conservative_edge_clears=conservative_edge_clears,
     )
@@ -471,16 +599,20 @@ def _primary_rejection_reason(
         return None
     best = edge_set.best_by_expected()
     best_audit = _side_audit(best, config=config, reveal=reveal)
+    if not best_audit.market_active:
+        return EdgeAuditRejectionReason.MARKET_NOT_ACTIVE
+    if not best_audit.quote_fresh:
+        return EdgeAuditRejectionReason.STALE_QUOTE
     if best_audit.missing_executable_price:
         return EdgeAuditRejectionReason.MISSING_EXECUTABLE_PRICE
+    if best_audit.liquidity_blocked:
+        return EdgeAuditRejectionReason.INSUFFICIENT_QUANTITY
     if best_audit.spread_fee_blocked:
         return EdgeAuditRejectionReason.SPREAD_FEE_BLOCKED
     if not best_audit.point_edge_clears:
         return EdgeAuditRejectionReason.NO_BELIEF_EDGE
     if conservative_required and best_audit.uncertainty_blocked:
         return EdgeAuditRejectionReason.UNCERTAINTY_BLOCKED
-    if best_audit.liquidity_blocked:
-        return EdgeAuditRejectionReason.LIQUIDITY_BLOCKED
     return EdgeAuditRejectionReason.NO_BELIEF_EDGE
 
 
@@ -495,7 +627,8 @@ def _trade_candidate(
     candidates = [
         edge
         for edge in (edge_set.yes, edge_set.no)
-        if edge.point_edge_clears(config.min_edge)
+        if edge.execution_eligible()
+        and edge.point_edge_clears(config.min_edge)
         and not edge.conservative_edge_clears(config.min_edge)
         and edge.executable_price is not None
         and edge.expected is not None
@@ -558,9 +691,27 @@ def _json_float(value: float | None) -> JsonValue:
     return value
 
 
-def _liquidity_note(reveal: MarketReveal) -> str | None:
-    if reveal.depth is None:
-        return "Orderbook depth was unavailable."
-    if reveal.depth <= 0:
-        return "No displayed depth at the executable price."
+def _quote_age_seconds(reveal: MarketReveal, decision_time: datetime) -> float | None:
+    quoted_at = reveal.quoted_at
+    if quoted_at is None or quoted_at.utcoffset() is None:
+        return None
+    age = (decision_time - quoted_at).total_seconds() + reveal.staleness_seconds
+    return max(0.0, age)
+
+
+def _execution_note(edge: _Edge) -> str | None:
+    if not edge.market_active:
+        return "Only active markets are eligible for a recommendation."
+    if not edge.quote_fresh:
+        if edge.quote_age_seconds is None:
+            return "The executable quote timestamp was unavailable."
+        return f"The executable quote was {edge.quote_age_seconds:.1f} seconds old."
+    if edge.executable_price is None:
+        return "No executable ask was available in the orderbook."
+    if not edge.has_sufficient_quantity():
+        available = edge.available_quantity or 0.0
+        return (
+            f"Only {available:g} contracts were available at the best ask; "
+            f"{edge.required_quantity:g} were required."
+        )
     return None

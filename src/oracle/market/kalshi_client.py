@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any, cast
 
 import httpx
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
-from oracle.market.schemas import KalshiMarket, PriceSnapshot
+from oracle.market.schemas import (
+    KalshiMarket,
+    MarketStatus,
+    OrderbookLevel,
+    OrderbookSnapshot,
+    PriceSnapshot,
+)
 
 QueryParams = dict[str, str | int | float | bool | None]
 
@@ -36,11 +43,14 @@ class KalshiClient:
 
     async def get_market_payload(self, ticker: str) -> dict[str, JsonValue]:
         try:
-            return await self._get_json(f"/markets/{ticker}")
+            return await self.get_live_market_payload(ticker)
         except KalshiClientError as exc:
             if exc.status_code != 404:
                 raise
         return await self._market_payload_from_event(ticker)
+
+    async def get_live_market_payload(self, ticker: str) -> dict[str, JsonValue]:
+        return await self._get_json(f"/markets/{ticker}")
 
     async def get_event_payload(self, event_ticker: str) -> dict[str, JsonValue]:
         return await self._get_json(
@@ -62,6 +72,12 @@ class KalshiClient:
     async def get_orderbook_hash(self, ticker: str) -> str:
         payload = await self.get_orderbook_payload(ticker)
         return sha256_json(cast(JsonValue, payload))
+
+    async def get_series_payload(self, series_ticker: str) -> dict[str, JsonValue]:
+        return await self._get_json(f"/series/{series_ticker}")
+
+    async def get_historical_market_payload(self, ticker: str) -> dict[str, JsonValue]:
+        return await self._get_json(f"/historical/markets/{ticker}")
 
     async def get_markets_payload(
         self,
@@ -135,6 +151,7 @@ def parse_kalshi_market(payload: dict[str, Any]) -> KalshiMarket:
     return KalshiMarket(
         ticker=_required_str(payload, "ticker"),
         event_ticker=_optional_str(payload, "event_ticker"),
+        series_ticker=_optional_str(payload, "series_ticker"),
         title=_required_str(payload, "title"),
         subtitle=_optional_str(payload, "subtitle"),
         category=_optional_str(payload, "category"),
@@ -144,17 +161,52 @@ def parse_kalshi_market(payload: dict[str, Any]) -> KalshiMarket:
         close_time=_optional_datetime(payload, "close_time"),
         expected_expiration_time=_optional_datetime(payload, "expected_expiration_time"),
         latest_expiration_time=_optional_datetime(payload, "latest_expiration_time"),
+        updated_time=_optional_datetime(payload, "updated_time"),
+        status=_optional_market_status(payload),
+        result=_optional_str(payload, "result"),
+        settlement_ts=_optional_datetime(payload, "settlement_ts"),
+        settlement_value=_probability(
+            payload,
+            "settlement_value_dollars",
+            "settlement_value",
+        ),
         price_snapshot=PriceSnapshot(
             yes_bid=_probability(payload, "yes_bid_dollars", "yes_bid"),
             yes_ask=_probability(payload, "yes_ask_dollars", "yes_ask"),
             no_bid=_probability(payload, "no_bid_dollars", "no_bid"),
             no_ask=_probability(payload, "no_ask_dollars", "no_ask"),
+            yes_bid_size=_first_float(payload, "yes_bid_size_fp", "yes_bid_size"),
+            yes_ask_size=_first_float(payload, "yes_ask_size_fp", "yes_ask_size"),
+            no_bid_size=_first_float(payload, "no_bid_size_fp", "no_bid_size"),
+            no_ask_size=_first_float(payload, "no_ask_size_fp", "no_ask_size"),
             last_price=_probability(payload, "last_price_dollars", "last_price"),
             volume=_first_float(payload, "volume_fp", "volume"),
             open_interest=_first_float(payload, "open_interest_fp", "open_interest"),
-            liquidity=_first_float(payload, "liquidity_dollars", "liquidity"),
         ),
         raw=cast(dict[str, JsonValue], payload),
+    )
+
+
+def parse_kalshi_orderbook(payload: dict[str, Any]) -> OrderbookSnapshot:
+    fixed_point = payload.get("orderbook_fp")
+    if isinstance(fixed_point, dict):
+        return OrderbookSnapshot(
+            yes_bids=_parse_orderbook_levels(
+                fixed_point.get("yes_dollars"),
+                fixed_point=True,
+            ),
+            no_bids=_parse_orderbook_levels(
+                fixed_point.get("no_dollars"),
+                fixed_point=True,
+            ),
+        )
+
+    legacy = payload.get("orderbook")
+    if not isinstance(legacy, dict):
+        return OrderbookSnapshot()
+    return OrderbookSnapshot(
+        yes_bids=_parse_orderbook_levels(legacy.get("yes"), fixed_point=False),
+        no_bids=_parse_orderbook_levels(legacy.get("no"), fixed_point=False),
     )
 
 
@@ -179,6 +231,8 @@ def _market_with_event_defaults(
     enriched = dict(market)
     if not enriched.get("category") and isinstance(event.get("category"), str):
         enriched["category"] = event["category"]
+    if not enriched.get("series_ticker") and isinstance(event.get("series_ticker"), str):
+        enriched["series_ticker"] = event["series_ticker"]
     if not enriched.get("settlement_sources"):
         sources = _event_settlement_sources(event.get("settlement_sources"))
         if sources:
@@ -235,18 +289,96 @@ def _optional_datetime(payload: dict[str, Any], key: str) -> datetime | None:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def _optional_market_status(payload: dict[str, Any]) -> MarketStatus | None:
+    value = payload.get("status")
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise KalshiClientError("Kalshi market payload has a non-string status")
+    try:
+        return MarketStatus(value.strip().lower())
+    except ValueError as exc:
+        raise KalshiClientError(f"Kalshi market payload has unknown status: {value}") from exc
+
+
+def _parse_orderbook_levels(
+    value: object,
+    *,
+    fixed_point: bool,
+) -> tuple[OrderbookLevel, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise KalshiClientError("Kalshi orderbook side must be a list")
+    levels: list[OrderbookLevel] = []
+    for entry in value:
+        if not isinstance(entry, list | tuple) or len(entry) < 2:
+            raise KalshiClientError("Kalshi orderbook level must contain price and quantity")
+        price = _orderbook_decimal(entry[0], field="price")
+        quantity = _orderbook_decimal(entry[1], field="quantity")
+        if not fixed_point:
+            if price != price.to_integral_value():
+                raise KalshiClientError(
+                    f"Kalshi legacy orderbook price must be integral cents: {price}"
+                )
+            price /= Decimal(100)
+        if not Decimal(0) <= price <= Decimal(1):
+            raise KalshiClientError(f"Kalshi orderbook price is outside [0, 1]: {price}")
+        if quantity < 0:
+            raise KalshiClientError(f"Kalshi orderbook quantity is negative: {quantity}")
+        levels.append(OrderbookLevel(price=float(price), quantity=float(quantity)))
+    return tuple(sorted(levels, key=lambda level: level.price))
+
+
+def _orderbook_decimal(value: object, *, field: str) -> Decimal:
+    if isinstance(value, bool):
+        raise KalshiClientError(f"Kalshi orderbook {field} is not numeric: {value}")
+    if isinstance(value, int | float | str):
+        try:
+            result = Decimal(str(value))
+        except InvalidOperation as exc:
+            raise KalshiClientError(
+                f"Kalshi orderbook {field} is not numeric: {value}"
+            ) from exc
+        if result.is_finite():
+            return result
+    raise KalshiClientError(f"Kalshi orderbook {field} is not finite: {value}")
+
+
 def _probability(payload: dict[str, Any], *keys: str) -> float | None:
     for key in keys:
         value = payload.get(key)
-        number = _optional_float(value)
-        if number is None:
+        if value is None:
             continue
+        number = _probability_decimal(value, key=key)
         if key.endswith("_dollars"):
-            return number
-        if number > 1.0:
-            return number / 100.0
-        return number
+            if not Decimal(0) <= number <= Decimal(1):
+                raise KalshiClientError(
+                    f"Kalshi fixed-point probability {key} is outside [0, 1]: {number}"
+                )
+            return float(number)
+        if number != number.to_integral_value():
+            raise KalshiClientError(
+                f"Kalshi legacy probability {key} must be integral cents: {number}"
+            )
+        if not Decimal(0) <= number <= Decimal(100):
+            raise KalshiClientError(
+                f"Kalshi legacy probability {key} is outside [0, 100]: {number}"
+            )
+        return float(number / Decimal(100))
     return None
+
+
+def _probability_decimal(value: object, *, key: str) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        raise KalshiClientError(f"Kalshi probability {key} is not numeric: {value}")
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise KalshiClientError(f"Kalshi probability {key} is not numeric: {value}") from exc
+    if not number.is_finite():
+        raise KalshiClientError(f"Kalshi probability {key} is not finite: {value}")
+    return number
 
 
 def _first_float(payload: dict[str, Any], *keys: str) -> float | None:
@@ -266,15 +398,6 @@ def _optional_float(value: object) -> float | None:
         except ValueError:
             return None
     return None
-
-
-def _cent_probability(value: object) -> float | None:
-    number = _optional_float(value)
-    if number is None:
-        return None
-    if number > 1.0:
-        return number / 100.0
-    return number
 
 
 def _split_sources(value: str | None) -> tuple[str, ...]:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import cast
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, RecommendationAction
+from oracle.market.schemas import MarketStatus
 from oracle.recommendation.engine import recommend
 from oracle.recommendation.schemas import (
     EdgeAuditRejectionReason,
@@ -37,9 +39,12 @@ def test_recommend_buy_yes_when_conservative_edge_clears_threshold() -> None:
         MarketReveal(
             market_ticker="KXABC-26DEC31-T1",
             revealed_at=utc_now(),
+            quoted_at=utc_now(),
+            market_status=MarketStatus.ACTIVE,
             yes_ask=0.55,
             no_ask=0.45,
-            depth=100.0,
+            yes_ask_quantity=100.0,
+            no_ask_quantity=100.0,
         ),
         RecommendationConfig(min_edge=0.02, uncertainty_buffer=0.01),
     )
@@ -53,13 +58,16 @@ def test_recommend_buy_yes_when_conservative_edge_clears_threshold() -> None:
 
 def test_recommend_no_edge_when_uncertainty_blocks_trade() -> None:
     result = recommend(
-        aggregation(0.56, 0.5, 0.62),
+        aggregation(0.60, 0.55, 0.64),
         MarketReveal(
             market_ticker="KXABC-26DEC31-T1",
             revealed_at=utc_now(),
+            quoted_at=utc_now(),
+            market_status=MarketStatus.ACTIVE,
             yes_ask=0.54,
             no_ask=0.46,
-            depth=100.0,
+            yes_ask_quantity=100.0,
+            no_ask_quantity=100.0,
         ),
         RecommendationConfig(min_edge=0.02, uncertainty_buffer=0.02),
     )
@@ -72,8 +80,8 @@ def test_recommend_no_edge_when_uncertainty_blocks_trade() -> None:
     candidate = cast(dict[str, object], result.diagnostics["trade_candidate"])
     assert candidate["action"] == "BUY YES"
     assert candidate["paper_trade"] is True
-    assert candidate["point_edge"] == pytest.approx(0.02)
-    assert candidate["conservative_shortfall"] == pytest.approx(0.08)
+    assert candidate["point_edge"] == pytest.approx(0.04)
+    assert candidate["conservative_shortfall"] == pytest.approx(0.05)
 
 
 def test_recommend_records_edge_audit_formulas() -> None:
@@ -82,11 +90,14 @@ def test_recommend_records_edge_audit_formulas() -> None:
         MarketReveal(
             market_ticker="KXABC-26DEC31-T1",
             revealed_at=utc_now(),
+            quoted_at=utc_now(),
+            market_status=MarketStatus.ACTIVE,
             yes_bid=0.5,
             yes_ask=0.54,
             no_bid=0.44,
             no_ask=0.48,
-            depth=100.0,
+            yes_ask_quantity=100.0,
+            no_ask_quantity=100.0,
             fee_per_contract=0.01,
         ),
         RecommendationConfig(min_edge=0.02, uncertainty_buffer=0.03),
@@ -94,23 +105,49 @@ def test_recommend_records_edge_audit_formulas() -> None:
 
     audit = cast(dict[str, object], result.diagnostics["edge_audit"])
     yes = cast(dict[str, object], audit["yes"])
-    assert yes["expected_edge"] == 0.58 - 0.54 - 0.01
-    assert yes["conservative_edge"] == 0.53 - 0.54 - 0.01 - 0.03
-    assert yes["break_even_probability"] == 0.55
-    assert yes["actionable_probability"] == pytest.approx(0.60)
+    assert yes["fee_per_contract"] == 0.02
+    assert yes["expected_edge"] == pytest.approx(0.58 - 0.54 - 0.02)
+    assert yes["conservative_edge"] == pytest.approx(0.53 - 0.54 - 0.02 - 0.03)
+    assert yes["break_even_probability"] == pytest.approx(0.56)
+    assert yes["actionable_probability"] == pytest.approx(0.61)
+
+
+def test_recommendation_fee_uses_configured_order_quantity() -> None:
+    result = recommend(
+        aggregation(0.7, 0.65, 0.75),
+        MarketReveal(
+            market_ticker="KXABC-26DEC31-T1",
+            revealed_at=utc_now(),
+            quoted_at=utc_now(),
+            market_status=MarketStatus.ACTIVE,
+            yes_ask=0.5,
+            no_ask=0.5,
+            yes_ask_quantity=100.0,
+            no_ask_quantity=100.0,
+        ),
+        RecommendationConfig(order_quantity=100.0),
+    )
+
+    audit = cast(dict[str, object], result.diagnostics["edge_audit"])
+    yes = cast(dict[str, object], audit["yes"])
+    assert result.diagnostics["yes_order_fee"] == 1.75
+    assert yes["fee_per_contract"] == 0.0175
 
 
 def test_shadow_policies_do_not_change_production_action() -> None:
     result = recommend(
-        aggregation(0.58, 0.5, 0.66),
+        aggregation(0.61, 0.5, 0.66),
         MarketReveal(
             market_ticker="KXABC-26DEC31-T1",
             revealed_at=utc_now(),
+            quoted_at=utc_now(),
+            market_status=MarketStatus.ACTIVE,
             yes_bid=0.5,
             yes_ask=0.55,
             no_bid=0.43,
             no_ask=0.48,
-            depth=100.0,
+            yes_ask_quantity=100.0,
+            no_ask_quantity=100.0,
         ),
         RecommendationConfig(min_edge=0.02, uncertainty_buffer=0.02),
     )
@@ -119,6 +156,7 @@ def test_shadow_policies_do_not_change_production_action() -> None:
     assert result.action is RecommendationAction.NO_EDGE
     assert shadows[ShadowPolicyId.CURRENT_CONSERVATIVE]["action"] == "NO EDGE"
     assert shadows[ShadowPolicyId.POINT_EDGE_ONLY]["action"] == "BUY YES"
+    assert "no_depth_allowed" not in {policy.value for policy in shadows}
     assert result.executable_price is None
     candidate = cast(dict[str, object], result.diagnostics["trade_candidate"])
     assert candidate["action"] == "BUY YES"
@@ -130,11 +168,14 @@ def test_raw_blind_shadow_policy_uses_raw_aggregation() -> None:
         MarketReveal(
             market_ticker="KXABC-26DEC31-T1",
             revealed_at=utc_now(),
+            quoted_at=utc_now(),
+            market_status=MarketStatus.ACTIVE,
             yes_bid=0.43,
             yes_ask=0.45,
             no_bid=0.53,
             no_ask=0.56,
-            depth=100.0,
+            yes_ask_quantity=100.0,
+            no_ask_quantity=100.0,
         ),
         RecommendationConfig(min_edge=0.02, uncertainty_buffer=0.01),
         raw_aggregation=aggregation(0.62, 0.58, 0.66),
@@ -143,6 +184,40 @@ def test_raw_blind_shadow_policy_uses_raw_aggregation() -> None:
     shadows = _shadow_policies_by_id(result)
     assert result.action is RecommendationAction.NO_EDGE
     assert shadows[ShadowPolicyId.RAW_BLIND_ONLY]["action"] == "BUY YES"
+
+
+@pytest.mark.parametrize(
+    ("status", "quoted_at_offset", "quantity", "reason"),
+    [
+        (MarketStatus.CLOSED, 0, 10.0, EdgeAuditRejectionReason.MARKET_NOT_ACTIVE),
+        (MarketStatus.ACTIVE, -61, 10.0, EdgeAuditRejectionReason.STALE_QUOTE),
+        (MarketStatus.ACTIVE, 0, 0.5, EdgeAuditRejectionReason.INSUFFICIENT_QUANTITY),
+    ],
+)
+def test_recommendation_requires_active_fresh_executable_quantity(
+    status: MarketStatus,
+    quoted_at_offset: int,
+    quantity: float,
+    reason: EdgeAuditRejectionReason,
+) -> None:
+    result = recommend(
+        aggregation(0.8, 0.75, 0.85),
+        MarketReveal(
+            market_ticker="KXABC-26DEC31-T1",
+            revealed_at=utc_now(),
+            quoted_at=utc_now() + timedelta(seconds=quoted_at_offset),
+            market_status=status,
+            yes_ask=0.4,
+            no_ask=0.6,
+            yes_ask_quantity=quantity,
+            no_ask_quantity=quantity,
+        ),
+        RecommendationConfig(order_quantity=1.0, max_quote_age_seconds=60.0),
+    )
+
+    audit = cast(dict[str, object], result.diagnostics["edge_audit"])
+    assert result.action is RecommendationAction.NO_EDGE
+    assert audit["primary_rejection_reason"] == reason
 
 
 def _shadow_policies_by_id(result: Recommendation) -> dict[ShadowPolicyId, dict[str, object]]:

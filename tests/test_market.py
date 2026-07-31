@@ -65,6 +65,31 @@ def test_price_quarantine_rejects_price_keys() -> None:
     with pytest.raises(PriceLeakageError):
         assert_price_blind({"title": "safe", "yes_bid": 0.42})
 
+    with pytest.raises(PriceLeakageError):
+        assert_price_blind({"best_ask_size": 12})
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        "Kalshi currently prices Yes at 63%.",
+        "The prediction market implied probability is 0.63.",
+        '{"yes_bid": 63}',
+    ),
+)
+def test_price_quarantine_rejects_semantic_price_signals(text: str) -> None:
+    with pytest.raises(PriceLeakageError):
+        assert_price_blind({"content": text})
+
+
+def test_price_quarantine_allows_task_ids_and_event_thresholds() -> None:
+    assert_price_blind(
+        {
+            "metadata": {"task_id": "task_1", "bidirectional_link": "safe"},
+            "content": "Oil market prices may rise above $60 per barrel.",
+        }
+    )
+
 
 def test_redact_price_fields_removes_nested_market_prices() -> None:
     redacted = redact_price_fields(

@@ -86,5 +86,5 @@ async def test_evaluation_repository_scores_run_idempotently() -> None:
     assert len(rows) == 2
     assert {row.phase for row in rows} == {"blind_revision", "market_aware"}
     assert len(policy_evaluations) == len(policy_rows)
-    assert len(policy_rows) >= 6
-    assert any(row.realized_return is not None for row in policy_rows)
+    assert len(policy_rows) == 5
+    assert all(row.realized_return is None for row in policy_rows)

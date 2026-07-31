@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from enum import StrEnum
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from oracle.core.types import JsonValue, OracleModel, Probability
 
@@ -20,6 +20,59 @@ class EvidenceEdgeType(StrEnum):
     CONTRADICTS = "contradicts"
     REFINES = "refines"
     DUPLICATES = "duplicates"
+
+
+class ResearchTaskStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    DEGRADED = "degraded"
+    FAILED = "failed"
+
+
+class ResearchTaskCoverage(OracleModel):
+    task_id: str
+    status: ResearchTaskStatus
+    attempted_tool_ids: tuple[str, ...] = ()
+    successful_tool_ids: tuple[str, ...] = ()
+    document_count: int = Field(ge=0)
+    errors: tuple[str, ...] = ()
+    bootstrap_used: bool = False
+
+    @model_validator(mode="after")
+    def status_matches_observed_work(self) -> ResearchTaskCoverage:
+        if self.status in {ResearchTaskStatus.PENDING, ResearchTaskStatus.RUNNING}:
+            raise ValueError("research coverage requires a terminal task status")
+        if not set(self.successful_tool_ids).issubset(self.attempted_tool_ids):
+            raise ValueError("successful research tools must also be listed as attempted")
+        if self.status is ResearchTaskStatus.COMPLETED and (
+            self.document_count == 0 or self.errors or self.bootstrap_used
+        ):
+            raise ValueError("completed research tasks require live documents without errors")
+        if self.status is ResearchTaskStatus.DEGRADED and self.document_count == 0:
+            raise ValueError("degraded research tasks require at least one document")
+        if self.status is ResearchTaskStatus.FAILED and self.document_count != 0:
+            raise ValueError("failed research tasks cannot report documents")
+        if self.bootstrap_used and self.status is not ResearchTaskStatus.DEGRADED:
+            raise ValueError("bootstrap research must be marked degraded")
+        return self
+
+
+class ResearchCoverage(OracleModel):
+    tasks: tuple[ResearchTaskCoverage, ...]
+    degraded: bool
+
+    @model_validator(mode="after")
+    def task_ids_are_unique_and_degraded_is_consistent(self) -> ResearchCoverage:
+        task_ids = [task.task_id for task in self.tasks]
+        if len(task_ids) != len(set(task_ids)):
+            raise ValueError("research coverage task IDs must be unique")
+        expected_degraded = any(
+            task.status is not ResearchTaskStatus.COMPLETED for task in self.tasks
+        )
+        if self.degraded != expected_degraded:
+            raise ValueError("research coverage degraded flag does not match task statuses")
+        return self
 
 
 class Source(OracleModel):
@@ -67,6 +120,7 @@ class EvidenceGraph(OracleModel):
     sources: tuple[Source, ...] = ()
     fetches: tuple[SourceFetch, ...] = ()
     edges: tuple[EvidenceEdge, ...] = ()
+    research_coverage: ResearchCoverage | None = None
 
     @field_validator("claims")
     @classmethod
@@ -77,6 +131,54 @@ class EvidenceGraph(OracleModel):
         if len(ids) != len(set(ids)):
             raise ValueError("evidence claim IDs must be unique")
         return claims
+
+    @model_validator(mode="after")
+    def references_must_resolve(self) -> EvidenceGraph:
+        sources: dict[str, Source] = {}
+        for source in self.sources:
+            if source.source_id in sources:
+                raise ValueError(f"duplicate evidence source ID: {source.source_id}")
+            sources[source.source_id] = source
+
+        fetches: dict[str, SourceFetch] = {}
+        for fetch in self.fetches:
+            if fetch.fetch_id in fetches:
+                raise ValueError(f"duplicate evidence fetch ID: {fetch.fetch_id}")
+            fetches[fetch.fetch_id] = fetch
+        claims = {claim.claim_id: claim for claim in self.claims}
+
+        for fetch in self.fetches:
+            if fetch.source_id not in sources:
+                raise ValueError(
+                    f"evidence fetch {fetch.fetch_id} references unknown source {fetch.source_id}"
+                )
+        for claim in self.claims:
+            if claim.source_id not in sources:
+                raise ValueError(
+                    f"evidence claim {claim.claim_id} references unknown source {claim.source_id}"
+                )
+            if claim.fetch_id is None:
+                continue
+            referenced_fetch = fetches.get(claim.fetch_id)
+            if referenced_fetch is None:
+                raise ValueError(
+                    f"evidence claim {claim.claim_id} references unknown fetch {claim.fetch_id}"
+                )
+            if referenced_fetch.source_id != claim.source_id:
+                raise ValueError(
+                    f"evidence claim {claim.claim_id} source does not match fetch "
+                    f"{claim.fetch_id}"
+                )
+        for edge in self.edges:
+            if edge.source_claim_id not in claims:
+                raise ValueError(
+                    f"evidence edge references unknown source claim {edge.source_claim_id}"
+                )
+            if edge.target_claim_id not in claims:
+                raise ValueError(
+                    f"evidence edge references unknown target claim {edge.target_claim_id}"
+                )
+        return self
 
     def source_overlap(self, claim_ids: tuple[str, ...]) -> frozenset[str]:
         wanted = set(claim_ids)

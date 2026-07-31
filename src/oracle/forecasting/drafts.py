@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 
+from oracle.core.probability import validate_interval
 from oracle.core.types import OracleModel, PositiveFloat, Probability
+
+_IMPLICIT_PERCENT_SCALE_MINIMUM = 2.0
 
 
 class ForecastDraft(OracleModel):
@@ -34,6 +37,11 @@ class ForecastDraft(OracleModel):
     @classmethod
     def normalize_probability(cls, value: Any) -> Any:
         return _normalize_probability_scale(value)
+
+    @model_validator(mode="after")
+    def interval_contains_probability(self) -> ForecastDraft:
+        validate_interval(self.interval_lower, self.probability, self.interval_upper)
+        return self
 
 
 class CritiqueDraft(OracleModel):
@@ -65,7 +73,8 @@ def _normalize_probability_scale(value: Any) -> Any:
 
 
 def _normalize_probability_number(value: float) -> float:
-    if 1.0 < value <= 100.0:
+    # Values just above 1 are ambiguous, so they require an explicit percent sign.
+    if _IMPLICIT_PERCENT_SCALE_MINIMUM <= value <= 100.0:
         return value / 100.0
     return value
 

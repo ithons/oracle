@@ -4,7 +4,7 @@ from oracle.core.hashing import sha256_text
 from oracle.market.schemas import ForecastQuestion
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 
-BASE_TOOL_DOMAINS = ("web", "api", "python")
+BASE_TOOL_DOMAINS = ("web",)
 
 DOMAIN_KEYWORDS = {
     "news": (

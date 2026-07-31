@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 
 from oracle.core.probability import validate_interval
 from oracle.core.types import ForecastPhase, OracleModel, PositiveFloat, Probability
@@ -44,7 +44,15 @@ class ForecastEstimate(OracleModel):
     reasoning_summary: str
     estimated_calibration: Probability = 0.5
     evidence_ids: tuple[str, ...] = ()
+    evidence_source_ids: tuple[str, ...] = ()
     locked: bool = True
+
+    @field_validator("evidence_ids", "evidence_source_ids")
+    @classmethod
+    def evidence_references_must_be_unique(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        if len(values) != len(set(values)):
+            raise ValueError("forecast evidence references must be unique")
+        return values
 
     @model_validator(mode="after")
     def interval_contains_probability(self) -> ForecastEstimate:

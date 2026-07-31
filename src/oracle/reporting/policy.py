@@ -19,8 +19,10 @@ def render_policy_report(
         "POLICY REPORT",
         "=" * 13,
         "",
-        "POLICY PERFORMANCE",
-        "-" * 18,
+        "POLICY REPLAY",
+        "-" * 13,
+        "Counterfactual one-contract quote returns. Oracle does not observe fills.",
+        "",
     ]
     if not summaries:
         lines.append("No policy decisions have been recorded.")
@@ -32,8 +34,8 @@ def render_policy_report(
         ("act", 5),
         ("act rate", 8),
         ("hit", 7),
-        ("roi", 8),
-        ("return", 9),
+        ("ret/cost", 8),
+        ("quote ret", 9),
         ("drawdown", 9),
         ("avg edge", 9),
     ]
@@ -50,7 +52,7 @@ def render_policy_report(
                     str(summary.action_count),
                     _format_probability(summary.action_rate),
                     _format_probability(summary.hit_rate),
-                    _format_signed(summary.roi),
+                    _format_signed(summary.return_on_cost),
                     _format_signed(summary.total_return),
                     _format_number(summary.max_drawdown),
                     _format_signed(summary.average_expected_edge),
@@ -91,12 +93,12 @@ def _uncertainty_blocked_lines(
     for policy_id, rows in sorted(by_policy.items()):
         returns = [row.realized_return for row in rows if row.realized_return is not None]
         wins = sum(1 for row in rows if row.hit is True)
-        staked = sum((row.executable_price or 0.0) + row.fee_per_contract for row in rows)
+        quote_cost = sum((row.executable_price or 0.0) + row.fee_per_contract for row in rows)
         lines.append(
             "- "
             f"{policy_id}: {len(rows)} actions, {wins} wins, "
-            f"return {_format_signed(sum(returns))}, "
-            f"ROI {_format_signed(_ratio(sum(returns), staked))}"
+            f"quote return {_format_signed(sum(returns))}, "
+            f"return/cost {_format_signed(_ratio(sum(returns), quote_cost))}"
         )
     return lines
 
@@ -119,15 +121,15 @@ def _paper_candidate_lines(
         if evaluation.realized_return is not None
     ]
     wins = sum(1 for evaluation in candidates if evaluation.hit is True)
-    staked = sum(
+    quote_cost = sum(
         (evaluation.executable_price or 0.0) + evaluation.fee_per_contract
         for evaluation in candidates
     )
     return [
         (
             f"{len(candidates)} resolved candidates, {wins} wins, "
-            f"return {_format_signed(sum(returns))}, "
-            f"ROI {_format_signed(_ratio(sum(returns), staked))}"
+            f"quote return {_format_signed(sum(returns))}, "
+            f"return/cost {_format_signed(_ratio(sum(returns), quote_cost))}"
         ),
         "Actions: " + ", ".join(f"{action}: {count}" for action, count in sorted(actions.items())),
     ]
@@ -135,8 +137,10 @@ def _paper_candidate_lines(
 
 def _summary_sort_key(summary: PolicyPerformanceSummary) -> tuple[int, float, str]:
     unresolved_rank = 1 if summary.resolved_count == 0 else 0
-    roi = summary.roi if summary.roi is not None else float("-inf")
-    return unresolved_rank, -roi, summary.policy_id
+    return_on_cost = (
+        summary.return_on_cost if summary.return_on_cost is not None else float("-inf")
+    )
+    return unresolved_rank, -return_on_cost, summary.policy_id
 
 
 def _row(values: Sequence[str], widths: Sequence[int]) -> str:

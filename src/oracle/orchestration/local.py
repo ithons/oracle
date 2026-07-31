@@ -97,7 +97,11 @@ class DeterministicResearchEngine:
     async def gather(self, plan: ResearchPlan) -> EvidenceGraph:
         documents = await self._gatherer.gather_documents(plan)
         cached_documents = self._source_cache.put_many(documents)
-        return self._extractor.extract(plan=plan, documents=cached_documents)
+        return self._extractor.extract(
+            plan=plan,
+            documents=cached_documents,
+            coverage=self._gatherer.coverage,
+        )
 
 
 @dataclass(frozen=True)
@@ -218,6 +222,7 @@ class DeterministicForecastingEngine:
         probability = clamp_probability(probability, epsilon=0.0)
         width = self._config.blind_interval_width
         evidence_ids = tuple(claim.claim_id for claim in evidence.claims[:4])
+        evidence_source_ids = tuple(sorted(evidence.source_overlap(evidence_ids)))
         forecast_id = sha256_text(f"{question.market_ticker}:{agent.agent_id}:{phase.value}")[:24]
         return ForecastEstimate(
             forecast_id=forecast_id,
@@ -239,6 +244,7 @@ class DeterministicForecastingEngine:
             reasoning_summary=summary,
             estimated_calibration=0.45,
             evidence_ids=evidence_ids,
+            evidence_source_ids=evidence_source_ids,
         )
 
     def _blind_probability(self, role: AgentRole, evidence: EvidenceGraph) -> float:

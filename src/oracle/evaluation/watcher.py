@@ -6,10 +6,10 @@ from typing import Protocol
 
 from sqlalchemy.orm import Session, sessionmaker
 
-from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, OracleModel
 from oracle.evaluation.schemas import MarketOutcome
-from oracle.market.kalshi_client import KalshiClient
+from oracle.market.kalshi_client import KalshiClient, KalshiClientError
+from oracle.market.schemas import MarketStatus
 from oracle.persistence.repositories import EvaluationRepository
 from oracle.persistence.session import session_scope
 
@@ -84,69 +84,63 @@ class KalshiOutcomeProvider:
         self._client = client
 
     async def get_outcome(self, market_ticker: str) -> MarketOutcome | None:
-        payload = await self._client.get_market_payload(market_ticker)
+        payload = await self._market_payload(market_ticker)
+        if payload is None:
+            return None
         market_payload = payload.get("market", payload)
         if not isinstance(market_payload, dict):
             return None
         market_payload_json = market_payload
+        if market_payload_json.get("status") != MarketStatus.FINALIZED.value:
+            return None
+        resolved_at = _settlement_timestamp(market_payload_json)
+        if resolved_at is None:
+            return None
         outcome = _parse_outcome(market_payload_json)
         if outcome is None:
             return None
         return MarketOutcome(
             market_ticker=market_ticker,
-            resolved_at=_resolved_at(market_payload_json),
+            resolved_at=resolved_at,
             outcome=outcome,
             settlement_payload=_json_object(market_payload_json),
         )
 
+    async def _market_payload(self, market_ticker: str) -> dict[str, JsonValue] | None:
+        try:
+            return await self._client.get_live_market_payload(market_ticker)
+        except KalshiClientError as exc:
+            if exc.status_code != 404:
+                raise
+        try:
+            return await self._client.get_historical_market_payload(market_ticker)
+        except KalshiClientError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+
 
 def _parse_outcome(payload: Mapping[str, JsonValue]) -> bool | None:
-    for key in (
-        "result",
-        "outcome",
-        "settlement_result",
-        "market_result",
-        "resolution",
-        "settled_result",
-    ):
-        value = payload.get(key)
-        parsed = _parse_outcome_value(value)
-        if parsed is not None:
-            return parsed
-    return None
-
-
-def _parse_outcome_value(value: object) -> bool | None:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        if value == 1:
-            return True
-        if value == 0:
-            return False
+    value = payload.get("result")
     if not isinstance(value, str):
         return None
-    normalized = value.strip().lower().replace("-", "_").replace(" ", "_")
-    if normalized in {"yes", "y", "true", "1", "yes_win", "yes_won", "yes_wins"}:
+    normalized = value.strip().lower()
+    if normalized == "yes":
         return True
-    if normalized in {"no", "n", "false", "0", "no_win", "no_won", "no_wins"}:
+    if normalized == "no":
         return False
     return None
 
 
-def _resolved_at(payload: Mapping[str, JsonValue]) -> datetime:
-    for key in (
-        "settled_time",
-        "settlement_time",
-        "resolved_at",
-        "expiration_time",
-        "expected_expiration_time",
-        "close_time",
-    ):
-        value = payload.get(key)
-        if isinstance(value, str) and value.strip():
-            return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return utc_now()
+def _settlement_timestamp(payload: Mapping[str, JsonValue]) -> datetime | None:
+    value = payload.get("settlement_ts")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return timestamp if timestamp.utcoffset() is not None else None
 
 
 def _json_object(payload: Mapping[str, JsonValue]) -> dict[str, JsonValue]:

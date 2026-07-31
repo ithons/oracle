@@ -55,7 +55,11 @@ async def test_vertex_gemini_client_posts_generate_content_request() -> None:
                             ]
                         }
                     }
-                ]
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 23,
+                    "candidatesTokenCount": 41,
+                },
             },
         )
 
@@ -93,6 +97,18 @@ async def test_vertex_gemini_client_posts_generate_content_request() -> None:
     assert "maximum" not in schema_text
     assert result.probability == 0.71
     assert result.reasoning_summary == "Evidence favors Yes."
+    assert len(client.llm_call_records) == 1
+    call = client.llm_call_records[0]
+    assert call.sequence == 1
+    assert call.prompt_name == "blind_forecast"
+    assert call.prompt_version == "1"
+    assert call.provider == "vertex-gemini"
+    assert call.model == "gemini-test"
+    assert call.status == "completed"
+    assert call.output_hash is not None
+    assert call.token_input == 23
+    assert call.token_output == 41
+    assert call.retry_count == 0
 
 
 async def test_vertex_gemini_client_uses_global_host_for_global_location() -> None:
@@ -209,6 +225,12 @@ async def test_vertex_gemini_client_rejects_invalid_model_json() -> None:
             metadata={},
         )
 
+    assert len(client.llm_call_records) == 1
+    call = client.llm_call_records[0]
+    assert call.status == "failed"
+    assert call.error_type == "GeminiClientError"
+    assert call.output_hash is not None
+
 
 async def test_vertex_gemini_client_reports_validation_error_details() -> None:
     client = VertexGeminiStructuredClient(
@@ -291,6 +313,7 @@ async def test_vertex_gemini_client_retries_transient_http_status() -> None:
 
     assert calls == 2
     assert result.reasoning_summary == "Recovered after retry."
+    assert client.llm_call_records[0].retry_count == 1
 
 
 async def test_vertex_gemini_client_names_empty_transport_errors() -> None:

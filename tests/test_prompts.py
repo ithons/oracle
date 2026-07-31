@@ -10,9 +10,15 @@ from pydantic import BaseModel
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, JsonValue
-from oracle.evidence.schemas import EvidenceGraph
+from oracle.evidence.schemas import (
+    EvidenceClaim,
+    EvidenceGraph,
+    EvidenceStance,
+    Source,
+    SourceFetch,
+)
 from oracle.forecasting.drafts import CritiqueDraft, ForecastDraft
-from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
+from oracle.forecasting.llm_engine import ForecastEvidenceError, StructuredLLMForecastingEngine
 from oracle.forecasting.schemas import AgentRole, AgentSpec
 from oracle.llm.prompts import PromptRegistry, PromptRenderError
 from oracle.market.schemas import ForecastQuestion
@@ -65,6 +71,37 @@ def test_forecast_draft_normalizes_percent_scale_probabilities() -> None:
     assert draft.estimated_calibration == 0.62
 
 
+def test_forecast_draft_rejects_ambiguous_implicit_percent_scale() -> None:
+    with pytest.raises(ValueError):
+        ForecastDraft(
+            probability=1.01,
+            interval_lower=0.0,
+            interval_upper=1.0,
+            confidence=0.5,
+            reasoning_summary="Ambiguous probability scale.",
+        )
+
+    explicit = ForecastDraft(
+        probability="1.01%",
+        interval_lower=0.0,
+        interval_upper=0.1,
+        confidence=0.5,
+        reasoning_summary="Explicit percent scale.",
+    )
+    assert explicit.probability == 0.0101
+
+
+def test_forecast_draft_rejects_interval_that_excludes_probability() -> None:
+    with pytest.raises(ValueError, match="forecast interval must contain the probability"):
+        ForecastDraft(
+            probability=0.3,
+            interval_lower=0.6,
+            interval_upper=0.8,
+            confidence=0.5,
+            reasoning_summary="Invalid interval.",
+        )
+
+
 async def test_structured_llm_forecasting_engine_controls_ids_and_phases() -> None:
     client = FakeStructuredLLMClient()
     agent = AgentSpec(
@@ -85,7 +122,7 @@ async def test_structured_llm_forecasting_engine_controls_ids_and_phases() -> No
         resolution_criteria="Resolves Yes if the event happens.",
         settlement_sources=("Official source",),
     )
-    evidence = EvidenceGraph()
+    evidence = _evidence_graph()
 
     blind = await engine.blind_forecasts(question, evidence)
     critiques = await engine.critiques(question, evidence, blind)
@@ -111,6 +148,7 @@ async def test_structured_llm_forecasting_engine_controls_ids_and_phases() -> No
     assert blind[0].agent_id == "base_rate"
     assert blind[0].agent_weight == 1.4
     assert blind[0].phase is ForecastPhase.BLIND
+    assert blind[0].evidence_source_ids == ("source_1",)
     assert critiques[0].target_forecast_id == blind[0].forecast_id
     assert critiques[0].critic_agent_id == "critic:base_rate"
     assert revisions[0].phase is ForecastPhase.BLIND_REVISION
@@ -174,7 +212,7 @@ async def test_market_aware_forecast_caps_market_copying() -> None:
     assert "Engine replaced the model's proposed 90.0%" in forecast.reasoning_summary
 
 
-async def test_forecasting_engine_sanitizes_invalid_draft_interval() -> None:
+async def test_forecasting_engine_rejects_invalid_draft_interval() -> None:
     agent = AgentSpec(
         agent_id="base_rate",
         name="Base-rate forecaster",
@@ -186,21 +224,17 @@ async def test_forecasting_engine_sanitizes_invalid_draft_interval() -> None:
         agents=(agent,),
     )
 
-    forecasts = await engine.blind_forecasts(
-        ForecastQuestion(
-            market_ticker="KXABC-26DEC31-T1",
-            title="Will the event happen?",
-            proposition="Will the event happen?",
-            resolution_criteria="Resolves Yes if the event happens.",
-            settlement_sources=("Official source",),
-        ),
-        EvidenceGraph(),
-    )
-
-    forecast = forecasts[0]
-    assert forecast.probability == 0.3
-    assert forecast.interval_lower == 0.3
-    assert forecast.interval_upper == 0.8
+    with pytest.raises(ValueError, match="forecast interval must contain the probability"):
+        await engine.blind_forecasts(
+            ForecastQuestion(
+                market_ticker="KXABC-26DEC31-T1",
+                title="Will the event happen?",
+                proposition="Will the event happen?",
+                resolution_criteria="Resolves Yes if the event happens.",
+                settlement_sources=("Official source",),
+            ),
+            EvidenceGraph(),
+        )
 
 
 async def test_forecasting_engine_falls_back_when_critique_call_fails() -> None:
@@ -221,16 +255,43 @@ async def test_forecasting_engine_falls_back_when_critique_call_fails() -> None:
         resolution_criteria="Resolves Yes if the event happens.",
         settlement_sources=("Official source",),
     )
-    blind = await engine.blind_forecasts(question, EvidenceGraph())
+    evidence = _evidence_graph()
+    blind = await engine.blind_forecasts(question, evidence)
 
-    critiques = await engine.critiques(question, EvidenceGraph(), blind)
-    revisions = await engine.blind_revisions(question, EvidenceGraph(), blind, critiques)
+    critiques = await engine.critiques(question, evidence, blind)
+    revisions = await engine.blind_revisions(question, evidence, blind, critiques)
 
     assert len(critiques) == 1
     assert critiques[0].target_forecast_id == blind[0].forecast_id
     assert critiques[0].issues[0].startswith("Critique LLM call failed:")
     assert critiques[0].overconfidence_risk == 0.8
     assert revisions[0].phase is ForecastPhase.BLIND_REVISION
+
+
+async def test_forecasting_engine_rejects_unknown_evidence_references() -> None:
+    engine = StructuredLLMForecastingEngine(
+        client=UnknownEvidenceLLMClient(),
+        prompts=PromptRegistry.from_dir(Path("prompts")),
+        agents=(
+            AgentSpec(
+                agent_id="base_rate",
+                name="Base-rate forecaster",
+                role=AgentRole.BASE_RATE,
+            ),
+        ),
+    )
+
+    with pytest.raises(ForecastEvidenceError, match="unknown evidence claims: missing_claim"):
+        await engine.blind_forecasts(
+            ForecastQuestion(
+                market_ticker="KXABC-26DEC31-T1",
+                title="Will the event happen?",
+                proposition="Will the event happen?",
+                resolution_criteria="Resolves Yes if the event happens.",
+                settlement_sources=("Official source",),
+            ),
+            _evidence_graph(),
+        )
 
 
 class FakeStructuredLLMClient:
@@ -328,7 +389,7 @@ class InvalidIntervalLLMClient:
         if response_model is ForecastDraft:
             return cast(
                 T,
-                ForecastDraft(
+                ForecastDraft.model_construct(
                     probability=0.3,
                     interval_lower=0.6,
                     interval_upper=0.8,
@@ -361,8 +422,70 @@ class FailingCritiqueLLMClient(FakeStructuredLLMClient):
         )
 
 
+class UnknownEvidenceLLMClient(FakeStructuredLLMClient):
+    async def complete_schema(
+        self,
+        *,
+        prompt_name: str,
+        prompt_version: str,
+        messages: tuple[str, ...],
+        response_model: type[T],
+        metadata: Mapping[str, JsonValue],
+    ) -> T:
+        if response_model is ForecastDraft:
+            return cast(
+                T,
+                ForecastDraft(
+                    probability=0.52,
+                    interval_lower=0.4,
+                    interval_upper=0.64,
+                    confidence=0.7,
+                    reasoning_summary="Cites a missing claim.",
+                    evidence_ids=("missing_claim",),
+                ),
+            )
+        return await super().complete_schema(
+            prompt_name=prompt_name,
+            prompt_version=prompt_version,
+            messages=messages,
+            response_model=response_model,
+            metadata=metadata,
+        )
+
+
 class FakeCall(BaseModel):
     prompt_name: str
     prompt_version: str
     messages: tuple[str, ...]
     metadata: dict[str, JsonValue]
+
+
+def _evidence_graph() -> EvidenceGraph:
+    fetched_at = utc_now()
+    return EvidenceGraph(
+        sources=(Source(source_id="source_1", uri="https://example.test/source"),),
+        fetches=(
+            SourceFetch(
+                fetch_id="fetch_1",
+                source_id="source_1",
+                fetched_at=fetched_at,
+                content_hash="content-hash",
+                raw_artifact_hash="artifact-hash",
+            ),
+        ),
+        claims=(
+            EvidenceClaim(
+                claim_id=claim_id,
+                text=f"Evidence for {claim_id}.",
+                source_id="source_1",
+                fetch_id="fetch_1",
+                stance=EvidenceStance.BACKGROUND,
+                confidence=0.7,
+                credibility=0.7,
+                recency=0.7,
+                importance=0.7,
+                extracted_at=fetched_at,
+            )
+            for claim_id in ("claim_1", "claim_2")
+        ),
+    )

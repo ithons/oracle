@@ -1,0 +1,124 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from sqlalchemy import (
+    Column,
+    Connection,
+    DateTime,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    inspect,
+    select,
+)
+
+from oracle.core.time import utc_now
+from oracle.persistence.models import Base
+
+_MIGRATION_METADATA = MetaData()
+_SCHEMA_MIGRATIONS = Table(
+    "schema_migrations",
+    _MIGRATION_METADATA,
+    Column("version", Integer, primary_key=True),
+    Column("name", String(128), nullable=False, unique=True),
+    Column("applied_at", DateTime(timezone=True), nullable=False),
+)
+
+
+class SchemaMigrationError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class Migration:
+    version: int
+    name: str
+    upgrade: Callable[[Connection], None]
+
+
+def _create_initial_schema(connection: Connection) -> None:
+    Base.metadata.create_all(connection)
+
+
+def _add_market_reveal_purpose(connection: Connection) -> None:
+    inspector = inspect(connection)
+    if "market_reveals" not in inspector.get_table_names():
+        raise SchemaMigrationError("market_reveals is missing from a version 1 database")
+    column_names = {column["name"] for column in inspector.get_columns("market_reveals")}
+    if "purpose" in column_names:
+        return
+    connection.exec_driver_sql(
+        "ALTER TABLE market_reveals "
+        "ADD COLUMN purpose VARCHAR(32) NOT NULL DEFAULT 'forecast'"
+    )
+
+
+MIGRATIONS = (
+    Migration(1, "initial_runtime_schema", _create_initial_schema),
+    Migration(2, "market_reveal_purpose", _add_market_reveal_purpose),
+)
+
+
+def migrate_schema(connection: Connection) -> None:
+    """Apply pending schema migrations on a fresh or already-versioned database."""
+    table_names = set(inspect(connection).get_table_names())
+    if _SCHEMA_MIGRATIONS.name not in table_names:
+        if table_names:
+            tables = ", ".join(sorted(table_names))
+            raise SchemaMigrationError(
+                f"refusing to adopt an unversioned non-empty database; found tables: {tables}"
+            )
+        _MIGRATION_METADATA.create_all(connection)
+
+    applied = {
+        int(row.version): str(row.name)
+        for row in connection.execute(
+            select(_SCHEMA_MIGRATIONS.c.version, _SCHEMA_MIGRATIONS.c.name)
+        )
+    }
+    unversioned_tables = table_names - {_SCHEMA_MIGRATIONS.name}
+    if not applied and unversioned_tables:
+        tables = ", ".join(sorted(unversioned_tables))
+        raise SchemaMigrationError(
+            f"refusing to adopt an unversioned non-empty database; found tables: {tables}"
+        )
+    _validate_applied_migrations(applied)
+    for migration in MIGRATIONS:
+        if migration.version in applied:
+            continue
+        migration.upgrade(connection)
+        connection.execute(
+            _SCHEMA_MIGRATIONS.insert().values(
+                version=migration.version,
+                name=migration.name,
+                applied_at=utc_now(),
+            )
+        )
+
+
+def current_schema_version(connection: Connection) -> int:
+    if _SCHEMA_MIGRATIONS.name not in inspect(connection).get_table_names():
+        return 0
+    version = connection.execute(select(_SCHEMA_MIGRATIONS.c.version)).scalars().all()
+    return max((int(item) for item in version), default=0)
+
+
+def _validate_applied_migrations(applied: dict[int, str]) -> None:
+    known = {migration.version: migration.name for migration in MIGRATIONS}
+    unknown = sorted(set(applied) - set(known))
+    if unknown:
+        raise SchemaMigrationError(f"database has unknown schema versions: {unknown}")
+
+    for version, name in applied.items():
+        if known[version] != name:
+            raise SchemaMigrationError(
+                f"schema migration {version} is named {name!r}; expected {known[version]!r}"
+            )
+
+    expected_prefix = set(range(1, max(applied, default=0) + 1))
+    missing = sorted(expected_prefix - set(applied))
+    if missing:
+        raise SchemaMigrationError(f"database schema history has gaps: {missing}")

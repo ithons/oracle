@@ -5,7 +5,7 @@ import tomllib
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Protocol, cast
 
 from pydantic import Field
 
@@ -25,7 +25,6 @@ class EdgeAuditMarketSpec(OracleModel):
     label: str | None = None
     domain: str | None = None
     series_ticker: str | None = None
-    replacements: tuple[str, ...] = ()
 
 
 class EdgeAuditExperimentConfig(OracleModel):
@@ -48,10 +47,8 @@ class EdgeAuditExperimentRecord(OracleModel):
     market_probability: float | None
     production_action: RecommendationAction
     primary_rejection_reason: EdgeAuditRejectionReason | None
-    shadow_actions: dict[str, str]
     shadow_policies: tuple[ShadowPolicyResult, ...]
     trade_candidate: TradeCandidate | None = None
-    recommendation_diagnostics: dict[str, JsonValue]
 
 
 class EdgeAuditFailure(OracleModel):
@@ -71,7 +68,7 @@ class EdgeAuditExperimentSummary(OracleModel):
     shadow_action_counts: dict[str, dict[str, int]]
     trade_candidate_count: int
     trade_candidate_action_counts: dict[str, int]
-    success: bool
+    cohort_complete: bool
 
 
 class MarketListingClient(Protocol):
@@ -102,16 +99,11 @@ async def resolve_edge_audit_ticker(
         limit=200,
     )
     open_tickers = _open_market_tickers(payload)
-    preferred = (spec.ticker, *spec.replacements)
-    for ticker in preferred:
-        if ticker in open_tickers:
-            return ticker
-    executable = _first_executable_market(payload)
-    if executable is not None:
-        return executable
-    if open_tickers:
-        return open_tickers[0]
-    return spec.ticker
+    if spec.ticker in open_tickers:
+        return spec.ticker
+    raise ValueError(
+        f"configured market is not open: {spec.ticker}; update the experiment basket explicitly"
+    )
 
 
 def record_from_result(
@@ -139,12 +131,8 @@ def record_from_result(
         market_probability=_market_probability(result),
         production_action=result.recommendation.action,
         primary_rejection_reason=_primary_rejection_reason(diagnostics),
-        shadow_actions={
-            policy.policy_id.value: policy.action.value for policy in shadow_policies
-        },
         shadow_policies=shadow_policies,
         trade_candidate=_trade_candidate(diagnostics),
-        recommendation_diagnostics=diagnostics,
     )
 
 
@@ -174,7 +162,9 @@ def build_experiment_summary(
         shadow_action_counts=_shadow_action_counts(records),
         trade_candidate_count=sum(1 for record in records if record.trade_candidate is not None),
         trade_candidate_action_counts=_candidate_action_counts(records),
-        success=len(records) >= min_valid_markets and _no_edge_reasons_are_complete(records),
+        cohort_complete=(
+            len(records) >= min_valid_markets and _no_edge_reasons_are_complete(records)
+        ),
     )
 
 
@@ -283,45 +273,6 @@ def _open_market_tickers(payload: dict[str, JsonValue]) -> list[str]:
     return tickers
 
 
-def _first_executable_market(payload: dict[str, JsonValue]) -> str | None:
-    markets = payload.get("markets")
-    if not isinstance(markets, list):
-        return None
-    for market in markets:
-        if not isinstance(market, dict):
-            continue
-        ticker = market.get("ticker")
-        if not isinstance(ticker, str) or not ticker:
-            continue
-        yes_ask = _probability_field(market, "yes_ask_dollars", "yes_ask")
-        no_ask = _probability_field(market, "no_ask_dollars", "no_ask")
-        yes_bid = _probability_field(market, "yes_bid_dollars", "yes_bid")
-        no_bid = _probability_field(market, "no_bid_dollars", "no_bid")
-        if (yes_ask is not None or no_ask is not None) and (
-            yes_bid is not None or no_bid is not None
-        ):
-            return ticker
-    return None
-
-
-def _probability_field(payload: dict[Any, Any], *keys: str) -> float | None:
-    for key in keys:
-        value = payload.get(key)
-        if isinstance(value, int | float):
-            number = float(value)
-        elif isinstance(value, str):
-            try:
-                number = float(value)
-            except ValueError:
-                continue
-        else:
-            continue
-        if key.endswith("_dollars"):
-            return number
-        return number / 100.0 if number > 1.0 else number
-    return None
-
-
 def _market_probability(result: ForecastRunResult) -> float | None:
     reveal = result.market_reveal
     if reveal.yes_bid is not None and reveal.yes_ask is not None:
@@ -384,7 +335,7 @@ def _shadow_action_counts(
 ) -> dict[str, dict[str, int]]:
     counts: dict[str, dict[str, int]] = {policy.value: {} for policy in ShadowPolicyId}
     for record in records:
-        for policy_id, action in record.shadow_actions.items():
+        for policy_id, action in _shadow_actions(record).items():
             policy_counts = counts.setdefault(policy_id, {})
             policy_counts[action] = policy_counts.get(action, 0) + 1
     return {
@@ -451,13 +402,18 @@ def _shadow_action_summary(record: EdgeAuditExperimentRecord) -> str:
         ShadowPolicyId.POINT_EDGE_ONLY.value: "point",
         ShadowPolicyId.HALF_INTERVAL.value: "half",
         ShadowPolicyId.RAW_BLIND_ONLY.value: "raw",
-        ShadowPolicyId.NO_DEPTH_ALLOWED.value: "depth",
     }
     parts = [
         f"{labels.get(policy_id, policy_id)}={action}"
-        for policy_id, action in record.shadow_actions.items()
+        for policy_id, action in _shadow_actions(record).items()
     ]
     return ", ".join(parts)
+
+
+def _shadow_actions(record: EdgeAuditExperimentRecord) -> dict[str, str]:
+    return {
+        policy.policy_id.value: policy.action.value for policy in record.shadow_policies
+    }
 
 
 def _candidate_rank_lines(records: Sequence[EdgeAuditExperimentRecord]) -> list[str]:
