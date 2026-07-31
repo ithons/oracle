@@ -80,6 +80,35 @@ describe("AppShell", () => {
     expect(within(navigation).getByRole("link", { name: "Data custody" })).toBeVisible();
   });
 
+  it("keeps Forecast and Lab secondary destinations available outside the desktop rail", async () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(readinessResponse())));
+    vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
+    window.history.replaceState(null, "", "/forecasts/runs");
+    render(
+      <RouterProvider>
+        <AppShell>
+          <h1>Station route</h1>
+        </AppShell>
+      </RouterProvider>,
+    );
+
+    const forecastSections = screen.getByRole("navigation", { name: "Forecasts sections" });
+    expect(within(forecastSections).getByRole("link", { name: "New forecast" })).toBeVisible();
+    expect(within(forecastSections).getByRole("link", { name: "Run history" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+
+    await userEvent.setup().click(screen.getByRole("link", { name: "Lab" }));
+
+    const labSections = screen.getByRole("navigation", { name: "Lab sections" });
+    expect(within(labSections).getByRole("link", { name: "Replay" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(within(labSections).getByRole("link", { name: "Campaigns" })).toBeVisible();
+  });
+
   it("replaces legacy locations while preserving query and fragment", () => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(readinessResponse())));
     window.history.replaceState(null, "", "/ledger?offset=25#history");

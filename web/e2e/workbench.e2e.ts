@@ -168,6 +168,9 @@ test("reflows the complete lifecycle navigation at 320 pixels", async ({ page })
   await expect(page.getByRole("link", { name: "Outcomes" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Lab" })).toBeVisible();
   await expect(page.getByRole("link", { name: /System (ready|blocked|degraded)/i })).toBeVisible();
+  const forecastSections = page.getByRole("navigation", { name: "Forecasts sections" });
+  await expect(forecastSections).toBeVisible();
+  await expect(forecastSections.getByRole("link", { name: "Run history" })).toBeVisible();
   const bounds = await navigation.evaluate((element) => {
     const rectangle = element.getBoundingClientRect();
     return { bottom: rectangle.bottom, left: rectangle.left, right: rectangle.right };
@@ -177,8 +180,13 @@ test("reflows the complete lifecycle navigation at 320 pixels", async ({ page })
   expect(bounds.bottom).toBeLessThanOrEqual(720);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
 
+  await page.getByRole("link", { name: "Lab" }).click();
+  const labSections = page.getByRole("navigation", { name: "Lab sections" });
+  await expect(labSections).toBeVisible();
+  await expect(labSections.getByRole("link", { name: "Campaigns" })).toBeVisible();
+
   await page.getByRole("link", { name: "Activity" }).click();
-  await expect(page).toHaveURL(/\/operations$/);
+  await expect(page).toHaveURL(/\/operations(?:\?.*)?$/);
   await expect(page.getByRole("link", { name: "Activity" })).toHaveAttribute(
     "aria-current",
     "page",

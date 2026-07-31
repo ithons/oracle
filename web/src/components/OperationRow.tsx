@@ -11,10 +11,12 @@ const ACTIVE_STATUSES = new Set(["queued", "running", "cancel_requested"]);
 
 export function OperationRow({
   operation,
+  mode,
   csrfToken,
   onChanged,
 }: {
   readonly operation: OperationSummary;
+  readonly mode: "live" | "snapshot";
   readonly csrfToken?: string | undefined;
   readonly onChanged: () => void;
 }) {
@@ -22,11 +24,12 @@ export function OperationRow({
   const [streamState, setStreamState] = useState<EventStreamState>("closed");
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
-  const status = latest?.status ?? operation.status;
-  const stage = latest?.stage ?? operation.current_stage;
+  const liveEvent = mode === "live" ? latest : null;
+  const status = liveEvent?.status ?? operation.status;
+  const stage = liveEvent?.stage ?? operation.current_stage;
 
   useEffect(() => {
-    if (!ACTIVE_STATUSES.has(operation.status)) {
+    if (mode !== "live" || !ACTIVE_STATUSES.has(operation.status)) {
       return;
     }
     const subscription = subscribeToOperation(
@@ -42,7 +45,7 @@ export function OperationRow({
       setStreamState,
     );
     return () => subscription.close();
-  }, [operation.id, operation.status, onChanged]);
+  }, [mode, operation.id, operation.status, onChanged]);
 
   async function requestCancellation() {
     if (csrfToken === undefined) return;
@@ -69,10 +72,12 @@ export function OperationRow({
       </div>
       <div className="operation-stage" aria-live="polite">
         <span>{stage === null ? "Waiting for first stage" : sentenceCase(stage)}</span>
-        {ACTIVE_STATUSES.has(status) && (
+        {mode === "live" && ACTIVE_STATUSES.has(status) && (
           <small>{streamState === "open" ? "Live stage feed" : "Reconnecting to stage feed"}</small>
         )}
-        {latest?.message !== null && latest?.message !== undefined && <small>{latest.message}</small>}
+        {liveEvent?.message !== null && liveEvent?.message !== undefined && (
+          <small>{liveEvent.message}</small>
+        )}
       </div>
       <StatusPill status={status} />
       <div className="operation-actions">
@@ -84,7 +89,7 @@ export function OperationRow({
             Open run
           </AppLink>
         )}
-        {ACTIVE_STATUSES.has(status) && status !== "cancel_requested" && (
+        {mode === "live" && ACTIVE_STATUSES.has(status) && status !== "cancel_requested" && (
           <button
             type="button"
             className="button button-quiet"

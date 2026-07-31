@@ -56,7 +56,7 @@ describe("OperationsPage", () => {
       ),
     );
 
-    await userEvent.setup().click(screen.getByRole("button", { name: "Next" }));
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Next" }));
 
     await waitFor(() =>
       expect(window.location.search).toBe(

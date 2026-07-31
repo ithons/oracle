@@ -10,7 +10,7 @@ describe("OperationRow", () => {
   it("links every operation to its durable detail record", () => {
     render(
       <RouterProvider>
-        <OperationRow operation={operation} onChanged={vi.fn()} />
+        <OperationRow operation={operation} mode="snapshot" onChanged={vi.fn()} />
       </RouterProvider>,
     );
 
@@ -35,6 +35,7 @@ describe("OperationRow", () => {
       <RouterProvider>
         <OperationRow
           operation={{ ...operation, status: "running", completed_at: null }}
+          mode="live"
           csrfToken="csrf-token"
           onChanged={vi.fn()}
         />
@@ -48,6 +49,27 @@ describe("OperationRow", () => {
       "Cancellation reached a terminal operation.",
     );
     expect(screen.getByRole("button", { name: "Request cancel" })).toBeEnabled();
+  });
+
+  it("keeps historical snapshot rows immutable and non-actionable", () => {
+    const eventSource = vi.fn();
+    vi.stubGlobal("EventSource", eventSource);
+
+    render(
+      <RouterProvider>
+        <OperationRow
+          operation={{ ...operation, status: "running", completed_at: null }}
+          mode="snapshot"
+          csrfToken="csrf-token"
+          onChanged={vi.fn()}
+        />
+      </RouterProvider>,
+    );
+
+    expect(eventSource).not.toHaveBeenCalled();
+    expect(screen.getByText("Running", { selector: ".status-pill" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Request cancel" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/stage feed/i)).not.toBeInTheDocument();
   });
 });
 

@@ -38,7 +38,7 @@ describe("ProvidersPage", () => {
     expect(screen.getByText("Incomplete usage")).toBeVisible();
     expect(screen.getByText("0 to 1")).toBeVisible();
     expect(screen.getByText(/2 estimated/)).toBeVisible();
-    expect(screen.getByText("Possible breach")).toBeVisible();
+    expect(screen.getByText("Possible usage ceiling overrun")).toBeVisible();
     expect(screen.getByText("Unresolved")).toBeVisible();
     expect(screen.getByRole("link", { name: "Operation op_firecrawl" })).toHaveAttribute(
       "href",
@@ -101,7 +101,8 @@ describe("ProvidersPage", () => {
 
     expect(await screen.findByText("Provider totals are unavailable")).toBeVisible();
     expect(screen.getByText("summary audit failed")).toBeVisible();
-    expect(await screen.findByText("No provider attempts yet")).toBeVisible();
+    expect(await screen.findByText("No attempts match these filters")).toBeVisible();
+    expect(screen.getByText("Clear a filter to inspect the complete provider journal.")).toBeVisible();
     expect(screen.getByRole("button", { name: "Clear all filters" })).toBeVisible();
   });
 
@@ -132,6 +133,8 @@ describe("ProvidersPage", () => {
     expect(servedRecord.getByText("Served model").parentElement).toHaveTextContent(
       "unexpected-model",
     );
+    expect(servedRecord.getByText("Model mismatch")).toBeVisible();
+    expect(servedRecord.getByText("No usage ceiling overrun")).toBeVisible();
 
     const open = screen.getByText("attempt-open").closest("li");
     expect(open).not.toBeNull();
@@ -161,6 +164,45 @@ describe("ProvidersPage", () => {
 
     expect(screen.getByText("Balancing provider receipts")).toBeVisible();
     expect(screen.getByText("Loading provider attempts")).toBeVisible();
+  });
+
+  it("starts a refreshed provider snapshot from the first page", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/v1/providers/summary") return jsonResponse(providerSummary());
+      const query = new URL(url, "http://oracle.local").searchParams;
+      const offset = Number(query.get("offset"));
+      return jsonResponse({
+        ...providerAttempts(),
+        total: 51,
+        offset,
+        snapshot_at: "2026-07-31T20:00:00Z",
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
+    window.history.replaceState(
+      null,
+      "",
+      "/system/providers?provider=firecrawl&offset=25&snapshot_at=2026-07-31T19%3A00%3A00Z",
+    );
+
+    render(
+      <RouterProvider>
+        <ProvidersPage />
+      </RouterProvider>,
+    );
+
+    await screen.findByText("Showing 26 to 26 of 51 attempts.");
+    await userEvent.setup().click(screen.getByRole("button", { name: "Refresh journal" }));
+
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/v1/providers/attempts?limit=25&offset=0&provider=firecrawl",
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      ),
+    );
+    expect(new URLSearchParams(window.location.search).get("offset")).toBeNull();
   });
 });
 

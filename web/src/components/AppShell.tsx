@@ -93,6 +93,10 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
   const currentRouteLabel = routeLabel(route);
   const destinationId = destinationForRoute(route);
   const currentDestination = DESTINATIONS.find((destination) => destination.id === destinationId);
+  const mobileSubroutes =
+    currentDestination?.id === "forecasts" || currentDestination?.id === "lab"
+      ? currentDestination
+      : undefined;
   const readinessRefresh = useRevalidationKey("shell-readiness");
   const readiness = useApi(getReadiness, readinessRefresh.key);
   const systemStatus =
@@ -208,6 +212,22 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
           {systemStatus.label}
         </span>
       </header>
+      {mobileSubroutes !== undefined && (
+        <nav
+          className="mobile-station-navigation"
+          aria-label={`${mobileSubroutes.label} sections`}
+        >
+          {mobileSubroutes.routes.map((child) => (
+            <AppLink
+              key={child.href}
+              to={child.href}
+              aria-current={pathname === child.href ? "page" : undefined}
+            >
+              {child.label}
+            </AppLink>
+          ))}
+        </nav>
+      )}
       <div
         key={locationKey}
         className="sr-only"

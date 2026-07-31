@@ -85,6 +85,7 @@ export function ProvidersPage() {
   function refresh() {
     const next = new URLSearchParams(search);
     next.delete("snapshot_at");
+    next.delete("offset");
     navigate(`/system/providers${next.size > 0 ? `?${next.toString()}` : ""}`, {
       replace: true,
     });
@@ -170,12 +171,12 @@ export function ProvidersPage() {
                 tone="incomplete"
               />
               <Metric
-                label="Possible breaches"
+                label="Possible usage ceiling overruns"
                 value={summary.data.breaches.possible}
                 tone="possible"
               />
               <Metric
-                label="Confirmed breaches"
+                label="Confirmed usage ceiling overruns"
                 value={summary.data.breaches.confirmed}
                 tone="confirmed"
               />
@@ -250,10 +251,11 @@ export function ProvidersPage() {
             disabled={draftTerminal === "open"}
           />
           <SelectFilter
-            label="Breach state"
+            label="Usage ceiling state"
             value={draftBreach}
             options={BREACH_STATES}
             onChange={setDraftBreach}
+            optionLabel={usageCeilingOptionLabel}
           />
           <div className="filter-actions provider-filter-actions">
             <button type="submit" className="button button-primary">Apply filters</button>
@@ -269,10 +271,18 @@ export function ProvidersPage() {
         )}
         {attempts.status === "ready" && attempts.data.attempts.length === 0 && (
           <EmptyState
-            title={attempts.data.total === 0 ? "No provider attempts yet" : "No attempts on this page"}
+            title={
+              attempts.data.total === 0
+                ? hasFilters(filters)
+                  ? "No attempts match these filters"
+                  : "No provider attempts yet"
+                : "No attempts on this page"
+            }
             detail={
               attempts.data.total === 0
-                ? "Paid provider work will appear here only after its durable authorization is recorded."
+                ? hasFilters(filters)
+                  ? "Clear a filter to inspect the complete provider journal."
+                  : "Paid provider work will appear here only after its durable authorization is recorded."
                 : "Clear a filter or move to the previous page."
             }
             action={hasFilters(filters) ? (
@@ -361,12 +371,14 @@ function SelectFilter({
   options,
   onChange,
   disabled = false,
+  optionLabel,
 }: {
   readonly label: string;
   readonly value: string;
   readonly options: readonly string[];
   readonly onChange: (value: string) => void;
   readonly disabled?: boolean;
+  readonly optionLabel?: ((value: string) => string) | undefined;
 }) {
   return (
     <label className="field">
@@ -378,7 +390,9 @@ function SelectFilter({
       >
         <option value="">All</option>
         {options.map((option) => (
-          <option key={option} value={option}>{sentenceCase(option)}</option>
+          <option key={option} value={option}>
+            {optionLabel?.(option) ?? sentenceCase(option)}
+          </option>
         ))}
       </select>
     </label>
@@ -388,10 +402,15 @@ function SelectFilter({
 function ProviderAttemptRecord({ attempt }: { readonly attempt: ProviderAttemptSummary }) {
   const state = attempt.terminal_status ?? "open";
   const usage = attempt.usage_status ?? "unresolved";
+  const modelMismatch =
+    attempt.provider === "vertex" &&
+    attempt.model !== null &&
+    attempt.served_model !== null &&
+    attempt.model !== attempt.served_model;
   const classes = [
     "provider-attempt-record",
     attempt.terminal_status === null ? "provider-attempt-open" : "",
-    attempt.breach_status === "confirmed" ? "provider-attempt-breach" : "",
+    attempt.breach_status === "confirmed" || modelMismatch ? "provider-attempt-breach" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -408,7 +427,13 @@ function ProviderAttemptRecord({ attempt }: { readonly attempt: ProviderAttemptS
         <div className="provider-attempt-statuses">
           <StatusPill status={state} />
           <StatusPill status={usage} />
-          <BreachBadge status={attempt.breach_status} />
+          {modelMismatch && (
+            <span className="status-pill status-fault">
+              <span className="status-dot" aria-hidden="true" />
+              Model mismatch
+            </span>
+          )}
+          <UsageCeilingBadge status={attempt.breach_status} />
         </div>
       </header>
       <div className="provider-attempt-body">
@@ -470,13 +495,21 @@ function ProviderAttemptRecord({ attempt }: { readonly attempt: ProviderAttemptS
   );
 }
 
-function BreachBadge({ status }: { readonly status: ProviderBreachStatus }) {
+function UsageCeilingBadge({ status }: { readonly status: ProviderBreachStatus }) {
   return (
     <span className={`breach-badge breach-${status}`}>
       <span aria-hidden="true" />
-      {status === "none" ? "No breach" : `${sentenceCase(status)} breach`}
+      {status === "none"
+        ? "No usage ceiling overrun"
+        : `${sentenceCase(status)} usage ceiling overrun`}
     </span>
   );
+}
+
+function usageCeilingOptionLabel(value: string): string {
+  return value === "none"
+    ? "No overrun"
+    : `${sentenceCase(value)} overrun`;
 }
 
 function providerUsage(attempt: ProviderAttemptSummary): string {

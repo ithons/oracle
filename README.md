@@ -81,8 +81,8 @@ The workbench provides:
   authorization;
 - evaluation cohorts separated by manifest, configuration, observed model, research quality, mode,
   and domain, with honest exclusions and paired market comparisons;
-- a provider journal that distinguishes exact, estimated, unresolved, and potentially breached
-  usage; and
+- a provider journal that distinguishes exact, estimated, and unresolved usage, plus possible or
+  confirmed usage-ceiling overruns; and
 - a custody audit with verified local backups of SQLite state and referenced blobs. Browser restore
   is deliberately unavailable.
 

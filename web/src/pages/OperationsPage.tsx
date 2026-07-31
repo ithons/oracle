@@ -1,6 +1,6 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 
-import { getOperations, getReadiness } from "../api/client";
+import { getOperations } from "../api/client";
 import type { OperationKind, OperationStatus } from "../api/contracts";
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
 import { OperationRow } from "../components/OperationRow";
@@ -33,7 +33,6 @@ export function OperationsPage() {
   const [draftKind, setDraftKind] = useState<OperationKind | "">(filters.kind);
   const [draftStatus, setDraftStatus] = useState<OperationStatus | "">(filters.status);
   const [refresh, setRefresh] = useState(0);
-  const readiness = useApi(getReadiness, "operation-ledger-readiness");
   const operations = useApi(
     (signal) =>
       getOperations(
@@ -111,8 +110,6 @@ export function OperationsPage() {
     operations.status === "ready" &&
     operations.data.offset + operations.data.limit < operations.data.total;
   const filtered = filters.kind !== "" || filters.status !== "";
-  const csrfToken = readiness.status === "ready" ? readiness.data.csrf_token : undefined;
-
   return (
     <>
       <header className="route-header">
@@ -217,7 +214,7 @@ export function OperationsPage() {
               <OperationRow
                 key={operation.id}
                 operation={operation}
-                csrfToken={csrfToken}
+                mode="snapshot"
                 onChanged={refreshOperations}
               />
             ))}

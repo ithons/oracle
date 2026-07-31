@@ -417,6 +417,10 @@ h3 {
   display: none;
 }
 
+.mobile-station-navigation {
+  display: none;
+}
+
 .work-surface {
   grid-row: 2;
   grid-column: 2;
@@ -4973,6 +4977,33 @@ h3 {
   .mobile-system-state.signal-active { color: var(--color-belief); }
   .mobile-system-state.signal-warning { color: var(--color-reveal); }
   .mobile-system-state.signal-fault { color: var(--color-fault); }
+  .mobile-station-navigation {
+    position: sticky;
+    z-index: 30;
+    top: 3.65rem;
+    display: flex;
+    gap: 1.2rem;
+    padding: 0.72rem 1rem;
+    overflow-x: auto;
+    background: color-mix(in srgb, var(--color-canvas) 96%, transparent);
+    border-bottom: 1px solid var(--line-dark);
+  }
+  .mobile-station-navigation a {
+    color: var(--muted);
+    font-family: var(--font-data);
+    font-size: 0.66rem;
+    font-weight: 700;
+    text-decoration: none;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .mobile-station-navigation a[aria-current="page"] {
+    color: var(--color-ink);
+    text-decoration: underline;
+    text-decoration-color: var(--color-reveal);
+    text-decoration-thickness: 0.16em;
+    text-underline-offset: 0.32rem;
+  }
   .section-nav { top: 3.65rem; }
   .work-surface { width: min(calc(100% - 2rem), 88rem); padding: 2.5rem 0 4rem; }
   .page-header,

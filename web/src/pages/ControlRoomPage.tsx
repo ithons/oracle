@@ -325,6 +325,7 @@ export function ControlRoomPage() {
                 <OperationRow
                   key={operation.id}
                   operation={operation}
+                  mode="live"
                   csrfToken={browserCsrfToken}
                   onChanged={refreshOperations}
                 />
