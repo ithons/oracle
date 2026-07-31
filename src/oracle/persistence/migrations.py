@@ -1628,9 +1628,9 @@ def _require_exact_sqlite_table(connection: Connection, table: Table) -> None:
         (table.name,),
     ).scalar_one_or_none()
     expected_table_sql = str(CreateTable(table).compile(dialect=connection.dialect))
-    if not isinstance(existing_table_sql, str) or _normalized_sqlite_ddl(
+    if not isinstance(existing_table_sql, str) or normalize_sqlite_ddl(
         existing_table_sql
-    ) != _normalized_sqlite_ddl(expected_table_sql):
+    ) != normalize_sqlite_ddl(expected_table_sql):
         raise SchemaMigrationError(
             f"SQLite table {table.name!r} has an unexpected definition"
         )
@@ -1652,7 +1652,7 @@ def _require_exact_sqlite_table(connection: Connection, table: Table) -> None:
             f"SQLite table {table.name!r} has an unexpected index set"
         )
     for name, expected_sql in expected_indexes.items():
-        if _normalized_sqlite_ddl(existing_indexes[name]) != _normalized_sqlite_ddl(
+        if normalize_sqlite_ddl(existing_indexes[name]) != normalize_sqlite_ddl(
             expected_sql
         ):
             raise SchemaMigrationError(
@@ -1733,6 +1733,36 @@ def provider_journal_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefiniti
         ),
     )
     return tuple(_sqlite_trigger_definition(statement) for statement in sql)
+
+
+def core_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
+    statements = (
+        _immutable_trigger_sql("outcome_observations", "UPDATE"),
+        _immutable_trigger_sql("outcome_observations", "DELETE"),
+        _immutable_trigger_sql("outcomes", "UPDATE"),
+        _immutable_trigger_sql("outcomes", "DELETE"),
+        "CREATE TRIGGER trg_evaluations_no_insert BEFORE INSERT ON evaluations "
+        "BEGIN SELECT RAISE(ABORT, 'legacy evaluations are read-only'); END",
+        "CREATE TRIGGER trg_evaluations_no_update BEFORE UPDATE ON evaluations "
+        "BEGIN SELECT RAISE(ABORT, 'legacy evaluations are read-only'); END",
+        "CREATE TRIGGER trg_evaluations_no_delete BEFORE DELETE ON evaluations "
+        "BEGIN SELECT RAISE(ABORT, 'legacy evaluations are read-only'); END",
+        _immutable_trigger_sql("evaluation_records", "UPDATE"),
+        _immutable_trigger_sql("evaluation_records", "DELETE"),
+        _immutable_trigger_sql("policy_evaluations", "UPDATE"),
+        _immutable_trigger_sql("policy_evaluations", "DELETE"),
+        _immutable_trigger_sql("operation_events", "UPDATE"),
+        _immutable_trigger_sql("operation_events", "DELETE"),
+        "CREATE TRIGGER trg_operation_events_linear_insert "
+        "BEFORE INSERT ON operation_events WHEN "
+        "NEW.sequence != COALESCE((SELECT MAX(sequence) + 1 FROM operation_events "
+        "WHERE operation_id = NEW.operation_id), 1) OR "
+        "NEW.previous_hash IS NOT (SELECT event_hash FROM operation_events "
+        "WHERE operation_id = NEW.operation_id AND sequence = NEW.sequence - 1) OR "
+        "NEW.event_hash IS NULL OR length(NEW.event_hash) != 64 "
+        "BEGIN SELECT RAISE(ABORT, 'operation event chain is invalid'); END",
+    )
+    return tuple(_sqlite_trigger_definition(statement) for statement in statements)
 
 
 _TERMINAL_RUN_GRAPH_TABLES = (
@@ -1888,16 +1918,50 @@ def _install_validated_sqlite_trigger(
     if existing is None:
         connection.exec_driver_sql(definition.sql)
         return
-    if not isinstance(existing, str) or _normalized_sqlite_ddl(existing) != (
-        _normalized_sqlite_ddl(definition.sql)
+    if not isinstance(existing, str) or normalize_sqlite_ddl(existing) != (
+        normalize_sqlite_ddl(definition.sql)
     ):
         raise SchemaMigrationError(
             f"SQLite trigger {definition.name!r} has an unexpected definition"
         )
 
 
-def _normalized_sqlite_ddl(sql: str) -> str:
-    return " ".join(sql.rstrip(";").split()).casefold()
+def normalize_sqlite_ddl(sql: str) -> str:
+    source = sql.rstrip()
+    if source.endswith(";"):
+        source = source[:-1].rstrip()
+    normalized: list[str] = []
+    pending_space = False
+    index = 0
+    while index < len(source):
+        character = source[index]
+        if character.isspace():
+            pending_space = bool(normalized)
+            index += 1
+            continue
+        if pending_space:
+            normalized.append(" ")
+            pending_space = False
+        if character not in {"'", '"', "`", "["}:
+            normalized.append(character.casefold())
+            index += 1
+            continue
+
+        closing = "]" if character == "[" else character
+        normalized.append(character)
+        index += 1
+        while index < len(source):
+            quoted = source[index]
+            normalized.append(quoted)
+            index += 1
+            if quoted != closing:
+                continue
+            if index < len(source) and source[index] == closing:
+                normalized.append(source[index])
+                index += 1
+                continue
+            break
+    return "".join(normalized)
 
 
 MIGRATIONS = (
