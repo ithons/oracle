@@ -87,6 +87,11 @@ def test_provenance_migration_removes_legacy_guesses() -> None:
             "CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)"
         )
         connection.exec_driver_sql(
+            "CREATE TABLE outcomes (market_ticker VARCHAR(128) PRIMARY KEY, "
+            "resolved_at DATETIME NOT NULL, outcome INTEGER NOT NULL, "
+            "settlement_payload JSON NOT NULL)"
+        )
+        connection.exec_driver_sql(
             "INSERT INTO agents VALUES ('base_rate', 'deterministic-v1')"
         )
         connection.exec_driver_sql(

@@ -107,6 +107,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (4, "truthful_execution_provenance"),
         (5, "research_quality_truth_gate"),
         (6, "durable_operation_lifecycle"),
+        (7, "immutable_outcome_observations"),
     ]
     assert [row.version for row in first] == list(range(1, len(first) + 1))
 
@@ -148,6 +149,11 @@ def test_create_schema_migrates_existing_market_reveals_to_forecast_purpose() ->
         )
         connection.exec_driver_sql(
             "CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE outcomes (market_ticker VARCHAR(128) PRIMARY KEY, "
+            "resolved_at DATETIME NOT NULL, outcome INTEGER NOT NULL, "
+            "settlement_payload JSON NOT NULL)"
         )
 
     create_schema(engine)
@@ -202,6 +208,11 @@ def test_create_schema_adds_research_quality_truth_columns_to_version_four() -> 
         )
         connection.exec_driver_sql(
             "CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE outcomes (market_ticker VARCHAR(128) PRIMARY KEY, "
+            "resolved_at DATETIME NOT NULL, outcome INTEGER NOT NULL, "
+            "settlement_payload JSON NOT NULL)"
         )
 
     create_schema(engine)
@@ -261,6 +272,11 @@ def test_create_schema_adds_operation_lifecycle_to_version_five() -> None:
             ") VALUES ("
             "'legacy-operation', 'forecast', 'failed', 'legacy-key', 'legacy-hash', "
             "'{\"market\":\"KXLEGACY\"}', '2026-01-01')"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE outcomes (market_ticker VARCHAR(128) PRIMARY KEY, "
+            "resolved_at DATETIME NOT NULL, outcome INTEGER NOT NULL, "
+            "settlement_payload JSON NOT NULL)"
         )
 
     create_schema(engine)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from sqlalchemy import (
     Column,
@@ -190,6 +191,155 @@ def _add_operation_lifecycle(connection: Connection) -> None:
     )
 
 
+def _add_outcome_observation_history(connection: Connection) -> None:
+    inspector = inspect(connection)
+    if "outcomes" not in inspector.get_table_names():
+        raise SchemaMigrationError("outcomes is missing from a version 6 database")
+
+    Base.metadata.tables["outcome_observations"].create(connection, checkfirst=True)
+    outcome_columns = {
+        str(column["name"]): column for column in inspector.get_columns("outcomes")
+    }
+    check_names = {
+        str(check["name"])
+        for check in inspector.get_check_constraints("outcomes")
+        if check.get("name") is not None
+    }
+    schema_is_current = (
+        "accepted_observation_id" in outcome_columns
+        and not bool(outcome_columns["accepted_observation_id"]["nullable"])
+        and "accepted_at" in outcome_columns
+        and not bool(outcome_columns["accepted_at"]["nullable"])
+        and "ck_outcome_binary" in check_names
+    )
+
+    migrated_at = utc_now()
+    migrated_at_storage = migrated_at.isoformat()
+    if not schema_is_current:
+        legacy_rows = connection.exec_driver_sql(
+            "SELECT market_ticker, outcome, resolved_at, settlement_payload "
+            "FROM outcomes ORDER BY market_ticker"
+        ).all()
+        normalized_rows: list[tuple[str, int, datetime, object, str]] = []
+        for market_ticker, raw_outcome, raw_resolved_at, settlement_payload in legacy_rows:
+            if type(raw_outcome) is not int or raw_outcome not in {0, 1}:
+                raise SchemaMigrationError(
+                    f"legacy outcome for {market_ticker!r} is not exactly binary: "
+                    f"{raw_outcome!r}"
+                )
+            outcome = raw_outcome
+            resolved_at = _migration_datetime(raw_resolved_at)
+            if resolved_at > migrated_at:
+                raise SchemaMigrationError(
+                    f"legacy outcome for {market_ticker!r} resolves after migration time"
+                )
+            ticker = str(market_ticker)
+            observation_id = f"legacy:{ticker}"
+            normalized_rows.append(
+                (ticker, outcome, resolved_at, settlement_payload, observation_id)
+            )
+            connection.exec_driver_sql(
+                "INSERT INTO outcome_observations ("
+                "id, operation_id, market_ticker, payload_ticker, provider, "
+                "endpoint_tier, attempted_at, fetched_at, http_status, fetch_status, "
+                "provider_status, observed_outcome, provider_resolved_at, "
+                "payload_artifact_hash, disposition, issue"
+                ") VALUES (?, NULL, ?, ?, NULL, NULL, ?, ?, NULL, NULL, "
+                "'legacy_import', ?, ?, NULL, 'accepted', NULL)",
+                (
+                    observation_id,
+                    ticker,
+                    ticker,
+                    migrated_at_storage,
+                    migrated_at_storage,
+                    outcome,
+                    resolved_at.isoformat(),
+                ),
+            )
+
+        connection.exec_driver_sql("DROP TABLE IF EXISTS outcomes_v7")
+        connection.exec_driver_sql(
+            "CREATE TABLE outcomes_v7 ("
+            "market_ticker VARCHAR(128) NOT NULL PRIMARY KEY "
+            "REFERENCES markets(ticker), "
+            "resolved_at DATETIME NOT NULL, "
+            "outcome INTEGER NOT NULL, "
+            "accepted_observation_id VARCHAR(160) NOT NULL "
+            "REFERENCES outcome_observations(id), "
+            "accepted_at DATETIME NOT NULL, "
+            "settlement_payload JSON NOT NULL, "
+            "CONSTRAINT ck_outcome_binary CHECK (outcome IN (0, 1)))"
+        )
+        for ticker, outcome, resolved_at, settlement_payload, observation_id in (
+            normalized_rows
+        ):
+            connection.exec_driver_sql(
+                "INSERT INTO outcomes_v7 ("
+                "market_ticker, resolved_at, outcome, accepted_observation_id, "
+                "accepted_at, settlement_payload"
+                ") VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    ticker,
+                    resolved_at.isoformat(),
+                    outcome,
+                    observation_id,
+                    migrated_at_storage,
+                    settlement_payload if settlement_payload is not None else "{}",
+                ),
+            )
+        connection.exec_driver_sql("DROP TABLE outcomes")
+        connection.exec_driver_sql("ALTER TABLE outcomes_v7 RENAME TO outcomes")
+
+    connection.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_outcomes_accepted_observation_id "
+        "ON outcomes (accepted_observation_id)"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_outcomes_resolved_at ON outcomes (resolved_at)"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_outcomes_accepted_at ON outcomes (accepted_at)"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_outcome_observations_market_attempted "
+        "ON outcome_observations (market_ticker, attempted_at)"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_outcome_observations_disposition "
+        "ON outcome_observations (disposition)"
+    )
+    for table in ("outcome_observations", "outcomes"):
+        connection.exec_driver_sql(
+            f"CREATE TRIGGER IF NOT EXISTS trg_{table}_no_update "
+            f"BEFORE UPDATE ON {table} BEGIN "
+            f"SELECT RAISE(ABORT, '{table} is append-only'); END"
+        )
+        connection.exec_driver_sql(
+            f"CREATE TRIGGER IF NOT EXISTS trg_{table}_no_delete "
+            f"BEFORE DELETE ON {table} BEGIN "
+            f"SELECT RAISE(ABORT, '{table} is append-only'); END"
+        )
+
+
+def _migration_datetime(value: object) -> datetime:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise SchemaMigrationError(
+                f"legacy outcome has an invalid resolution timestamp: {value!r}"
+            ) from exc
+    else:
+        raise SchemaMigrationError(
+            f"legacy outcome has an invalid resolution timestamp: {value!r}"
+        )
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
 MIGRATIONS = (
     Migration(1, "initial_runtime_schema", _create_initial_schema),
     Migration(2, "market_reveal_purpose", _add_market_reveal_purpose),
@@ -201,6 +351,7 @@ MIGRATIONS = (
     Migration(4, "truthful_execution_provenance", _add_truthful_execution_provenance),
     Migration(5, "research_quality_truth_gate", _add_research_quality_truth_gate),
     Migration(6, "durable_operation_lifecycle", _add_operation_lifecycle),
+    Migration(7, "immutable_outcome_observations", _add_outcome_observation_history),
 )
 
 

@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from math import isfinite
 from typing import cast
 
-from sqlalchemy import and_, delete, exists, func, or_, select
+from sqlalchemy import and_, case, delete, exists, func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -14,6 +14,13 @@ from oracle.aggregation.schemas import AggregationResult
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, JsonValue, RecommendationAction, RunStatus, StageStatus
+from oracle.evaluation.outcome_observations import (
+    OutcomeDisposition,
+    OutcomeEndpointTier,
+    OutcomeFetchStatus,
+    OutcomeObservationIssue,
+    OutcomeProvider,
+)
 from oracle.evaluation.policy import (
     PRODUCTION_POLICY_ID,
     TRADE_CANDIDATE_POLICY_ID,
@@ -60,6 +67,7 @@ from oracle.persistence.models import (
     OperationKind,
     OperationRow,
     OperationStatus,
+    OutcomeObservationRow,
     OutcomeRow,
     PolicyDecisionRow,
     PolicyEvaluationRow,
@@ -88,6 +96,71 @@ from oracle.tools.schemas import ToolExecutionResult
 class RunOutcomeCandidate:
     run_id: str
     market_ticker: str
+
+
+@dataclass(frozen=True, slots=True)
+class OutcomeSyncCandidate:
+    market_ticker: str
+    endpoint_tier: OutcomeEndpointTier
+    last_attempted_at: datetime | None
+    earliest_completed_at: datetime
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OutcomeObservationInput:
+    observation_id: str
+    operation_id: str
+    market_ticker: str
+    payload_ticker: str | None
+    provider: OutcomeProvider
+    endpoint_tier: OutcomeEndpointTier
+    attempted_at: datetime
+    fetched_at: datetime | None
+    http_status: int | None
+    fetch_status: OutcomeFetchStatus
+    provider_status: str | None
+    observed_outcome: bool | None
+    provider_resolved_at: datetime | None
+    payload_artifact_hash: str | None
+    disposition: OutcomeDisposition
+    issue: OutcomeObservationIssue | None
+
+
+@dataclass(frozen=True, slots=True)
+class OutcomeObservationRecord:
+    observation_id: str
+    operation_id: str | None
+    market_ticker: str
+    payload_ticker: str | None
+    provider: OutcomeProvider | None
+    endpoint_tier: OutcomeEndpointTier | None
+    attempted_at: datetime
+    fetched_at: datetime | None
+    http_status: int | None
+    fetch_status: OutcomeFetchStatus | None
+    provider_status: str | None
+    observed_outcome: bool | None
+    provider_resolved_at: datetime | None
+    payload_artifact_hash: str | None
+    disposition: OutcomeDisposition
+    issue: OutcomeObservationIssue | None
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptedOutcomeRecord:
+    market_ticker: str
+    outcome: bool
+    resolved_at: datetime
+    accepted_at: datetime
+    accepted_observation_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class OutcomeStatusRecord:
+    market_ticker: str
+    accepted: AcceptedOutcomeRecord | None
+    latest_observation: OutcomeObservationRecord | None
+    observation_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +216,57 @@ class OperationStateError(ValueError):
 
 class OutcomeConflictError(ValueError):
     pass
+
+
+class OutcomeObservationRequiredError(RuntimeError):
+    pass
+
+
+class ArtifactRepository:
+    def __init__(self, session: Session, blob_store: BlobStore) -> None:
+        self._session = session
+        self._blob_store = blob_store
+
+    def register_blob(
+        self,
+        digest: str,
+        *,
+        content_type: str,
+        created_at: datetime,
+    ) -> str:
+        _require_sha256("artifact digest", digest)
+        _require_nonempty("artifact content type", content_type)
+        if len(content_type) > 128:
+            raise ValueError("artifact content type must not exceed 128 characters")
+        created_at_utc = _require_aware_utc("artifact created_at", created_at)
+        byte_count = self._blob_store.byte_count(digest)
+        existing = next(
+            (
+                row
+                for row in self._session.new
+                if isinstance(row, ArtifactRow) and row.sha256 == digest
+            ),
+            None,
+        ) or self._session.get(ArtifactRow, digest)
+        if existing is not None:
+            if (
+                existing.content_type != content_type
+                or existing.byte_count != byte_count
+            ):
+                raise ValueError(
+                    f"artifact {digest!r} is already registered with different metadata"
+                )
+            return digest
+        self._session.add(
+            ArtifactRow(
+                sha256=digest,
+                content_type=content_type,
+                byte_count=byte_count,
+                created_at=created_at_utc,
+            )
+        )
+        self._session.flush()
+        return digest
 
 
 class ConfigSnapshotRepository:
@@ -1582,33 +1706,521 @@ class MarketSnapshotRepository:
         self._session.flush()
 
 
+class OutcomeRepository:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def append_observation(
+        self,
+        observation: OutcomeObservationInput,
+    ) -> OutcomeObservationRecord:
+        candidate = _validated_outcome_observation(observation)
+        self._session.flush()
+        if self._session.get(MarketRow, candidate.market_ticker) is None:
+            raise ValueError(f"unknown market: {candidate.market_ticker}")
+        if candidate.operation_id is not None:
+            operation = self._session.get(OperationRow, candidate.operation_id)
+            if operation is None:
+                raise ValueError(f"unknown operation: {candidate.operation_id}")
+            if OperationKind(operation.kind) is not OperationKind.OUTCOME_SYNC:
+                raise ValueError("outcome observations require an outcome_sync operation")
+        if (
+            candidate.payload_artifact_hash is not None
+            and self._session.get(ArtifactRow, candidate.payload_artifact_hash) is None
+        ):
+            raise ValueError(
+                f"unknown payload artifact: {candidate.payload_artifact_hash}"
+            )
+
+        existing = self._observation_for_id(candidate.observation_id)
+        if existing is not None:
+            stored = _outcome_observation_record(existing)
+            if stored != candidate:
+                raise OutcomeConflictError(
+                    f"outcome observation {candidate.observation_id!r} already exists "
+                    "with different immutable fields"
+                )
+            return stored
+        logical_existing = self._observation_for_operation_market(
+            candidate.operation_id,
+            candidate.market_ticker,
+        )
+        if logical_existing is not None:
+            stored = _outcome_observation_record(logical_existing)
+            if not _same_logical_observation(stored, candidate):
+                raise OutcomeConflictError(
+                    f"operation {candidate.operation_id!r} already observed market "
+                    f"{candidate.market_ticker!r} with different immutable fields"
+                )
+            return stored
+
+        row = OutcomeObservationRow(
+            id=candidate.observation_id,
+            operation_id=candidate.operation_id,
+            market_ticker=candidate.market_ticker,
+            payload_ticker=candidate.payload_ticker,
+            provider=candidate.provider.value if candidate.provider is not None else None,
+            endpoint_tier=(
+                candidate.endpoint_tier.value
+                if candidate.endpoint_tier is not None
+                else None
+            ),
+            attempted_at=candidate.attempted_at,
+            fetched_at=candidate.fetched_at,
+            http_status=candidate.http_status,
+            fetch_status=(
+                candidate.fetch_status.value if candidate.fetch_status is not None else None
+            ),
+            provider_status=candidate.provider_status,
+            observed_outcome=(
+                int(candidate.observed_outcome)
+                if candidate.observed_outcome is not None
+                else None
+            ),
+            provider_resolved_at=candidate.provider_resolved_at,
+            payload_artifact_hash=candidate.payload_artifact_hash,
+            disposition=candidate.disposition.value,
+            issue=candidate.issue.value if candidate.issue is not None else None,
+        )
+        self._session.add(row)
+        self._session.flush()
+        return _outcome_observation_record(row)
+
+    def accept_outcome(
+        self,
+        observation_id: str,
+        *,
+        market_ticker: str,
+        accepted_at: datetime,
+    ) -> AcceptedOutcomeRecord:
+        accepted_at_utc = _require_aware_utc("accepted_at", accepted_at)
+        row = self._observation_for_id(observation_id)
+        if row is None:
+            raise ValueError(f"unknown outcome observation: {observation_id}")
+        observation = _outcome_observation_record(row)
+        if observation.market_ticker != market_ticker:
+            raise OutcomeConflictError(
+                f"observation {observation_id!r} belongs to "
+                f"{observation.market_ticker!r}, not {market_ticker!r}"
+            )
+        if (
+            observation.disposition is not OutcomeDisposition.ACCEPTED
+            or observation.observed_outcome is None
+            or observation.provider_resolved_at is None
+            or observation.fetched_at is None
+        ):
+            raise ValueError(
+                f"observation {observation_id!r} is not eligible to become accepted truth"
+            )
+        if observation.fetched_at > accepted_at_utc:
+            raise ValueError("accepted_at must not precede the observation fetch")
+
+        existing = self._outcome_for_market(market_ticker)
+        if existing is not None:
+            accepted = _accepted_outcome_record(existing)
+            if accepted.accepted_observation_id == observation_id:
+                return accepted
+            if (
+                accepted.outcome == observation.observed_outcome
+                and accepted.resolved_at == observation.provider_resolved_at
+            ):
+                return accepted
+            raise OutcomeConflictError(
+                f"market {market_ticker!r} already has accepted outcome "
+                f"{accepted.outcome} at {accepted.resolved_at.isoformat()}; refusing "
+                f"conflicting outcome {observation.observed_outcome} at "
+                f"{observation.provider_resolved_at.isoformat()}"
+            )
+
+        if (
+            observation.operation_id is None
+            or observation.provider is None
+            or observation.endpoint_tier is None
+            or observation.fetch_status is not OutcomeFetchStatus.FETCHED
+            or observation.payload_artifact_hash is None
+            or self._session.get(ArtifactRow, observation.payload_artifact_hash) is None
+        ):
+            raise ValueError(
+                f"observation {observation_id!r} lacks artifact-backed provider provenance"
+            )
+        outcome = OutcomeRow(
+            market_ticker=market_ticker,
+            resolved_at=observation.provider_resolved_at,
+            outcome=int(observation.observed_outcome),
+            accepted_observation_id=observation_id,
+            accepted_at=accepted_at_utc,
+            settlement_payload={},
+        )
+        self._session.add(outcome)
+        self._session.flush()
+        return _accepted_outcome_record(outcome)
+
+    def append_and_accept_outcome(
+        self,
+        observation: OutcomeObservationInput,
+        *,
+        accepted_at: datetime,
+    ) -> tuple[OutcomeObservationRecord, AcceptedOutcomeRecord]:
+        with self._session.begin_nested():
+            stored = self.append_observation(observation)
+            accepted = self.accept_outcome(
+                stored.observation_id,
+                market_ticker=stored.market_ticker,
+                accepted_at=accepted_at,
+            )
+        return stored, accepted
+
+    def get_observation(self, observation_id: str) -> OutcomeObservationRecord | None:
+        row = self._observation_for_id(observation_id)
+        return _outcome_observation_record(row) if row is not None else None
+
+    def list_observations(
+        self,
+        *,
+        market_ticker: str | None = None,
+        operation_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[OutcomeObservationRecord, ...]:
+        _validate_page(limit=limit, offset=offset)
+        statement = select(OutcomeObservationRow)
+        if market_ticker is not None:
+            statement = statement.where(
+                OutcomeObservationRow.market_ticker == market_ticker
+            )
+        if operation_id is not None:
+            statement = statement.where(OutcomeObservationRow.operation_id == operation_id)
+        rows = self._session.scalars(
+            statement.order_by(
+                OutcomeObservationRow.attempted_at.desc(),
+                OutcomeObservationRow.id.desc(),
+            )
+            .limit(limit)
+            .offset(offset)
+        )
+        return tuple(_outcome_observation_record(row) for row in rows)
+
+    def get_accepted_outcome(self, market_ticker: str) -> AcceptedOutcomeRecord | None:
+        row = self._outcome_for_market(market_ticker)
+        return _accepted_outcome_record(row) if row is not None else None
+
+    def get_status(self, market_ticker: str) -> OutcomeStatusRecord | None:
+        accepted = self.get_accepted_outcome(market_ticker)
+        latest = self._session.scalar(
+            select(OutcomeObservationRow)
+            .where(OutcomeObservationRow.market_ticker == market_ticker)
+            .order_by(
+                OutcomeObservationRow.attempted_at.desc(),
+                OutcomeObservationRow.id.desc(),
+            )
+            .limit(1)
+        )
+        count = self._session.scalar(
+            select(func.count())
+            .select_from(OutcomeObservationRow)
+            .where(OutcomeObservationRow.market_ticker == market_ticker)
+        )
+        if accepted is None and latest is None:
+            return None
+        return OutcomeStatusRecord(
+            market_ticker=market_ticker,
+            accepted=accepted,
+            latest_observation=(
+                _outcome_observation_record(latest) if latest is not None else None
+            ),
+            observation_count=int(count or 0),
+        )
+
+    def list_statuses(
+        self,
+        *,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[OutcomeStatusRecord, ...]:
+        _validate_page(limit=limit, offset=offset)
+        tickers = self._session.scalars(
+            select(OutcomeObservationRow.market_ticker)
+            .distinct()
+            .order_by(OutcomeObservationRow.market_ticker)
+            .limit(limit)
+            .offset(offset)
+        )
+        statuses = (self.get_status(ticker) for ticker in tickers)
+        return tuple(status for status in statuses if status is not None)
+
+    def list_sync_candidates(
+        self,
+        *,
+        limit: int = 100,
+    ) -> tuple[OutcomeSyncCandidate, ...]:
+        _validate_outcome_query_limit(limit)
+        effective_completed_at = func.coalesce(
+            ForecastRunRow.completed_at,
+            ForecastRunRow.created_at,
+        )
+        completed_markets = (
+            select(
+                ForecastRunRow.market_ticker.label("market_ticker"),
+                func.min(effective_completed_at).label("earliest_completed_at"),
+            )
+            .where(
+                ForecastRunRow.status == RunStatus.COMPLETED.value,
+                ForecastRunRow.market_ticker.is_not(None),
+            )
+            .group_by(ForecastRunRow.market_ticker)
+            .subquery()
+        )
+        observation_history = (
+            select(
+                OutcomeObservationRow.market_ticker.label("market_ticker"),
+                func.max(OutcomeObservationRow.attempted_at).label(
+                    "last_attempted_at"
+                ),
+                func.max(
+                    case(
+                        (
+                            OutcomeObservationRow.endpoint_tier
+                            == OutcomeEndpointTier.HISTORICAL.value,
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("has_historical_attempt"),
+                func.max(
+                    case(
+                        (
+                            and_(
+                                OutcomeObservationRow.endpoint_tier
+                                == OutcomeEndpointTier.LIVE.value,
+                                OutcomeObservationRow.http_status == 404,
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("has_live_not_found"),
+            )
+            .group_by(OutcomeObservationRow.market_ticker)
+            .subquery()
+        )
+        market_ticker = completed_markets.c.market_ticker
+        has_accepted_outcome = exists(
+            select(OutcomeRow.market_ticker).where(
+                OutcomeRow.market_ticker == market_ticker
+            )
+        )
+        has_accepted_observation = exists(
+            select(OutcomeObservationRow.id).where(
+                OutcomeObservationRow.market_ticker == market_ticker,
+                OutcomeObservationRow.disposition == OutcomeDisposition.ACCEPTED.value,
+            )
+        )
+        statement = (
+            select(
+                market_ticker,
+                completed_markets.c.earliest_completed_at,
+                observation_history.c.last_attempted_at,
+                observation_history.c.has_historical_attempt,
+                observation_history.c.has_live_not_found,
+            )
+            .outerjoin(
+                observation_history,
+                observation_history.c.market_ticker == market_ticker,
+            )
+            .where(~has_accepted_outcome, ~has_accepted_observation)
+            .order_by(
+                case(
+                    (observation_history.c.last_attempted_at.is_(None), 0),
+                    else_=1,
+                ),
+                observation_history.c.last_attempted_at,
+                completed_markets.c.earliest_completed_at,
+                market_ticker,
+            )
+            .limit(limit)
+        )
+        rows = self._session.execute(statement).tuples()
+        return tuple(
+            OutcomeSyncCandidate(
+                market_ticker=str(row.market_ticker),
+                endpoint_tier=(
+                    OutcomeEndpointTier.HISTORICAL
+                    if bool(row.has_historical_attempt) or bool(row.has_live_not_found)
+                    else OutcomeEndpointTier.LIVE
+                ),
+                last_attempted_at=_optional_stored_utc(row.last_attempted_at),
+                earliest_completed_at=_stored_utc(row.earliest_completed_at),
+            )
+            for row in rows
+        )
+
+    def list_pending_acceptance_observations(
+        self,
+        *,
+        limit: int = 100,
+    ) -> tuple[OutcomeObservationRecord, ...]:
+        _validate_outcome_query_limit(limit)
+        accepted_outcome_exists = exists(
+            select(OutcomeRow.market_ticker).where(
+                OutcomeRow.market_ticker == OutcomeObservationRow.market_ticker
+            )
+        )
+        rows = self._session.scalars(
+            select(OutcomeObservationRow)
+            .where(
+                OutcomeObservationRow.disposition == OutcomeDisposition.ACCEPTED.value,
+                OutcomeObservationRow.operation_id.is_not(None),
+                OutcomeObservationRow.provider.is_not(None),
+                OutcomeObservationRow.endpoint_tier.is_not(None),
+                OutcomeObservationRow.fetch_status == OutcomeFetchStatus.FETCHED.value,
+                OutcomeObservationRow.payload_ticker
+                == OutcomeObservationRow.market_ticker,
+                OutcomeObservationRow.fetched_at.is_not(None),
+                OutcomeObservationRow.observed_outcome.is_not(None),
+                OutcomeObservationRow.provider_resolved_at.is_not(None),
+                OutcomeObservationRow.payload_artifact_hash.is_not(None),
+                OutcomeObservationRow.issue.is_(None),
+                ~accepted_outcome_exists,
+            )
+            .order_by(
+                OutcomeObservationRow.attempted_at,
+                OutcomeObservationRow.id,
+            )
+            .limit(limit)
+        )
+        return tuple(_outcome_observation_record(row) for row in rows)
+
+    def list_completed_runs_for_market(
+        self,
+        market_ticker: str,
+    ) -> tuple[RunOutcomeCandidate, ...]:
+        _require_nonempty("market ticker", market_ticker)
+        rows = self._session.execute(
+            select(ForecastRunRow.id, ForecastRunRow.market_ticker)
+            .where(
+                ForecastRunRow.status == RunStatus.COMPLETED.value,
+                ForecastRunRow.market_ticker == market_ticker,
+            )
+            .order_by(
+                func.coalesce(
+                    ForecastRunRow.completed_at,
+                    ForecastRunRow.created_at,
+                ),
+                ForecastRunRow.created_at,
+                ForecastRunRow.id,
+            )
+        ).tuples()
+        return tuple(
+            RunOutcomeCandidate(run_id=run_id, market_ticker=stored_ticker)
+            for run_id, stored_ticker in rows
+            if stored_ticker is not None
+        )
+
+    def list_evaluation_debt_markets(
+        self,
+        *,
+        limit: int = 100,
+    ) -> tuple[str, ...]:
+        _validate_outcome_query_limit(limit)
+        has_accepted_outcome = exists(
+            select(OutcomeRow.market_ticker).where(
+                OutcomeRow.market_ticker == ForecastRunRow.market_ticker
+            )
+        )
+        missing_forecast_evaluation = ~exists(
+            select(EvaluationRow.id).where(
+                EvaluationRow.run_id == ForecastRunRow.id
+            )
+        )
+        unevaluated_policy_decision = exists(
+            select(PolicyDecisionRow.id).where(
+                PolicyDecisionRow.run_id == ForecastRunRow.id,
+                ~exists(
+                    select(PolicyEvaluationRow.decision_id).where(
+                        PolicyEvaluationRow.decision_id == PolicyDecisionRow.id
+                    )
+                ),
+            )
+        )
+        effective_completed_at = func.coalesce(
+            ForecastRunRow.completed_at,
+            ForecastRunRow.created_at,
+        )
+        rows = self._session.execute(
+            select(
+                ForecastRunRow.market_ticker,
+                func.min(effective_completed_at).label("oldest_debt_at"),
+            )
+            .where(
+                ForecastRunRow.status == RunStatus.COMPLETED.value,
+                ForecastRunRow.market_ticker.is_not(None),
+                has_accepted_outcome,
+                or_(missing_forecast_evaluation, unevaluated_policy_decision),
+            )
+            .group_by(ForecastRunRow.market_ticker)
+            .order_by("oldest_debt_at", ForecastRunRow.market_ticker)
+            .limit(limit)
+        ).tuples()
+        return tuple(ticker for ticker, _ in rows if ticker is not None)
+
+    def _observation_for_id(self, observation_id: str) -> OutcomeObservationRow | None:
+        pending = next(
+            (
+                row
+                for row in self._session.new
+                if isinstance(row, OutcomeObservationRow) and row.id == observation_id
+            ),
+            None,
+        )
+        return pending or self._session.get(OutcomeObservationRow, observation_id)
+
+    def _observation_for_operation_market(
+        self,
+        operation_id: str | None,
+        market_ticker: str,
+    ) -> OutcomeObservationRow | None:
+        if operation_id is None:
+            return None
+        pending = next(
+            (
+                row
+                for row in self._session.new
+                if isinstance(row, OutcomeObservationRow)
+                and row.operation_id == operation_id
+                and row.market_ticker == market_ticker
+            ),
+            None,
+        )
+        if pending is not None:
+            return pending
+        return self._session.scalar(
+            select(OutcomeObservationRow).where(
+                OutcomeObservationRow.operation_id == operation_id,
+                OutcomeObservationRow.market_ticker == market_ticker,
+            )
+        )
+
+    def _outcome_for_market(self, market_ticker: str) -> OutcomeRow | None:
+        pending = next(
+            (
+                row
+                for row in self._session.new
+                if isinstance(row, OutcomeRow) and row.market_ticker == market_ticker
+            ),
+            None,
+        )
+        return pending or self._session.get(OutcomeRow, market_ticker)
+
+
 class EvaluationRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
 
     def save_outcome(self, outcome: MarketOutcome) -> None:
-        existing = next(
-            (
-                row
-                for row in self._session.new
-                if isinstance(row, OutcomeRow) and row.market_ticker == outcome.market_ticker
-            ),
-            None,
-        ) or self._session.get(OutcomeRow, outcome.market_ticker)
-        if existing is not None:
-            if bool(existing.outcome) != outcome.outcome:
-                raise OutcomeConflictError(
-                    f"market {outcome.market_ticker!r} already has outcome "
-                    f"{bool(existing.outcome)}; refusing conflicting outcome {outcome.outcome}"
-                )
-            return
-        self._session.add(
-            OutcomeRow(
-                market_ticker=outcome.market_ticker,
-                resolved_at=outcome.resolved_at,
-                outcome=int(outcome.outcome),
-                settlement_payload=_json_object(outcome.settlement_payload),
-            )
+        del outcome
+        raise OutcomeObservationRequiredError(
+            "direct outcome writes are disabled; persist an artifact-backed observation "
+            "and accept it through OutcomeRepository"
         )
 
     def list_completed_runs(self, *, limit: int = 100) -> tuple[RunOutcomeCandidate, ...]:
@@ -2838,11 +3450,300 @@ def _recommendation_rejection_reason(row: RecommendationRow) -> str | None:
     return reason if isinstance(reason, str) else None
 
 
+def _validated_outcome_observation(
+    observation: OutcomeObservationInput,
+) -> OutcomeObservationRecord:
+    _require_nonempty("observation ID", observation.observation_id)
+    _require_nonempty("market ticker", observation.market_ticker)
+    if len(observation.observation_id) > 160:
+        raise ValueError("observation ID must not exceed 160 characters")
+    if len(observation.market_ticker) > 128:
+        raise ValueError("market ticker must not exceed 128 characters")
+    if observation.payload_ticker is not None and len(observation.payload_ticker) > 128:
+        raise ValueError("payload ticker must not exceed 128 characters")
+    if observation.operation_id is None:
+        raise ValueError("new outcome observations require an operation ID")
+    _require_nonempty("operation ID", observation.operation_id)
+    if len(observation.operation_id) > 64:
+        raise ValueError("operation ID must not exceed 64 characters")
+    if observation.provider_status is not None and len(observation.provider_status) > 128:
+        raise ValueError("provider status must not exceed 128 characters")
+
+    provider = OutcomeProvider(observation.provider)
+    endpoint_tier = OutcomeEndpointTier(observation.endpoint_tier)
+    fetch_status = OutcomeFetchStatus(observation.fetch_status)
+    disposition = OutcomeDisposition(observation.disposition)
+    issue = (
+        OutcomeObservationIssue(observation.issue)
+        if observation.issue is not None
+        else None
+    )
+    attempted_at = _require_aware_utc("attempted_at", observation.attempted_at)
+    fetched_at = _optional_aware_utc("fetched_at", observation.fetched_at)
+    provider_resolved_at = _optional_aware_utc(
+        "provider_resolved_at",
+        observation.provider_resolved_at,
+    )
+    if fetched_at is not None and attempted_at > fetched_at:
+        raise ValueError("attempted_at must not follow fetched_at")
+    if provider_resolved_at is not None and fetched_at is None:
+        raise ValueError("provider_resolved_at requires fetched_at")
+
+    http_status = observation.http_status
+    if http_status is not None and (
+        type(http_status) is not int or not 100 <= http_status <= 599
+    ):
+        raise ValueError("http_status must be an integer from 100 through 599")
+    artifact_hash = observation.payload_artifact_hash
+    if artifact_hash is not None:
+        _require_sha256("payload_artifact_hash", artifact_hash)
+
+    if fetch_status is OutcomeFetchStatus.FETCH_ERROR:
+        if fetched_at is not None or http_status is not None or artifact_hash is not None:
+            raise ValueError("fetch_error observations cannot claim an HTTP response")
+    else:
+        if fetched_at is None or http_status is None or artifact_hash is None:
+            raise ValueError(
+                "HTTP outcome observations require fetched_at, http_status, and an artifact"
+            )
+    if fetch_status is OutcomeFetchStatus.FETCHED and not 200 <= cast(int, http_status) < 300:
+        raise ValueError("fetched observations require a successful HTTP status")
+    if fetch_status is OutcomeFetchStatus.NOT_FOUND and http_status != 404:
+        raise ValueError("not_found observations require HTTP 404")
+    if fetch_status is OutcomeFetchStatus.HTTP_ERROR and (
+        http_status == 404 or (http_status is not None and 200 <= http_status < 300)
+    ):
+        raise ValueError("http_error observations require a non-success status other than 404")
+
+    expected_dispositions = {
+        OutcomeFetchStatus.FETCHED: {
+            OutcomeDisposition.ACCEPTED,
+            OutcomeDisposition.REJECTED,
+            OutcomeDisposition.UNRESOLVED,
+        },
+        OutcomeFetchStatus.NOT_FOUND: {OutcomeDisposition.NOT_FOUND},
+        OutcomeFetchStatus.HTTP_ERROR: {OutcomeDisposition.FETCH_FAILED},
+        OutcomeFetchStatus.FETCH_ERROR: {OutcomeDisposition.FETCH_FAILED},
+    }
+    if disposition not in expected_dispositions[fetch_status]:
+        raise ValueError(
+            f"disposition {disposition.value!r} is inconsistent with "
+            f"fetch status {fetch_status.value!r}"
+        )
+    expected_transport_issues = {
+        OutcomeFetchStatus.NOT_FOUND: OutcomeObservationIssue.NOT_FOUND,
+        OutcomeFetchStatus.HTTP_ERROR: OutcomeObservationIssue.HTTP_ERROR,
+        OutcomeFetchStatus.FETCH_ERROR: OutcomeObservationIssue.FETCH_ERROR,
+    }
+    expected_issue = expected_transport_issues.get(fetch_status)
+    if expected_issue is not None and issue is not expected_issue:
+        raise ValueError(
+            f"fetch status {fetch_status.value!r} requires issue {expected_issue.value!r}"
+        )
+    if fetch_status is OutcomeFetchStatus.FETCHED:
+        fetched_issues: dict[
+            OutcomeDisposition,
+            set[OutcomeObservationIssue | None],
+        ] = {
+            OutcomeDisposition.ACCEPTED: {None},
+            OutcomeDisposition.UNRESOLVED: {
+                OutcomeObservationIssue.NOT_FINALIZED,
+            },
+            OutcomeDisposition.REJECTED: {
+                OutcomeObservationIssue.INVALID_PAYLOAD,
+                OutcomeObservationIssue.TICKER_MISMATCH,
+                OutcomeObservationIssue.INVALID_RESULT,
+                OutcomeObservationIssue.INVALID_SETTLEMENT_TIME,
+                OutcomeObservationIssue.SETTLEMENT_AFTER_FETCH,
+            },
+        }
+        if issue not in fetched_issues[disposition]:
+            raise ValueError(
+                f"disposition {disposition.value!r} is inconsistent with issue "
+                f"{(issue.value if issue is not None else None)!r}"
+            )
+
+    observed_outcome = observation.observed_outcome
+    if observed_outcome is not None and type(observed_outcome) is not bool:
+        raise ValueError("observed_outcome must use exact binary boolean semantics")
+    if disposition is OutcomeDisposition.ACCEPTED:
+        if observation.payload_ticker != observation.market_ticker:
+            raise ValueError("accepted observations require an exact payload ticker match")
+        if observation.provider_status != "finalized":
+            raise ValueError("accepted observations require finalized provider status")
+        if (
+            observed_outcome is None
+            or provider_resolved_at is None
+            or fetched_at is None
+            or issue is not None
+        ):
+            raise ValueError(
+                "accepted observations require outcome, resolution, fetch time, and no issue"
+            )
+    elif observed_outcome is not None:
+        raise ValueError("non-accepted observations cannot carry observed truth")
+    if (
+        disposition is OutcomeDisposition.UNRESOLVED
+        and observation.provider_status == "finalized"
+    ):
+        raise ValueError("unresolved observations cannot claim finalized provider status")
+
+    ticker_mismatch = observation.payload_ticker not in {
+        None,
+        observation.market_ticker,
+    }
+    if ticker_mismatch != (issue is OutcomeObservationIssue.TICKER_MISMATCH):
+        raise ValueError("payload ticker mismatches must be retained as rejected observations")
+    settlement_after_fetch = (
+        provider_resolved_at is not None
+        and fetched_at is not None
+        and provider_resolved_at > fetched_at
+    )
+    if issue is OutcomeObservationIssue.SETTLEMENT_AFTER_FETCH and not settlement_after_fetch:
+        raise ValueError(
+            "settlement_after_fetch issue requires a resolution after the fetch"
+        )
+    if disposition is OutcomeDisposition.ACCEPTED and settlement_after_fetch:
+        raise ValueError("accepted observations cannot resolve after their fetch")
+
+    return OutcomeObservationRecord(
+        observation_id=observation.observation_id,
+        operation_id=observation.operation_id,
+        market_ticker=observation.market_ticker,
+        payload_ticker=observation.payload_ticker,
+        provider=provider,
+        endpoint_tier=endpoint_tier,
+        attempted_at=attempted_at,
+        fetched_at=fetched_at,
+        http_status=http_status,
+        fetch_status=fetch_status,
+        provider_status=observation.provider_status,
+        observed_outcome=observed_outcome,
+        provider_resolved_at=provider_resolved_at,
+        payload_artifact_hash=artifact_hash,
+        disposition=disposition,
+        issue=issue,
+    )
+
+
+def _outcome_observation_record(row: OutcomeObservationRow) -> OutcomeObservationRecord:
+    return OutcomeObservationRecord(
+        observation_id=row.id,
+        operation_id=row.operation_id,
+        market_ticker=row.market_ticker,
+        payload_ticker=row.payload_ticker,
+        provider=OutcomeProvider(row.provider) if row.provider is not None else None,
+        endpoint_tier=(
+            OutcomeEndpointTier(row.endpoint_tier)
+            if row.endpoint_tier is not None
+            else None
+        ),
+        attempted_at=_stored_utc(row.attempted_at),
+        fetched_at=_optional_stored_utc(row.fetched_at),
+        http_status=row.http_status,
+        fetch_status=(
+            OutcomeFetchStatus(row.fetch_status)
+            if row.fetch_status is not None
+            else None
+        ),
+        provider_status=row.provider_status,
+        observed_outcome=_optional_binary(row.observed_outcome),
+        provider_resolved_at=_optional_stored_utc(row.provider_resolved_at),
+        payload_artifact_hash=row.payload_artifact_hash,
+        disposition=OutcomeDisposition(row.disposition),
+        issue=(
+            OutcomeObservationIssue(row.issue) if row.issue is not None else None
+        ),
+    )
+
+
+def _accepted_outcome_record(row: OutcomeRow) -> AcceptedOutcomeRecord:
+    return AcceptedOutcomeRecord(
+        market_ticker=row.market_ticker,
+        outcome=_binary(row.outcome, label="accepted outcome"),
+        resolved_at=_stored_utc(row.resolved_at),
+        accepted_at=_stored_utc(row.accepted_at),
+        accepted_observation_id=row.accepted_observation_id,
+    )
+
+
+def _same_logical_observation(
+    left: OutcomeObservationRecord,
+    right: OutcomeObservationRecord,
+) -> bool:
+    return (
+        left.operation_id,
+        left.market_ticker,
+        left.payload_ticker,
+        left.provider,
+        left.endpoint_tier,
+        left.attempted_at,
+        left.fetched_at,
+        left.http_status,
+        left.fetch_status,
+        left.provider_status,
+        left.observed_outcome,
+        left.provider_resolved_at,
+        left.payload_artifact_hash,
+        left.disposition,
+        left.issue,
+    ) == (
+        right.operation_id,
+        right.market_ticker,
+        right.payload_ticker,
+        right.provider,
+        right.endpoint_tier,
+        right.attempted_at,
+        right.fetched_at,
+        right.http_status,
+        right.fetch_status,
+        right.provider_status,
+        right.observed_outcome,
+        right.provider_resolved_at,
+        right.payload_artifact_hash,
+        right.disposition,
+        right.issue,
+    )
+
+
+def _require_aware_utc(label: str, value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{label} must be timezone-aware")
+    return value.astimezone(UTC)
+
+
+def _optional_aware_utc(label: str, value: datetime | None) -> datetime | None:
+    return _require_aware_utc(label, value) if value is not None else None
+
+
+def _stored_utc(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _optional_stored_utc(value: datetime | None) -> datetime | None:
+    return _stored_utc(value) if value is not None else None
+
+
+def _binary(value: int, *, label: str) -> bool:
+    if value not in {0, 1}:
+        raise OutcomeConflictError(f"{label} is not exactly binary: {value!r}")
+    return bool(value)
+
+
+def _optional_binary(value: int | None) -> bool | None:
+    return _binary(value, label="observed outcome") if value is not None else None
+
+
 def _outcome_row_payload(row: OutcomeRow) -> dict[str, JsonValue]:
+    accepted = _accepted_outcome_record(row)
     return {
-        "market_ticker": row.market_ticker,
-        "resolved_at": _iso_or_none(row.resolved_at),
-        "outcome": bool(row.outcome),
+        "market_ticker": accepted.market_ticker,
+        "resolved_at": accepted.resolved_at.isoformat(),
+        "outcome": accepted.outcome,
+        "accepted_at": accepted.accepted_at.isoformat(),
+        "accepted_observation_id": accepted.accepted_observation_id,
         "settlement_payload": _json_value(row.settlement_payload),
     }
 
@@ -2884,6 +3785,20 @@ def _json_diagnostics(value: object) -> dict[str, JsonValue]:
 def _require_nonempty(label: str, value: str) -> None:
     if not value.strip():
         raise ValueError(f"{label} must not be empty")
+
+
+def _require_sha256(label: str, value: str) -> None:
+    if (
+        len(value) != 64
+        or value.casefold() != value
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise ValueError(f"{label} must be a lowercase SHA-256 digest")
+
+
+def _validate_outcome_query_limit(limit: int) -> None:
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("limit must be an integer from 1 through 100")
 
 
 def _validate_page(*, limit: int, offset: int) -> None:

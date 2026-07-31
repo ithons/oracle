@@ -500,12 +500,93 @@ class PolicyEvaluationRow(Base):
     hit: Mapped[int | None] = mapped_column(Integer)
 
 
+class OutcomeObservationRow(Base):
+    __tablename__ = "outcome_observations"
+    __table_args__ = (
+        UniqueConstraint(
+            "operation_id",
+            "market_ticker",
+            name="uq_outcome_observation_operation_market",
+        ),
+        CheckConstraint(
+            "http_status IS NULL OR (http_status >= 100 AND http_status <= 599)",
+            name="ck_outcome_observation_http_status",
+        ),
+        CheckConstraint(
+            "observed_outcome IS NULL OR observed_outcome IN (0, 1)",
+            name="ck_outcome_observation_binary",
+        ),
+        CheckConstraint(
+            "provider IS NULL OR provider IN ('kalshi')",
+            name="ck_outcome_observation_provider",
+        ),
+        CheckConstraint(
+            "endpoint_tier IS NULL OR endpoint_tier IN ('live', 'historical')",
+            name="ck_outcome_observation_endpoint_tier",
+        ),
+        CheckConstraint(
+            "fetch_status IS NULL OR fetch_status IN "
+            "('fetched', 'not_found', 'http_error', 'fetch_error')",
+            name="ck_outcome_observation_fetch_status",
+        ),
+        CheckConstraint(
+            "disposition IN ('accepted', 'unresolved', 'not_found', 'rejected', "
+            "'fetch_failed')",
+            name="ck_outcome_observation_disposition",
+        ),
+        CheckConstraint(
+            "issue IS NULL OR issue IN ("
+            "'not_found', 'http_error', 'fetch_error', 'invalid_payload', "
+            "'ticker_mismatch', 'not_finalized', 'invalid_result', "
+            "'invalid_settlement_time', 'settlement_after_fetch')",
+            name="ck_outcome_observation_issue",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(160), primary_key=True)
+    operation_id: Mapped[str | None] = mapped_column(
+        ForeignKey("operations.id"),
+        index=True,
+    )
+    market_ticker: Mapped[str] = mapped_column(ForeignKey("markets.ticker"), index=True)
+    payload_ticker: Mapped[str | None] = mapped_column(String(128), index=True)
+    provider: Mapped[str | None] = mapped_column(String(64), index=True)
+    endpoint_tier: Mapped[str | None] = mapped_column(String(32), index=True)
+    attempted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    fetch_status: Mapped[str | None] = mapped_column(String(32), index=True)
+    provider_status: Mapped[str | None] = mapped_column(String(128))
+    observed_outcome: Mapped[int | None] = mapped_column(Integer)
+    provider_resolved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        index=True,
+    )
+    payload_artifact_hash: Mapped[str | None] = mapped_column(
+        ForeignKey("artifacts.sha256")
+    )
+    disposition: Mapped[str] = mapped_column(String(32), index=True)
+    issue: Mapped[str | None] = mapped_column(String(64), index=True)
+
+
 class OutcomeRow(Base):
     __tablename__ = "outcomes"
+    __table_args__ = (
+        CheckConstraint("outcome IN (0, 1)", name="ck_outcome_binary"),
+        Index(
+            "uq_outcomes_accepted_observation_id",
+            "accepted_observation_id",
+            unique=True,
+        ),
+    )
 
     market_ticker: Mapped[str] = mapped_column(ForeignKey("markets.ticker"), primary_key=True)
     resolved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     outcome: Mapped[int] = mapped_column(Integer)
+    accepted_observation_id: Mapped[str] = mapped_column(
+        ForeignKey("outcome_observations.id"),
+    )
+    accepted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     settlement_payload: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
 
 
