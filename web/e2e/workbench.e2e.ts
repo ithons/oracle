@@ -1,0 +1,53 @@
+import { expect, type Page, test } from "@playwright/test";
+
+const SEEDED_RUN_ID = "run-e2e-seeded";
+
+function captureExternalRequests(page: Page): string[] {
+  const externalRequests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.hostname !== "127.0.0.1" && url.hostname !== "localhost") {
+      externalRequests.push(request.url());
+    }
+  });
+  return externalRequests;
+}
+
+test("serves a seeded run at a direct browser route", async ({ page }) => {
+  const externalRequests = captureExternalRequests(page);
+
+  const response = await page.goto(`/runs/${SEEDED_RUN_ID}`, { waitUntil: "networkidle" });
+
+  expect(response?.ok()).toBe(true);
+  await expect(page).toHaveURL(new RegExp(`/runs/${SEEDED_RUN_ID}$`));
+  await expect(
+    page.getByRole("heading", { name: "Will the hermetic forecast resolve yes?", level: 1 }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("img", { name: "Belief trace across the price seal" }),
+  ).toBeVisible();
+  await expect(page.getByRole("table", { name: "Belief trace values" })).toBeVisible();
+  expect(externalRequests).toEqual([]);
+});
+
+test("keeps live work disabled when readiness is blocked", async ({ page }) => {
+  const externalRequests = captureExternalRequests(page);
+
+  await page.goto("/", { waitUntil: "networkidle" });
+  const start = page.getByRole("button", { name: "Start forecast" });
+  await page.getByLabel("Kalshi ticker or URL").fill("KXHERMETIC-26DEC31-T1");
+  await page
+    .getByRole("checkbox", {
+      name: "This run calls live Gemini and may incur provider cost.",
+    })
+    .check();
+
+  await expect(page.getByText("Blocked", { exact: true }).first()).toBeVisible();
+  await expect(start).toBeDisabled();
+  await expect(
+    page.getByText(
+      "Live forecasts are blocked until the System page reports every required check ready.",
+    ),
+  ).toBeVisible();
+  expect(externalRequests).toEqual([]);
+});
