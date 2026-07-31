@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Lock
 from typing import cast
 
 import pytest
@@ -19,6 +21,7 @@ from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
 from oracle.observability.provider_receipts import (
     AuthorizationBreachStatus,
+    ProviderAttemptDescriptor,
     ProviderAttemptIdentity,
     ProviderAttemptReceipt,
     ProviderAttemptRecord,
@@ -33,6 +36,7 @@ from oracle.observability.provider_receipts import (
     RedactedProviderStartMetadata,
     RedactedProviderTerminalMetadata,
     build_crash_recovery_receipt,
+    build_firecrawl_zero_dispatch_cancellation_receipt,
     provider_attempt_start_hash,
     validate_provider_receipt_for_start,
 )
@@ -47,9 +51,13 @@ from oracle.persistence.models import (
     ProviderAttemptRow,
 )
 from oracle.persistence.provider_receipts import (
+    FatalProviderJournalError,
     ProviderAttemptReceiptRepository,
     ProviderPaidWorkAuthorizationError,
     ProviderReceiptConflictError,
+    ProviderReceiptIntegrityError,
+    ProviderReceiptStorageError,
+    get_or_reserve_provider_attempt,
     reserve_provider_start_for_paid_work,
     validate_provider_receipt_mapping,
     validate_provider_start_mapping,
@@ -134,6 +142,68 @@ def test_paid_work_authorization_is_returned_only_after_commit() -> None:
     assert authorization is not None
     assert authorization.start == start
     assert duplicate is None
+
+
+def test_descriptor_reservation_stamps_only_the_created_attempt() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    template = _vertex_start("descriptor-timestamp")
+    _authorize_start(factory, template)
+    descriptor = ProviderAttemptDescriptor.from_start(template)
+    reserved_at = _BASE_TIME + timedelta(minutes=1)
+    clock_calls = 0
+
+    def clock() -> datetime:
+        nonlocal clock_calls
+        clock_calls += 1
+        return reserved_at
+
+    first = get_or_reserve_provider_attempt(factory, descriptor, clock=clock)
+    duplicate = get_or_reserve_provider_attempt(factory, descriptor, clock=clock)
+
+    assert first.authority is not None
+    assert first.authority.start == first.start
+    assert duplicate.authority is None
+    assert duplicate.start == first.start
+    assert first.start.authorized_at == reserved_at
+    assert first.start.started_at == reserved_at
+    assert first.start.recorded_at == reserved_at
+    assert clock_calls == 1
+
+
+def test_duplicate_descriptor_conflict_does_not_gain_authority() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    template = _vertex_start("descriptor-conflict")
+    _authorize_start(factory, template)
+    descriptor = ProviderAttemptDescriptor.from_start(template)
+    assert (
+        get_or_reserve_provider_attempt(
+            factory,
+            descriptor,
+            clock=lambda: _BASE_TIME + timedelta(minutes=1),
+        ).authority
+        is not None
+    )
+
+    with pytest.raises(ProviderReceiptConflictError, match="different data"):
+        get_or_reserve_provider_attempt(
+            factory,
+            replace(descriptor, run_id="run_conflicting_descriptor"),
+            clock=lambda: pytest.fail("duplicate conflict must not be timestamped"),
+        )
+
+
+def test_all_provider_journal_failures_share_the_fatal_marker() -> None:
+    for error_type in (
+        ProviderReceiptConflictError,
+        ProviderReceiptIntegrityError,
+        ProviderReceiptStorageError,
+        ProviderPaidWorkAuthorizationError,
+    ):
+        assert issubclass(error_type, FatalProviderJournalError)
 
 
 def test_paid_work_requires_a_running_durable_owner_and_run() -> None:
@@ -463,6 +533,50 @@ def test_firecrawl_credit_modes_are_exclusive_and_overruns_remain_evidence() -> 
         validate_provider_receipt_for_start(start, changed_estimate)
 
 
+def test_firecrawl_zero_dispatch_cancellation_is_exact_and_explicit() -> None:
+    start = _firecrawl_start("firecrawl-zero-dispatch")
+    receipt = build_firecrawl_zero_dispatch_cancellation_receipt(
+        start,
+        cancelled_at=start.recorded_at + timedelta(seconds=1),
+    )
+
+    validate_provider_receipt_for_start(start, receipt)
+    assert receipt.terminal_status is ProviderTerminalStatus.CANCELLED
+    assert receipt.usage_status is ProviderUsageStatus.EXACT
+    assert receipt.observed_usage.request_count_min == 0
+    assert receipt.observed_usage.request_count_max == 0
+    assert receipt.observed_usage.firecrawl_reported_credits == 0
+    assert receipt.observed_usage.firecrawl_unresolved_credits_min == 0
+    assert receipt.observed_usage.firecrawl_unresolved_credits_max == 0
+    assert (
+        ProviderAttemptRecord(start=start, receipt=receipt).authorization_breach_status
+        is AuthorizationBreachStatus.NONE
+    )
+
+
+def test_firecrawl_zero_usage_cannot_be_claimed_without_pre_dispatch_evidence() -> None:
+    start = _firecrawl_start("firecrawl-false-zero")
+    receipt = build_firecrawl_zero_dispatch_cancellation_receipt(
+        start,
+        cancelled_at=start.recorded_at + timedelta(seconds=1),
+    )
+    unmarked = receipt.model_copy(
+        update={"metadata": RedactedProviderTerminalMetadata()}
+    )
+    with pytest.raises(ValueError, match="known pre-dispatch cancellation"):
+        validate_provider_receipt_for_start(start, unmarked)
+
+    observed_after_dispatch = receipt.model_copy(
+        update={
+            "observed_usage": receipt.observed_usage.model_copy(
+                update={"request_count_min": 1, "request_count_max": 1}
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="contradicts observed requests"):
+        validate_provider_receipt_for_start(start, observed_after_dispatch)
+
+
 @pytest.mark.parametrize(
     ("operation", "request_limit", "estimate", "limit"),
     (
@@ -680,6 +794,170 @@ def test_two_sessions_race_to_reserve_and_finish_once(tmp_path: Path) -> None:
     engine.dispose()
 
 
+def test_descriptor_race_grants_one_dispatch_authority_and_timestamps_once(
+    tmp_path: Path,
+) -> None:
+    engine = create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'descriptor-race.sqlite3'}")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    template = _vertex_start("descriptor-race")
+    _authorize_start(factory, template)
+    descriptor = ProviderAttemptDescriptor.from_start(template)
+    barrier = Barrier(2)
+    clock_lock = Lock()
+    clock_calls = 0
+    reserved_at = _BASE_TIME + timedelta(minutes=1)
+
+    def clock() -> datetime:
+        nonlocal clock_calls
+        with clock_lock:
+            clock_calls += 1
+        return reserved_at
+
+    def reserve() -> tuple[bool, ProviderAttemptStart]:
+        barrier.wait()
+        result = get_or_reserve_provider_attempt(factory, descriptor, clock=clock)
+        return result.authority is not None, result.start
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = tuple(executor.map(lambda _: reserve(), range(2)))
+
+    assert sorted(granted for granted, _ in results) == [False, True]
+    assert results[0][1] == results[1][1]
+    assert results[0][1].recorded_at == reserved_at
+    assert clock_calls == 1
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("call_ceiling", "provider_request_ceiling", "error_match"),
+    (
+        (1, 6, "logical call ceiling"),
+        (2, 5, "provider request ceiling"),
+    ),
+)
+def test_vertex_cumulative_operation_ceilings_are_enforced(
+    call_ceiling: int,
+    provider_request_ceiling: int,
+    error_match: str,
+) -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    first = _vertex_start("vertex-cumulative-first")
+    second = _vertex_start(
+        "vertex-cumulative-second",
+        offset_seconds=30,
+        authorization_owner=first,
+    )
+    _authorize_start(
+        factory,
+        first,
+        request_overrides={
+            "gemini_call_ceiling": call_ceiling,
+            "gemini_provider_request_ceiling": provider_request_ceiling,
+        },
+    )
+
+    assert reserve_provider_start_for_paid_work(factory, first) is not None
+    with pytest.raises(ProviderPaidWorkAuthorizationError, match=error_match):
+        reserve_provider_start_for_paid_work(factory, second)
+
+
+@pytest.mark.parametrize(
+    ("first_operation", "second_operation", "overrides", "error_match"),
+    (
+        (
+            ProviderOperation.SEARCH,
+            ProviderOperation.SEARCH,
+            {"firecrawl_search_request_ceiling": 1},
+            "search request ceiling",
+        ),
+        (
+            ProviderOperation.SCRAPE,
+            ProviderOperation.SCRAPE,
+            {"firecrawl_scrape_request_ceiling": 1},
+            "scrape request ceiling",
+        ),
+        (
+            ProviderOperation.SEARCH,
+            ProviderOperation.SCRAPE,
+            {"firecrawl_credit_ceiling": 2},
+            "credit ceiling",
+        ),
+    ),
+)
+def test_firecrawl_cumulative_operation_ceilings_are_enforced(
+    first_operation: ProviderOperation,
+    second_operation: ProviderOperation,
+    overrides: Mapping[str, JsonValue],
+    error_match: str,
+) -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    first = _firecrawl_start(
+        "firecrawl-cumulative-first",
+        operation=first_operation,
+    )
+    second = _firecrawl_start(
+        "firecrawl-cumulative-second",
+        operation=second_operation,
+        offset_seconds=30,
+        authorization_owner=first,
+    )
+    _authorize_start(factory, first, request_overrides=overrides)
+
+    assert reserve_provider_start_for_paid_work(factory, first) is not None
+    with pytest.raises(ProviderPaidWorkAuthorizationError, match=error_match):
+        reserve_provider_start_for_paid_work(factory, second)
+
+
+def test_concurrent_distinct_attempts_cannot_cross_operation_ceiling(
+    tmp_path: Path,
+) -> None:
+    engine = create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'ceiling-race.sqlite3'}")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    first = _vertex_start("ceiling-race-first")
+    second = _vertex_start(
+        "ceiling-race-second",
+        authorization_owner=first,
+    )
+    _authorize_start(
+        factory,
+        first,
+        request_overrides={
+            "gemini_call_ceiling": 1,
+            "gemini_provider_request_ceiling": 3,
+        },
+    )
+    descriptors = tuple(
+        ProviderAttemptDescriptor.from_start(start) for start in (first, second)
+    )
+    barrier = Barrier(2)
+
+    def reserve(descriptor: ProviderAttemptDescriptor) -> str:
+        barrier.wait()
+        try:
+            result = get_or_reserve_provider_attempt(
+                factory,
+                descriptor,
+                clock=lambda: _BASE_TIME + timedelta(minutes=1),
+            )
+        except ProviderPaidWorkAuthorizationError:
+            return "ceiling"
+        return "authority" if result.authority is not None else "duplicate"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = tuple(executor.map(reserve, descriptors))
+
+    assert sorted(outcomes) == ["authority", "ceiling"]
+    with session_scope(factory) as session:
+        assert session.scalar(select(func.count()).select_from(ProviderAttemptRow)) == 1
+    engine.dispose()
+
+
 def test_version_thirteen_database_migrates_to_provider_journal() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(engine)
@@ -861,9 +1139,13 @@ def _vertex_start(
 def _authorize_start(
     factory: sessionmaker[Session],
     start: ProviderAttemptStart,
+    *,
+    request_overrides: Mapping[str, JsonValue] | None = None,
 ) -> None:
     market_ticker = "KXAUTH-26DEC31-T1"
     request = _authorization_request(start, market_ticker=market_ticker)
+    if request_overrides is not None:
+        request.update(request_overrides)
     with session_scope(factory) as session:
         ForecastRunRepository(session).start_run(
             run_id=start.run_id,
@@ -901,6 +1183,7 @@ def _authorization_request(
         "model": GEMINI_MODEL,
         "thinking_level": "high",
         "max_retries": max_retries,
+        "gemini_call_ceiling": 26,
         "gemini_provider_request_ceiling": 100,
         "firecrawl_search_request_ceiling": 4,
         "firecrawl_scrape_request_ceiling": 6,
@@ -946,26 +1229,44 @@ def _firecrawl_start(
     idempotency_key: str,
     *,
     operation: ProviderOperation = ProviderOperation.SCRAPE,
+    offset_seconds: int = 0,
+    authorization_owner: ProviderAttemptStart | None = None,
 ) -> ProviderAttemptStart:
     identity = ProviderAttemptIdentity.from_idempotency_key(idempotency_key)
     credits = 2 if operation is ProviderOperation.SEARCH else 1
     tool_id = "web_search" if operation is ProviderOperation.SEARCH else "web_fetch"
+    authorized_at = _BASE_TIME + timedelta(seconds=offset_seconds)
+    owner_operation_id = (
+        authorization_owner.owner_operation_id
+        if authorization_owner is not None
+        else f"op_{identity.idempotency_key_hash[:40]}"
+    )
+    run_id = (
+        authorization_owner.run_id
+        if authorization_owner is not None
+        else f"run_{identity.idempotency_key_hash[:40]}"
+    )
+    scope_hash = (
+        authorization_owner.authorization.scope_hash
+        if authorization_owner is not None
+        else sha256_json({"authorization": idempotency_key})
+    )
     return ProviderAttemptStart(
         identity=identity,
-        owner_operation_id=f"op_{identity.idempotency_key_hash[:40]}",
-        run_id=f"run_{identity.idempotency_key_hash[:40]}",
+        owner_operation_id=owner_operation_id,
+        run_id=run_id,
         provider=ProviderName.FIRECRAWL,
         model=None,
         provider_operation=operation,
         authorization=ProviderAuthorization(
-            scope_hash=sha256_json({"authorization": idempotency_key}),
+            scope_hash=scope_hash,
             request_limit=1,
             firecrawl_credit_estimate=credits,
             firecrawl_credit_limit=credits,
         ),
-        authorized_at=_BASE_TIME,
-        started_at=_BASE_TIME + timedelta(seconds=1),
-        recorded_at=_BASE_TIME + timedelta(seconds=2),
+        authorized_at=authorized_at,
+        started_at=authorized_at + timedelta(seconds=1),
+        recorded_at=authorized_at + timedelta(seconds=2),
         metadata=RedactedProviderStartMetadata(tool_id=tool_id),
     )
 
@@ -1018,7 +1319,7 @@ def _remove_terminal_forecast_run_migration(connection: Connection) -> None:
     ).scalars()
     for trigger_name in tuple(trigger_names):
         connection.exec_driver_sql(f'DROP TRIGGER "{trigger_name}"')
-    connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version = 15")
+    connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version >= 15")
 
 
 def _drop_provider_triggers(connection: Connection) -> None:

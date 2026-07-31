@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal, cast
@@ -75,6 +76,10 @@ class ProviderFinishReason(StrEnum):
     OTHER = "other"
 
 
+class ProviderDispatchStatus(StrEnum):
+    NOT_DISPATCHED = "not_dispatched"
+
+
 class AuthorizationBreachStatus(StrEnum):
     NONE = "none"
     POSSIBLE = "possible"
@@ -133,6 +138,7 @@ class RedactedProviderTerminalMetadata(OracleModel):
         max_length=128,
     )
     cache_hit: bool | None = None
+    dispatch_status: ProviderDispatchStatus | None = None
 
 
 class ProviderObservedUsage(OracleModel):
@@ -268,6 +274,49 @@ class ProviderAttemptStart(OracleModel):
         return self
 
 
+@dataclass(frozen=True, slots=True)
+class ProviderAttemptDescriptor:
+    """Stable attempt facts whose timestamps belong to the reservation transaction."""
+
+    identity: ProviderAttemptIdentity
+    owner_operation_id: str
+    run_id: str
+    provider: ProviderName
+    model: str | None
+    provider_operation: ProviderOperation
+    authorization: ProviderAuthorization
+    metadata: RedactedProviderStartMetadata
+
+    @classmethod
+    def from_start(cls, start: ProviderAttemptStart) -> ProviderAttemptDescriptor:
+        return cls(
+            identity=start.identity,
+            owner_operation_id=start.owner_operation_id,
+            run_id=start.run_id,
+            provider=start.provider,
+            model=start.model,
+            provider_operation=start.provider_operation,
+            authorization=start.authorization,
+            metadata=start.metadata,
+        )
+
+    def materialize(self, *, timestamp: datetime) -> ProviderAttemptStart:
+        reserved_at = _aware_utc(timestamp)
+        return ProviderAttemptStart(
+            identity=self.identity,
+            owner_operation_id=self.owner_operation_id,
+            run_id=self.run_id,
+            provider=self.provider,
+            model=self.model,
+            provider_operation=self.provider_operation,
+            authorization=self.authorization,
+            authorized_at=reserved_at,
+            started_at=reserved_at,
+            recorded_at=reserved_at,
+            metadata=self.metadata,
+        )
+
+
 class ProviderAttemptReceipt(OracleModel):
     schema_version: Literal["oracle.provider-attempt.terminal.v1"] = (
         PROVIDER_RECEIPT_SCHEMA_VERSION
@@ -388,6 +437,41 @@ def build_crash_recovery_receipt(
     return receipt
 
 
+def build_firecrawl_zero_dispatch_cancellation_receipt(
+    start: ProviderAttemptStart,
+    *,
+    cancelled_at: datetime,
+) -> ProviderAttemptReceipt:
+    """Record cancellation that is known to precede any Firecrawl dispatch."""
+
+    if start.provider is not ProviderName.FIRECRAWL:
+        raise ValueError("zero-dispatch cancellation applies only to Firecrawl attempts")
+    timestamp = _aware_utc(cancelled_at)
+    if timestamp < start.recorded_at:
+        raise ValueError("provider cancellation cannot predate the durable attempt start")
+    receipt = ProviderAttemptReceipt(
+        attempt_id=start.identity.attempt_id,
+        start_hash=provider_attempt_start_hash(start),
+        authorization_scope_hash=start.authorization.scope_hash,
+        terminal_status=ProviderTerminalStatus.CANCELLED,
+        usage_status=ProviderUsageStatus.EXACT,
+        observed_usage=ProviderObservedUsage(
+            request_count_min=0,
+            request_count_max=0,
+            firecrawl_reported_credits=0,
+            firecrawl_unresolved_credits_min=0,
+            firecrawl_unresolved_credits_max=0,
+        ),
+        finished_at=timestamp,
+        recorded_at=timestamp,
+        metadata=RedactedProviderTerminalMetadata(
+            dispatch_status=ProviderDispatchStatus.NOT_DISPATCHED,
+        ),
+    )
+    validate_provider_receipt_for_start(start, receipt)
+    return receipt
+
+
 def provider_authorization_breach_status(
     start: ProviderAttemptStart,
     receipt: ProviderAttemptReceipt | None,
@@ -461,6 +545,8 @@ def _validate_vertex_usage(
     usage = receipt.observed_usage
     if any(value is not None for value in usage.firecrawl_values()):
         raise ValueError("Vertex receipts cannot contain Firecrawl usage")
+    if receipt.metadata.dispatch_status is not None:
+        raise ValueError("Vertex receipts cannot contain Firecrawl dispatch metadata")
     if receipt.usage_status is ProviderUsageStatus.ESTIMATED:
         raise ValueError("Vertex usage cannot be marked estimated")
     request_exact = usage.request_count_max == usage.request_count_min
@@ -510,6 +596,20 @@ def _validate_firecrawl_usage(
     request_exact = usage.request_count_max == usage.request_count_min
     if unresolved_min is None:
         raise ValueError("Firecrawl receipts require an unresolved credit lower bound")
+
+    zero_requests = usage.request_count_min == 0 and usage.request_count_max == 0
+    known_zero_dispatch = (
+        receipt.terminal_status is ProviderTerminalStatus.CANCELLED
+        and receipt.usage_status is ProviderUsageStatus.EXACT
+        and zero_requests
+        and receipt.metadata.dispatch_status is ProviderDispatchStatus.NOT_DISPATCHED
+    )
+    if zero_requests and not known_zero_dispatch:
+        raise ValueError(
+            "zero-request Firecrawl usage requires known pre-dispatch cancellation"
+        )
+    if not zero_requests and receipt.metadata.dispatch_status is not None:
+        raise ValueError("Firecrawl dispatch metadata contradicts observed requests")
 
     if receipt.usage_status is ProviderUsageStatus.EXACT:
         if (

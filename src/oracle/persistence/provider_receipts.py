@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import cast
 
-from sqlalchemy import Table, exists, insert, or_, select
+from sqlalchemy import Table, exists, func, insert, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -13,12 +13,16 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.config import GEMINI_MODEL, GEMINI_THINKING_LEVEL
 from oracle.core.hashing import sha256_json
+from oracle.core.time import utc_now
 from oracle.core.types import RunStatus
 from oracle.observability.provider_receipts import (
+    ProviderAttemptDescriptor,
     ProviderAttemptIdentity,
     ProviderAttemptReceipt,
     ProviderAttemptRecord,
     ProviderAttemptStart,
+    ProviderName,
+    ProviderOperation,
     provider_attempt_start_hash,
     provider_receipt_hash,
     validate_provider_receipt_for_start,
@@ -26,6 +30,7 @@ from oracle.observability.provider_receipts import (
 from oracle.persistence.models import (
     ForecastRunRow,
     OperationKind,
+    OperationRow,
     OperationStatus,
     ProviderAttemptReceiptRow,
     ProviderAttemptRow,
@@ -33,19 +38,23 @@ from oracle.persistence.models import (
 from oracle.persistence.repositories import OperationRepository, OperationStateError
 
 
-class ProviderReceiptConflictError(ValueError):
+class FatalProviderJournalError(Exception):
+    """Marker for journal failures that provider fallbacks must never swallow."""
+
+
+class ProviderReceiptConflictError(ValueError, FatalProviderJournalError):
     pass
 
 
-class ProviderReceiptIntegrityError(RuntimeError):
+class ProviderReceiptIntegrityError(RuntimeError, FatalProviderJournalError):
     pass
 
 
-class ProviderReceiptStorageError(RuntimeError):
+class ProviderReceiptStorageError(RuntimeError, FatalProviderJournalError):
     pass
 
 
-class ProviderPaidWorkAuthorizationError(ValueError):
+class ProviderPaidWorkAuthorizationError(ValueError, FatalProviderJournalError):
     pass
 
 
@@ -67,6 +76,17 @@ class ProviderPaidWorkAuthorization:
 
 
 @dataclass(frozen=True, slots=True)
+class ProviderDispatchAuthority:
+    start: ProviderAttemptStart
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderAttemptReservation:
+    start: ProviderAttemptStart
+    authority: ProviderDispatchAuthority | None
+
+
+@dataclass(frozen=True, slots=True)
 class _AtomicInsertResult:
     created: bool
     integrity_error: IntegrityError | None = None
@@ -79,10 +99,61 @@ class ProviderAttemptReceiptRepository:
         self._session = session
 
     def reserve_start(self, start: ProviderAttemptStart) -> ProviderStartReservation:
+        """Reserve a fully materialized start for compatibility and recovery tools."""
+
         connection = self._session.connection()
         if connection.dialect.name == "sqlite":
             _materialize_sqlite_transaction(connection)
-        _validate_durable_paid_work_authorization(self._session, start)
+        _lock_owner_operation(self._session, start.owner_operation_id)
+        existing = self._start_collision(start)
+        if existing is not None:
+            stored = self._start_record(existing)
+            if stored != start:
+                raise ProviderReceiptConflictError(
+                    "provider attempt identity was already reserved with different data"
+                )
+            return ProviderStartReservation(start=stored, created=False)
+        return self._reserve_new_start(start)
+
+    def get_or_reserve_start(
+        self,
+        descriptor: ProviderAttemptDescriptor,
+        *,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> ProviderStartReservation:
+        """Resolve a logical attempt, stamping time only when it must be inserted."""
+
+        connection = self._session.connection()
+        if connection.dialect.name == "sqlite":
+            _materialize_sqlite_transaction(connection)
+        _lock_owner_operation(self._session, descriptor.owner_operation_id)
+        existing = self._start_identity_collision(descriptor.identity)
+        if existing is not None:
+            stored = self._start_record(existing)
+            if ProviderAttemptDescriptor.from_start(stored) != descriptor:
+                raise ProviderReceiptConflictError(
+                    "provider attempt identity was already reserved with different data"
+                )
+            return ProviderStartReservation(start=stored, created=False)
+
+        start = descriptor.materialize(timestamp=clock())
+        return self._reserve_new_start(start, descriptor=descriptor)
+
+    def _reserve_new_start(
+        self,
+        start: ProviderAttemptStart,
+        *,
+        descriptor: ProviderAttemptDescriptor | None = None,
+    ) -> ProviderStartReservation:
+        operation_request = _validate_durable_paid_work_authorization(
+            self._session,
+            start,
+        )
+        _validate_cumulative_operation_ceiling(
+            self._session,
+            operation_request,
+            start,
+        )
         values = _start_values(start)
         outcome = self._atomic_insert(
             cast(Table, ProviderAttemptRow.__table__),
@@ -97,7 +168,12 @@ class ProviderAttemptReceiptRepository:
                 "provider start reservation was not inserted and no collision exists"
             )
         stored = self._start_record(existing)
-        if stored != start:
+        same_logical_attempt = (
+            ProviderAttemptDescriptor.from_start(stored) == descriptor
+            if descriptor is not None
+            else stored == start
+        )
+        if not same_logical_attempt:
             raise ProviderReceiptConflictError(
                 "provider attempt identity was already reserved with different data"
             )
@@ -262,6 +338,20 @@ class ProviderAttemptReceiptRepository:
             )
         )
 
+    def _start_identity_collision(
+        self,
+        identity: ProviderAttemptIdentity,
+    ) -> ProviderAttemptRow | None:
+        return self._session.scalar(
+            select(ProviderAttemptRow).where(
+                or_(
+                    ProviderAttemptRow.attempt_id == identity.attempt_id,
+                    ProviderAttemptRow.idempotency_key_hash
+                    == identity.idempotency_key_hash,
+                )
+            )
+        )
+
     def _terminal_collision(
         self,
         receipt: ProviderAttemptReceipt,
@@ -323,10 +413,41 @@ def reserve_provider_start_for_paid_work[SessionT: Session](
     return ProviderPaidWorkAuthorization(start=reservation.start)
 
 
+def get_or_reserve_provider_attempt[SessionT: Session](
+    factory: sessionmaker[SessionT],
+    descriptor: ProviderAttemptDescriptor,
+    *,
+    clock: Callable[[], datetime] = utc_now,
+) -> ProviderAttemptReservation:
+    """Commit a logical attempt before granting its one creator dispatch authority."""
+
+    session = factory()
+    try:
+        reserved = ProviderAttemptReceiptRepository(session).get_or_reserve_start(
+            descriptor,
+            clock=clock,
+        )
+        session.commit()
+    except FatalProviderJournalError:
+        session.rollback()
+        raise
+    except Exception as exc:
+        session.rollback()
+        raise ProviderReceiptStorageError(
+            "provider attempt reservation transaction failed"
+        ) from exc
+    finally:
+        session.close()
+    authority = (
+        ProviderDispatchAuthority(start=reserved.start) if reserved.created else None
+    )
+    return ProviderAttemptReservation(start=reserved.start, authority=authority)
+
+
 def _validate_durable_paid_work_authorization(
     session: Session,
     start: ProviderAttemptStart,
-) -> None:
+) -> Mapping[str, object]:
     try:
         operation = OperationRepository(session).get(start.owner_operation_id)
     except OperationStateError as exc:
@@ -363,6 +484,7 @@ def _validate_durable_paid_work_authorization(
         run,
     )
     _validate_operation_provider_envelope(operation.request, start)
+    return operation.request
 
 
 def _validate_operation_run_link(
@@ -420,10 +542,12 @@ def _validate_operation_provider_envelope(
 
     if start.provider.value == "vertex":
         max_retries = request.get("max_retries")
+        call_ceiling = request.get("gemini_call_ceiling")
         provider_ceiling = request.get("gemini_provider_request_ceiling")
         if (
             not _nonnegative_int(max_retries)
             or start.authorization.request_limit != cast(int, max_retries) + 1
+            or not _positive_int(call_ceiling)
             or not _positive_int(provider_ceiling)
             or cast(int, provider_ceiling) < start.authorization.request_limit
         ):
@@ -432,16 +556,13 @@ def _validate_operation_provider_envelope(
             )
         return
 
-    request_ceiling_key = (
-        "firecrawl_search_request_ceiling"
-        if start.provider_operation.value == "search"
-        else "firecrawl_scrape_request_ceiling"
-    )
-    request_ceiling = request.get(request_ceiling_key)
+    search_ceiling = request.get("firecrawl_search_request_ceiling")
+    scrape_ceiling = request.get("firecrawl_scrape_request_ceiling")
     credit_ceiling = request.get("firecrawl_credit_ceiling")
     attempt_credits = start.authorization.firecrawl_credit_limit
     if (
-        not _positive_int(request_ceiling)
+        not _nonnegative_int(search_ceiling)
+        or not _nonnegative_int(scrape_ceiling)
         or attempt_credits is None
         or not _positive_int(credit_ceiling)
         or cast(int, credit_ceiling) < attempt_credits
@@ -449,6 +570,136 @@ def _validate_operation_provider_envelope(
         raise ProviderPaidWorkAuthorizationError(
             "Firecrawl attempt does not match its confirmed credit envelope"
         )
+
+
+def _validate_cumulative_operation_ceiling(
+    session: Session,
+    request: Mapping[str, object],
+    start: ProviderAttemptStart,
+) -> None:
+    if start.provider is ProviderName.VERTEX:
+        logical_calls = _provider_attempt_count(
+            session,
+            owner_operation_id=start.owner_operation_id,
+            provider=ProviderName.VERTEX,
+        )
+        authorized_requests = _provider_authorized_request_sum(
+            session,
+            owner_operation_id=start.owner_operation_id,
+            provider=ProviderName.VERTEX,
+        )
+        call_ceiling = cast(int, request["gemini_call_ceiling"])
+        provider_request_ceiling = cast(
+            int,
+            request["gemini_provider_request_ceiling"],
+        )
+        if logical_calls + 1 > call_ceiling:
+            raise ProviderPaidWorkAuthorizationError(
+                "Gemini logical call ceiling would be exceeded"
+            )
+        if (
+            authorized_requests + start.authorization.request_limit
+            > provider_request_ceiling
+        ):
+            raise ProviderPaidWorkAuthorizationError(
+                "Gemini provider request ceiling would be exceeded"
+            )
+        return
+
+    search_count = _provider_attempt_count(
+        session,
+        owner_operation_id=start.owner_operation_id,
+        provider=ProviderName.FIRECRAWL,
+        operation=ProviderOperation.SEARCH,
+    )
+    scrape_count = _provider_attempt_count(
+        session,
+        owner_operation_id=start.owner_operation_id,
+        provider=ProviderName.FIRECRAWL,
+        operation=ProviderOperation.SCRAPE,
+    )
+    credit_total = _firecrawl_authorized_credit_sum(
+        session,
+        owner_operation_id=start.owner_operation_id,
+    )
+    next_search_count = search_count + (
+        1 if start.provider_operation is ProviderOperation.SEARCH else 0
+    )
+    next_scrape_count = scrape_count + (
+        1 if start.provider_operation is ProviderOperation.SCRAPE else 0
+    )
+    attempt_credits = start.authorization.firecrawl_credit_limit
+    if attempt_credits is None:
+        raise ProviderPaidWorkAuthorizationError(
+            "Firecrawl attempt has no authorized credit ceiling"
+        )
+    if next_search_count > cast(int, request["firecrawl_search_request_ceiling"]):
+        raise ProviderPaidWorkAuthorizationError(
+            "Firecrawl search request ceiling would be exceeded"
+        )
+    if next_scrape_count > cast(int, request["firecrawl_scrape_request_ceiling"]):
+        raise ProviderPaidWorkAuthorizationError(
+            "Firecrawl scrape request ceiling would be exceeded"
+        )
+    if credit_total + attempt_credits > cast(int, request["firecrawl_credit_ceiling"]):
+        raise ProviderPaidWorkAuthorizationError(
+            "Firecrawl credit ceiling would be exceeded"
+        )
+
+
+def _provider_attempt_count(
+    session: Session,
+    *,
+    owner_operation_id: str,
+    provider: ProviderName,
+    operation: ProviderOperation | None = None,
+) -> int:
+    statement = select(func.count()).select_from(ProviderAttemptRow).where(
+        ProviderAttemptRow.owner_operation_id == owner_operation_id,
+        ProviderAttemptRow.provider == provider.value,
+    )
+    if operation is not None:
+        statement = statement.where(
+            ProviderAttemptRow.provider_operation == operation.value
+        )
+    return int(session.scalar(statement) or 0)
+
+
+def _provider_authorized_request_sum(
+    session: Session,
+    *,
+    owner_operation_id: str,
+    provider: ProviderName,
+) -> int:
+    value = session.scalar(
+        select(func.sum(ProviderAttemptRow.authorized_request_limit)).where(
+            ProviderAttemptRow.owner_operation_id == owner_operation_id,
+            ProviderAttemptRow.provider == provider.value,
+        )
+    )
+    return int(value or 0)
+
+
+def _firecrawl_authorized_credit_sum(
+    session: Session,
+    *,
+    owner_operation_id: str,
+) -> int:
+    value = session.scalar(
+        select(func.sum(ProviderAttemptRow.authorized_firecrawl_credit_limit)).where(
+            ProviderAttemptRow.owner_operation_id == owner_operation_id,
+            ProviderAttemptRow.provider == ProviderName.FIRECRAWL.value,
+        )
+    )
+    return int(value or 0)
+
+
+def _lock_owner_operation(session: Session, owner_operation_id: str) -> None:
+    session.execute(
+        select(OperationRow.id)
+        .where(OperationRow.id == owner_operation_id)
+        .with_for_update()
+    )
 
 
 def _experiment_run_id(*, operation_id: str, market_ticker: str) -> str:
