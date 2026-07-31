@@ -64,8 +64,7 @@ def test_manager_submission_is_idempotent_and_rejects_competing_work() -> None:
         "thinking_level": "high",
         "firecrawl_credit_ceiling": 14,
         "live_cost_confirmation": (
-            "This run calls live Gemini and may use up to 14 Firecrawl credits "
-            "before cache hits."
+            "This run calls live Gemini and may use up to 14 Firecrawl credits before cache hits."
         ),
         "live_cost_confirmed": True,
     }
@@ -196,15 +195,15 @@ def test_manager_retries_only_after_fresh_cost_confirmation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_generic_dispatch_terminalizes_unsupported_operation_kind() -> None:
+async def test_replay_dispatch_terminalizes_malformed_persisted_request() -> None:
     factory = _sqlite_memory_factory()
     manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
     with session_scope(factory) as session:
         repository = OperationRepository(session)
         repository.submit(
-            operation_id="replay-not-live",
+            operation_id="malformed-replay",
             kind=OperationKind.REPLAY,
-            idempotency_key="replay-not-live-key",
+            idempotency_key="malformed-replay-key",
             request={"dataset": "fixture"},
         )
         operation = repository.claim_next()
@@ -213,10 +212,63 @@ async def test_generic_dispatch_terminalizes_unsupported_operation_kind() -> Non
     await manager._dispatch_operation(operation)
 
     with session_scope(factory) as session:
-        terminal = OperationRepository(session).get("replay-not-live")
+        terminal = OperationRepository(session).get("malformed-replay")
     assert terminal is not None
     assert terminal.status is OperationStatus.FAILED
-    assert terminal.error_type == "UnsupportedOperationKind"
+    assert terminal.error_type == "ForecastRequestError"
+    assert terminal.error_message == "operation request is missing catalog_id"
+
+
+@pytest.mark.asyncio
+async def test_forecast_dispatch_terminalizes_malformed_persisted_request() -> None:
+    factory = _sqlite_memory_factory()
+    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="malformed-forecast",
+            kind=OperationKind.FORECAST,
+            idempotency_key="malformed-forecast-key",
+            request={"model": "gemini-3.6-flash"},
+        )
+        operation = repository.claim_next()
+
+    assert operation is not None
+    await manager._dispatch_operation(operation)
+
+    with session_scope(factory) as session:
+        terminal = OperationRepository(session).get("malformed-forecast")
+    assert terminal is not None
+    assert terminal.status is OperationStatus.FAILED
+    assert terminal.error_type == "ForecastRequestError"
+    assert terminal.error_message == "operation request is missing market"
+
+
+@pytest.mark.asyncio
+async def test_outcome_dispatch_terminalizes_malformed_persisted_request() -> None:
+    factory = _sqlite_memory_factory()
+    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="malformed-outcome-sync",
+            kind=OperationKind.OUTCOME_SYNC,
+            idempotency_key="malformed-outcome-sync-key",
+            request={"limit": True},
+        )
+        operation = repository.claim_next()
+
+    assert operation is not None
+    await manager._dispatch_operation(operation)
+
+    with session_scope(factory) as session:
+        terminal = OperationRepository(session).get("malformed-outcome-sync")
+    assert terminal is not None
+    assert terminal.status is OperationStatus.FAILED
+    assert terminal.error_type == "OperationStateError"
+    assert terminal.error_message == (
+        "operation request limit must be an integer from 1 through 100"
+    )
 
 
 @pytest.mark.asyncio
@@ -249,9 +301,7 @@ async def test_manager_start_marks_abandoned_work_interrupted() -> None:
         "abandoned-running",
         "abandoned-queued",
     }
-    assert all(
-        operation.status is OperationStatus.INTERRUPTED for operation in operations
-    )
+    assert all(operation.status is OperationStatus.INTERRUPTED for operation in operations)
     assert all(operation.error_type == "ProcessInterrupted" for operation in operations)
 
 
@@ -350,9 +400,7 @@ def test_forecast_api_matches_browser_contract_without_live_execution(
     assert submitted_operation["market"] == _MARKET
     assert submitted_operation["run_id"] is None
     assert listed.status_code == 200
-    assert [row["id"] for row in listed.json()["operations"]] == [
-        submitted_operation["id"]
-    ]
+    assert [row["id"] for row in listed.json()["operations"]] == [submitted_operation["id"]]
     assert cancelled.status_code == 200
     assert cancelled.json()["status"] == "cancelled"
 
@@ -428,9 +476,7 @@ def test_operation_detail_acknowledgement_and_retry_api(
             headers=headers,
         )
         source_after_retry = client.get("/api/v1/operations/terminal-for-browser")
-        retry_detail = client.get(
-            f"/api/v1/operations/{retried.json()['operation']['id']}"
-        )
+        retry_detail = client.get(f"/api/v1/operations/{retried.json()['operation']['id']}")
 
     assert detail.status_code == 200
     payload = detail.json()

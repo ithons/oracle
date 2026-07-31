@@ -15,8 +15,13 @@ from oracle.api.app import create_app
 from oracle.api.security import BrowserSecurity
 from oracle.config import DatabaseSettings, Settings, load_settings
 from oracle.core.time import utc_now
-from oracle.core.types import RunStatus
-from oracle.evaluation.schemas import MarketOutcome
+from oracle.core.types import JsonValue, RunStatus
+from oracle.evaluation.outcome_observations import (
+    OutcomeDisposition,
+    OutcomeEndpointTier,
+    OutcomeFetchStatus,
+    OutcomeProvider,
+)
 from oracle.market.schemas import KalshiMarket, PriceSnapshot
 from oracle.orchestration.local import (
     DeterministicForecastingEngine,
@@ -24,21 +29,28 @@ from oracle.orchestration.local import (
     StaticMarketClient,
 )
 from oracle.orchestration.workflow import OracleWorkflow
-from oracle.persistence.models import ForecastRunRow, MarketRow
+from oracle.persistence.blob_store import BlobStore
+from oracle.persistence.models import ForecastRunRow, MarketRow, OperationKind
 from oracle.persistence.repositories import (
+    ArtifactRepository,
     ConfigSnapshotRepository,
     EvaluationRepository,
     ForecastRunRepository,
+    OperationRepository,
+    OutcomeObservationInput,
+    OutcomeRepository,
 )
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
 
 _MARKET_TICKER = "KXABC-26DEC31-T1"
 
 
-def test_api_v1_inspects_persisted_run_evaluations_and_outcome() -> None:
+def test_api_v1_inspects_persisted_run_evaluations_and_outcome(
+    tmp_path: Path,
+) -> None:
     factory = _sqlite_memory_factory()
     run_id = "api-run"
-    asyncio.run(_persist_run(factory, run_id))
+    asyncio.run(_persist_run(factory, run_id, tmp_path))
     _persist_newer_decoy_runs(factory)
 
     with _client(factory) as client:
@@ -87,12 +99,16 @@ def test_api_v1_inspects_persisted_run_evaluations_and_outcome() -> None:
     assert run_payload["recommendation"]["action"] in {"BUY YES", "BUY NO", "NO EDGE"}
     assert run_payload["counts"]["forecasts"] == 18
     assert len(run_payload["research_tasks"]) == run_payload["counts"]["research_tasks"]
-    assert len(run_payload["evaluations"]) == 2
+    assert len(run_payload["evaluations"]) == 21
+    assert {row["status"] for row in run_payload["evaluations"]} == {"scored"}
 
     assert evaluations_response.status_code == 200
+    evaluation_target_ids = {row["target_id"] for row in evaluations_response.json()["evaluations"]}
     assert {
-        row["phase"] for row in evaluations_response.json()["evaluations"]
-    } == {"blind_revision", "market_aware"}
+        "aggregate:blind",
+        "aggregate:final_price_exposed",
+        "baseline:market",
+    } <= evaluation_target_ids
 
     assert outcome_response.status_code == 200
     assert outcome_response.json()["outcome"] is False
@@ -174,7 +190,11 @@ def _sqlite_memory_factory() -> sessionmaker[Session]:
     return create_session_factory(engine)
 
 
-async def _persist_run(factory: sessionmaker[Session], run_id: str) -> None:
+async def _persist_run(
+    factory: sessionmaker[Session],
+    run_id: str,
+    tmp_path: Path,
+) -> None:
     result = await OracleWorkflow(
         market_client=StaticMarketClient(
             KalshiMarket(
@@ -193,6 +213,15 @@ async def _persist_run(factory: sessionmaker[Session], run_id: str) -> None:
             {
                 "database": {"url": "<redacted>"},
                 "llm": {"model": "gemini-3.6-flash", "thinking_level": "high"},
+                "run_manifest": {
+                    "version": 1,
+                    "execution_mode": result.execution_mode.value,
+                    "agent_roster": {
+                        "agents": [
+                            {"agent_id": forecast.agent_id} for forecast in result.blind_forecasts
+                        ]
+                    },
+                },
             }
         )
         ForecastRunRepository(session).save_result(
@@ -200,15 +229,58 @@ async def _persist_run(factory: sessionmaker[Session], run_id: str) -> None:
             config_hash=config_hash,
             result=result,
         )
-        repository = EvaluationRepository(session)
-        repository.save_outcome(
-            MarketOutcome(
+        last_stage_at = max(
+            event.completed_at for event in result.stage_events if event.completed_at is not None
+        )
+        fetched_at = last_stage_at + timedelta(days=2)
+        payload: dict[str, JsonValue] = {
+            "market": {
+                "ticker": _MARKET_TICKER,
+                "status": "finalized",
+                "result": "no",
+            }
+        }
+        blob_store = BlobStore(tmp_path / "blobs")
+        artifact_hash = blob_store.put_json(payload)
+        OperationRepository(session).submit(
+            operation_id="api-outcome-sync",
+            kind=OperationKind.OUTCOME_SYNC,
+            idempotency_key="api-outcome-sync-key",
+            request={"limit": 1},
+        )
+        ArtifactRepository(session, blob_store).register_blob(
+            artifact_hash,
+            content_type="application/json",
+            created_at=fetched_at,
+        )
+        outcome_repository = OutcomeRepository(session)
+        observation = outcome_repository.append_observation(
+            OutcomeObservationInput(
+                observation_id="api-outcome-observation",
+                operation_id="api-outcome-sync",
                 market_ticker=_MARKET_TICKER,
-                resolved_at=utc_now(),
-                outcome=False,
+                payload_ticker=_MARKET_TICKER,
+                provider=OutcomeProvider.KALSHI,
+                endpoint_tier=OutcomeEndpointTier.LIVE,
+                attempted_at=fetched_at,
+                fetched_at=fetched_at,
+                http_status=200,
+                fetch_status=OutcomeFetchStatus.FETCHED,
+                provider_status="finalized",
+                observed_outcome=False,
+                provider_resolved_at=fetched_at - timedelta(days=1),
+                payload_artifact_hash=artifact_hash,
+                disposition=OutcomeDisposition.ACCEPTED,
+                issue=None,
             )
         )
-        repository.evaluate_run(run_id)
+        outcome_repository.accept_outcome(
+            observation.observation_id,
+            market_ticker=_MARKET_TICKER,
+            accepted_at=fetched_at,
+        )
+        repository = EvaluationRepository(session)
+        repository.evaluate_run(run_id, evaluated_at=fetched_at)
 
 
 def _persist_newer_decoy_runs(factory: sessionmaker[Session]) -> None:

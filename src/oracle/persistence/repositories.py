@@ -710,6 +710,7 @@ class OperationRepository:
         *,
         error_type: str,
         error_message: str,
+        result: Mapping[str, JsonValue] | None = None,
         failed_at: datetime | None = None,
     ) -> OperationRecord:
         _require_nonempty("error type", error_type)
@@ -720,6 +721,7 @@ class OperationRepository:
         )
         timestamp = failed_at or utc_now()
         row.status = OperationStatus.FAILED.value
+        row.result_payload = _json_object(dict(result)) if result is not None else None
         row.completed_at = timestamp
         row.error_type = error_type
         row.error_message = error_message

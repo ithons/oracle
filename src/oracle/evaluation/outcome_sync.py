@@ -1,0 +1,502 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Protocol
+
+from sqlalchemy.orm import Session, sessionmaker
+
+from oracle.core.hashing import sha256_json
+from oracle.core.time import utc_now
+from oracle.core.types import JsonValue, OracleModel, StageStatus
+from oracle.evaluation.outcome_observations import (
+    OutcomeDisposition,
+    OutcomeEndpointTier,
+    OutcomeFetchStatus,
+    OutcomeObservationProvider,
+    OutcomeObservationResult,
+)
+from oracle.persistence.blob_store import BlobStore
+from oracle.persistence.repositories import (
+    ArtifactRepository,
+    EvaluationRepository,
+    OutcomeObservationInput,
+    OutcomeObservationRecord,
+    OutcomeRepository,
+)
+from oracle.persistence.session import session_scope
+
+
+class OutcomeSyncProgressSink(Protocol):
+    def emit(
+        self,
+        *,
+        stage: str,
+        status: StageStatus,
+        payload: dict[str, JsonValue],
+    ) -> None:
+        raise NotImplementedError
+
+
+class OutcomeSyncFailure(OracleModel):
+    market_ticker: str
+    step: str
+    error_type: str
+
+
+class OutcomeSyncSummary(OracleModel):
+    selected_markets: int
+    local_repairs_selected: int
+    provider_candidates_selected: int
+    provider_requests: int
+    observations_persisted: int
+    outcomes_accepted: int
+    evaluated_runs: int
+    forecast_evaluations: int
+    policy_evaluations: int
+    resolved_markets: tuple[str, ...]
+    unresolved_markets: tuple[str, ...]
+    debt_markets: tuple[str, ...]
+    failures: tuple[OutcomeSyncFailure, ...]
+
+
+class OutcomeSyncPartialError(RuntimeError):
+    def __init__(self, summary: OutcomeSyncSummary) -> None:
+        self.summary = summary
+        super().__init__(f"Outcome synchronization failed for {len(summary.failures)} market(s).")
+
+
+@dataclass(slots=True)
+class _Accumulator:
+    selected_markets: int = 0
+    local_repairs_selected: int = 0
+    provider_candidates_selected: int = 0
+    provider_requests: int = 0
+    observations_persisted: int = 0
+    outcomes_accepted: int = 0
+    evaluated_runs: int = 0
+    forecast_evaluations: int = 0
+    policy_evaluations: int = 0
+    resolved_markets: set[str] = field(default_factory=set)
+    unresolved_markets: set[str] = field(default_factory=set)
+    debt_markets: set[str] = field(default_factory=set)
+    failures: list[OutcomeSyncFailure] = field(default_factory=list)
+
+    def summary(self) -> OutcomeSyncSummary:
+        return OutcomeSyncSummary(
+            selected_markets=self.selected_markets,
+            local_repairs_selected=self.local_repairs_selected,
+            provider_candidates_selected=self.provider_candidates_selected,
+            provider_requests=self.provider_requests,
+            observations_persisted=self.observations_persisted,
+            outcomes_accepted=self.outcomes_accepted,
+            evaluated_runs=self.evaluated_runs,
+            forecast_evaluations=self.forecast_evaluations,
+            policy_evaluations=self.policy_evaluations,
+            resolved_markets=tuple(sorted(self.resolved_markets)),
+            unresolved_markets=tuple(sorted(self.unresolved_markets)),
+            debt_markets=tuple(sorted(self.debt_markets)),
+            failures=tuple(self.failures),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectedWork:
+    market_ticker: str
+    kind: str
+    observation: OutcomeObservationRecord | None = None
+    endpoint_tier: OutcomeEndpointTier | None = None
+
+
+class OutcomeSyncService:
+    """Turns provider responses into durable truth without coupling evidence to scoring."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: sessionmaker[Session],
+        provider: OutcomeObservationProvider,
+        blob_store: BlobStore,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> None:
+        self._session_factory = session_factory
+        self._provider = provider
+        self._blob_store = blob_store
+        self._clock = clock
+
+    async def synchronize(
+        self,
+        *,
+        operation_id: str,
+        limit: int = 100,
+        progress: OutcomeSyncProgressSink | None = None,
+    ) -> OutcomeSyncSummary:
+        if not 1 <= limit <= 100:
+            raise ValueError("outcome sync limit must be from 1 through 100")
+
+        _emit(progress, "outcome_selection", StageStatus.RUNNING, {"limit": limit})
+        work = self._select_work(limit)
+        local_repairs = sum(item.kind != "provider" for item in work)
+        provider_candidates = sum(item.kind == "provider" for item in work)
+        accumulator = _Accumulator(
+            selected_markets=len(work),
+            local_repairs_selected=local_repairs,
+            provider_candidates_selected=provider_candidates,
+        )
+        _emit(
+            progress,
+            "outcome_selection",
+            StageStatus.COMPLETED,
+            {
+                "selected_markets": len(work),
+                "local_repairs_selected": local_repairs,
+                "provider_candidates_selected": provider_candidates,
+            },
+        )
+
+        for item in work:
+            await asyncio.sleep(0)
+            if item.kind == "pending_acceptance":
+                assert item.observation is not None
+                accumulator.debt_markets.add(item.market_ticker)
+                self._process_pending_observation(
+                    item.observation,
+                    accumulator=accumulator,
+                    progress=progress,
+                )
+                continue
+            if item.kind == "evaluation_debt":
+                accumulator.debt_markets.add(item.market_ticker)
+                self._process_evaluation_debt(
+                    item.market_ticker,
+                    accumulator=accumulator,
+                    progress=progress,
+                )
+                continue
+            await self._observe_market(
+                operation_id=operation_id,
+                market_ticker=item.market_ticker,
+                endpoint_tier=item.endpoint_tier,
+                accumulator=accumulator,
+                progress=progress,
+            )
+
+        summary = accumulator.summary()
+        final_status = StageStatus.FAILED if summary.failures else StageStatus.COMPLETED
+        _emit(
+            progress,
+            "outcome_sync",
+            final_status,
+            {
+                "selected_markets": summary.selected_markets,
+                "provider_requests": summary.provider_requests,
+                "failures": len(summary.failures),
+            },
+        )
+        if summary.failures:
+            raise OutcomeSyncPartialError(summary)
+        return summary
+
+    def _select_work(self, limit: int) -> tuple[_SelectedWork, ...]:
+        with session_scope(self._session_factory) as session:
+            repository = OutcomeRepository(session)
+            pending = repository.list_pending_acceptance_observations(limit=limit)
+            debt = repository.list_evaluation_debt_markets(limit=limit)
+            candidates = repository.list_sync_candidates(limit=limit)
+
+        repairs: list[_SelectedWork] = []
+        seen: set[str] = set()
+        for observation in pending:
+            if observation.market_ticker in seen:
+                continue
+            repairs.append(
+                _SelectedWork(
+                    market_ticker=observation.market_ticker,
+                    kind="pending_acceptance",
+                    observation=observation,
+                )
+            )
+            seen.add(observation.market_ticker)
+        for market_ticker in debt:
+            if market_ticker in seen:
+                continue
+            repairs.append(
+                _SelectedWork(
+                    market_ticker=market_ticker,
+                    kind="evaluation_debt",
+                )
+            )
+            seen.add(market_ticker)
+        repairs = repairs[:limit]
+
+        provider_work: list[_SelectedWork] = []
+        for candidate in candidates:
+            if candidate.market_ticker in seen:
+                continue
+            provider_work.append(
+                _SelectedWork(
+                    market_ticker=candidate.market_ticker,
+                    kind="provider",
+                    endpoint_tier=candidate.endpoint_tier,
+                )
+            )
+        return (*repairs, *provider_work[:limit])
+
+    def _process_pending_observation(
+        self,
+        observation: OutcomeObservationRecord,
+        *,
+        accumulator: _Accumulator,
+        progress: OutcomeSyncProgressSink | None,
+    ) -> None:
+        market_ticker = observation.market_ticker
+        _emit(
+            progress,
+            "outcome_acceptance",
+            StageStatus.RUNNING,
+            {"market_ticker": market_ticker, "source": "persisted_observation"},
+        )
+        try:
+            evaluated_runs, forecast_evaluations, policy_evaluations = self._accept_and_evaluate(
+                observation
+            )
+        except Exception as exc:
+            accumulator.failures.append(_failure(market_ticker, "accept_and_evaluate", exc))
+            _emit(
+                progress,
+                "outcome_acceptance",
+                StageStatus.FAILED,
+                {"market_ticker": market_ticker, "error_type": type(exc).__name__},
+            )
+            return
+        accumulator.outcomes_accepted += 1
+        accumulator.evaluated_runs += evaluated_runs
+        accumulator.forecast_evaluations += forecast_evaluations
+        accumulator.policy_evaluations += policy_evaluations
+        accumulator.resolved_markets.add(market_ticker)
+        _emit(
+            progress,
+            "outcome_acceptance",
+            StageStatus.COMPLETED,
+            {"market_ticker": market_ticker, "evaluated_runs": evaluated_runs},
+        )
+
+    def _process_evaluation_debt(
+        self,
+        market_ticker: str,
+        *,
+        accumulator: _Accumulator,
+        progress: OutcomeSyncProgressSink | None,
+    ) -> None:
+        _emit(
+            progress,
+            "outcome_evaluation",
+            StageStatus.RUNNING,
+            {"market_ticker": market_ticker},
+        )
+        try:
+            evaluated_runs, forecast_evaluations, policy_evaluations = (
+                self._evaluate_accepted_market(market_ticker)
+            )
+        except Exception as exc:
+            accumulator.failures.append(_failure(market_ticker, "evaluate", exc))
+            _emit(
+                progress,
+                "outcome_evaluation",
+                StageStatus.FAILED,
+                {"market_ticker": market_ticker, "error_type": type(exc).__name__},
+            )
+            return
+        accumulator.evaluated_runs += evaluated_runs
+        accumulator.forecast_evaluations += forecast_evaluations
+        accumulator.policy_evaluations += policy_evaluations
+        accumulator.resolved_markets.add(market_ticker)
+        _emit(
+            progress,
+            "outcome_evaluation",
+            StageStatus.COMPLETED,
+            {"market_ticker": market_ticker, "evaluated_runs": evaluated_runs},
+        )
+
+    async def _observe_market(
+        self,
+        *,
+        operation_id: str,
+        market_ticker: str,
+        endpoint_tier: OutcomeEndpointTier | None,
+        accumulator: _Accumulator,
+        progress: OutcomeSyncProgressSink | None,
+    ) -> None:
+        _emit(
+            progress,
+            "outcome_observation",
+            StageStatus.RUNNING,
+            {"market_ticker": market_ticker, "endpoint_tier": str(endpoint_tier)},
+        )
+        accumulator.provider_requests += 1
+        try:
+            if endpoint_tier is None:
+                raise ValueError("provider outcome work requires an endpoint tier")
+            observation = await self._provider.observe_outcome(
+                market_ticker,
+                endpoint_tier=endpoint_tier,
+            )
+            if observation.requested_ticker != market_ticker:
+                raise ValueError("outcome provider returned an observation for a different market")
+            if observation.endpoint_tier is not endpoint_tier:
+                raise ValueError(
+                    "outcome provider returned an observation from a different endpoint tier"
+                )
+            stored = self._persist_observation(
+                operation_id=operation_id,
+                observation=observation,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            accumulator.failures.append(_failure(market_ticker, "observe", exc))
+            _emit(
+                progress,
+                "outcome_observation",
+                StageStatus.FAILED,
+                {"market_ticker": market_ticker, "error_type": type(exc).__name__},
+            )
+            return
+
+        accumulator.observations_persisted += 1
+        _emit(
+            progress,
+            "outcome_observation",
+            StageStatus.COMPLETED,
+            {
+                "market_ticker": market_ticker,
+                "disposition": stored.disposition.value,
+            },
+        )
+        if stored.disposition is not OutcomeDisposition.ACCEPTED:
+            accumulator.unresolved_markets.add(market_ticker)
+            return
+        self._process_pending_observation(
+            stored,
+            accumulator=accumulator,
+            progress=progress,
+        )
+
+    def _persist_observation(
+        self,
+        *,
+        operation_id: str,
+        observation: OutcomeObservationResult,
+    ) -> OutcomeObservationRecord:
+        artifact_hash: str | None = None
+        if observation.fetch_status is not OutcomeFetchStatus.FETCH_ERROR:
+            artifact_hash = self._blob_store.put_json(observation.raw_payload)
+
+        observation_input = OutcomeObservationInput(
+            observation_id=_observation_id(operation_id, observation.requested_ticker),
+            operation_id=operation_id,
+            market_ticker=observation.requested_ticker,
+            payload_ticker=observation.payload_ticker,
+            provider=observation.provider,
+            endpoint_tier=observation.endpoint_tier,
+            attempted_at=observation.attempted_at,
+            fetched_at=observation.fetched_at,
+            http_status=observation.http_status_code,
+            fetch_status=observation.fetch_status,
+            provider_status=observation.provider_status,
+            observed_outcome=observation.outcome,
+            provider_resolved_at=_aware_or_none(observation.resolved_at),
+            payload_artifact_hash=artifact_hash,
+            disposition=observation.disposition,
+            issue=observation.issue,
+        )
+        with session_scope(self._session_factory) as session:
+            if artifact_hash is not None:
+                ArtifactRepository(session, self._blob_store).register_blob(
+                    artifact_hash,
+                    content_type="application/json",
+                    created_at=observation.fetched_at or observation.attempted_at,
+                )
+            return OutcomeRepository(session).append_observation(observation_input)
+
+    def _accept_and_evaluate(
+        self,
+        observation: OutcomeObservationRecord,
+    ) -> tuple[int, int, int]:
+        with session_scope(self._session_factory) as session:
+            evaluated_at = self._clock()
+            repository = OutcomeRepository(session)
+            repository.accept_outcome(
+                observation.observation_id,
+                market_ticker=observation.market_ticker,
+                accepted_at=evaluated_at,
+            )
+            return _evaluate_market(
+                session,
+                observation.market_ticker,
+                evaluated_at=evaluated_at,
+            )
+
+    def _evaluate_accepted_market(self, market_ticker: str) -> tuple[int, int, int]:
+        with session_scope(self._session_factory) as session:
+            repository = OutcomeRepository(session)
+            if repository.get_accepted_outcome(market_ticker) is None:
+                raise ValueError(f"market {market_ticker!r} has no accepted outcome")
+            return _evaluate_market(
+                session,
+                market_ticker,
+                evaluated_at=self._clock(),
+            )
+
+
+def _evaluate_market(
+    session: Session,
+    market_ticker: str,
+    *,
+    evaluated_at: datetime,
+) -> tuple[int, int, int]:
+    result = EvaluationRepository(session).evaluate_accepted_market(
+        market_ticker,
+        evaluated_at=evaluated_at,
+    )
+    return (
+        result.run_count,
+        result.forecast_evaluation_count,
+        result.policy_evaluation_count,
+    )
+
+
+def _observation_id(operation_id: str, market_ticker: str) -> str:
+    digest = sha256_json(
+        {
+            "operation_id": operation_id,
+            "market_ticker": market_ticker,
+        }
+    )
+    return f"outcome_observation:{digest}"
+
+
+def _emit(
+    sink: OutcomeSyncProgressSink | None,
+    stage: str,
+    status: StageStatus,
+    payload: dict[str, JsonValue],
+) -> None:
+    if sink is not None:
+        sink.emit(stage=stage, status=status, payload=payload)
+
+
+def _failure(market_ticker: str, step: str, exc: Exception) -> OutcomeSyncFailure:
+    return OutcomeSyncFailure(
+        market_ticker=market_ticker,
+        step=step,
+        error_type=type(exc).__name__,
+    )
+
+
+def _aware_or_none(value: datetime | None) -> datetime | None:
+    if value is None or value.utcoffset() is None:
+        return None
+    return value

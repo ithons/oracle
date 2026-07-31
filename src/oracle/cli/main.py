@@ -7,7 +7,6 @@ import threading
 import time
 import webbrowser
 from collections.abc import Callable
-from datetime import datetime
 from functools import wraps
 from pathlib import Path
 from typing import Annotated
@@ -16,8 +15,7 @@ import httpx
 import typer
 from sqlalchemy.engine import make_url
 
-from oracle.config import Settings, load_settings
-from oracle.core.time import utc_now
+from oracle.config import load_settings
 from oracle.core.types import JsonValue
 from oracle.evaluation.backtest import (
     BacktestLeakageError,
@@ -27,30 +25,17 @@ from oracle.evaluation.backtest import (
     validate_backtest_dataset,
 )
 from oracle.evaluation.policy import summarize_all_policies
-from oracle.evaluation.schemas import MarketOutcome
-from oracle.evaluation.watcher import KalshiOutcomeProvider, watch_resolved_outcomes
-from oracle.experiments.edge_audit import (
-    EdgeAuditFailure,
-    build_experiment_summary,
-    load_edge_audit_config,
-    record_from_result,
-    render_edge_audit_table,
-    resolve_edge_audit_ticker,
-    write_jsonl_record,
-)
 from oracle.llm.gemini import GeminiClientError
 from oracle.market.compiler import MarketCompiler
 from oracle.market.ingestion import MarketIngestionService
 from oracle.market.kalshi_client import KalshiClient, KalshiClientError, parse_kalshi_market
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.observability.telemetry import StageTelemetryEvent
-from oracle.orchestration.workflow import OracleWorkflow, RunExecutionMode
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.repositories import (
     EvaluationRepository,
     MarketSnapshotRepository,
-    build_run_id,
 )
 from oracle.persistence.session import (
     create_db_engine,
@@ -70,30 +55,19 @@ from oracle.services.forecasting import (
     ForecastRequest,
     ForecastRequestError,
     ForecastService,
-    build_market_client,
-    persist_forecast_result,
 )
-from oracle.services.preflight import FIRECRAWL_CREDIT_CEILING
 from oracle.services.readiness import (
     ForecastModeError,
     ReadinessService,
-    validate_real_forecast_mode,
 )
 from oracle.services.runtime import (
     ForecastEngineChoice,
     ResearchEngineChoice,
     RuntimeConfigurationError,
-    build_forecasting_engine,
-    build_llm_client,
-    build_recommendation_config,
-    build_research_engine,
-    trace_provider,
 )
 from oracle.tools.executor import ToolExecutionError
 
 app = typer.Typer(no_args_is_help=True)
-experiment_app = typer.Typer(no_args_is_help=True)
-app.add_typer(experiment_app, name="experiment")
 
 def _exclusive_forecast_command[**P, R](command: Callable[P, R]) -> Callable[P, R]:
     @wraps(command)
@@ -358,282 +332,6 @@ def forecast(
         typer.echo(response.result.model_dump_json(indent=2))
     else:
         typer.echo(render_terminal_report(response.result))
-
-
-@experiment_app.command("edge-audit")
-@_exclusive_forecast_command
-def edge_audit_experiment(
-    config_path: Annotated[
-        Path,
-        typer.Argument(help="Edge audit experiment TOML config."),
-    ],
-    persist: Annotated[
-        bool,
-        typer.Option(
-            "--persist/--no-persist",
-            help="Persist each normal forecast run before writing experiment records.",
-        ),
-    ] = False,
-    confirm_live_cost: Annotated[
-        bool,
-        typer.Option(
-            "--confirm-live-cost",
-            help="Confirm live Gemini use and the bounded Firecrawl credit ceiling.",
-        ),
-    ] = False,
-    limit: Annotated[
-        int | None,
-        typer.Option("--limit", min=1, help="Run only the first N configured markets."),
-    ] = None,
-    verbose: Annotated[
-        bool,
-        typer.Option(
-            "--verbose/--quiet",
-            help="Show per-stage forecast telemetry for each market.",
-        ),
-    ] = False,
-    forecast_engine_choice: Annotated[
-        ForecastEngineChoice,
-        typer.Option(
-            "--engine",
-            help="Forecasting engine to use.",
-        ),
-    ] = ForecastEngineChoice.LLM,
-    research_engine_choice: Annotated[
-        ResearchEngineChoice,
-        typer.Option(
-            "--research-engine",
-            help="Research planning and evidence extraction engine to use.",
-        ),
-    ] = ResearchEngineChoice.LLM,
-) -> None:
-    try:
-        experiment_config = load_edge_audit_config(config_path)
-    except ValueError as exc:
-        raise typer.BadParameter(str(exc)) from exc
-    specs = experiment_config.markets[:limit] if limit is not None else experiment_config.markets
-    _require_live_experiment_cost_confirmation(
-        confirmed=confirm_live_cost,
-        market_count=len(specs),
-    )
-    settings = load_settings()
-    _validate_real_forecast_mode(
-        forecast_engine_choice=forecast_engine_choice,
-        research_engine_choice=research_engine_choice,
-        settings=settings,
-    )
-    blob_store = BlobStore(settings.storage.blob_dir)
-    records = []
-    failures: list[EdgeAuditFailure] = []
-    started = utc_now().strftime("%Y%m%dT%H%M%SZ")
-    output_path = (
-        experiment_config.output_dir
-        / f"{experiment_config.experiment_id}_{started}.jsonl"
-    )
-    lister = KalshiClient(
-        base_url=settings.kalshi.base_url,
-        timeout_seconds=settings.kalshi.timeout_seconds,
-    )
-    for index, spec in enumerate(specs, start=1):
-        typer.echo(
-            f"[{index}/{len(specs)}] {spec.ticker}"
-            + (f" ({spec.label})" if spec.label else ""),
-            err=True,
-        )
-        resolved_ticker: str | None = None
-        try:
-            resolved_ticker = asyncio.run(resolve_edge_audit_ticker(spec, lister))
-            market_client = build_market_client(
-                identifier_ticker=resolved_ticker,
-                market_json=None,
-                settings=settings,
-                blob_store=blob_store,
-            )
-            llm_client = (
-                build_llm_client(settings)
-                if forecast_engine_choice is ForecastEngineChoice.LLM
-                else None
-            )
-            result = asyncio.run(
-                OracleWorkflow(
-                    market_client=market_client,
-                    research_engine=build_research_engine(
-                        research_engine_choice,
-                        settings,
-                        blob_store,
-                        llm_client=llm_client,
-                    ),
-                    forecasting_engine=build_forecasting_engine(
-                        forecast_engine_choice,
-                        settings,
-                        llm_client=llm_client,
-                    ),
-                    recommendation_config=build_recommendation_config(settings),
-                    telemetry_sink=ConsoleTelemetrySink() if verbose else None,
-                    llm_trace_provider=trace_provider(llm_client),
-                    execution_mode=RunExecutionMode.EXPERIMENT,
-                ).run(resolved_ticker)
-            )
-            run_id = build_run_id(resolved_ticker, result.model_dump(mode="json"))
-            if persist:
-                persist_forecast_result(
-                    settings=settings,
-                    blob_store=blob_store,
-                    market_client=market_client,
-                    run_id=run_id,
-                    result=result,
-                )
-            record = record_from_result(
-                experiment_id=experiment_config.experiment_id,
-                requested_ticker=spec.ticker,
-                run_id=run_id,
-                result=result,
-                label=spec.label,
-                domain=spec.domain,
-            )
-            write_jsonl_record(output_path, record)
-            records.append(record)
-        except (
-            KalshiClientError,
-            GeminiClientError,
-            ResearchGatheringError,
-            ToolExecutionError,
-            ValueError,
-        ) as exc:
-            failures.append(
-                EdgeAuditFailure(
-                    requested_ticker=spec.ticker,
-                    resolved_ticker=resolved_ticker,
-                    error_type=type(exc).__name__,
-                    message=str(exc),
-                )
-            )
-            typer.echo(f"  failed: {type(exc).__name__}: {exc}", err=True)
-    summary = build_experiment_summary(
-        experiment_id=experiment_config.experiment_id,
-        output_path=output_path,
-        records=records,
-        failures=failures,
-        min_valid_markets=experiment_config.min_valid_markets,
-    )
-    typer.echo(render_edge_audit_table(records, summary))
-    if not summary.cohort_complete:
-        raise typer.Exit(1)
-
-
-def _require_live_experiment_cost_confirmation(
-    *,
-    confirmed: bool,
-    market_count: int,
-) -> None:
-    if market_count <= 0:
-        raise typer.BadParameter("the experiment contains no markets")
-    if confirmed:
-        return
-    credit_ceiling = market_count * FIRECRAWL_CREDIT_CEILING
-    raise typer.BadParameter(
-        "Confirm live experiment cost with --confirm-live-cost. "
-        f"This basket calls live Gemini for {market_count} markets and may use up to "
-        f"{credit_ceiling} Firecrawl credits before cache hits."
-    )
-
-
-def _validate_real_forecast_mode(
-    *,
-    forecast_engine_choice: ForecastEngineChoice,
-    research_engine_choice: ResearchEngineChoice,
-    settings: Settings,
-) -> None:
-    try:
-        validate_real_forecast_mode(
-            forecast_engine_choice=forecast_engine_choice,
-            research_engine_choice=research_engine_choice,
-            settings=settings,
-        )
-    except ForecastModeError as exc:
-        raise typer.BadParameter(str(exc)) from exc
-
-
-@app.command("record-outcome")
-def record_outcome(
-    market_ticker: str,
-    outcome: Annotated[
-        str,
-        typer.Argument(help="Resolved outcome: yes/true/1 or no/false/0."),
-    ],
-    resolved_at: Annotated[
-        str | None,
-        typer.Option(
-            "--resolved-at",
-            help="ISO timestamp. Defaults to current UTC time.",
-        ),
-    ] = None,
-) -> None:
-    parsed_outcome = _parse_outcome(outcome)
-    parsed_resolved_at = (
-        datetime.fromisoformat(resolved_at.replace("Z", "+00:00"))
-        if resolved_at is not None
-        else utc_now()
-    )
-    settings = load_settings()
-    engine = create_db_engine(settings.database.url)
-    create_schema(engine)
-    factory = create_session_factory(engine)
-    market_outcome = MarketOutcome(
-        market_ticker=market_ticker,
-        resolved_at=parsed_resolved_at,
-        outcome=parsed_outcome,
-    )
-    with session_scope(factory) as session:
-        EvaluationRepository(session).save_outcome(market_outcome)
-    typer.echo(f"recorded outcome: {market_ticker}={'YES' if parsed_outcome else 'NO'}")
-
-
-@app.command("evaluate-run")
-def evaluate_run(run_id: str) -> None:
-    settings = load_settings()
-    engine = create_db_engine(settings.database.url)
-    create_schema(engine)
-    factory = create_session_factory(engine)
-    with session_scope(factory) as session:
-        evaluations = EvaluationRepository(session).evaluate_run(run_id)
-    typer.echo(
-        json.dumps(
-            [evaluation.model_dump(mode="json") for evaluation in evaluations],
-            indent=2,
-        )
-    )
-
-
-@app.command("watch-outcomes")
-def watch_outcomes(
-    limit: Annotated[
-        int,
-        typer.Option(
-            "--limit",
-            min=1,
-            help="Maximum completed runs to check.",
-        ),
-    ] = 100,
-) -> None:
-    settings = load_settings()
-    engine = create_db_engine(settings.database.url)
-    create_schema(engine)
-    factory = create_session_factory(engine)
-    provider = KalshiOutcomeProvider(
-        KalshiClient(
-            base_url=settings.kalshi.base_url,
-            timeout_seconds=settings.kalshi.timeout_seconds,
-        )
-    )
-    result = asyncio.run(
-        watch_resolved_outcomes(
-            factory,
-            provider,
-            limit=limit,
-        )
-    )
-    typer.echo(result.model_dump_json(indent=2))
 
 
 @app.command("policy-report")
