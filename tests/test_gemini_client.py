@@ -114,6 +114,7 @@ async def test_vertex_gemini_client_posts_generate_content_request() -> None:
     assert call.token_input == 23
     assert call.token_output == 41
     assert call.retry_count == 0
+    assert call.metadata == {"phase": "blind"}
 
 
 async def test_vertex_gemini_client_uses_global_host_for_global_location() -> None:

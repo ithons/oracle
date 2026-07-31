@@ -19,7 +19,7 @@ from oracle.evidence.schemas import (
 )
 from oracle.forecasting.drafts import CritiqueDraft, ForecastDraft
 from oracle.forecasting.llm_engine import ForecastEvidenceError, StructuredLLMForecastingEngine
-from oracle.forecasting.schemas import AgentRole, AgentSpec
+from oracle.forecasting.schemas import AgentRole, AgentSpec, GenerationMode
 from oracle.llm.prompts import PromptRegistry, PromptRenderError
 from oracle.market.schemas import ForecastQuestion
 from oracle.recommendation.schemas import MarketReveal
@@ -149,6 +149,8 @@ async def test_structured_llm_forecasting_engine_controls_ids_and_phases() -> No
     assert blind[0].agent_weight == 1.4
     assert blind[0].phase is ForecastPhase.BLIND
     assert blind[0].evidence_source_ids == ("source_1",)
+    assert blind[0].generation_mode is GenerationMode.LLM
+    assert blind[0].llm_call_sequence is None
     assert critiques[0].target_forecast_id == blind[0].forecast_id
     assert critiques[0].critic_agent_id == "critic:base_rate"
     assert revisions[0].phase is ForecastPhase.BLIND_REVISION
@@ -265,6 +267,8 @@ async def test_forecasting_engine_falls_back_when_critique_call_fails() -> None:
     assert critiques[0].target_forecast_id == blind[0].forecast_id
     assert critiques[0].issues[0].startswith("Critique LLM call failed:")
     assert critiques[0].overconfidence_risk == 0.8
+    assert critiques[0].generation_mode is GenerationMode.FALLBACK
+    assert critiques[0].llm_call_sequence is None
     assert revisions[0].phase is ForecastPhase.BLIND_REVISION
 
 

@@ -39,6 +39,7 @@ class LLMCallRecord(OracleModel):
     raw_artifact_hash: str | None = None
     error_type: str | None = None
     error_message: str | None = None
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
 
 
 @runtime_checkable

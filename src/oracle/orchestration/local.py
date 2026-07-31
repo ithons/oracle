@@ -16,6 +16,7 @@ from oracle.forecasting.schemas import (
     AgentSpec,
     Critique,
     ForecastEstimate,
+    GenerationMode,
 )
 from oracle.market.schemas import ForecastQuestion, KalshiMarket
 from oracle.persistence.blob_store import BlobStore
@@ -155,6 +156,7 @@ class DeterministicForecastingEngine:
                 overconfidence_risk=0.75,
                 settlement_rule_risk=0.5,
                 recommended_revision="Widen uncertainty and keep probability close to base rate.",
+                generation_mode=GenerationMode.DETERMINISTIC,
             )
             for forecast in forecasts
         )
@@ -228,6 +230,8 @@ class DeterministicForecastingEngine:
             forecast_id=forecast_id,
             agent_id=agent.agent_id,
             role=agent.role,
+            agent_name=agent.name,
+            agent_spec_hash=agent.content_hash,
             phase=phase,
             probability=probability,
             interval_lower=max(0.0, probability - width),
@@ -245,6 +249,7 @@ class DeterministicForecastingEngine:
             estimated_calibration=0.45,
             evidence_ids=evidence_ids,
             evidence_source_ids=evidence_source_ids,
+            generation_mode=GenerationMode.DETERMINISTIC,
         )
 
     def _blind_probability(self, role: AgentRole, evidence: EvidenceGraph) -> float:

@@ -166,7 +166,7 @@ def test_init_db_is_explicit_and_idempotent(
 
     assert first.exit_code == 0
     assert second.exit_code == 0
-    assert "schema 3" in first.output
+    assert "schema 4" in first.output
     assert database_path.is_file()
 
 

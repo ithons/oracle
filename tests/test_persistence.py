@@ -92,6 +92,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (1, "initial_runtime_schema"),
         (2, "market_reveal_purpose"),
         (3, "durable_operations_and_research_coverage"),
+        (4, "truthful_execution_provenance"),
     ]
     assert [row.version for row in first] == list(range(1, len(first) + 1))
 
@@ -117,6 +118,22 @@ def test_create_schema_migrates_existing_market_reveals_to_forecast_purpose() ->
             "run_id VARCHAR(64) NOT NULL, id VARCHAR(64) NOT NULL, question TEXT NOT NULL, "
             "tool_policy JSON NOT NULL, status VARCHAR(32) NOT NULL, "
             "result_artifact_hash VARCHAR(64), PRIMARY KEY (run_id, id))"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE forecast_runs (id VARCHAR(64) PRIMARY KEY)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE agents (id VARCHAR(64) PRIMARY KEY, version VARCHAR(64) NOT NULL)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE agent_runs (run_id VARCHAR(64), id VARCHAR(64), "
+            "model VARCHAR(128), latency_ms INTEGER)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE critiques (id VARCHAR(64) PRIMARY KEY)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)"
         )
 
     create_schema(engine)

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
+from oracle.core.hashing import sha256_text
 from oracle.core.probability import validate_interval
 from oracle.core.types import ForecastPhase, OracleModel, PositiveFloat, Probability
 
@@ -17,17 +18,30 @@ class AgentRole(StrEnum):
     INTEGRATOR = "integrator"
 
 
+class GenerationMode(StrEnum):
+    UNKNOWN = "unknown"
+    LLM = "llm"
+    DETERMINISTIC = "deterministic"
+    FALLBACK = "fallback"
+
+
 class AgentSpec(OracleModel):
     agent_id: str
     name: str
     role: AgentRole
     weight: PositiveFloat = 1.0
 
+    @property
+    def content_hash(self) -> str:
+        return sha256_text(self.model_dump_json())
+
 
 class ForecastEstimate(OracleModel):
     forecast_id: str
     agent_id: str
     role: AgentRole
+    agent_name: str | None = None
+    agent_spec_hash: str | None = Field(default=None, min_length=64, max_length=64)
     phase: ForecastPhase
     probability: Probability
     interval_lower: Probability
@@ -45,6 +59,8 @@ class ForecastEstimate(OracleModel):
     estimated_calibration: Probability = 0.5
     evidence_ids: tuple[str, ...] = ()
     evidence_source_ids: tuple[str, ...] = ()
+    generation_mode: GenerationMode = GenerationMode.UNKNOWN
+    llm_call_sequence: int | None = Field(default=None, ge=1)
     locked: bool = True
 
     @field_validator("evidence_ids", "evidence_source_ids")
@@ -57,6 +73,11 @@ class ForecastEstimate(OracleModel):
     @model_validator(mode="after")
     def interval_contains_probability(self) -> ForecastEstimate:
         validate_interval(self.interval_lower, self.probability, self.interval_upper)
+        if (
+            self.generation_mode is GenerationMode.DETERMINISTIC
+            and self.llm_call_sequence is not None
+        ):
+            raise ValueError("deterministic forecasts cannot reference an LLM call")
         return self
 
 
@@ -69,6 +90,17 @@ class Critique(OracleModel):
     overconfidence_risk: Probability = 0.5
     settlement_rule_risk: Probability = 0.5
     recommended_revision: str | None = None
+    generation_mode: GenerationMode = GenerationMode.UNKNOWN
+    llm_call_sequence: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def deterministic_critiques_do_not_reference_llm_calls(self) -> Critique:
+        if (
+            self.generation_mode is GenerationMode.DETERMINISTIC
+            and self.llm_call_sequence is not None
+        ):
+            raise ValueError("deterministic critiques cannot reference an LLM call")
+        return self
 
 
 DEFAULT_AGENT_ROSTER = (

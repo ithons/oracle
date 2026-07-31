@@ -27,12 +27,16 @@ from oracle.evaluation.policy import (
 from oracle.evaluation.schemas import ForecastEvaluation, MarketOutcome
 from oracle.evaluation.service import evaluate_probability
 from oracle.evidence.schemas import EvidenceGraph, ResearchCoverage, ResearchTaskStatus
-from oracle.forecasting.schemas import Critique, ForecastEstimate
+from oracle.forecasting.schemas import Critique, ForecastEstimate, GenerationMode
 from oracle.llm.provider import LLMCallRecord
 from oracle.market.ingestion import MarketIngestionResult
 from oracle.market.schemas import KalshiMarket, PriceSnapshot
 from oracle.observability.telemetry import StageTelemetryEvent
-from oracle.orchestration.workflow import ForecastRunResult
+from oracle.orchestration.workflow import (
+    ForecastRunCheckpoint,
+    ForecastRunResult,
+    RunExecutionMode,
+)
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.models import (
     AgentRow,
@@ -653,6 +657,7 @@ class ForecastRunRepository:
                 requested_market=question.market_ticker,
                 config_hash=config_hash,
                 started_at=created_at,
+                execution_mode=result.execution_mode,
             )
             run = self._require_running_run(run_id)
         elif run.status != RunStatus.RUNNING.value:
@@ -661,57 +666,21 @@ class ForecastRunRepository:
             )
         elif run.config_hash != config_hash:
             raise ValueError(f"forecast run {run_id!r} cannot change config hash")
+        elif run.execution_mode != result.execution_mode.value:
+            raise ValueError(f"forecast run {run_id!r} cannot change execution mode")
 
-        _save_market_row(
-            self._session,
-            ticker=question.market_ticker,
-            event_ticker=question.event_ticker,
-            title=question.title,
-            rules=question.resolution_criteria,
-            settlement_sources=result.question.settlement_sources,
-            category=question.category,
-            close_time=question.close_time,
-            expected_expiration_time=question.expected_expiration_time,
-        )
-        run.market_ticker = question.market_ticker
         run.status = RunStatus.COMPLETED.value
         run.completed_at = completed_at
         run.error_type = None
         run.error_message = None
         self._session.flush()
+        self.save_llm_calls(run_id=run_id, calls=result.llm_calls)
         self.save_stage_events(
             run_id=run_id,
             events=result.stage_events,
             output_hashes=_stage_output_hashes(result),
         )
-        self._save_research_plan(
-            run_id,
-            result.research_plan,
-            result.evidence.research_coverage,
-        )
-        self._save_evidence(run_id, result.evidence)
-        self._save_tool_results(run_id, result.tool_results)
-        self._save_forecasts(run_id, result.blind_forecasts)
-        self._save_critiques(run_id, result.critiques)
-        self._save_forecasts(run_id, result.blind_revisions)
-        self._save_aggregation(run_id, result.raw_aggregation)
-        self._save_market_reveal(run_id, result.market_reveal, purpose="forecast")
-        if result.decision_market_reveal is not None:
-            self._save_market_reveal(
-                run_id,
-                result.decision_market_reveal,
-                purpose="decision",
-            )
-        self._save_forecasts(run_id, result.market_aware_revisions)
-        self._save_aggregation(run_id, result.final_aggregation)
-        self._save_recommendation(
-            run_id,
-            result.recommendation,
-            market_ticker=question.market_ticker,
-            domain=question.category,
-            decided_at=result.recommendation_reveal.revealed_at,
-        )
-        self.save_llm_calls(run_id=run_id, calls=result.llm_calls)
+        self._save_checkpoint(run_id, _checkpoint_from_result(result))
 
     def start_run(
         self,
@@ -720,6 +689,7 @@ class ForecastRunRepository:
         requested_market: str,
         config_hash: str,
         started_at: datetime,
+        execution_mode: RunExecutionMode = RunExecutionMode.UNSPECIFIED,
     ) -> None:
         self._ensure_new_run(run_id)
         self._session.add(
@@ -728,6 +698,7 @@ class ForecastRunRepository:
                 requested_market=requested_market,
                 market_ticker=None,
                 status=RunStatus.RUNNING.value,
+                execution_mode=execution_mode.value,
                 config_hash=config_hash,
                 created_at=started_at,
                 completed_at=None,
@@ -746,14 +717,25 @@ class ForecastRunRepository:
         error_message: str,
         stage_events: tuple[StageTelemetryEvent, ...] = (),
         llm_calls: tuple[LLMCallRecord, ...] = (),
+        checkpoint: ForecastRunCheckpoint | None = None,
     ) -> None:
         run = self._require_running_run(run_id)
         run.status = RunStatus.FAILED.value
         run.completed_at = failed_at
         run.error_type = error_type
         run.error_message = error_message
-        self.save_stage_events(run_id=run_id, events=stage_events)
         self.save_llm_calls(run_id=run_id, calls=llm_calls)
+        self.save_stage_events(
+            run_id=run_id,
+            events=stage_events,
+            output_hashes=(
+                _checkpoint_output_hashes(checkpoint) if checkpoint is not None else None
+            ),
+        )
+        if checkpoint is not None:
+            if run.execution_mode != checkpoint.execution_mode.value:
+                raise ValueError(f"forecast run {run_id!r} cannot change execution mode")
+            self._save_checkpoint(run_id, checkpoint)
 
     def save_stage_events(
         self,
@@ -818,8 +800,11 @@ class ForecastRunRepository:
                     error_type=call.error_type,
                     error_message=call.error_message,
                     raw_artifact_hash=call.raw_artifact_hash,
+                    metadata_json=_json_object(call.metadata),
                 )
             )
+        if calls:
+            self._session.flush()
 
     def _ensure_new_run(self, run_id: str) -> None:
         if self._run_for_id(run_id) is not None:
@@ -869,6 +854,78 @@ class ForecastRunRepository:
             for row in self._session.new
         )
         return pending or self._session.get(LLMCallRow, (run_id, sequence)) is not None
+
+    def _save_checkpoint(
+        self,
+        run_id: str,
+        checkpoint: ForecastRunCheckpoint,
+    ) -> None:
+        question = checkpoint.question
+        if question is not None:
+            _save_market_row(
+                self._session,
+                ticker=question.market_ticker,
+                event_ticker=question.event_ticker,
+                title=question.title,
+                rules=question.resolution_criteria,
+                settlement_sources=question.settlement_sources,
+                category=question.category,
+                close_time=question.close_time,
+                expected_expiration_time=question.expected_expiration_time,
+            )
+            run = self._run_for_id(run_id)
+            if run is None:
+                raise ValueError(f"unknown forecast run: {run_id}")
+            run.market_ticker = question.market_ticker
+            self._session.flush()
+
+        if checkpoint.research_plan is not None:
+            coverage = (
+                checkpoint.evidence.research_coverage
+                if checkpoint.evidence is not None
+                else None
+            )
+            self._save_research_plan(run_id, checkpoint.research_plan, coverage)
+        if checkpoint.evidence is not None:
+            self._save_evidence(run_id, checkpoint.evidence)
+        self._save_tool_results(run_id, checkpoint.tool_results)
+        if checkpoint.blind_forecasts is not None:
+            self._save_forecasts(run_id, checkpoint.blind_forecasts)
+        if checkpoint.critiques is not None:
+            self._save_critiques(run_id, checkpoint.critiques)
+        if checkpoint.blind_revisions is not None:
+            self._save_forecasts(run_id, checkpoint.blind_revisions)
+        if checkpoint.raw_aggregation is not None:
+            self._save_aggregation(run_id, checkpoint.raw_aggregation)
+        if checkpoint.market_reveal is not None:
+            self._save_market_reveal(
+                run_id,
+                checkpoint.market_reveal,
+                purpose="forecast",
+            )
+        if checkpoint.decision_market_reveal is not None:
+            self._save_market_reveal(
+                run_id,
+                checkpoint.decision_market_reveal,
+                purpose="decision",
+            )
+        if checkpoint.market_aware_revisions is not None:
+            self._save_forecasts(run_id, checkpoint.market_aware_revisions)
+        if checkpoint.final_aggregation is not None:
+            self._save_aggregation(run_id, checkpoint.final_aggregation)
+        if checkpoint.recommendation is not None:
+            if question is None:
+                raise ValueError("a checkpoint recommendation requires a compiled question")
+            reveal = checkpoint.decision_market_reveal or checkpoint.market_reveal
+            if reveal is None:
+                raise ValueError("a checkpoint recommendation requires a market reveal")
+            self._save_recommendation(
+                run_id,
+                checkpoint.recommendation,
+                market_ticker=question.market_ticker,
+                domain=question.category,
+                decided_at=reveal.revealed_at,
+            )
 
     def _save_research_plan(
         self,
@@ -998,23 +1055,41 @@ class ForecastRunRepository:
         for forecast in forecasts:
             self._save_agent(
                 agent_id=forecast.agent_id,
-                name=forecast.agent_id.replace("_", " ").title(),
+                name=forecast.agent_name
+                or forecast.agent_id.replace("_", " ").title(),
                 role=forecast.role.value,
+                version=forecast.agent_spec_hash or "unknown",
             )
         self._session.flush()
         for forecast in forecasts:
             agent_run_id = f"agent-run:{forecast.forecast_id}"
             payload = forecast.model_dump(mode="json")
+            linked_call = self._linked_forecast_call(run_id, forecast)
             self._session.add(
                 AgentRunRow(
                     run_id=run_id,
                     id=agent_run_id,
                     agent_id=forecast.agent_id,
                     phase=forecast.phase.value,
-                    input_hash=sha256_json(_json_value(forecast.evidence_ids)),
+                    generation_mode=forecast.generation_mode.value,
+                    llm_call_sequence=forecast.llm_call_sequence,
+                    agent_spec_hash=forecast.agent_spec_hash,
+                    input_hash=(
+                        linked_call.input_hash
+                        if linked_call is not None
+                        else sha256_json(_json_value(forecast.evidence_ids))
+                    ),
                     output_hash=sha256_json(_json_value(payload)),
-                    model="deterministic",
-                    latency_ms=0,
+                    model=(
+                        linked_call.model
+                        if linked_call is not None
+                        else "deterministic"
+                        if forecast.generation_mode is GenerationMode.DETERMINISTIC
+                        else None
+                    ),
+                    latency_ms=(
+                        linked_call.latency_ms if linked_call is not None else None
+                    ),
                 )
             )
         self._session.flush()
@@ -1039,24 +1114,45 @@ class ForecastRunRepository:
 
     def _save_critiques(self, run_id: str, critiques: tuple[Critique, ...]) -> None:
         for critique in critiques:
+            linked_call = self._linked_critique_call(run_id, critique)
             self._save_agent(
                 agent_id=critique.critic_agent_id,
                 name=critique.critic_agent_id.replace("_", " ").title(),
                 role="critic",
+                version=(
+                    sha256_json(
+                        {
+                            "prompt_name": linked_call.prompt_name,
+                            "prompt_version": linked_call.prompt_version,
+                        }
+                    )
+                    if linked_call is not None
+                    else "unknown"
+                ),
             )
         self._session.flush()
         for critique in critiques:
+            self._linked_critique_call(run_id, critique)
             self._session.add(
                 CritiqueRow(
                     run_id=run_id,
                     id=critique.critique_id,
                     critic_agent_id=critique.critic_agent_id,
                     target_forecast_id=critique.target_forecast_id,
+                    generation_mode=critique.generation_mode.value,
+                    llm_call_sequence=critique.llm_call_sequence,
                     payload=_json_object(critique.model_dump(mode="json")),
                 )
             )
 
-    def _save_agent(self, *, agent_id: str, name: str, role: str) -> None:
+    def _save_agent(
+        self,
+        *,
+        agent_id: str,
+        name: str,
+        role: str,
+        version: str,
+    ) -> None:
         if agent_id in self._saved_agent_ids:
             return
         self._saved_agent_ids.add(agent_id)
@@ -1067,9 +1163,62 @@ class ForecastRunRepository:
                 id=agent_id,
                 name=name,
                 role=role,
-                version="deterministic-v1",
+                version=version,
             )
         )
+
+    def _linked_forecast_call(
+        self,
+        run_id: str,
+        forecast: ForecastEstimate,
+    ) -> LLMCallRow | None:
+        if forecast.llm_call_sequence is None:
+            return None
+        if forecast.generation_mode is not GenerationMode.LLM:
+            raise ValueError("only LLM forecasts may reference an LLM call")
+        call = self._session.get(LLMCallRow, (run_id, forecast.llm_call_sequence))
+        if call is None:
+            raise ValueError(
+                f"forecast {forecast.forecast_id!r} references an unknown LLM call"
+            )
+        metadata = call.metadata_json
+        if (
+            call.status != "completed"
+            or metadata.get("agent_id") != forecast.agent_id
+            or metadata.get("phase") != forecast.phase.value
+        ):
+            raise ValueError(
+                f"forecast {forecast.forecast_id!r} LLM call provenance does not match"
+            )
+        return call
+
+    def _linked_critique_call(
+        self,
+        run_id: str,
+        critique: Critique,
+    ) -> LLMCallRow | None:
+        if critique.llm_call_sequence is None:
+            return None
+        if critique.generation_mode not in {GenerationMode.LLM, GenerationMode.FALLBACK}:
+            raise ValueError("only LLM or fallback critiques may reference an LLM call")
+        call = self._session.get(LLMCallRow, (run_id, critique.llm_call_sequence))
+        if call is None:
+            raise ValueError(
+                f"critique {critique.critique_id!r} references an unknown LLM call"
+            )
+        expected_status = (
+            "failed" if critique.generation_mode is GenerationMode.FALLBACK else "completed"
+        )
+        metadata = call.metadata_json
+        if (
+            call.status != expected_status
+            or metadata.get("critic_agent_id") != critique.critic_agent_id
+            or metadata.get("target_forecast_id") != critique.target_forecast_id
+        ):
+            raise ValueError(
+                f"critique {critique.critique_id!r} LLM call provenance does not match"
+            )
+        return call
 
     def _save_source(
         self,
@@ -1598,6 +1747,7 @@ class InspectionRepository:
             "requested_market": run.requested_market,
             "market_ticker": run.market_ticker,
             "status": run.status,
+            "execution_mode": run.execution_mode,
             "error_type": run.error_type,
             "error_message": run.error_message,
             "config_hash": run.config_hash,
@@ -1723,6 +1873,7 @@ class InspectionRepository:
             "market_ticker": run.market_ticker,
             "title": market.title if market is not None else run.requested_market,
             "status": run.status,
+            "execution_mode": run.execution_mode,
             "config_hash": run.config_hash,
             "error_type": run.error_type,
             "created_at": _iso_or_none(run.created_at),
@@ -1794,27 +1945,67 @@ def _run_timestamps(
     return started_at, completed_at
 
 
+def _checkpoint_from_result(result: ForecastRunResult) -> ForecastRunCheckpoint:
+    return ForecastRunCheckpoint(
+        execution_mode=result.execution_mode,
+        question=result.question,
+        research_plan=result.research_plan,
+        evidence=result.evidence,
+        tool_results=result.tool_results,
+        blind_forecasts=result.blind_forecasts,
+        critiques=result.critiques,
+        blind_revisions=result.blind_revisions,
+        raw_aggregation=result.raw_aggregation,
+        market_reveal=result.market_reveal,
+        decision_market_reveal=result.decision_market_reveal,
+        market_aware_revisions=result.market_aware_revisions,
+        final_aggregation=result.final_aggregation,
+        recommendation=result.recommendation,
+    )
+
+
 def _stage_output_hashes(result: ForecastRunResult) -> dict[str, str]:
-    outputs: dict[str, object] = {
-        "question_compilation": result.question.model_dump(mode="json"),
-        "research_planning": result.research_plan.model_dump(mode="json"),
-        "evidence_gathering": result.evidence.model_dump(mode="json"),
-        "blind_forecasting": [
-            forecast.model_dump(mode="json") for forecast in result.blind_forecasts
-        ],
-        "peer_critique": [critique.model_dump(mode="json") for critique in result.critiques],
-        "blind_revision": [forecast.model_dump(mode="json") for forecast in result.blind_revisions],
-        "raw_aggregation": result.raw_aggregation.model_dump(mode="json"),
-        "market_reveal": result.market_reveal.model_dump(mode="json"),
-        "market_aware_revision": [
-            forecast.model_dump(mode="json") for forecast in result.market_aware_revisions
-        ],
-        "final_aggregation": result.final_aggregation.model_dump(mode="json"),
-        "recommendation": result.recommendation.model_dump(mode="json"),
-    }
-    if result.decision_market_reveal is not None:
-        outputs["recommendation_market_refresh"] = result.decision_market_reveal.model_dump(
-            mode="json"
+    return _checkpoint_output_hashes(_checkpoint_from_result(result))
+
+
+def _checkpoint_output_hashes(
+    checkpoint: ForecastRunCheckpoint,
+) -> dict[str, str]:
+    outputs: dict[str, object] = {}
+    if checkpoint.question is not None:
+        outputs["question_compilation"] = checkpoint.question.model_dump(mode="json")
+    if checkpoint.research_plan is not None:
+        outputs["research_planning"] = checkpoint.research_plan.model_dump(mode="json")
+    if checkpoint.evidence is not None:
+        outputs["evidence_gathering"] = checkpoint.evidence.model_dump(mode="json")
+    if checkpoint.blind_forecasts is not None:
+        outputs["blind_forecasting"] = [
+            forecast.model_dump(mode="json") for forecast in checkpoint.blind_forecasts
+        ]
+    if checkpoint.critiques is not None:
+        outputs["peer_critique"] = [
+            critique.model_dump(mode="json") for critique in checkpoint.critiques
+        ]
+    if checkpoint.blind_revisions is not None:
+        outputs["blind_revision"] = [
+            forecast.model_dump(mode="json") for forecast in checkpoint.blind_revisions
+        ]
+    if checkpoint.raw_aggregation is not None:
+        outputs["raw_aggregation"] = checkpoint.raw_aggregation.model_dump(mode="json")
+    if checkpoint.market_reveal is not None:
+        outputs["market_reveal"] = checkpoint.market_reveal.model_dump(mode="json")
+    if checkpoint.market_aware_revisions is not None:
+        outputs["market_aware_revision"] = [
+            forecast.model_dump(mode="json")
+            for forecast in checkpoint.market_aware_revisions
+        ]
+    if checkpoint.final_aggregation is not None:
+        outputs["final_aggregation"] = checkpoint.final_aggregation.model_dump(mode="json")
+    if checkpoint.recommendation is not None:
+        outputs["recommendation"] = checkpoint.recommendation.model_dump(mode="json")
+    if checkpoint.decision_market_reveal is not None:
+        outputs["recommendation_market_refresh"] = (
+            checkpoint.decision_market_reveal.model_dump(mode="json")
         )
     return {name: sha256_json(_json_value(output)) for name, output in outputs.items()}
 
@@ -2369,6 +2560,7 @@ def _llm_call_row_payload(row: LLMCallRow) -> dict[str, JsonValue]:
         "error_type": row.error_type,
         "error_message": row.error_message,
         "raw_artifact_hash": row.raw_artifact_hash,
+        "metadata": _json_value(row.metadata_json),
     }
 
 

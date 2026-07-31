@@ -20,7 +20,11 @@ from oracle.orchestration.local import (
     DeterministicResearchEngine,
     StaticMarketClient,
 )
-from oracle.orchestration.workflow import ForecastRunResult, OracleWorkflow
+from oracle.orchestration.workflow import (
+    ForecastRunResult,
+    OracleWorkflow,
+    RunExecutionMode,
+)
 from oracle.persistence.blob_store import BlobStore
 from oracle.recommendation.schemas import Recommendation
 from oracle.research.source_cache import SourceCache
@@ -160,6 +164,7 @@ class DeterministicPipelineReplayRunner:
             market_client=StaticMarketClient(ingestion.market),
             research_engine=DeterministicResearchEngine(source_cache=SourceCache(blob_store)),
             forecasting_engine=DeterministicForecastingEngine(),
+            execution_mode=RunExecutionMode.REPLAY,
         ).run(ingestion.market.ticker)
 
 

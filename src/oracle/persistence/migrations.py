@@ -72,6 +72,62 @@ def _add_durable_operations_and_research_coverage(connection: Connection) -> Non
     Base.metadata.tables["operation_events"].create(connection, checkfirst=True)
 
 
+def _add_truthful_execution_provenance(connection: Connection) -> None:
+    inspector = inspect(connection)
+    required_tables = {"forecast_runs", "agent_runs", "critiques", "llm_calls", "agents"}
+    table_names = set(inspector.get_table_names())
+    missing_tables = required_tables - table_names
+    if missing_tables:
+        missing = ", ".join(sorted(missing_tables))
+        raise SchemaMigrationError(f"version 3 database is missing provenance tables: {missing}")
+
+    additions = {
+        "forecast_runs": (
+            "execution_mode VARCHAR(32) NOT NULL DEFAULT 'unspecified'",
+        ),
+        "agent_runs": (
+            "generation_mode VARCHAR(32) NOT NULL DEFAULT 'unknown'",
+            "llm_call_sequence INTEGER",
+            "agent_spec_hash VARCHAR(64)",
+        ),
+        "critiques": (
+            "generation_mode VARCHAR(32) NOT NULL DEFAULT 'unknown'",
+            "llm_call_sequence INTEGER",
+        ),
+        "llm_calls": (
+            "metadata_json JSON NOT NULL DEFAULT '{}'",
+        ),
+    }
+    for table_name, definitions in additions.items():
+        columns = {str(column["name"]) for column in inspector.get_columns(table_name)}
+        for definition in definitions:
+            column_name = definition.split(maxsplit=1)[0]
+            if column_name not in columns:
+                connection.exec_driver_sql(
+                    f"ALTER TABLE {table_name} ADD COLUMN {definition}"
+                )
+
+    connection.exec_driver_sql(
+        "UPDATE agent_runs SET model = NULL, latency_ms = NULL "
+        "WHERE generation_mode = 'unknown' AND model = 'deterministic' AND latency_ms = 0"
+    )
+    connection.exec_driver_sql(
+        "UPDATE agents SET version = 'unknown' WHERE version = 'deterministic-v1'"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_forecast_runs_execution_mode "
+        "ON forecast_runs (execution_mode)"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_agent_runs_generation_mode "
+        "ON agent_runs (generation_mode)"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_critiques_generation_mode "
+        "ON critiques (generation_mode)"
+    )
+
+
 MIGRATIONS = (
     Migration(1, "initial_runtime_schema", _create_initial_schema),
     Migration(2, "market_reveal_purpose", _add_market_reveal_purpose),
@@ -80,6 +136,7 @@ MIGRATIONS = (
         "durable_operations_and_research_coverage",
         _add_durable_operations_and_research_coverage,
     ),
+    Migration(4, "truthful_execution_provenance", _add_truthful_execution_provenance),
 )
 
 

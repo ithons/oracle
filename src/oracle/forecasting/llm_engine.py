@@ -16,9 +16,10 @@ from oracle.forecasting.schemas import (
     AgentSpec,
     Critique,
     ForecastEstimate,
+    GenerationMode,
 )
 from oracle.llm.prompts import PromptRegistry
-from oracle.llm.provider import StructuredLLMClient
+from oracle.llm.provider import LLMTraceProvider, StructuredLLMClient
 from oracle.market.quarantine import assert_price_blind
 from oracle.market.schemas import ForecastQuestion
 from oracle.recommendation.schemas import MarketReveal
@@ -81,20 +82,34 @@ class StructuredLLMForecastingEngine:
                     "current_date": _current_date(),
                 }
             )
+            critic_agent_id = f"critic:{forecast.agent_id}"
+            metadata = {
+                "critic_agent_id": critic_agent_id,
+                "phase": ForecastPhase.BLIND_REVISION.value,
+                "target_forecast_id": forecast.forecast_id,
+                "input_hash": rendered.input_hash,
+            }
+            prior_call_sequences = _trace_sequences(self._client)
             try:
                 draft = await self._client.complete_schema(
                     prompt_name=rendered.name,
                     prompt_version=rendered.version,
                     messages=rendered.messages,
                     response_model=CritiqueDraft,
-                    metadata={
-                        "phase": ForecastPhase.BLIND_REVISION.value,
-                        "target_forecast_id": forecast.forecast_id,
-                        "input_hash": rendered.input_hash,
-                    },
+                    metadata=metadata,
                 )
             except RuntimeError as exc:
-                fallback = _fallback_critique(forecast, rendered.input_hash, exc)
+                fallback = _fallback_critique(
+                    forecast,
+                    rendered.input_hash,
+                    exc,
+                    llm_call_sequence=_exact_new_call_sequence(
+                        self._client,
+                        prior_call_sequences,
+                        metadata=metadata,
+                        status="failed",
+                    ),
+                )
                 _assert_critique_text_blind(fallback)
                 critiques.append(fallback)
                 continue
@@ -105,13 +120,20 @@ class StructuredLLMForecastingEngine:
             )
             critique = Critique(
                 critique_id=_stable_id("critique", forecast.forecast_id, rendered.input_hash),
-                critic_agent_id=f"critic:{forecast.agent_id}",
+                critic_agent_id=critic_agent_id,
                 target_forecast_id=forecast.forecast_id,
                 issues=draft.issues,
                 missed_evidence_ids=draft.missed_evidence_ids,
                 overconfidence_risk=draft.overconfidence_risk,
                 settlement_rule_risk=draft.settlement_rule_risk,
                 recommended_revision=draft.recommended_revision,
+                generation_mode=GenerationMode.LLM,
+                llm_call_sequence=_exact_new_call_sequence(
+                    self._client,
+                    prior_call_sequences,
+                    metadata=metadata,
+                    status="completed",
+                ),
             )
             _assert_critique_text_blind(critique)
             critiques.append(critique)
@@ -193,16 +215,18 @@ class StructuredLLMForecastingEngine:
         context: Mapping[str, str],
     ) -> ForecastEstimate:
         rendered = self._prompts.get(prompt_name).render(context)
+        metadata = {
+            "agent_id": agent.agent_id,
+            "phase": phase.value,
+            "input_hash": rendered.input_hash,
+        }
+        prior_call_sequences = _trace_sequences(self._client)
         draft = await self._client.complete_schema(
             prompt_name=rendered.name,
             prompt_version=rendered.version,
             messages=rendered.messages,
             response_model=ForecastDraft,
-            metadata={
-                "agent_id": agent.agent_id,
-                "phase": phase.value,
-                "input_hash": rendered.input_hash,
-            },
+            metadata=metadata,
         )
         raw_aggregation = _raw_aggregation_from_context(context)
         market_reveal = _market_reveal_from_context(context)
@@ -229,6 +253,8 @@ class StructuredLLMForecastingEngine:
             forecast_id=_stable_id("forecast", agent.agent_id, phase.value, rendered.input_hash),
             agent_id=agent.agent_id,
             role=agent.role,
+            agent_name=agent.name,
+            agent_spec_hash=agent.content_hash,
             phase=phase,
             probability=probability,
             interval_lower=interval_lower,
@@ -252,6 +278,13 @@ class StructuredLLMForecastingEngine:
             estimated_calibration=draft.estimated_calibration,
             evidence_ids=draft.evidence_ids,
             evidence_source_ids=evidence_source_ids,
+            generation_mode=GenerationMode.LLM,
+            llm_call_sequence=_exact_new_call_sequence(
+                self._client,
+                prior_call_sequences,
+                metadata=metadata,
+                status="completed",
+            ),
             locked=True,
         )
         if phase in {ForecastPhase.BLIND, ForecastPhase.BLIND_REVISION}:
@@ -263,6 +296,8 @@ def _fallback_critique(
     forecast: ForecastEstimate,
     input_hash: str,
     error: RuntimeError,
+    *,
+    llm_call_sequence: int | None,
 ) -> Critique:
     return Critique(
         critique_id=_stable_id("critique", forecast.forecast_id, input_hash),
@@ -276,7 +311,34 @@ def _fallback_critique(
             "Treat the missing peer critique as an uncertainty source. Recheck settlement "
             "rules and widen the interval unless the evidence is unusually strong."
         ),
+        generation_mode=GenerationMode.FALLBACK,
+        llm_call_sequence=llm_call_sequence,
     )
+
+
+def _trace_sequences(client: StructuredLLMClient) -> frozenset[int] | None:
+    if not isinstance(client, LLMTraceProvider):
+        return None
+    return frozenset(call.sequence for call in client.llm_call_records)
+
+
+def _exact_new_call_sequence(
+    client: StructuredLLMClient,
+    prior_sequences: frozenset[int] | None,
+    *,
+    metadata: Mapping[str, object],
+    status: str,
+) -> int | None:
+    if prior_sequences is None or not isinstance(client, LLMTraceProvider):
+        return None
+    new_calls = tuple(
+        call
+        for call in client.llm_call_records
+        if call.sequence not in prior_sequences
+        and call.status == status
+        and call.metadata == dict(metadata)
+    )
+    return new_calls[0].sequence if len(new_calls) == 1 else None
 
 
 def _validated_evidence_source_ids(

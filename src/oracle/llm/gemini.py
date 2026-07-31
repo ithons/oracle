@@ -186,11 +186,12 @@ class VertexGeminiStructuredClient:
     ) -> T:
         started_monotonic = monotonic()
         payload = self._build_payload(messages=messages, response_model=response_model)
+        call_metadata = dict(metadata)
         input_hash = sha256_json(
             {
                 "prompt_name": prompt_name,
                 "prompt_version": prompt_version,
-                "metadata": dict(metadata),
+                "metadata": call_metadata,
                 "request": payload,
             }
         )
@@ -249,6 +250,7 @@ class VertexGeminiStructuredClient:
                 status="failed",
                 error_type=type(exc).__name__,
                 error_message=str(exc),
+                metadata=call_metadata,
             )
             raise
         self._record_call(
@@ -261,6 +263,7 @@ class VertexGeminiStructuredClient:
             token_output=token_output,
             retry_count=retry_count,
             status="completed",
+            metadata=call_metadata,
         )
         return result
 
@@ -276,6 +279,7 @@ class VertexGeminiStructuredClient:
         token_output: int | None,
         retry_count: int,
         status: Literal["completed", "failed"],
+        metadata: Mapping[str, JsonValue],
         error_type: str | None = None,
         error_message: str | None = None,
     ) -> None:
@@ -295,6 +299,7 @@ class VertexGeminiStructuredClient:
                 status=status,
                 error_type=error_type,
                 error_message=error_message,
+                metadata=dict(metadata),
             )
         )
 

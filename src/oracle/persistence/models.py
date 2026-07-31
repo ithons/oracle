@@ -85,6 +85,7 @@ class ForecastRunRow(Base):
     requested_market: Mapped[str] = mapped_column(String(512))
     market_ticker: Mapped[str | None] = mapped_column(ForeignKey("markets.ticker"), index=True)
     status: Mapped[str] = mapped_column(String(32), index=True)
+    execution_mode: Mapped[str] = mapped_column(String(32), index=True, default="unspecified")
     config_hash: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -289,6 +290,9 @@ class AgentRunRow(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), index=True)
     phase: Mapped[str] = mapped_column(String(64), index=True)
+    generation_mode: Mapped[str] = mapped_column(String(32), index=True, default="unknown")
+    llm_call_sequence: Mapped[int | None] = mapped_column(Integer)
+    agent_spec_hash: Mapped[str | None] = mapped_column(String(64))
     input_hash: Mapped[str] = mapped_column(String(64))
     output_hash: Mapped[str] = mapped_column(String(64))
     model: Mapped[str | None] = mapped_column(String(128))
@@ -335,6 +339,8 @@ class CritiqueRow(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     critic_agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), index=True)
     target_forecast_id: Mapped[str] = mapped_column(String(64), index=True)
+    generation_mode: Mapped[str] = mapped_column(String(32), index=True, default="unknown")
+    llm_call_sequence: Mapped[int | None] = mapped_column(Integer)
     payload: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
 
 
@@ -366,6 +372,7 @@ class LLMCallRow(Base):
     error_type: Mapped[str | None] = mapped_column(String(256))
     error_message: Mapped[str | None] = mapped_column(Text)
     raw_artifact_hash: Mapped[str | None] = mapped_column(String(64))
+    metadata_json: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
 
 
 class AggregationRow(Base):

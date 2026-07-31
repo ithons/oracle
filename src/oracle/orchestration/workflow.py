@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from enum import StrEnum
 from time import perf_counter
 from typing import Protocol, TypeVar, cast, runtime_checkable
 
@@ -81,7 +82,33 @@ class ForecastingEngine(Protocol):
         raise NotImplementedError
 
 
+class RunExecutionMode(StrEnum):
+    UNSPECIFIED = "unspecified"
+    LIVE = "live"
+    SMOKE = "smoke"
+    REPLAY = "replay"
+    EXPERIMENT = "experiment"
+
+
+class ForecastRunCheckpoint(OracleModel):
+    execution_mode: RunExecutionMode = RunExecutionMode.UNSPECIFIED
+    question: ForecastQuestion | None = None
+    research_plan: ResearchPlan | None = None
+    evidence: EvidenceGraph | None = None
+    tool_results: tuple[ToolExecutionResult, ...] = ()
+    blind_forecasts: tuple[ForecastEstimate, ...] | None = None
+    critiques: tuple[Critique, ...] | None = None
+    blind_revisions: tuple[ForecastEstimate, ...] | None = None
+    raw_aggregation: AggregationResult | None = None
+    market_reveal: MarketReveal | None = None
+    decision_market_reveal: MarketReveal | None = None
+    market_aware_revisions: tuple[ForecastEstimate, ...] | None = None
+    final_aggregation: AggregationResult | None = None
+    recommendation: Recommendation | None = None
+
+
 class ForecastRunResult(OracleModel):
+    execution_mode: RunExecutionMode = RunExecutionMode.UNSPECIFIED
     question: ForecastQuestion
     research_plan: ResearchPlan
     evidence: EvidenceGraph
@@ -115,6 +142,7 @@ class OracleWorkflow:
         aggregator_config: AggregatorConfig | None = None,
         telemetry_sink: TelemetrySink | None = None,
         llm_trace_provider: LLMTraceProvider | None = None,
+        execution_mode: RunExecutionMode = RunExecutionMode.UNSPECIFIED,
     ) -> None:
         self._market_client = market_client
         self._research_engine = research_engine
@@ -124,15 +152,29 @@ class OracleWorkflow:
         self._aggregator_config = aggregator_config
         self._telemetry_sink = telemetry_sink
         self._llm_trace_provider = llm_trace_provider
+        self._execution_mode = execution_mode
         self._stage_events: list[StageTelemetryEvent] = []
+        self._checkpoint = ForecastRunCheckpoint(execution_mode=execution_mode)
+        self._llm_call_offset = 0
 
     @property
     def stage_events(self) -> tuple[StageTelemetryEvent, ...]:
         return tuple(self._stage_events)
 
+    @property
+    def checkpoint(self) -> ForecastRunCheckpoint:
+        return self._checkpoint
+
+    @property
+    def llm_calls(self) -> tuple[LLMCallRecord, ...]:
+        if self._llm_trace_provider is None:
+            return ()
+        return self._llm_trace_provider.llm_call_records[self._llm_call_offset :]
+
     async def run(self, market_input: str) -> ForecastRunResult:
         self._stage_events = []
-        llm_call_offset = (
+        self._checkpoint = ForecastRunCheckpoint(execution_mode=self._execution_mode)
+        self._llm_call_offset = (
             len(self._llm_trace_provider.llm_call_records)
             if self._llm_trace_provider is not None
             else 0
@@ -149,27 +191,36 @@ class OracleWorkflow:
             ticker,
             lambda: self._compiler.compile_question(market),
         )
+        self._update_checkpoint(question=question)
         research_plan = await self._run_async_stage(
             "research_planning",
             ticker,
             lambda: self._research_engine.plan(question),
         )
-        evidence = await self._run_async_stage(
-            "evidence_gathering",
-            ticker,
-            lambda: self._research_engine.gather(research_plan),
-        )
+        self._update_checkpoint(research_plan=research_plan)
+        try:
+            evidence = await self._run_async_stage(
+                "evidence_gathering",
+                ticker,
+                lambda: self._research_engine.gather(research_plan),
+            )
+        except Exception:
+            self._update_checkpoint(tool_results=_tool_results_for(self._research_engine))
+            raise
         tool_results = _tool_results_for(self._research_engine)
+        self._update_checkpoint(evidence=evidence, tool_results=tool_results)
         blind_forecasts = await self._run_async_stage(
             "blind_forecasting",
             ticker,
             lambda: self._forecasting_engine.blind_forecasts(question, evidence),
         )
+        self._update_checkpoint(blind_forecasts=blind_forecasts)
         critiques = await self._run_async_stage(
             "peer_critique",
             ticker,
             lambda: self._forecasting_engine.critiques(question, evidence, blind_forecasts),
         )
+        self._update_checkpoint(critiques=critiques)
         blind_revisions = await self._run_async_stage(
             "blind_revision",
             ticker,
@@ -177,6 +228,7 @@ class OracleWorkflow:
                 question, evidence, blind_forecasts, critiques
             ),
         )
+        self._update_checkpoint(blind_revisions=blind_revisions)
         raw_aggregation = self._run_sync_stage(
             "raw_aggregation",
             ticker,
@@ -186,11 +238,13 @@ class OracleWorkflow:
                 self._aggregator_config,
             ),
         )
+        self._update_checkpoint(raw_aggregation=raw_aggregation)
         reveal = await self._run_async_stage(
             "market_reveal",
             ticker,
             lambda: self._market_client.reveal_market(ticker),
         )
+        self._update_checkpoint(market_reveal=reveal)
         market_aware = await self._run_async_stage(
             "market_aware_revision",
             ticker,
@@ -198,6 +252,7 @@ class OracleWorkflow:
                 question, evidence, raw_aggregation, reveal
             ),
         )
+        self._update_checkpoint(market_aware_revisions=market_aware)
         final_aggregation = self._run_sync_stage(
             "final_aggregation",
             ticker,
@@ -207,6 +262,7 @@ class OracleWorkflow:
                 self._aggregator_config,
             ),
         )
+        self._update_checkpoint(final_aggregation=final_aggregation)
         decision_reveal = None
         if isinstance(self._market_client, RecommendationMarketRefresher):
             refresher = cast(RecommendationMarketRefresher, self._market_client)
@@ -215,6 +271,7 @@ class OracleWorkflow:
                 ticker,
                 lambda: refresher.refresh_market_for_recommendation(ticker),
             )
+            self._update_checkpoint(decision_market_reveal=decision_reveal)
         recommendation_reveal = decision_reveal or reveal
         final_recommendation = self._run_sync_stage(
             "recommendation",
@@ -226,7 +283,9 @@ class OracleWorkflow:
                 raw_aggregation=raw_aggregation,
             ),
         )
+        self._update_checkpoint(recommendation=final_recommendation)
         return ForecastRunResult(
+            execution_mode=self._execution_mode,
             question=question,
             research_plan=research_plan,
             evidence=evidence,
@@ -241,12 +300,11 @@ class OracleWorkflow:
             final_aggregation=final_aggregation,
             recommendation=final_recommendation,
             stage_events=tuple(self._stage_events),
-            llm_calls=(
-                self._llm_trace_provider.llm_call_records[llm_call_offset:]
-                if self._llm_trace_provider is not None
-                else ()
-            ),
+            llm_calls=self.llm_calls,
         )
+
+    def _update_checkpoint(self, **updates: object) -> None:
+        self._checkpoint = self._checkpoint.model_copy(update=updates)
 
     async def _run_async_stage(
         self,

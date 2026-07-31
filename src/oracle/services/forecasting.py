@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from oracle.config import Settings, build_settings_snapshot
+from oracle.config import Settings
 from oracle.core.time import utc_now
 from oracle.core.types import RunStatus
 from oracle.llm.provider import StructuredLLMClient
@@ -15,8 +15,13 @@ from oracle.market.live_client import LiveKalshiMarketClient
 from oracle.market.urls import parse_market_identifier
 from oracle.observability.telemetry import TelemetrySink
 from oracle.orchestration.local import StaticMarketClient
-from oracle.orchestration.workflow import ForecastRunResult, OracleWorkflow
+from oracle.orchestration.workflow import (
+    ForecastRunResult,
+    OracleWorkflow,
+    RunExecutionMode,
+)
 from oracle.persistence.blob_store import BlobStore
+from oracle.persistence.manifest import build_run_config_snapshot
 from oracle.persistence.models import ForecastRunRow
 from oracle.persistence.repositories import (
     ConfigSnapshotRepository,
@@ -99,6 +104,9 @@ class ForecastService:
             raise ForecastRequestError("run_id requires a persisted forecast request")
         identifier = parse_market_identifier(request.market)
         forecast_engine, research_engine = _engine_choices(request)
+        execution_mode = (
+            RunExecutionMode.SMOKE if request.smoke_test else RunExecutionMode.LIVE
+        )
         if not request.smoke_test:
             validate_real_forecast_mode(
                 forecast_engine_choice=forecast_engine,
@@ -118,6 +126,7 @@ class ForecastService:
                 settings=self._settings,
                 market_ticker=identifier.ticker,
                 run_id=run_id,
+                execution_mode=execution_mode,
             )
             if request.persist
             else None
@@ -147,6 +156,7 @@ class ForecastService:
                 recommendation_config=build_recommendation_config(self._settings),
                 telemetry_sink=request.telemetry_sink,
                 llm_trace_provider=trace_provider(llm_client),
+                execution_mode=execution_mode,
             )
         except Exception as exc:
             if run_start is not None and run_start.created:
@@ -155,6 +165,8 @@ class ForecastService:
                     run_id=run_start.run_id,
                     workflow=None,
                     llm_client=llm_client,
+                    blob_store=blob_store,
+                    market_client=market_client,
                     exc=exc,
                 )
             raise
@@ -224,6 +236,8 @@ class ForecastService:
             run_id=prepared.run_id,
             workflow=prepared.workflow,
             llm_client=prepared.llm_client,
+            blob_store=prepared.blob_store,
+            market_client=prepared.market_client,
             exc=exc,
             error_message=error_message,
         )
@@ -275,9 +289,18 @@ def persist_forecast_result(
     engine = create_db_engine(settings.database.url)
     create_schema(engine)
     factory = create_session_factory(engine)
-    config_snapshot = build_settings_snapshot(settings)
     with session_scope(factory) as session:
-        config_hash = ConfigSnapshotRepository(session).save(config_snapshot)
+        existing_run = session.get(ForecastRunRow, run_id)
+        config_hash = (
+            existing_run.config_hash
+            if existing_run is not None
+            else ConfigSnapshotRepository(session).save(
+                build_run_config_snapshot(
+                    settings,
+                    execution_mode=result.execution_mode,
+                )
+            )
+        )
         if isinstance(market_client, LiveKalshiMarketClient):
             snapshot_repository = MarketSnapshotRepository(session, blob_store)
             for ingestion in market_client.ingestions:
@@ -300,11 +323,15 @@ def start_persisted_run(
     settings: Settings,
     market_ticker: str,
     run_id: str | None = None,
+    execution_mode: RunExecutionMode = RunExecutionMode.UNSPECIFIED,
 ) -> PersistedRunStart:
     engine = create_db_engine(settings.database.url)
     create_schema(engine)
     factory = create_session_factory(engine)
-    config_snapshot = build_settings_snapshot(settings)
+    config_snapshot = build_run_config_snapshot(
+        settings,
+        execution_mode=execution_mode,
+    )
     resolved_run_id = run_id or build_run_id(market_ticker, config_snapshot)
     _validate_run_id(resolved_run_id)
     with session_scope(factory) as session:
@@ -315,6 +342,7 @@ def start_persisted_run(
                 existing,
                 market_ticker=market_ticker,
                 config_hash=config_hash,
+                execution_mode=execution_mode,
             )
             return PersistedRunStart(run_id=resolved_run_id, created=False)
         ForecastRunRepository(session).start_run(
@@ -322,6 +350,7 @@ def start_persisted_run(
             requested_market=market_ticker,
             config_hash=config_hash,
             started_at=utc_now(),
+            execution_mode=execution_mode,
         )
     return PersistedRunStart(run_id=resolved_run_id, created=True)
 
@@ -338,10 +367,15 @@ def _validate_existing_run(
     *,
     market_ticker: str,
     config_hash: str,
+    execution_mode: RunExecutionMode,
 ) -> None:
     if run.requested_market != market_ticker or run.config_hash != config_hash:
         raise ForecastRunConflictError(
             f"run_id {run.id!r} is already assigned to a different forecast request"
+        )
+    if run.execution_mode != execution_mode.value:
+        raise ForecastRunConflictError(
+            f"run_id {run.id!r} is already assigned to a different execution mode"
         )
     if run.status != RunStatus.RUNNING.value:
         raise ForecastRunConflictError(
@@ -355,6 +389,8 @@ def persist_forecast_failure(
     run_id: str,
     workflow: OracleWorkflow | None,
     llm_client: StructuredLLMClient | None,
+    blob_store: BlobStore | None,
+    market_client: StaticMarketClient | LiveKalshiMarketClient | None,
     exc: BaseException,
     error_message: str | None = None,
 ) -> None:
@@ -362,12 +398,28 @@ def persist_forecast_failure(
     create_schema(engine)
     factory = create_session_factory(engine)
     provider = trace_provider(llm_client)
+    workflow_calls = (
+        getattr(workflow, "llm_calls", None) if workflow is not None else None
+    )
     with session_scope(factory) as session:
+        if blob_store is not None and isinstance(market_client, LiveKalshiMarketClient):
+            snapshot_repository = MarketSnapshotRepository(session, blob_store)
+            for ingestion in market_client.ingestions:
+                snapshot_repository.save_ingestion(ingestion)
         ForecastRunRepository(session).mark_failed(
             run_id=run_id,
             failed_at=utc_now(),
             error_type=type(exc).__name__,
             error_message=(error_message or str(exc) or type(exc).__name__)[:2000],
             stage_events=workflow.stage_events if workflow is not None else (),
-            llm_calls=(provider.llm_call_records if provider is not None else ()),
+            llm_calls=(
+                workflow_calls
+                if isinstance(workflow_calls, tuple)
+                else provider.llm_call_records
+                if provider is not None
+                else ()
+            ),
+            checkpoint=(
+                getattr(workflow, "checkpoint", None) if workflow is not None else None
+            ),
         )
