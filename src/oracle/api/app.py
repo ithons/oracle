@@ -52,6 +52,7 @@ from oracle.api.schemas import (
     SystemPathPayload,
 )
 from oracle.api.security import BrowserSecurity, LocalBrowserSecurityMiddleware
+from oracle.api.system_routes import create_system_router
 from oracle.config import Settings, load_settings
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
@@ -204,6 +205,13 @@ def create_app(
     app.include_router(
         create_evaluation_cohort_router(
             lambda: _ready_factory(get_session_factory),
+        )
+    )
+    app.include_router(
+        create_system_router(
+            session_factory_provider=lambda: _ready_factory(get_session_factory),
+            settings_provider=get_settings,
+            runtime_layout=runtime_layout,
         )
     )
 

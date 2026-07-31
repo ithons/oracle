@@ -2,20 +2,24 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import cast
 
-from sqlalchemy import Table, exists, func, insert, or_, select
+from sqlalchemy import Table, and_, case, exists, func, insert, not_, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.sql import Select
+from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.expression import Case
 
 from oracle.config import GEMINI_MODEL, GEMINI_THINKING_LEVEL
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import RunStatus
 from oracle.observability.provider_receipts import (
+    AuthorizationBreachStatus,
     ProviderAttemptDescriptor,
     ProviderAttemptIdentity,
     ProviderAttemptReceipt,
@@ -23,6 +27,8 @@ from oracle.observability.provider_receipts import (
     ProviderAttemptStart,
     ProviderName,
     ProviderOperation,
+    ProviderTerminalStatus,
+    ProviderUsageStatus,
     provider_attempt_start_hash,
     provider_receipt_hash,
     validate_provider_receipt_for_start,
@@ -231,6 +237,159 @@ class ProviderAttemptReceiptRepository:
             start=start,
             receipt=self.get_terminal(attempt_id),
         )
+
+    def list_records(
+        self,
+        *,
+        snapshot_at: datetime,
+        provider: ProviderName | None = None,
+        provider_operation: ProviderOperation | None = None,
+        terminal_status: ProviderTerminalStatus | None = None,
+        open_only: bool = False,
+        usage_status: ProviderUsageStatus | None = None,
+        authorization_breach_status: AuthorizationBreachStatus | None = None,
+        owner_operation_id: str | None = None,
+        run_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[ProviderAttemptRecord, ...]:
+        """Return a bounded, integrity-checked view of attempts at one snapshot."""
+
+        if not 1 <= limit <= 500:
+            raise ValueError("provider attempt limit must be between 1 and 500")
+        if not 0 <= offset <= 1_000_000:
+            raise ValueError("provider attempt offset must be between 0 and 1000000")
+        snapshot = _provider_snapshot(snapshot_at)
+        statement = self._record_query(
+            snapshot_at=snapshot,
+            provider=provider,
+            provider_operation=provider_operation,
+            terminal_status=terminal_status,
+            open_only=open_only,
+            usage_status=usage_status,
+            authorization_breach_status=authorization_breach_status,
+            owner_operation_id=owner_operation_id,
+            run_id=run_id,
+        )
+        rows = self._session.execute(
+            statement.order_by(
+                ProviderAttemptRow.started_at.desc(),
+                ProviderAttemptRow.attempt_id.desc(),
+            )
+            .limit(limit)
+            .offset(offset)
+        ).all()
+        records: list[ProviderAttemptRecord] = []
+        for start_row, raw_terminal_row in rows:
+            start = self._start_record(start_row)
+            terminal_row = cast(ProviderAttemptReceiptRow | None, raw_terminal_row)
+            terminal = (
+                self._terminal_record(terminal_row, start=start)
+                if terminal_row is not None
+                else None
+            )
+            records.append(ProviderAttemptRecord(start=start, receipt=terminal))
+        return tuple(records)
+
+    def count_records(
+        self,
+        *,
+        snapshot_at: datetime,
+        provider: ProviderName | None = None,
+        provider_operation: ProviderOperation | None = None,
+        terminal_status: ProviderTerminalStatus | None = None,
+        open_only: bool = False,
+        usage_status: ProviderUsageStatus | None = None,
+        authorization_breach_status: AuthorizationBreachStatus | None = None,
+        owner_operation_id: str | None = None,
+        run_id: str | None = None,
+    ) -> int:
+        snapshot = _provider_snapshot(snapshot_at)
+        statement = self._record_query(
+            snapshot_at=snapshot,
+            provider=provider,
+            provider_operation=provider_operation,
+            terminal_status=terminal_status,
+            open_only=open_only,
+            usage_status=usage_status,
+            authorization_breach_status=authorization_breach_status,
+            owner_operation_id=owner_operation_id,
+            run_id=run_id,
+        )
+        count_statement = select(func.count()).select_from(
+            statement.order_by(None).subquery()
+        )
+        return int(self._session.scalar(count_statement) or 0)
+
+    def _record_query(
+        self,
+        *,
+        snapshot_at: datetime,
+        provider: ProviderName | None,
+        provider_operation: ProviderOperation | None,
+        terminal_status: ProviderTerminalStatus | None,
+        open_only: bool,
+        usage_status: ProviderUsageStatus | None,
+        authorization_breach_status: AuthorizationBreachStatus | None,
+        owner_operation_id: str | None,
+        run_id: str | None,
+    ) -> Select[tuple[ProviderAttemptRow, ProviderAttemptReceiptRow]]:
+        if open_only and terminal_status is not None:
+            raise ValueError("open attempts cannot also select a terminal status")
+        if open_only and usage_status is not None:
+            raise ValueError("open attempts do not have a terminal usage status")
+        for label, value in (
+            ("owner operation ID", owner_operation_id),
+            ("run ID", run_id),
+        ):
+            if value is not None and (
+                not value or value != value.strip() or len(value) > 64
+            ):
+                raise ValueError(f"{label} must be nonempty, trimmed, and at most 64 characters")
+
+        visible_terminal = ProviderAttemptReceiptRow.attempt_id.is_not(None)
+        statement = (
+            select(ProviderAttemptRow, ProviderAttemptReceiptRow)
+            .outerjoin(
+                ProviderAttemptReceiptRow,
+                and_(
+                    ProviderAttemptReceiptRow.attempt_id
+                    == ProviderAttemptRow.attempt_id,
+                    ProviderAttemptReceiptRow.recorded_at <= snapshot_at,
+                ),
+            )
+            .where(ProviderAttemptRow.started_at <= snapshot_at)
+        )
+        if provider is not None:
+            statement = statement.where(ProviderAttemptRow.provider == provider.value)
+        if provider_operation is not None:
+            statement = statement.where(
+                ProviderAttemptRow.provider_operation == provider_operation.value
+            )
+        if open_only:
+            statement = statement.where(not_(visible_terminal))
+        if terminal_status is not None:
+            statement = statement.where(
+                visible_terminal,
+                ProviderAttemptReceiptRow.terminal_status == terminal_status.value,
+            )
+        if usage_status is not None:
+            statement = statement.where(
+                visible_terminal,
+                ProviderAttemptReceiptRow.usage_status == usage_status.value,
+            )
+        if authorization_breach_status is not None:
+            statement = statement.where(
+                _authorization_breach_case(visible_terminal)
+                == authorization_breach_status.value
+            )
+        if owner_operation_id is not None:
+            statement = statement.where(
+                ProviderAttemptRow.owner_operation_id == owner_operation_id
+            )
+        if run_id is not None:
+            statement = statement.where(ProviderAttemptRow.run_id == run_id)
+        return statement
 
     def get_start_by_identity(
         self,
@@ -728,6 +887,68 @@ def _materialize_sqlite_transaction(connection: Connection) -> None:
     driver_connection = connection.connection.driver_connection
     if getattr(driver_connection, "in_transaction", None) is False:
         connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
+def _provider_snapshot(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("provider attempt snapshot must be timezone-aware")
+    return value.astimezone(UTC)
+
+
+def _authorization_breach_case(
+    visible_terminal: ColumnElement[bool],
+) -> Case[str]:
+    credit_limit_present = (
+        ProviderAttemptRow.authorized_firecrawl_credit_limit.is_not(None)
+    )
+    confirmed = and_(
+        visible_terminal,
+        or_(
+            ProviderAttemptReceiptRow.observed_request_count_min
+            > ProviderAttemptRow.authorized_request_limit,
+            and_(
+                credit_limit_present,
+                or_(
+                    and_(
+                        ProviderAttemptReceiptRow.firecrawl_reported_credits.is_not(
+                            None
+                        ),
+                        ProviderAttemptReceiptRow.firecrawl_reported_credits
+                        > ProviderAttemptRow.authorized_firecrawl_credit_limit,
+                    ),
+                    and_(
+                        ProviderAttemptReceiptRow.firecrawl_unresolved_credits_min.is_not(
+                            None
+                        ),
+                        ProviderAttemptReceiptRow.firecrawl_unresolved_credits_min
+                        > ProviderAttemptRow.authorized_firecrawl_credit_limit,
+                    ),
+                ),
+            ),
+        ),
+    )
+    possible_usage = or_(
+        ProviderAttemptReceiptRow.observed_request_count_max.is_(None),
+        ProviderAttemptReceiptRow.observed_request_count_max
+        > ProviderAttemptRow.authorized_request_limit,
+        and_(
+            credit_limit_present,
+            or_(
+                ProviderAttemptReceiptRow.firecrawl_unresolved_credits_max.is_(None),
+                ProviderAttemptReceiptRow.firecrawl_unresolved_credits_max
+                > ProviderAttemptRow.authorized_firecrawl_credit_limit,
+            ),
+        ),
+    )
+    possible = or_(
+        not_(visible_terminal),
+        and_(visible_terminal, possible_usage),
+    )
+    return case(
+        (confirmed, AuthorizationBreachStatus.CONFIRMED.value),
+        (possible, AuthorizationBreachStatus.POSSIBLE.value),
+        else_=AuthorizationBreachStatus.NONE.value,
+    )
 
 
 def validate_provider_start_mapping(
