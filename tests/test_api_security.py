@@ -146,6 +146,17 @@ def test_spa_fallback_serves_frontend_but_never_masks_api_routes(tmp_path: Path)
     assert missing_api.json()["detail"] == "unknown API route"
 
 
+def test_spa_fallback_reports_missing_precompiled_assets(tmp_path: Path) -> None:
+    with _client(frontend_dir=tmp_path / "missing") as client:
+        response = client.get("/forecasts")
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "Oracle's precompiled browser assets are unavailable. "
+        "Reinstall Oracle or rebuild the distribution."
+    )
+
+
 def _client(*, frontend_dir: Path | None = None) -> TestClient:
     return TestClient(
         create_app(

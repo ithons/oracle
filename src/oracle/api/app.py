@@ -797,7 +797,10 @@ def create_app(
         if not index.is_file():
             raise HTTPException(
                 status_code=503,
-                detail="Oracle's browser assets are not built. Run `oracle gui --rebuild`.",
+                detail=(
+                    "Oracle's precompiled browser assets are unavailable. "
+                    "Reinstall Oracle or rebuild the distribution."
+                ),
             )
         return FileResponse(index)
 

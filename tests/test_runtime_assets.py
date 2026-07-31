@@ -2,15 +2,12 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
-import sys
-import time
 import tomllib
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import typer
 import uvicorn
 from pytest import MonkeyPatch
 from typer.testing import CliRunner
@@ -29,7 +26,6 @@ def test_source_checkout_uses_repository_assets() -> None:
 
     assert checkout is not None
     assert runtime_assets.runtime_asset_root() == checkout
-    assert runtime_assets.frontend_workspace() == checkout / "web"
 
 
 def test_installed_resources_supply_all_default_runtime_inputs(
@@ -97,189 +93,124 @@ def test_explicit_config_and_resource_paths_override_bundled_defaults(
     assert settings.tools.cache_dir == tmp_path / "data/tool-cache"
 
 
-def test_installed_frontend_is_materialized_in_fingerprinted_cache(
+def test_installed_frontend_resolves_precompiled_assets_without_materialization(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
     package_root = _installed_package_fixture(tmp_path)
     monkeypatch.setattr(runtime_assets, "_PACKAGE_ROOT", package_root)
-    cache_root = tmp_path / "cache"
 
-    workspace = runtime_assets.frontend_workspace(cache_root=cache_root)
-    (workspace / "dist").mkdir()
-    (workspace / "dist/index.html").write_text("built", encoding="utf-8")
+    dist = runtime_assets.validated_frontend_dist_dir()
 
-    assert workspace.parent == cache_root / "frontend"
-    assert len(workspace.name) == 64
-    assert workspace != package_root / "_assets/web"
-    assert (workspace / "package.json").read_text(encoding="utf-8") == "{}\n"
-    assert runtime_assets.frontend_workspace(cache_root=cache_root) == workspace
-    assert not (package_root / "_assets/web/dist").exists()
-
-    (workspace / "package.json").write_text("modified", encoding="utf-8")
-    with pytest.raises(runtime_assets.RuntimeAssetError, match="cache is incomplete"):
-        runtime_assets.frontend_workspace(cache_root=cache_root)
+    assert dist == package_root / "_assets/web/dist"
+    assert (dist / "index.html").is_file()
+    assert not (package_root / "_assets/web/package.json").exists()
+    assert not (package_root / "_assets/web/src").exists()
 
 
-def test_frontend_install_forces_development_dependencies_under_production_env(
+def test_source_checkout_frontend_uses_validated_compiled_dist(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    web_root = _frontend_project(tmp_path)
-    calls: list[tuple[str, ...]] = []
-    monkeypatch.setenv("NODE_ENV", "production")
+    checkout = tmp_path / "checkout"
+    package_root = checkout / "src/oracle"
+    package_root.mkdir(parents=True)
+    (checkout / "pyproject.toml").write_text("[project]\nname='fixture'\n", encoding="utf-8")
+    dist = checkout / "web/dist"
+    _write_compiled_frontend(dist, manifest=False)
+    monkeypatch.setattr(runtime_assets, "_PACKAGE_ROOT", package_root)
 
-    def run_npm(root: Path, arguments: tuple[str, ...]) -> None:
-        assert root == web_root
-        calls.append(arguments)
-        _complete_frontend_command(root, arguments)
-
-    monkeypatch.setattr(cli_main, "_run_npm", run_npm)
-
-    cli_main._prepare_frontend(web_root, rebuild=False)
-
-    assert calls == [("ci", "--include=dev"), ("run", "build")]
-    marker = cli_main._frontend_install_marker(web_root)
-    assert json.loads(marker.read_text(encoding="utf-8")) == (
-        cli_main._frontend_install_identity(web_root)
-    )
+    assert runtime_assets.validated_frontend_dist_dir() == dist
 
 
-def test_frontend_install_repairs_missing_and_stale_markers(
+def test_frontend_dist_rejects_missing_manifest(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    web_root = _frontend_project(tmp_path)
-    (web_root / "node_modules").mkdir()
-    calls: list[tuple[str, ...]] = []
+    package_root = _installed_package_fixture(tmp_path)
+    manifest = package_root / "_assets/web/dist/_oracle-assets.json"
+    manifest.unlink()
+    monkeypatch.setattr(runtime_assets, "_PACKAGE_ROOT", package_root)
 
-    def run_npm(root: Path, arguments: tuple[str, ...]) -> None:
-        calls.append(arguments)
-        _complete_frontend_command(root, arguments)
-
-    monkeypatch.setattr(cli_main, "_run_npm", run_npm)
-
-    cli_main._prepare_frontend(web_root, rebuild=False)
-    cli_main._prepare_frontend(web_root, rebuild=False)
-    assert calls.count(("ci", "--include=dev")) == 1
-
-    _write_frontend_lock(web_root, dependency_version="2.0.0")
-    cli_main._prepare_frontend(web_root, rebuild=False)
-    assert calls.count(("ci", "--include=dev")) == 2
-
-    _write_frontend_lock(
-        web_root,
-        dependency_version="2.0.0",
-        lockfile_version=4,
-    )
-    cli_main._prepare_frontend(web_root, rebuild=False)
-    assert calls.count(("ci", "--include=dev")) == 3
-    assert json.loads(
-        cli_main._frontend_install_marker(web_root).read_text(encoding="utf-8")
-    ) == cli_main._frontend_install_identity(web_root)
+    with pytest.raises(runtime_assets.RuntimeAssetError, match="manifest is missing"):
+        runtime_assets.validated_frontend_dist_dir()
 
 
-def test_failed_frontend_install_remains_untrusted_and_retries(
+def test_frontend_dist_rejects_tampered_assets(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    web_root = _frontend_project(tmp_path)
-    node_modules = web_root / "node_modules"
-    node_modules.mkdir()
-    marker = cli_main._frontend_install_marker(web_root)
-    marker.write_text("{}\n", encoding="utf-8")
-    attempts = 0
+    package_root = _installed_package_fixture(tmp_path)
+    script = package_root / "_assets/web/dist/assets/app.js"
+    script.write_text("tampered\n", encoding="utf-8")
+    monkeypatch.setattr(runtime_assets, "_PACKAGE_ROOT", package_root)
 
-    def run_npm(root: Path, arguments: tuple[str, ...]) -> None:
-        nonlocal attempts
-        if arguments == ("ci", "--include=dev"):
-            attempts += 1
-            assert not marker.exists()
-            if attempts == 1:
-                raise typer.BadParameter("simulated npm failure")
-        _complete_frontend_command(root, arguments)
-
-    monkeypatch.setattr(cli_main, "_run_npm", run_npm)
-
-    with pytest.raises(typer.BadParameter, match="simulated npm failure"):
-        cli_main._prepare_frontend(web_root, rebuild=False)
-    assert not marker.exists()
-
-    cli_main._prepare_frontend(web_root, rebuild=False)
-
-    assert attempts == 2
-    assert marker.is_file()
+    with pytest.raises(runtime_assets.RuntimeAssetError, match="failed verification"):
+        runtime_assets.validated_frontend_dist_dir()
 
 
-def test_frontend_preparation_lock_serializes_processes(tmp_path: Path) -> None:
-    web_root = tmp_path / "web"
-    web_root.mkdir()
-    script = "\n".join(
-        (
-            "import sys, time",
-            "from pathlib import Path",
-            "from oracle.runtime_assets import frontend_preparation_lock",
-            "root, started, acquired, release = map(Path, sys.argv[1:])",
-            "started.touch()",
-            "with frontend_preparation_lock(root):",
-            "    acquired.touch()",
-            "    while not release.exists():",
-            "        time.sleep(0.01)",
-        )
-    )
-    first_started = tmp_path / "first-started"
-    first_acquired = tmp_path / "first-acquired"
-    first_release = tmp_path / "first-release"
-    second_started = tmp_path / "second-started"
-    second_acquired = tmp_path / "second-acquired"
-    second_release = tmp_path / "second-release"
-    second_release.touch()
-    first = _start_lock_process(
-        script,
-        web_root,
-        first_started,
-        first_acquired,
-        first_release,
-    )
-    second: subprocess.Popen[str] | None = None
-    try:
-        _wait_for_file(first_acquired)
-        second = _start_lock_process(
-            script,
-            web_root,
-            second_started,
-            second_acquired,
-            second_release,
-        )
-        _wait_for_file(second_started)
-        time.sleep(0.2)
-        assert not second_acquired.exists()
-
-        first_release.touch()
-        assert first.wait(timeout=5) == 0
-        _wait_for_file(second_acquired)
-        assert second.wait(timeout=5) == 0
-    finally:
-        _terminate_process(first)
-        if second is not None:
-            _terminate_process(second)
-
-
-def test_gui_binds_api_to_the_exact_prepared_frontend(
+def test_frontend_dist_rejects_unmanifested_files(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
-    web_root = tmp_path / "web"
-    web_root.mkdir()
+    package_root = _installed_package_fixture(tmp_path)
+    web = package_root / "_assets/web"
+    (web / "dist/package.json").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(runtime_assets, "_PACKAGE_ROOT", package_root)
+
+    with pytest.raises(runtime_assets.RuntimeAssetError, match="does not match"):
+        runtime_assets.validated_frontend_dist_dir()
+
+
+def test_frontend_dist_rejects_missing_index_entrypoint(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    package_root = _installed_package_fixture(tmp_path)
+    dist = package_root / "_assets/web/dist"
+    (dist / "index.html").write_text("<!doctype html><main>Oracle</main>\n", encoding="utf-8")
+    _write_manifest(dist)
+    monkeypatch.setattr(runtime_assets, "_PACKAGE_ROOT", package_root)
+
+    with pytest.raises(runtime_assets.RuntimeAssetError, match="JavaScript entrypoint"):
+        runtime_assets.validated_frontend_dist_dir()
+
+
+def test_frontend_dist_rejects_symlinks(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    package_root = _installed_package_fixture(tmp_path)
+    dist = package_root / "_assets/web/dist"
+    target = dist / "assets/app.js"
+    target.unlink()
+    target.symlink_to(dist / "index.html")
+    monkeypatch.setattr(runtime_assets, "_PACKAGE_ROOT", package_root)
+
+    with pytest.raises(runtime_assets.RuntimeAssetError, match="contain a symlink"):
+        runtime_assets.validated_frontend_dist_dir()
+
+
+def test_gui_binds_api_to_the_validated_precompiled_frontend(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    dist = tmp_path / "web/dist"
+    _write_compiled_frontend(dist)
     application = object()
     runtime_layout = SimpleNamespace(settings=object())
     create_arguments: dict[str, object] = {}
     server_arguments: dict[str, object] = {}
+    loaded_workspace: Path | None = None
 
-    monkeypatch.setattr(cli_main, "_load_cli_layout", lambda _workspace: runtime_layout)
+    def load_layout(workspace: Path | None) -> SimpleNamespace:
+        nonlocal loaded_workspace
+        loaded_workspace = workspace
+        return runtime_layout
+
+    monkeypatch.setattr(cli_main, "_load_cli_layout", load_layout)
     monkeypatch.setattr(cli_main, "_require_current_database", lambda _settings: None)
-    monkeypatch.setattr(cli_main, "frontend_workspace", lambda: web_root)
-    monkeypatch.setattr(cli_main, "_prepare_frontend", lambda _root, *, rebuild: None)
+    monkeypatch.setattr(cli_main, "validated_frontend_dist_dir", lambda: dist)
 
     def create_app(**kwargs: object) -> object:
         create_arguments.update(kwargs)
@@ -292,27 +223,40 @@ def test_gui_binds_api_to_the_exact_prepared_frontend(
     monkeypatch.setattr(api_app, "create_app", create_app)
     monkeypatch.setattr(uvicorn, "run", run)
 
-    result = CliRunner().invoke(cli_main.app, ["gui", "--no-open"])
+    result = CliRunner().invoke(
+        cli_main.app,
+        ["gui", "--no-open", "--workspace", str(tmp_path)],
+    )
 
     assert result.exit_code == 0
+    assert loaded_workspace == tmp_path
     assert create_arguments == {
         "runtime_layout": runtime_layout,
-        "frontend_dir": web_root / "dist",
+        "frontend_dir": dist,
     }
     assert server_arguments["app"] is application
     assert server_arguments["host"] == "127.0.0.1"
 
 
-def test_wheel_force_includes_only_required_runtime_resources() -> None:
+def test_gui_has_no_runtime_rebuild_option() -> None:
+    result = CliRunner().invoke(cli_main.app, ["gui", "--rebuild", "--no-open"])
+
+    assert result.exit_code != 0
+    assert "No such option: --rebuild" in result.output
+
+
+def test_packaging_config_builds_only_compiled_frontend_into_wheel() -> None:
     repository = runtime_assets.source_checkout_root()
     assert repository is not None
     with (repository / "pyproject.toml").open("rb") as file:
         project = tomllib.load(file)
 
     targets = project["tool"]["hatch"]["build"]["targets"]
-    force_include = targets["wheel"]["force-include"]
+    wheel = targets["wheel"]
+    force_include = wheel["force-include"]
     excluded = set(targets["sdist"]["exclude"])
 
+    assert wheel["hooks"]["custom"]["path"] == "hatch_build.py"
     assert force_include["config/default.toml"] == (
         "oracle/_assets/config/default.toml"
     )
@@ -321,8 +265,8 @@ def test_wheel_force_includes_only_required_runtime_resources() -> None:
     assert force_include["examples/backtests"] == (
         "oracle/_assets/examples/backtests"
     )
-    assert force_include["web/src"] == "oracle/_assets/web/src"
-    assert "web" not in force_include
+    assert not any(source.startswith("web/") for source in force_include)
+    assert targets["sdist"]["force-include"]["hatch_build.py"] == "hatch_build.py"
     assert {
         "/.env",
         "/.env.*",
@@ -348,95 +292,34 @@ def _installed_package_fixture(tmp_path: Path) -> Path:
     shutil.copytree(repository / "config", assets / "config")
     shutil.copytree(repository / "prompts", assets / "prompts")
     shutil.copytree(repository / "examples/backtests", assets / "examples/backtests")
-    web = assets / "web"
-    (web / "src").mkdir(parents=True)
-    (web / "package.json").write_text("{}\n", encoding="utf-8")
-    (web / "src/main.tsx").write_text("export {};\n", encoding="utf-8")
+    _write_compiled_frontend(assets / "web/dist")
     return package_root
 
 
-def _frontend_project(tmp_path: Path) -> Path:
-    web_root = tmp_path / "web"
-    (web_root / "src").mkdir(parents=True)
-    (web_root / "package.json").write_text(
-        json.dumps({"name": "oracle-test", "version": "1.0.0"}),
+def _write_compiled_frontend(dist: Path, *, manifest: bool = True) -> None:
+    assets = dist / "assets"
+    assets.mkdir(parents=True)
+    (assets / "app.js").write_text("console.log('oracle');\n", encoding="utf-8")
+    (assets / "app.css").write_text("body { color: black; }\n", encoding="utf-8")
+    (dist / "index.html").write_text(
+        """<!doctype html>
+<link rel="stylesheet" href="/assets/app.css">
+<main id="root"></main>
+<script type="module" src="/assets/app.js"></script>
+""",
         encoding="utf-8",
     )
-    (web_root / "src/main.tsx").write_text("export {};\n", encoding="utf-8")
-    _write_frontend_lock(web_root)
-    return web_root
+    if manifest:
+        _write_manifest(dist)
 
 
-def _write_frontend_lock(
-    web_root: Path,
-    *,
-    dependency_version: str = "1.0.0",
-    lockfile_version: int = 3,
-) -> None:
-    payload = {
-        "name": "oracle-test",
-        "version": "1.0.0",
-        "lockfileVersion": lockfile_version,
-        "packages": {
-            "": {"name": "oracle-test", "version": "1.0.0"},
-            "node_modules/example": {"version": dependency_version},
-        },
+def _write_manifest(dist: Path) -> None:
+    files = {
+        path.relative_to(dist).as_posix(): sha256(path.read_bytes()).hexdigest()
+        for path in sorted(dist.rglob("*"))
+        if path.is_file() and path.name != "_oracle-assets.json"
     }
-    (web_root / "package-lock.json").write_text(
-        f"{json.dumps(payload, sort_keys=True)}\n",
+    (dist / "_oracle-assets.json").write_text(
+        f"{json.dumps({'format': 1, 'files': files}, sort_keys=True)}\n",
         encoding="utf-8",
     )
-
-
-def _complete_frontend_command(web_root: Path, arguments: tuple[str, ...]) -> None:
-    if arguments == ("ci", "--include=dev"):
-        node_modules = web_root / "node_modules"
-        if node_modules.exists():
-            shutil.rmtree(node_modules)
-        node_modules.mkdir()
-        return
-    if arguments == ("run", "build"):
-        output = web_root / "dist/index.html"
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text("built\n", encoding="utf-8")
-        return
-    raise AssertionError(f"unexpected npm arguments: {arguments}")
-
-
-def _start_lock_process(
-    script: str,
-    web_root: Path,
-    started: Path,
-    acquired: Path,
-    release: Path,
-) -> subprocess.Popen[str]:
-    return subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            script,
-            str(web_root),
-            str(started),
-            str(acquired),
-            str(release),
-        ],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-
-
-def _wait_for_file(path: Path) -> None:
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if path.is_file():
-            return
-        time.sleep(0.01)
-    raise AssertionError(f"timed out waiting for {path}")
-
-
-def _terminate_process(process: subprocess.Popen[str]) -> None:
-    if process.poll() is not None:
-        return
-    process.terminate()
-    process.wait(timeout=5)
