@@ -14,7 +14,10 @@ Oracle is a local-first forecasting research system for Kalshi markets. The core
 - `persistence`: stores immutable run state, source artifacts, tool traces, sanitized config snapshots, outcomes, and evaluations.
 - `evaluation`: validates replay datasets, scores resolved forecasts with Brier score, log loss, calibration buckets, replay dataset provenance, backtest summaries, and per-agent metrics.
 - `reporting`: renders structured markdown reports with source, evidence, uncertainty, disagreement, and edge diagnostics.
-- `api`: exposes read-only local inspection endpoints for persisted runs, evaluations, and outcomes.
+- `api`: exposes a loopback-only inspection and operation API with Host, origin, CSRF, and
+  content-security boundaries. Forecast requests run through one durable local worker.
+- `web`: provides the React control room, truth ledger, market cohorts, run inspection, and
+  readiness views without duplicating forecasting logic.
 - `orchestration`: wires the typed workflow without coupling the core to any one agent framework, and emits optional stage telemetry.
 
 ## Price Quarantine
