@@ -138,7 +138,7 @@ class Recommendation(OracleModel):
     executable_price: Probability | None
     expected_edge: float
     conservative_edge: float
-    confidence: Probability
+    consensus_level: Probability
     liquidity_note: str | None = None
     diagnostics: dict[str, JsonValue] = Field(default_factory=dict)
 

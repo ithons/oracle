@@ -51,7 +51,7 @@ def render_terminal_report(result: ForecastRunResult, *, width: int = 100) -> st
         f"Executable price: {_format_probability(result.recommendation.executable_price)}",
         f"Expected edge: {_format_signed_probability(result.recommendation.expected_edge)}",
         f"Conservative edge: {_format_signed_probability(result.recommendation.conservative_edge)}",
-        f"Confidence: {_format_probability(result.recommendation.confidence)}",
+        f"Consensus: {_format_probability(result.recommendation.consensus_level)}",
         f"Liquidity: {result.recommendation.liquidity_note or 'not specified'}",
         *_paper_candidate_lines(result.recommendation.diagnostics),
         *_edge_audit_lines(result.recommendation.diagnostics),
@@ -170,7 +170,7 @@ def render_markdown_report(result: ForecastRunResult) -> str:
             "- Conservative edge: "
             f"{_format_signed_probability(result.recommendation.conservative_edge)}"
         ),
-        f"- Confidence: {_format_probability(result.recommendation.confidence)}",
+        f"- Consensus: {_format_probability(result.recommendation.consensus_level)}",
         f"- Liquidity: {result.recommendation.liquidity_note or 'not specified'}",
         "",
         "Diagnostics: " + _format_json(result.recommendation.diagnostics),

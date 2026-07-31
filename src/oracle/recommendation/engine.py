@@ -90,7 +90,7 @@ def recommend(
             executable_price=reveal.yes_ask,
             expected_edge=_edge_or_negative_inf(yes.expected),
             conservative_edge=_edge_or_negative_inf(yes.conservative),
-            confidence=aggregation.consensus_level,
+            consensus_level=aggregation.consensus_level,
             liquidity_note=_execution_note(yes),
             diagnostics=diagnostics,
         )
@@ -100,7 +100,7 @@ def recommend(
             executable_price=reveal.no_ask,
             expected_edge=_edge_or_negative_inf(no.expected),
             conservative_edge=_edge_or_negative_inf(no.conservative),
-            confidence=aggregation.consensus_level,
+            consensus_level=aggregation.consensus_level,
             liquidity_note=_execution_note(no),
             diagnostics=diagnostics,
         )
@@ -114,7 +114,7 @@ def recommend(
         executable_price=None,
         expected_edge=best_expected,
         conservative_edge=best_conservative,
-        confidence=aggregation.consensus_level,
+        consensus_level=aggregation.consensus_level,
         liquidity_note=_execution_note(edge_set.best_by_expected()),
         diagnostics=diagnostics,
     )
