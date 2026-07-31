@@ -1,32 +1,30 @@
-import { type FormEvent, useCallback, useMemo, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { getOperations, getReadiness, parseMarket, startForecast } from "../api/client";
-import type { OperationSummary } from "../api/contracts";
+import { getOperations, getReadiness, preflightForecast, startForecast } from "../api/client";
+import type { ForecastPreflightResponse, OperationSummary } from "../api/contracts";
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
 import { OperationRow } from "../components/OperationRow";
 import { StatusPill } from "../components/StatusPill";
 import { useApi } from "../hooks/useApi";
+import { formatDate, sentenceCase } from "../utils/format";
 import { useRouter } from "../utils/router";
 
 const ACTIVE = new Set(["queued", "running", "cancel_requested"]);
 const ATTENTION = new Set(["failed", "interrupted"]);
 
-type MarketValidation =
+type MarketPreflight =
   | { readonly status: "idle" }
   | { readonly status: "checking" }
-  | {
-      readonly status: "valid";
-      readonly requested: string;
-      readonly ticker: string;
-    }
+  | { readonly status: "complete"; readonly data: ForecastPreflightResponse }
   | { readonly status: "error"; readonly message: string };
 
 export function ControlRoomPage() {
   const { navigate } = useRouter();
-  const validationAttempt = useRef(0);
+  const preflightAttempt = useRef(0);
+  const activePreflight = useRef<AbortController | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [market, setMarket] = useState("");
-  const [marketValidation, setMarketValidation] = useState<MarketValidation>({
+  const [marketPreflight, setMarketPreflight] = useState<MarketPreflight>({
     status: "idle",
   });
   const [costConfirmed, setCostConfirmed] = useState(false);
@@ -35,6 +33,8 @@ export function ControlRoomPage() {
   const readiness = useApi(getReadiness, "readiness");
   const operations = useApi(getOperations, `operations-${refresh}`);
   const refreshOperations = useCallback(() => setRefresh((value) => value + 1), []);
+
+  useEffect(() => () => activePreflight.current?.abort(), []);
 
   const groupedOperations = useMemo(() => {
     if (operations.status !== "ready") {
@@ -47,54 +47,75 @@ export function ControlRoomPage() {
   }, [operations]);
 
   function updateMarket(value: string) {
-    validationAttempt.current += 1;
+    preflightAttempt.current += 1;
+    activePreflight.current?.abort();
+    activePreflight.current = null;
     setMarket(value);
-    setMarketValidation({ status: "idle" });
+    setMarketPreflight({ status: "idle" });
     setCostConfirmed(false);
     setStartError(null);
   }
 
-  async function validateMarket() {
+  async function runPreflight() {
     const requested = market.trim();
     if (requested.length === 0) {
-      setMarketValidation({
+      setMarketPreflight({
         status: "error",
         message: "Enter a Kalshi ticker or market URL.",
       });
       return;
     }
+    if (browserCsrfToken === undefined) {
+      setMarketPreflight({
+        status: "error",
+        message: "System readiness must finish before Oracle can inspect this market.",
+      });
+      return;
+    }
 
-    const attempt = validationAttempt.current + 1;
-    validationAttempt.current = attempt;
-    setMarketValidation({ status: "checking" });
+    const attempt = preflightAttempt.current + 1;
+    preflightAttempt.current = attempt;
+    activePreflight.current?.abort();
+    const controller = new AbortController();
+    activePreflight.current = controller;
+    setMarketPreflight({ status: "checking" });
+    setCostConfirmed(false);
     setStartError(null);
     try {
-      const parsed = await parseMarket(requested);
-      if (validationAttempt.current === attempt) {
-        setMarketValidation({
-          status: "valid",
-          requested,
-          ticker: parsed.ticker,
-        });
+      const preflight = await preflightForecast(
+        { market: requested },
+        browserCsrfToken,
+        controller.signal,
+      );
+      if (preflightAttempt.current === attempt) {
+        setMarketPreflight({ status: "complete", data: preflight });
       }
     } catch (error: unknown) {
-      if (validationAttempt.current === attempt) {
-        setMarketValidation({
+      if (preflightAttempt.current === attempt && !isAbortError(error)) {
+        setMarketPreflight({
           status: "error",
-          message: error instanceof Error ? error.message : "Oracle could not validate this market.",
+          message: error instanceof Error ? error.message : "Oracle could not inspect this market.",
         });
+      }
+    } finally {
+      if (activePreflight.current === controller) {
+        activePreflight.current = null;
       }
     }
   }
 
   async function submitForecast(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (marketValidation.status !== "valid") {
-      setStartError("Validate the market before starting this forecast.");
+    if (marketPreflight.status !== "complete" || !marketPreflight.data.ready) {
+      setStartError("Complete a ready market preflight before starting this forecast.");
       return;
     }
     if (!costConfirmed) {
       setStartError("Confirm the live provider cost before starting this forecast.");
+      return;
+    }
+    if (actionCsrfToken === undefined) {
+      setStartError("System readiness changed. Run preflight again before starting.");
       return;
     }
     setStarting(true);
@@ -102,15 +123,15 @@ export function ControlRoomPage() {
     try {
       const response = await startForecast(
         {
-          market: marketValidation.ticker,
+          market: marketPreflight.data.market_ticker,
           idempotency_key: crypto.randomUUID(),
           confirm_live_cost: true,
         },
-        csrfToken,
+        actionCsrfToken,
       );
-      validationAttempt.current += 1;
+      preflightAttempt.current += 1;
       setMarket("");
-      setMarketValidation({ status: "idle" });
+      setMarketPreflight({ status: "idle" });
       setCostConfirmed(false);
       refreshOperations();
       if (response.operation.run_id !== null) {
@@ -124,24 +145,29 @@ export function ControlRoomPage() {
   }
 
   const liveBlocked = readiness.status !== "ready" || readiness.data.status === "blocked";
-  const csrfToken =
+  const browserCsrfToken = readiness.status === "ready" ? readiness.data.csrf_token : undefined;
+  const actionCsrfToken =
     readiness.status === "ready" && readiness.data.status !== "blocked"
       ? readiness.data.csrf_token
       : undefined;
-  const marketIsValid = marketValidation.status === "valid";
+  const preflightReady = marketPreflight.status === "complete" && marketPreflight.data.ready;
+  const costConfirmationText =
+    marketPreflight.status === "complete"
+      ? marketPreflight.data.confirmation_text
+      : "Run preflight to reveal the live provider cost ceiling.";
 
   return (
     <>
       <header className="route-header">
         <div>
           <h1>New forecast</h1>
-          <p>Validate the market, confirm live provider cost, then start the run.</p>
+          <p>Inspect the market contract, resolve readiness blockers, then authorize the run.</p>
         </div>
       </header>
 
       <section className="launch-bench" aria-labelledby="launch-heading">
         <div className="section-heading">
-          <h2 id="launch-heading">Market and cost</h2>
+          <h2 id="launch-heading">Launch gate</h2>
         </div>
         <form className="forecast-form" onSubmit={(event) => void submitForecast(event)}>
           <div className="validation-control">
@@ -153,35 +179,49 @@ export function ControlRoomPage() {
                 placeholder="KX... or https://kalshi.com/markets/..."
                 autoComplete="off"
                 spellCheck="false"
-                aria-describedby={marketValidation.status === "idle" ? undefined : "market-validation"}
-                aria-invalid={marketValidation.status === "error"}
+                aria-describedby={marketPreflight.status === "idle" ? undefined : "market-validation"}
+                aria-invalid={marketPreflight.status === "error"}
               />
             </label>
             <button
               type="button"
               className="button button-secondary"
-              onClick={() => void validateMarket()}
-              disabled={marketValidation.status === "checking" || starting}
+              onClick={() => void runPreflight()}
+              disabled={
+                marketPreflight.status === "checking" || starting || browserCsrfToken === undefined
+              }
             >
-              {marketValidation.status === "checking" ? "Validating market" : "Validate market"}
+              {marketPreflight.status === "checking" ? "Reading market" : "Run preflight"}
             </button>
           </div>
 
-          {marketValidation.status === "checking" && (
+          {marketPreflight.status === "checking" && (
             <p id="market-validation" className="validation-state" role="status">
-              Checking the market identifier locally.
+              Reading current Kalshi metadata. No Gemini or Firecrawl calls are made.
             </p>
           )}
-          {marketValidation.status === "valid" && (
-            <p id="market-validation" className="validation-state validation-valid" role="status">
-              <span aria-hidden="true">✓</span>
-              Validated as <strong>{marketValidation.ticker}</strong>
+          {marketPreflight.status === "complete" && (
+            <p
+              id="market-validation"
+              className={
+                marketPreflight.data.ready
+                  ? "validation-state validation-valid"
+                  : "validation-state validation-blocked"
+              }
+              role="status"
+            >
+              {marketPreflight.data.ready ? "Preflight ready" : "Preflight blocked"} for{" "}
+              <strong>{marketPreflight.data.market_ticker}</strong>
             </p>
           )}
-          {marketValidation.status === "error" && (
+          {marketPreflight.status === "error" && (
             <p id="market-validation" className="validation-state inline-error" role="alert">
-              {marketValidation.message}
+              {marketPreflight.message}
             </p>
+          )}
+
+          {marketPreflight.status === "complete" && (
+            <PreflightRecord preflight={marketPreflight.data} />
           )}
 
           <div className="launch-actions">
@@ -190,14 +230,14 @@ export function ControlRoomPage() {
                 type="checkbox"
                 checked={costConfirmed}
                 onChange={(event) => setCostConfirmed(event.target.checked)}
-                disabled={!marketIsValid || starting}
+                disabled={!preflightReady || liveBlocked || starting}
               />
-              <span>This run calls live Gemini and may incur provider cost.</span>
+              <span aria-live="polite">{costConfirmationText}</span>
             </label>
             <button
               type="submit"
               className="button button-primary"
-              disabled={starting || liveBlocked || !marketIsValid || !costConfirmed}
+              disabled={starting || liveBlocked || !preflightReady || !costConfirmed}
             >
               {starting ? "Starting forecast" : "Start forecast"}
             </button>
@@ -235,7 +275,7 @@ export function ControlRoomPage() {
                 <OperationRow
                   key={operation.id}
                   operation={operation}
-                  csrfToken={csrfToken}
+                  csrfToken={actionCsrfToken}
                   onChanged={refreshOperations}
                 />
               ))}
@@ -283,4 +323,119 @@ export function ControlRoomPage() {
       </div>
     </>
   );
+}
+
+function PreflightRecord({ preflight }: { readonly preflight: ForecastPreflightResponse }) {
+  return (
+    <article
+      className={preflight.ready ? "preflight-record" : "preflight-record preflight-record-blocked"}
+      aria-labelledby="preflight-title"
+    >
+      <header className="preflight-header">
+        <div className="preflight-identity">
+          <span>{preflight.market_ticker}</span>
+          <StatusPill status={preflight.ready ? "ready" : "blocked"} />
+        </div>
+        <h3 id="preflight-title">{preflight.title}</h3>
+        <p className="preflight-proposition">{preflight.proposition}</p>
+      </header>
+
+      <div className="preflight-detail-grid">
+        <div className="preflight-contract">
+          <section aria-labelledby="resolution-heading">
+            <h4 id="resolution-heading">Resolution criteria</h4>
+            <p>{preflight.resolution_criteria}</p>
+          </section>
+          <section aria-labelledby="sources-heading">
+            <h4 id="sources-heading">Settlement sources</h4>
+            {preflight.settlement_sources.length > 0 ? (
+              <ul className="preflight-list">
+                {preflight.settlement_sources.map((source) => (
+                  <li key={source}>{source}</li>
+                ))}
+              </ul>
+            ) : (
+              <p className="preflight-empty">No settlement source was supplied.</p>
+            )}
+          </section>
+          <dl className="preflight-times">
+            <div>
+              <dt>Market closes</dt>
+              <dd>{formatDate(preflight.close_time)}</dd>
+            </div>
+            <div>
+              <dt>Expected resolution</dt>
+              <dd>{formatDate(preflight.expected_expiration_time)}</dd>
+            </div>
+          </dl>
+        </div>
+
+        <aside className="execution-envelope" aria-labelledby="execution-heading">
+          <h4 id="execution-heading">Execution envelope</h4>
+          <dl>
+            <div>
+              <dt>Mode</dt>
+              <dd>{sentenceCase(preflight.execution_mode)}</dd>
+            </div>
+            <div>
+              <dt>Model</dt>
+              <dd>{modelLabel(preflight.model)}</dd>
+            </div>
+            <div>
+              <dt>Reasoning</dt>
+              <dd>{sentenceCase(preflight.thinking_level)} thinking</dd>
+            </div>
+            <div>
+              <dt>Firecrawl search</dt>
+              <dd>{preflight.firecrawl_search_request_ceiling} requests</dd>
+            </div>
+            <div>
+              <dt>Firecrawl scrape</dt>
+              <dd>{preflight.firecrawl_scrape_request_ceiling} requests</dd>
+            </div>
+            <div className="credit-ceiling">
+              <dt>Firecrawl ceiling</dt>
+              <dd>{preflight.firecrawl_credit_ceiling} credits</dd>
+            </div>
+          </dl>
+        </aside>
+      </div>
+
+      <section className="preflight-notes" aria-labelledby="ambiguity-heading">
+        <h4 id="ambiguity-heading">Ambiguity notes</h4>
+        {preflight.ambiguity_notes.length > 0 ? (
+          <ul className="preflight-list">
+            {preflight.ambiguity_notes.map((note) => (
+              <li key={note}>{note}</li>
+            ))}
+          </ul>
+        ) : (
+          <p className="preflight-empty">No ambiguity notes were returned.</p>
+        )}
+      </section>
+
+      {!preflight.ready && (
+        <section className="preflight-blockers" aria-labelledby="blockers-heading">
+          <h4 id="blockers-heading">Start is blocked</h4>
+          {preflight.blockers.length > 0 ? (
+            <ul className="preflight-list">
+              {preflight.blockers.map((blocker) => (
+                <li key={blocker}>{blocker}</li>
+              ))}
+            </ul>
+          ) : (
+            <p className="preflight-empty">Preflight did not return a blocker reason.</p>
+          )}
+        </section>
+      )}
+    </article>
+  );
+}
+
+function modelLabel(model: ForecastPreflightResponse["model"]): string {
+  return model === "gemini-3.6-flash" ? "Gemini 3.6 Flash" : model;
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
 }

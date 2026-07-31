@@ -66,10 +66,29 @@ export interface ForecastStartResponse {
   readonly operation: OperationSummary;
 }
 
-export interface MarketParseResponse {
-  readonly status: "ok";
-  readonly ticker: string;
-  readonly source: string;
+export interface ForecastPreflightRequest {
+  readonly market: string;
+}
+
+export interface ForecastPreflightResponse {
+  readonly requested_market: string;
+  readonly market_ticker: string;
+  readonly title: string;
+  readonly proposition: string;
+  readonly resolution_criteria: string;
+  readonly settlement_sources: readonly string[];
+  readonly close_time: string | null;
+  readonly expected_expiration_time: string | null;
+  readonly ambiguity_notes: readonly string[];
+  readonly execution_mode: "live";
+  readonly model: "gemini-3.6-flash";
+  readonly thinking_level: "high";
+  readonly ready: boolean;
+  readonly blockers: readonly string[];
+  readonly firecrawl_search_request_ceiling: number;
+  readonly firecrawl_scrape_request_ceiling: number;
+  readonly firecrawl_credit_ceiling: number;
+  readonly confirmation_text: string;
 }
 
 export interface RunSummary {

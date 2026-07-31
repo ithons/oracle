@@ -1,7 +1,8 @@
 import type {
+  ForecastPreflightRequest,
+  ForecastPreflightResponse,
   ForecastStartRequest,
   ForecastStartResponse,
-  MarketParseResponse,
   MarketRunsResponse,
   OperationListResponse,
   OperationSummary,
@@ -91,9 +92,16 @@ export function getReadiness(signal?: AbortSignal): Promise<ReadinessResponse> {
   return requestJson("/system/readiness", {}, { signal });
 }
 
-export function parseMarket(value: string, signal?: AbortSignal): Promise<MarketParseResponse> {
-  const params = new URLSearchParams({ value });
-  return requestJson(`/markets/parse?${params.toString()}`, {}, { signal });
+export function preflightForecast(
+  request: ForecastPreflightRequest,
+  csrfToken: string,
+  signal?: AbortSignal,
+): Promise<ForecastPreflightResponse> {
+  return requestJson(
+    "/forecasts/preflight",
+    { method: "POST", body: JSON.stringify(request) },
+    { csrfToken, signal },
+  );
 }
 
 export interface RunQuery {

@@ -377,6 +377,200 @@ h3 {
   color: var(--color-evidence);
 }
 
+.validation-blocked {
+  color: var(--color-fault);
+}
+
+.preflight-record {
+  margin-top: 0.4rem;
+  background: var(--color-paper);
+  border: 1px solid var(--line-dark);
+  border-top: 4px solid var(--color-evidence);
+}
+
+.preflight-record-blocked {
+  border-top-color: var(--color-fault);
+}
+
+.preflight-header {
+  padding: clamp(1.1rem, 2.5vw, 1.7rem);
+  border-bottom: 1px solid var(--line);
+}
+
+.preflight-identity {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+
+.preflight-identity > span:first-child {
+  color: var(--color-evidence);
+  font-family: var(--font-data);
+  font-size: 0.66rem;
+  font-weight: 750;
+  letter-spacing: 0.07em;
+  overflow-wrap: anywhere;
+  text-transform: uppercase;
+}
+
+.preflight-header h3 {
+  margin-bottom: 0.55rem;
+  font-family: var(--font-body);
+  font-size: clamp(1rem, 2vw, 1.3rem);
+}
+
+.preflight-proposition {
+  max-width: 38ch;
+  margin: 0;
+  font-family: var(--font-proposition);
+  font-size: clamp(1.55rem, 3.2vw, 2.65rem);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.08;
+}
+
+.preflight-detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(17rem, 0.65fr);
+}
+
+.preflight-contract {
+  display: grid;
+  gap: 1.4rem;
+  min-width: 0;
+  padding: clamp(1.1rem, 2.5vw, 1.7rem);
+}
+
+.preflight-record h4 {
+  margin: 0 0 0.5rem;
+  color: var(--muted);
+  font-family: var(--font-data);
+  font-size: 0.64rem;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+}
+
+.preflight-contract section > p {
+  margin: 0;
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.preflight-list {
+  display: grid;
+  gap: 0.45rem;
+  margin: 0;
+  padding-left: 1.15rem;
+  line-height: 1.5;
+}
+
+.preflight-list li::marker {
+  color: var(--color-evidence);
+}
+
+.preflight-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.preflight-times {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1rem;
+  margin: 0;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--line);
+}
+
+.preflight-times div {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.preflight-times dt,
+.execution-envelope dt {
+  color: var(--muted);
+  font-family: var(--font-data);
+  font-size: 0.61rem;
+  text-transform: uppercase;
+}
+
+.preflight-times dd {
+  margin: 0;
+  font-family: var(--font-data);
+  font-size: 0.72rem;
+  line-height: 1.45;
+}
+
+.execution-envelope {
+  min-width: 0;
+  padding: clamp(1.1rem, 2.5vw, 1.7rem);
+  color: white;
+  background: var(--color-ink);
+}
+
+.execution-envelope h4 {
+  color: #b8c7c0;
+}
+
+.execution-envelope dl {
+  margin: 0;
+}
+
+.execution-envelope dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.8rem;
+  padding: 0.65rem 0;
+  border-bottom: 1px solid #40504a;
+}
+
+.execution-envelope dt {
+  color: #b8c7c0;
+}
+
+.execution-envelope dd {
+  margin: 0;
+  font-family: var(--font-data);
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-align: right;
+}
+
+.execution-envelope .credit-ceiling {
+  margin-top: 0.45rem;
+  padding-top: 0.95rem;
+  color: #f1c390;
+  border-bottom: 0;
+}
+
+.execution-envelope .credit-ceiling dt {
+  color: #f1c390;
+}
+
+.preflight-notes,
+.preflight-blockers {
+  padding: 1rem clamp(1.1rem, 2.5vw, 1.7rem);
+  border-top: 1px solid var(--line);
+}
+
+.preflight-blockers {
+  color: #6e1f29;
+  background: var(--soft-fault);
+  border-top-color: #d7a3aa;
+}
+
+.preflight-blockers h4 {
+  color: var(--color-fault);
+}
+
+.preflight-blockers .preflight-list li::marker {
+  color: var(--color-fault);
+}
+
 .launch-actions {
   display: grid;
   grid-template-columns: minmax(15rem, 1fr) auto;
@@ -1195,9 +1389,11 @@ h3 {
   .run-status p { text-align: left; }
   .validation-control,
   .launch-actions,
-  .filter-bench { grid-template-columns: 1fr; }
+  .filter-bench,
+  .preflight-detail-grid { grid-template-columns: 1fr; }
   .validation-control .button,
   .launch-actions .button { width: 100%; }
+  .preflight-times { grid-template-columns: 1fr; }
   .check-meta,
   .result-count,
   .section-note { text-align: left; }

@@ -1,40 +1,30 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { ForecastPreflightResponse } from "../api/contracts";
 import { RouterProvider } from "../utils/router";
 import { ControlRoomPage } from "./ControlRoomPage";
+
+const CONFIRMATION =
+  "This run calls live Gemini and may use up to 14 Firecrawl credits before cache hits.";
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
 describe("ControlRoomPage", () => {
-  it("requires cost confirmation and submits only the live forecast contract", async () => {
+  it("shows the complete preflight and submits its normalized market", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.endsWith("/system/readiness")) {
-        return jsonResponse({
-          status: "degraded",
-          version: "test",
-          checked_at: "2026-07-30T20:00:00Z",
-          csrf_token: "csrf-test",
-          checks: [
-            {
-              id: "credentials",
-              label: "Credentials",
-              status: "warning",
-              detail: "ADC token retrieval is deferred until execution.",
-              action: null,
-            },
-          ],
-        });
+        return jsonResponse(readinessResponse("degraded"));
       }
       if (url.endsWith("/operations")) {
         return jsonResponse({ operations: [] });
       }
-      if (url.includes("/markets/parse?")) {
-        return jsonResponse({ status: "ok", ticker: "KXTEST-YES", source: "ticker" });
+      if (url.endsWith("/forecasts/preflight") && init?.method === "POST") {
+        return jsonResponse(preflightResponse());
       }
       if (url.endsWith("/forecasts") && init?.method === "POST") {
         return jsonResponse({
@@ -44,7 +34,7 @@ describe("ControlRoomPage", () => {
             status: "queued",
             current_stage: null,
             run_id: null,
-            market: "KXTEST-YES",
+            market: "KXTEST-26DEC31-T1",
             created_at: "2026-07-30T20:00:00Z",
             started_at: null,
             completed_at: null,
@@ -64,59 +54,70 @@ describe("ControlRoomPage", () => {
     );
     const user = userEvent.setup();
     const start = await screen.findByRole("button", { name: "Start forecast" });
-    expect(start).toBeDisabled();
-
-    await user.type(screen.getByLabelText("Kalshi ticker or URL"), "KXTEST-YES");
-    const costConfirmation = screen.getByRole("checkbox", {
-      name: "This run calls live Gemini and may incur provider cost.",
+    const preflightButton = screen.getByRole("button", { name: "Run preflight" });
+    const pendingConfirmation = screen.getByRole("checkbox", {
+      name: "Run preflight to reveal the live provider cost ceiling.",
     });
-    expect(costConfirmation).toBeDisabled();
-    await user.click(screen.getByRole("button", { name: "Validate market" }));
-    expect(await screen.findByText("KXTEST-YES")).toBeInTheDocument();
+    expect(start).toBeDisabled();
+    expect(pendingConfirmation).toBeDisabled();
+
+    await user.type(screen.getByLabelText("Kalshi ticker or URL"), "kx-test-url");
+    await waitFor(() => expect(preflightButton).toBeEnabled());
+    await user.click(preflightButton);
+
+    expect(
+      await screen.findByRole("heading", { name: "Official condition market" }),
+    ).toBeVisible();
+    expect(screen.getAllByText("KXTEST-26DEC31-T1")).toHaveLength(2);
+    expect(
+      screen.getByText("Will the official condition be met by December 31, 2026?"),
+    ).toBeVisible();
+    expect(screen.getByText("Resolves Yes only if the official condition is met.")).toBeVisible();
+    expect(screen.getByText("Official publication")).toBeVisible();
+    expect(screen.getByText("The source may revise preliminary values.")).toBeVisible();
+    expect(screen.getByText("Gemini 3.6 Flash")).toBeVisible();
+    expect(screen.getByText("High thinking")).toBeVisible();
+    expect(screen.getByText("4 requests")).toBeVisible();
+    expect(screen.getByText("6 requests")).toBeVisible();
+    expect(screen.getByText("14 credits")).toBeVisible();
+
+    const costConfirmation = screen.getByRole("checkbox", { name: CONFIRMATION });
     expect(costConfirmation).toBeEnabled();
-    await user.click(
-      costConfirmation,
-    );
+    await user.click(costConfirmation);
     expect(start).toBeEnabled();
     await user.click(start);
 
     await waitFor(() => {
-      const call = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/forecasts"));
-      expect(call).toBeDefined();
-      const [, request] = call ?? [];
-      const body: unknown = JSON.parse(String(request?.body));
+      const preflightCall = fetchMock.mock.calls.find(([url]) =>
+        String(url).endsWith("/forecasts/preflight"),
+      );
+      expect(preflightCall).toBeDefined();
+      const [, preflightRequest] = preflightCall ?? [];
+      expect(JSON.parse(String(preflightRequest?.body))).toEqual({ market: "kx-test-url" });
+      expect(new Headers(preflightRequest?.headers).get("X-CSRF-Token")).toBe("csrf-test");
+
+      const startCall = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/forecasts"));
+      expect(startCall).toBeDefined();
+      const [, startRequest] = startCall ?? [];
+      const body: unknown = JSON.parse(String(startRequest?.body));
       expect(body).toMatchObject({
-        market: "KXTEST-YES",
+        market: "KXTEST-26DEC31-T1",
         confirm_live_cost: true,
       });
       expect(body).not.toHaveProperty("mode");
-      expect(new Headers(request?.headers).get("X-CSRF-Token")).toBe("csrf-test");
+      expect(new Headers(startRequest?.headers).get("X-CSRF-Token")).toBe("csrf-test");
     });
-    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/runs?"))).toBe(false);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/markets/parse"))).toBe(false);
   });
 
-  it("disables start and cancellation when this process is read-only", async () => {
+  it("shows preflight blockers and keeps live controls disabled", async () => {
     vi.stubGlobal("EventSource", QuietEventSource);
     vi.stubGlobal(
       "fetch",
-      vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
         const url = String(input);
         if (url.endsWith("/system/readiness")) {
-          return jsonResponse({
-            status: "blocked",
-            version: "test",
-            checked_at: "2026-07-30T20:00:00Z",
-            csrf_token: "read-only-token",
-            checks: [
-              {
-                id: "operation_worker",
-                label: "Operation worker",
-                status: "blocked",
-                detail: "Another Oracle process owns forecasting work.",
-                action: "Use the other browser window.",
-              },
-            ],
-          });
+          return jsonResponse(readinessResponse("blocked"));
         }
         if (url.endsWith("/operations")) {
           return jsonResponse({
@@ -137,8 +138,13 @@ describe("ControlRoomPage", () => {
             ],
           });
         }
-        if (url.includes("/runs?")) {
-          return jsonResponse({ runs: [], total: 0, limit: 5, offset: 0 });
+        if (url.endsWith("/forecasts/preflight") && init?.method === "POST") {
+          return jsonResponse(
+            preflightResponse({
+              ready: false,
+              blockers: ["Vertex AI project is not configured."],
+            }),
+          );
         }
         return new Response(null, { status: 404 });
       }),
@@ -149,9 +155,114 @@ describe("ControlRoomPage", () => {
         <ControlRoomPage />
       </RouterProvider>,
     );
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Kalshi ticker or URL"), "KXTEST-26DEC31-T1");
+    const preflightButton = await screen.findByRole("button", { name: "Run preflight" });
+    await waitFor(() => expect(preflightButton).toBeEnabled());
+    await user.click(preflightButton);
 
-    expect(await screen.findByRole("button", { name: "Start forecast" })).toBeDisabled();
-    expect(await screen.findByRole("button", { name: "Request cancel" })).toBeDisabled();
+    expect(await screen.findByText("Vertex AI project is not configured.")).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: CONFIRMATION })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Start forecast" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Request cancel" })).toBeDisabled();
+  });
+
+  it("ignores a stale preflight response after the market changes", async () => {
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith("/system/readiness")) {
+        return Promise.resolve(jsonResponse(readinessResponse("degraded")));
+      }
+      if (url.endsWith("/operations")) {
+        return Promise.resolve(jsonResponse({ operations: [] }));
+      }
+      if (url.endsWith("/forecasts/preflight") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { readonly market: string };
+        return body.market === "KXFIRST" ? first.promise : second.promise;
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <RouterProvider>
+        <ControlRoomPage />
+      </RouterProvider>,
+    );
+    const user = userEvent.setup();
+    const input = screen.getByLabelText("Kalshi ticker or URL");
+    const preflightButton = screen.getByRole("button", { name: "Run preflight" });
+    await waitFor(() => expect(preflightButton).toBeEnabled());
+
+    await user.type(input, "KXFIRST");
+    await user.click(preflightButton);
+    await user.clear(input);
+    await user.type(input, "KXSECOND");
+    await user.click(preflightButton);
+
+    await act(async () => {
+      second.resolve(
+        jsonResponse(
+          preflightResponse({
+            market_ticker: "KXSECOND-26DEC31-T1",
+            title: "Second market record",
+          }),
+        ),
+      );
+    });
+    expect(await screen.findByRole("heading", { name: "Second market record" })).toBeVisible();
+
+    await act(async () => {
+      first.resolve(
+        jsonResponse(
+          preflightResponse({
+            market_ticker: "KXFIRST-26DEC31-T1",
+            title: "Stale market record",
+          }),
+        ),
+      );
+    });
+    expect(screen.queryByRole("heading", { name: "Stale market record" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Second market record" })).toBeVisible();
+  });
+
+  it("keeps authorization disabled when preflight fails", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/system/readiness")) {
+          return jsonResponse(readinessResponse("degraded"));
+        }
+        if (url.endsWith("/operations")) {
+          return jsonResponse({ operations: [] });
+        }
+        if (url.endsWith("/forecasts/preflight") && init?.method === "POST") {
+          return new Response(JSON.stringify({ detail: "Kalshi market was not found." }), {
+            status: 404,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(null, { status: 404 });
+      }),
+    );
+
+    render(
+      <RouterProvider>
+        <ControlRoomPage />
+      </RouterProvider>,
+    );
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Kalshi ticker or URL"), "KXMISSING");
+    const preflightButton = screen.getByRole("button", { name: "Run preflight" });
+    await waitFor(() => expect(preflightButton).toBeEnabled());
+    await user.click(preflightButton);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Kalshi market was not found.");
+    expect(screen.getByRole("checkbox")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Start forecast" })).toBeDisabled();
   });
 });
 
@@ -161,6 +272,61 @@ class QuietEventSource {
   onerror: (() => void) | null = null;
 
   close() {}
+}
+
+function readinessResponse(status: "degraded" | "blocked") {
+  return {
+    status,
+    version: "test",
+    checked_at: "2026-07-30T20:00:00Z",
+    csrf_token: "csrf-test",
+    checks: [],
+  };
+}
+
+function preflightResponse(
+  overrides: Partial<ForecastPreflightResponse> = {},
+): ForecastPreflightResponse {
+  return {
+    requested_market: "kx-test-url",
+    market_ticker: "KXTEST-26DEC31-T1",
+    title: "Official condition market",
+    proposition: "Will the official condition be met by December 31, 2026?",
+    resolution_criteria: "Resolves Yes only if the official condition is met.",
+    settlement_sources: ["Official publication"],
+    close_time: "2026-12-31T23:00:00Z",
+    expected_expiration_time: "2027-01-01T00:00:00Z",
+    ambiguity_notes: ["The source may revise preliminary values."],
+    execution_mode: "live",
+    model: "gemini-3.6-flash",
+    thinking_level: "high",
+    ready: true,
+    blockers: [],
+    firecrawl_search_request_ceiling: 4,
+    firecrawl_scrape_request_ceiling: 6,
+    firecrawl_credit_ceiling: 14,
+    confirmation_text: CONFIRMATION,
+    ...overrides,
+  };
+}
+
+function deferred<T>(): {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T) => void;
+} {
+  let resolvePromise: ((value: T) => void) | undefined;
+  const promise = new Promise<T>((resolve) => {
+    resolvePromise = resolve;
+  });
+  return {
+    promise,
+    resolve(value: T) {
+      if (resolvePromise === undefined) {
+        throw new Error("Deferred promise was not initialized.");
+      }
+      resolvePromise(value);
+    },
+  };
 }
 
 function jsonResponse(value: unknown): Response {

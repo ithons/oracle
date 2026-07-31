@@ -1,26 +1,34 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, cancelOperation, getRuns, parseMarket } from "./client";
+import { ApiError, cancelOperation, getRuns, preflightForecast } from "./client";
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
 describe("API client", () => {
-  it("encodes market validation input", async () => {
+  it("sends market preflight through the protected JSON endpoint", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(JSON.stringify({ status: "ok", ticker: "KXTEST-YES", source: "url" }), {
+      new Response(JSON.stringify({ market_ticker: "KXTEST-YES" }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       }),
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    await parseMarket("https://kalshi.com/markets/test?ref=local");
+    await preflightForecast(
+      { market: "https://kalshi.com/markets/test?ref=local" },
+      "preflight-token",
+    );
 
-    const [url] = fetchMock.mock.calls[0] ?? [];
-    expect(url).toBe(
-      "/api/v1/markets/parse?value=https%3A%2F%2Fkalshi.com%2Fmarkets%2Ftest%3Fref%3Dlocal",
+    const [url, request] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe("/api/v1/forecasts/preflight");
+    expect(request?.method).toBe("POST");
+    expect(JSON.parse(String(request?.body))).toEqual({
+      market: "https://kalshi.com/markets/test?ref=local",
+    });
+    expect(new Headers(request?.headers).get("X-CSRF-Token")).toBe(
+      "preflight-token",
     );
   });
 
