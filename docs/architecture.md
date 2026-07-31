@@ -19,14 +19,16 @@ the blind aggregate is locked.
 - `recommendation` compares the final belief with a newly fetched executable quote and applies
   fees, freshness, quantity, uncertainty, and conservative-edge gates.
 - `persistence` stores immutable run graphs, provider traces, content-addressed artifacts, durable
-  operations, accepted outcomes, observations, and evaluation records in SQLite.
+  operations, provider-attempt starts and receipts, accepted outcomes, observations, and evaluation
+  records in SQLite.
 - `evaluation` derives manifested targets from accepted outcomes, records scored or excluded v2
-  evaluations, summarizes provenance-separated cohorts, and runs deterministic dataset replay.
+  evaluations, reports concrete evaluation debt, summarizes provenance-separated cohorts, and runs
+  deterministic dataset replay.
 - `services` owns forecast, outcome, replay, experiment, readiness, and execution boundaries.
 - `api` exposes a loopback-only operation and inspection surface with Host, origin, CSRF, and
   content-security enforcement.
 - `web` is the primary operating interface for forecasts, operations, outcomes, replay,
-  experiments, evaluation, and system readiness.
+  experiments, evaluation, provider accounting, custody, and system readiness.
 
 ## Runtime Boundaries
 
@@ -42,7 +44,8 @@ types so changing the process directory cannot redirect a running workbench.
 Forecasts, outcome synchronization, replays, and experiments enter one persisted queue. Each
 operation records a canonical request hash, hash-chained append-only status and stage events,
 cancellation, lineage, and a compact result receipt. One file lease prevents concurrent workers.
-Startup marks abandoned work interrupted instead of pretending it completed.
+Startup marks abandoned work interrupted instead of pretending it completed. Activity queries can
+filter kind and status without changing their stable pagination snapshot.
 
 Paid operations require an explicit fresh confirmation. Forecast requests bind the exact market
 contract, prompt and tool configuration, agent roster, model, retry count, Gemini call and HTTP
@@ -51,6 +54,23 @@ preflight hash. Experiment requests additionally bind the exact market set. Exec
 facts before the first paid call. Gemini ceilings do not claim a token or dollar limit. Exact
 idempotent replays return the original operation even if readiness later changes; new work remains
 blocked.
+
+## Provider Accounting and Custody
+
+Every Gemini or Firecrawl request reserves an immutable start before credentials are resolved or a
+network dispatch is attempted. The reservation binds its owner operation, run, authorization scope,
+provider operation, and request or credit ceiling. Only the transaction that creates a reservation
+may dispatch it. A terminal receipt records exact, estimated, or incomplete usage and correlates to
+exactly one compatible redacted LLM or tool trace. Trace status, request counts, retries, and Gemini
+token counts must agree with the receipt. Successful Vertex receipts must identify the authorized
+stable model. Conflicting or substituted facts fail closed. Startup seals abandoned starts with crash
+receipts whose ranges preserve what cannot be known.
+
+Custody treats SQLite and its content-addressed blobs as one store. Audits verify schema version,
+foreign keys, required triggers, row hashes, operation event chains, provider receipts, artifact
+references, and physical blob closure. A browser backup action is allowed only after a clean audit;
+it creates an online SQLite snapshot, packages referenced blobs, validates the archive independently,
+and publishes without replacement. Restore is intentionally absent from the browser boundary.
 
 ## Outcomes and Evaluation
 
@@ -63,6 +83,14 @@ market-aware phases, the blind aggregate, the final price-exposed aggregate, and
 baseline. Missing or invalid provenance becomes an explicit exclusion. Cohorts never mix different
 manifests, configs, observed models, research quality, execution modes, or domains. Paired Brier
 deltas are defined as target minus contemporaneous market baseline, so a negative value is better.
+
+The evaluation-debt read model does not call a provider or rewrite history. A completed run without
+accepted truth is awaiting an outcome, not evaluation debt. Once truth is accepted, every manifested
+forecast target and policy decision must be scored or durably excluded. Missing or partial coverage
+is debt; failed and interrupted scoring attempts remain linked; invalid source graphs are blocked
+rather than presented as retryable work. The browser requests one consistent, bounded debt view.
+Views above 500 matching runs fail closed and ask for narrower status, market, or retryability
+filters instead of silently truncating or paging across mutable state.
 
 ## Replay and Experiments
 

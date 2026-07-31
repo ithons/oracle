@@ -11,7 +11,7 @@ the market.
 
 ## Setup
 
-Provision the repository environment and initialize schema 13 explicitly:
+Provision the repository environment and initialize schema 16 explicitly:
 
 ```bash
 uv sync --all-groups
@@ -40,9 +40,9 @@ Start the primary interface:
 uv run oracle gui
 ```
 
-The launcher builds the React client, binds a single durable worker to `127.0.0.1`, and opens the
-browser. Use `--no-open` when needed. The server refuses a missing or stale database instead of
-creating or migrating state implicitly.
+The launcher validates and serves the precompiled React client, binds a single durable worker to
+`127.0.0.1`, and opens the browser. Use `--no-open` when needed. The server refuses a missing or
+stale database instead of creating or migrating state implicitly.
 
 Use an explicit workspace to make configuration and state independent of the launch directory:
 
@@ -57,9 +57,9 @@ The System page shows every effective state path and whether each configuration 
 the workspace, packaged defaults, or an explicit absolute path. Only `init-db` creates a missing
 explicit workspace.
 
-Installed wheels include the default configuration, prompts, replay catalog, and
-frontend sources. `oracle gui` copies the frontend into a fingerprinted directory under the user
-cache before running `npm ci` and building it, so the installed package remains read-only.
+Installed wheels include the default configuration, prompts, replay catalog, and verified compiled
+frontend assets. `oracle gui` never installs Node packages or builds code at runtime. In a source
+checkout, run `cd web && npm ci && npm run build` after cloning or changing the client.
 Packaged replay examples remain available under `examples:*`; the workbench also discovers local
 datasets in `<workspace>/data/replays` as `replays:*` and local experiment configs in
 `<workspace>/config/experiments`. A local experiment cannot shadow a packaged catalog ID.
@@ -68,14 +68,23 @@ The workbench provides:
 
 - a forecast desk with a hash-bound market contract, exact Gemini request counts, Firecrawl
   request and credit ceilings, and explicit fresh confirmation;
-- a durable operation view with progress, cancellation, sanitized failures, and restart recovery;
+- a lifecycle interface organized around Forecasts, Activity, Outcomes, Lab, and System, with a
+  compact bottom navigator on narrow or magnified screens;
+- a filterable durable operation view with progress, cancellation, sanitized failures, and restart
+  recovery;
 - a provenance ledger that preserves blind, revealed, research, model, and configuration inputs;
 - an outcome register backed only by immutable Kalshi observations and content-addressed payloads;
+- an evaluation-debt queue that separates missing accepted truth, legitimate exclusions, retryable
+  scoring gaps, and blocked provenance;
 - deterministic replay with exact dataset fingerprints and zero Gemini, Firecrawl, or network use;
 - request-bounded experiments that refuse stale configs, substituted tickers, or changed
   authorization;
 - evaluation cohorts separated by manifest, configuration, observed model, research quality, mode,
-  and domain, with honest exclusions and paired market comparisons.
+  and domain, with honest exclusions and paired market comparisons;
+- a provider journal that distinguishes exact, estimated, unresolved, and potentially breached
+  usage; and
+- a custody audit with verified local backups of SQLite state and referenced blobs. Browser restore
+  is deliberately unavailable.
 
 Only a confirmed live forecast or experiment can spend provider resources. Forecast preflight
 computes Gemini generation calls and maximum HTTP attempts from the current roster and retry
@@ -84,6 +93,13 @@ scrapes, with a hard 14-credit pre-cache ceiling. PDF parsing is disabled and th
 required so one scrape cannot expand into per-page or enhanced-proxy charges. Experiment
 preflight computes a separate exact campaign envelope before confirmation. Gemini ceilings bound
 calls and attempts, not input/output tokens or dollar spend.
+
+Every paid dispatch first reserves an immutable provider-attempt start. A terminal receipt records
+the request range, Gemini token evidence or Firecrawl credit evidence, served model metadata, and
+sanitized failure status. Startup closes abandoned reservations as crashed with an explicitly open
+usage range. Successful Gemini responses are accepted only when Vertex reports the authorized
+`gemini-3.6-flash` model. The provider workbench shows requested and served models separately.
+Reusing an idempotency key returns the prior reservation and cannot dispatch twice.
 
 Deterministic replay validates temporal provenance and rejects resolution leakage, but it does not
 recreate historical Gemini calls or web research. Synthetic examples must not be used as evidence
@@ -98,6 +114,13 @@ output. Evidence citations must resolve through the persisted run graph.
 Terminal run graphs, accepted outcomes, outcome observations, and v2 evaluations are immutable.
 Raw provider payloads and generated SQLite state live under the ignored `data/` tree. The loopback
 API enforces Host, origin, CSRF, and content-security boundaries.
+
+System custody checks SQLite integrity, schema and trigger definitions, immutable hash chains,
+artifact closure, physical blob layout, and provider receipts together. It also reconciles each
+receipt with exactly one compatible LLM or tool trace, including terminal status and observed usage.
+Backup publication uses an online SQLite snapshot and an independent archive validation pass. Keep
+a separate copy of the resulting `data/backups/*.oracle-backup` files if the workspace itself is at
+risk.
 
 ## Verification
 
