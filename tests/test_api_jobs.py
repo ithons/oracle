@@ -18,13 +18,34 @@ from oracle.api.jobs import (
 )
 from oracle.api.schemas import OperationEventPayload
 from oracle.api.security import BrowserSecurity
-from oracle.config import DatabaseSettings, Settings, load_settings
+from oracle.config import (
+    GEMINI_MODEL,
+    GEMINI_THINKING_LEVEL,
+    DatabaseSettings,
+    Settings,
+    load_settings,
+)
 from oracle.core.hashing import sha256_json
-from oracle.core.types import StageStatus
+from oracle.core.types import JsonValue, StageStatus
+from oracle.observability.provider_receipts import (
+    ProviderAttemptIdentity,
+    ProviderAttemptReceipt,
+    ProviderAttemptStart,
+    ProviderAuthorization,
+    ProviderName,
+    ProviderOperation,
+    ProviderTerminalStatus,
+    RedactedProviderStartMetadata,
+)
 from oracle.observability.telemetry import StageTelemetryEvent
 from oracle.orchestration.workflow import RunExecutionMode
 from oracle.persistence.models import OperationKind, OperationStatus
+from oracle.persistence.provider_receipts import (
+    ProviderAttemptReceiptRepository,
+    ProviderTerminalAppendResult,
+)
 from oracle.persistence.repositories import (
+    ForecastRunRepository,
     OperationRecord,
     OperationRepository,
     OperationStateError,
@@ -720,6 +741,115 @@ async def test_manager_start_marks_abandoned_work_interrupted() -> None:
 
 
 @pytest.mark.asyncio
+async def test_manager_start_closes_provider_starts_before_interruption(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    factory = _sqlite_memory_factory()
+    start = _seed_open_provider_starts(factory)[0]
+    recovered_at = datetime.now(UTC)
+    reconcile_observations: list[tuple[ProviderAttemptStart, ...]] = []
+    original_reconcile = OperationRepository.reconcile_interrupted
+
+    def observe_reconciliation(
+        repository: OperationRepository,
+        *,
+        interrupted_at: datetime | None = None,
+    ) -> tuple[OperationRecord, ...]:
+        reconcile_observations.append(
+            ProviderAttemptReceiptRepository(repository._session).list_open_starts()
+        )
+        return original_reconcile(repository, interrupted_at=interrupted_at)
+
+    monkeypatch.setattr(OperationRepository, "reconcile_interrupted", observe_reconciliation)
+    monkeypatch.setattr("oracle.api.jobs.utc_now", lambda: recovered_at)
+    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+
+    await manager.start()
+    await manager.stop()
+
+    with session_scope(factory) as session:
+        receipt = ProviderAttemptReceiptRepository(session).get_terminal(start.identity.attempt_id)
+        operation = OperationRepository(session).get(start.owner_operation_id)
+
+    assert reconcile_observations[0] == ()
+    assert receipt is not None
+    assert receipt.terminal_status is ProviderTerminalStatus.CRASHED
+    assert receipt.recorded_at == recovered_at
+    assert operation is not None
+    assert operation.status is OperationStatus.INTERRUPTED
+    assert operation.completed_at == recovered_at
+
+
+@pytest.mark.asyncio
+async def test_manager_start_provider_recovery_is_idempotent() -> None:
+    factory = _sqlite_memory_factory()
+    start = _seed_open_provider_starts(factory)[0]
+    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+
+    await manager.start()
+    await manager.stop()
+    with session_scope(factory) as session:
+        first = ProviderAttemptReceiptRepository(session).get_record(start.identity.attempt_id)
+
+    await manager.start()
+    await manager.stop()
+    with session_scope(factory) as session:
+        repeated = ProviderAttemptReceiptRepository(session).get_record(start.identity.attempt_id)
+
+    assert first is not None
+    assert first.receipt is not None
+    assert repeated == first
+
+
+@pytest.mark.asyncio
+async def test_manager_start_rolls_back_partial_provider_recovery(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    factory = _sqlite_memory_factory()
+    starts = _seed_open_provider_starts(factory, count=2)
+    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+    original_append = ProviderAttemptReceiptRepository.append_terminal
+    append_calls = 0
+
+    def fail_second_append(
+        repository: ProviderAttemptReceiptRepository,
+        receipt: ProviderAttemptReceipt,
+    ) -> ProviderTerminalAppendResult:
+        nonlocal append_calls
+        append_calls += 1
+        if append_calls == 2:
+            raise RuntimeError("simulated crash-receipt persistence failure")
+        return original_append(repository, receipt)
+
+    monkeypatch.setattr(
+        ProviderAttemptReceiptRepository,
+        "append_terminal",
+        fail_second_append,
+    )
+
+    with pytest.raises(RuntimeError, match="simulated crash-receipt persistence failure"):
+        await manager.start()
+
+    with session_scope(factory) as session:
+        receipts = ProviderAttemptReceiptRepository(session)
+        operation = OperationRepository(session).get(starts[0].owner_operation_id)
+        assert {start.identity.attempt_id for start in receipts.list_open_starts()} == {
+            start.identity.attempt_id for start in starts
+        }
+        assert all(receipts.get_terminal(start.identity.attempt_id) is None for start in starts)
+    assert operation is not None
+    assert operation.status is OperationStatus.RUNNING
+
+    monkeypatch.setattr(
+        ProviderAttemptReceiptRepository,
+        "append_terminal",
+        original_append,
+    )
+    await manager.start()
+    await manager.stop()
+
+
+@pytest.mark.asyncio
 async def test_worker_recovers_an_unhandled_operation_failure(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -1289,6 +1419,80 @@ def _mutation_headers() -> dict[str, str]:
         "Sec-Fetch-Site": "same-origin",
         "X-CSRF-Token": _CSRF_TOKEN,
     }
+
+
+def _seed_open_provider_starts(
+    factory: sessionmaker[Session],
+    *,
+    count: int = 1,
+) -> tuple[ProviderAttemptStart, ...]:
+    base_time = datetime.now(UTC) - timedelta(minutes=1)
+    owner_operation_id = "provider-recovery-operation"
+    run_id = "provider-recovery-run"
+    scope_hash = sha256_json({"provider_recovery": owner_operation_id})
+    request: dict[str, JsonValue] = {
+        "market": _MARKET,
+        "authorization_fingerprint": scope_hash,
+        "provider": "vertex",
+        "model": GEMINI_MODEL,
+        "thinking_level": GEMINI_THINKING_LEVEL,
+        "max_retries": 2,
+        "gemini_call_ceiling": count,
+        "gemini_provider_request_ceiling": 3 * count,
+        "firecrawl_search_request_ceiling": 1,
+        "firecrawl_scrape_request_ceiling": 1,
+        "firecrawl_credit_ceiling": 3,
+        "uses_live_gemini": True,
+        "uses_firecrawl": True,
+        "uses_network": True,
+        "live_cost_confirmed": True,
+        "confirmation_generation": 1,
+    }
+    starts = tuple(
+        ProviderAttemptStart(
+            identity=ProviderAttemptIdentity.from_idempotency_key(
+                f"provider-recovery-attempt-{index}"
+            ),
+            owner_operation_id=owner_operation_id,
+            run_id=run_id,
+            provider=ProviderName.VERTEX,
+            model=GEMINI_MODEL,
+            provider_operation=ProviderOperation.GENERATE_CONTENT,
+            authorization=ProviderAuthorization(
+                scope_hash=scope_hash,
+                request_limit=3,
+            ),
+            authorized_at=base_time + timedelta(seconds=1),
+            started_at=base_time + timedelta(seconds=2),
+            recorded_at=base_time + timedelta(seconds=3),
+            metadata=RedactedProviderStartMetadata(
+                region="global",
+                thinking_level=GEMINI_THINKING_LEVEL,
+            ),
+        )
+        for index in range(count)
+    )
+    with session_scope(factory) as session:
+        ForecastRunRepository(session).start_run(
+            run_id=run_id,
+            requested_market=_MARKET,
+            config_hash="a" * 64,
+            started_at=base_time,
+        )
+        operations = OperationRepository(session)
+        operations.submit(
+            operation_id=owner_operation_id,
+            kind=OperationKind.FORECAST,
+            idempotency_key="provider-recovery-operation-key",
+            request=request,
+            run_id=run_id,
+            created_at=base_time,
+        )
+        assert operations.claim_next(started_at=base_time) is not None
+        receipts = ProviderAttemptReceiptRepository(session)
+        for start in starts:
+            assert receipts.reserve_start(start).created
+    return starts
 
 
 def _settings() -> Settings:

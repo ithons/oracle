@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol, cast
 from uuid import uuid4
@@ -32,9 +33,11 @@ from oracle.evaluation.outcome_sync import (
 )
 from oracle.market.liveness import MarketLivenessError
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
+from oracle.observability.provider_receipts import build_crash_recovery_receipt
 from oracle.observability.telemetry import StageTelemetryEvent, TelemetrySink
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.models import OperationKind, OperationStatus
+from oracle.persistence.provider_receipts import ProviderAttemptReceiptRepository
 from oracle.persistence.repositories import (
     ArtifactRepository,
     OperationRecord,
@@ -119,6 +122,21 @@ class ForecastPreflightInspector(Protocol):
         raise NotImplementedError
 
 
+def _close_open_provider_starts(
+    session: Session,
+    *,
+    detected_at: datetime,
+    owner_operation_id: str | None = None,
+) -> None:
+    repository = ProviderAttemptReceiptRepository(session)
+    while starts := repository.list_open_starts(
+        owner_operation_id=owner_operation_id,
+        limit=1000,
+    ):
+        for start in starts:
+            repository.append_terminal(build_crash_recovery_receipt(start, detected_at=detected_at))
+
+
 class ForecastOperationManager:
     """Runs one durable local operation at a time without hiding interrupted work."""
 
@@ -188,8 +206,10 @@ class ForecastOperationManager:
         self._stopping = False
         self._lease.acquire()
         try:
+            recovered_at = utc_now()
             with session_scope(self._session_factory) as session:
-                OperationRepository(session).reconcile_interrupted()
+                _close_open_provider_starts(session, detected_at=recovered_at)
+                OperationRepository(session).reconcile_interrupted(interrupted_at=recovered_at)
             self._worker = asyncio.create_task(
                 self._worker_loop(),
                 name="oracle-operation-worker",
@@ -221,8 +241,10 @@ class ForecastOperationManager:
             self._active_operation_id = None
             self._recovery_operation_id = None
             try:
+                recovered_at = utc_now()
                 with session_scope(self._session_factory) as session:
-                    OperationRepository(session).reconcile_interrupted()
+                    _close_open_provider_starts(session, detected_at=recovered_at)
+                    OperationRepository(session).reconcile_interrupted(interrupted_at=recovered_at)
             except Exception:
                 logger.exception("Oracle could not reconcile interrupted work during shutdown.")
             finally:
@@ -811,7 +833,13 @@ class ForecastOperationManager:
 
     def _recover_operation(self, operation_id: str) -> bool:
         try:
+            recovered_at = utc_now()
             with session_scope(self._session_factory) as session:
+                _close_open_provider_starts(
+                    session,
+                    detected_at=recovered_at,
+                    owner_operation_id=operation_id,
+                )
                 repository = OperationRepository(session)
                 operation = repository.get(operation_id)
                 if operation is None or operation.status.is_terminal:
@@ -823,6 +851,7 @@ class ForecastOperationManager:
                         "Oracle recovered this operation after its normal terminal-state "
                         "handler failed. Inspect the local process log."
                     ),
+                    failed_at=recovered_at,
                 )
         except Exception:
             logger.exception(
