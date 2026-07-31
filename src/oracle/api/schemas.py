@@ -31,6 +31,10 @@ class ForecastStartRequest(OracleModel):
     confirm_live_cost: bool
 
 
+class ForecastPreflightRequest(OracleModel):
+    market: str = Field(min_length=1, max_length=512)
+
+
 class OperationPayload(OracleModel):
     id: str
     kind: str

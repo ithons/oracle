@@ -19,6 +19,7 @@ from oracle.api.jobs import (
     OperationManagerClosedError,
 )
 from oracle.api.schemas import (
+    ForecastPreflightRequest,
     ForecastStartPayload,
     ForecastStartRequest,
     OperationEventPayload,
@@ -32,6 +33,7 @@ from oracle.api.security import BrowserSecurity, LocalBrowserSecurityMiddleware
 from oracle.config import Settings, load_settings
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
+from oracle.market.kalshi_client import KalshiClientError
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.repositories import (
@@ -41,6 +43,11 @@ from oracle.persistence.repositories import (
 )
 from oracle.persistence.session import create_db_engine, create_session_factory, session_scope
 from oracle.services.execution import OperationBusyError
+from oracle.services.preflight import (
+    LIVE_COST_CONFIRMATION_TEXT,
+    ForecastPreflight,
+    ForecastPreflightService,
+)
 from oracle.services.readiness import ReadinessCheck, ReadinessService
 from oracle.services.runtime import ForecastEngineChoice, ResearchEngineChoice
 
@@ -55,11 +62,13 @@ def create_app(
     settings: Settings | None = None,
     security: BrowserSecurity | None = None,
     operation_manager: ForecastOperationManager | None = None,
+    preflight_service: ForecastPreflightService | None = None,
     frontend_dir: Path | None = None,
 ) -> FastAPI:
     factory = session_factory
     runtime_settings = settings
     manager = operation_manager
+    preflight = preflight_service
     startup_error: str | None = None
 
     def get_settings() -> Settings:
@@ -73,6 +82,12 @@ def create_app(
         if factory is None:
             factory = _default_session_factory(get_settings())
         return factory
+
+    def get_preflight_service() -> ForecastPreflightService:
+        nonlocal preflight
+        if preflight is None:
+            preflight = ForecastPreflightService(get_settings())
+        return preflight
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -248,7 +263,10 @@ def create_app(
         if not request.confirm_live_cost:
             raise HTTPException(
                 status_code=422,
-                detail="Confirm the live Gemini forecast cost before starting.",
+                detail=(
+                    "Confirm the live Gemini forecast cost before starting. "
+                    f"{LIVE_COST_CONFIRMATION_TEXT}"
+                ),
             )
         blockers = ReadinessService(get_settings()).real_forecast_blockers(
             forecast_engine=ForecastEngineChoice.LLM,
@@ -273,6 +291,21 @@ def create_app(
         except OperationStateError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return ForecastStartPayload(operation=OperationPayload.from_record(operation))
+
+    @app.post("/api/v1/forecasts/preflight")
+    async def forecast_preflight(request: ForecastPreflightRequest) -> ForecastPreflight:
+        try:
+            return await get_preflight_service().inspect(request.market)
+        except MarketIdentifierError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except KalshiClientError as exc:
+            status_code = 404 if exc.status_code == 404 else 502
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Market cannot be compiled for a price-blind forecast: {exc}",
+            ) from exc
 
     @app.get("/api/v1/operations")
     async def list_operations(

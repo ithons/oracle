@@ -20,9 +20,9 @@ from oracle.tools.schemas import ToolExecutionResult, ToolRequest
 
 _WEB_FETCH_TOOL_ID = "web_fetch"
 _SEARCH_EXCERPT_KIND = "search_excerpt"
-_MAX_SEARCHES_PER_RUN = 4
-_MAX_SCRAPES_PER_RUN = 6
-_MAX_SCRAPED_CHARACTERS_PER_RUN = 80_000
+MAX_SEARCH_REQUESTS_PER_RUN = 4
+MAX_SCRAPE_REQUESTS_PER_RUN = 6
+MAX_SCRAPED_CHARACTERS_PER_RUN = 80_000
 
 
 class ResearchGatheringError(RuntimeError):
@@ -114,10 +114,11 @@ class ResearchDocumentGatherer:
         for spec in specs:
             if (
                 spec.tool_id == "web_search"
-                and retrieval_budget.search_count >= _MAX_SEARCHES_PER_RUN
+                and retrieval_budget.search_count >= MAX_SEARCH_REQUESTS_PER_RUN
             ):
                 errors.append(
-                    f"web_search skipped: run search limit of {_MAX_SEARCHES_PER_RUN} reached"
+                    "web_search skipped: run search limit of "
+                    f"{MAX_SEARCH_REQUESTS_PER_RUN} reached"
                 )
                 continue
             if spec.tool_id == "web_search":
@@ -222,15 +223,16 @@ class ResearchDocumentGatherer:
             if host in retrieval_budget.seen_hosts:
                 duplicate_hosts += 1
                 continue
-            if retrieval_budget.scrape_count >= _MAX_SCRAPES_PER_RUN:
+            if retrieval_budget.scrape_count >= MAX_SCRAPE_REQUESTS_PER_RUN:
                 budget_error = (
-                    f"web_fetch skipped: run scrape limit of {_MAX_SCRAPES_PER_RUN} reached"
+                    "web_fetch skipped: run scrape limit of "
+                    f"{MAX_SCRAPE_REQUESTS_PER_RUN} reached"
                 )
                 break
-            if retrieval_budget.scraped_characters >= _MAX_SCRAPED_CHARACTERS_PER_RUN:
+            if retrieval_budget.scraped_characters >= MAX_SCRAPED_CHARACTERS_PER_RUN:
                 budget_error = (
                     "web_fetch skipped: run document character limit of "
-                    f"{_MAX_SCRAPED_CHARACTERS_PER_RUN} reached"
+                    f"{MAX_SCRAPED_CHARACTERS_PER_RUN} reached"
                 )
                 break
 
@@ -496,7 +498,7 @@ def _admit_scraped_documents(
     admitted: list[SourceDocument] = []
     errors: list[str] = []
     for document in documents:
-        remaining = _MAX_SCRAPED_CHARACTERS_PER_RUN - budget.scraped_characters
+        remaining = MAX_SCRAPED_CHARACTERS_PER_RUN - budget.scraped_characters
         if remaining <= 0:
             errors.append(
                 "web_fetch page content omitted because the run document character limit "
@@ -518,12 +520,12 @@ def _admit_scraped_documents(
                         **document.metadata,
                         "gathering_truncated": True,
                         "gathering_original_characters": len(document.content),
-                        "gathering_character_limit": _MAX_SCRAPED_CHARACTERS_PER_RUN,
+                        "gathering_character_limit": MAX_SCRAPED_CHARACTERS_PER_RUN,
                     },
                 }
             )
         )
-        budget.scraped_characters = _MAX_SCRAPED_CHARACTERS_PER_RUN
+        budget.scraped_characters = MAX_SCRAPED_CHARACTERS_PER_RUN
         errors.append("web_fetch page content truncated at the run document character limit")
         break
     return tuple(admitted), tuple(errors)

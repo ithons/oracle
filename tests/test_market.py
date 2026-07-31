@@ -42,6 +42,9 @@ def test_parse_invalid_identifier() -> None:
     with pytest.raises(MarketIdentifierError):
         parse_market_identifier("not a ticker")
 
+    with pytest.raises(MarketIdentifierError, match="not a Kalshi market URL"):
+        parse_market_identifier("https://example.com/markets/KXABC-26DEC31-T1")
+
 
 def test_market_compiler_redacts_price_snapshot() -> None:
     market = KalshiMarket(

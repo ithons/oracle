@@ -33,6 +33,11 @@ def parse_market_identifier(value: str) -> MarketIdentifier:
 
 def _parse_url(raw: str) -> MarketIdentifier:
     parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host != "kalshi.com" and not host.endswith(".kalshi.com"):
+        raise MarketIdentifierError(f"not a Kalshi market URL: {raw}")
+    if parsed.username is not None or parsed.password is not None:
+        raise MarketIdentifierError(f"Kalshi market URL must not contain credentials: {raw}")
     query = parse_qs(parsed.query)
     for key in ("ticker", "market_ticker", "market"):
         values = query.get(key)
