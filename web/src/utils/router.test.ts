@@ -1,16 +1,16 @@
 import { describe, expect, it } from "vitest";
 
-import { matchRoute, routeLabel } from "./router";
+import { canonicalPathname, matchRoute, routeLabel } from "./router";
 
 describe("matchRoute", () => {
   it("matches every workbench route", () => {
     expect(matchRoute("/")).toEqual({ page: "control" });
-    expect(matchRoute("/ledger")).toEqual({ page: "ledger" });
+    expect(matchRoute("/forecasts/runs")).toEqual({ page: "ledger" });
     expect(matchRoute("/operations")).toEqual({ page: "operations" });
     expect(matchRoute("/outcomes")).toEqual({ page: "outcomes" });
     expect(matchRoute("/lab")).toEqual({ page: "lab" });
-    expect(matchRoute("/evaluation")).toEqual({ page: "evaluation" });
-    expect(matchRoute("/experiments")).toEqual({ page: "experiments" });
+    expect(matchRoute("/outcomes/evaluation")).toEqual({ page: "evaluation" });
+    expect(matchRoute("/lab/campaigns")).toEqual({ page: "experiments" });
     expect(matchRoute("/system")).toEqual({ page: "system" });
     expect(matchRoute("/runs/run%2Fone")).toEqual({ page: "run", runId: "run/one" });
     expect(matchRoute("/operations/operation%2Fone")).toEqual({
@@ -28,6 +28,14 @@ describe("matchRoute", () => {
   });
 
   it.each([
+    ["/ledger", "/forecasts/runs"],
+    ["/evaluation", "/outcomes/evaluation"],
+    ["/experiments", "/lab/campaigns"],
+  ])("canonicalizes the legacy route %s", (legacy, canonical) => {
+    expect(canonicalPathname(legacy)).toBe(canonical);
+  });
+
+  it.each([
     "/runs/%",
     "/operations/%E0%A4%A",
     "/markets/%ZZ",
@@ -36,7 +44,7 @@ describe("matchRoute", () => {
   });
 
   it("provides a specific accessible label for static and record routes", () => {
-    expect(routeLabel({ page: "operations" })).toBe("Operation ledger");
+    expect(routeLabel({ page: "operations" })).toBe("Activity");
     expect(routeLabel({ page: "operation", operationId: "operation-one" })).toBe(
       "Operation operation-one",
     );

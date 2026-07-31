@@ -19,8 +19,31 @@ interface RouterValue extends LocationValue {
 
 const RouterContext = createContext<RouterValue | null>(null);
 
+const LEGACY_PATHS: Readonly<Record<string, string>> = {
+  "/ledger": "/forecasts/runs",
+  "/evaluation": "/outcomes/evaluation",
+  "/experiments": "/lab/campaigns",
+};
+
+export function canonicalPathname(pathname: string): string {
+  return LEGACY_PATHS[pathname] ?? pathname;
+}
+
 function browserLocation(): LocationValue {
-  return { pathname: window.location.pathname, search: window.location.search };
+  const pathname = canonicalPathname(window.location.pathname);
+  if (pathname !== window.location.pathname) {
+    window.history.replaceState(
+      window.history.state,
+      "",
+      `${pathname}${window.location.search}${window.location.hash}`,
+    );
+  }
+  return { pathname, search: window.location.search };
+}
+
+function canonicalDestination(to: string): string {
+  const destination = new URL(to, window.location.origin);
+  return `${canonicalPathname(destination.pathname)}${destination.search}${destination.hash}`;
 }
 
 export function RouterProvider({ children }: { readonly children: ReactNode }) {
@@ -36,10 +59,11 @@ export function RouterProvider({ children }: { readonly children: ReactNode }) {
     () => ({
       ...location,
       navigate(to, options) {
+        const destination = canonicalDestination(to);
         if (options?.replace === true) {
-          window.history.replaceState(null, "", to);
+          window.history.replaceState(null, "", destination);
         } else {
-          window.history.pushState(null, "", to);
+          window.history.pushState(null, "", destination);
         }
         setLocation(browserLocation());
         window.scrollTo({ top: 0, behavior: "instant" });
@@ -63,12 +87,14 @@ export function AppLink({
   to,
   children,
   className,
+  "aria-label": ariaLabel,
   "aria-current": ariaCurrent,
 }: {
   readonly to: string;
   readonly children: ReactNode;
   readonly className?: string | undefined;
-  readonly "aria-current"?: "page" | undefined;
+  readonly "aria-label"?: string | undefined;
+  readonly "aria-current"?: "page" | "location" | undefined;
 }) {
   const { navigate } = useRouter();
 
@@ -86,7 +112,13 @@ export function AppLink({
   }
 
   return (
-    <a href={to} className={className} aria-current={ariaCurrent} onClick={follow}>
+    <a
+      href={to}
+      className={className}
+      aria-label={ariaLabel}
+      aria-current={ariaCurrent}
+      onClick={follow}
+    >
       {children}
     </a>
   );
@@ -110,7 +142,7 @@ export function matchRoute(pathname: string): RouteMatch {
   if (pathname === "/") {
     return { page: "control" };
   }
-  if (pathname === "/ledger") {
+  if (pathname === "/forecasts/runs") {
     return { page: "ledger" };
   }
   if (pathname === "/operations") {
@@ -122,10 +154,10 @@ export function matchRoute(pathname: string): RouteMatch {
   if (pathname === "/lab") {
     return { page: "lab" };
   }
-  if (pathname === "/evaluation") {
+  if (pathname === "/outcomes/evaluation") {
     return { page: "evaluation" };
   }
-  if (pathname === "/experiments") {
+  if (pathname === "/lab/campaigns") {
     return { page: "experiments" };
   }
   if (pathname === "/system") {
@@ -154,19 +186,19 @@ export function matchRoute(pathname: string): RouteMatch {
 export function routeLabel(route: RouteMatch): string {
   switch (route.page) {
     case "control":
-      return "Forecast desk";
+      return "Forecasts";
     case "ledger":
-      return "Run ledger";
+      return "Forecast history";
     case "operations":
-      return "Operation ledger";
+      return "Activity";
     case "outcomes":
-      return "Outcome register";
+      return "Outcomes";
     case "lab":
       return "Replay lab";
     case "evaluation":
-      return "Evaluation evidence";
+      return "Evaluation";
     case "experiments":
-      return "Experiment workbench";
+      return "Campaigns";
     case "market":
       return `Market ${route.ticker}`;
     case "run":

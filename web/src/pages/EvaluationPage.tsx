@@ -47,7 +47,7 @@ export function EvaluationPage() {
     const params = evaluationSearch(filters);
     const canonicalSearch = params.size > 0 ? `?${params.toString()}` : "";
     if (search !== canonicalSearch) {
-      navigate(`/evaluation${canonicalSearch}`, { replace: true });
+      navigate(`/outcomes/evaluation${canonicalSearch}`, { replace: true });
     }
   }, [filters, navigate, search]);
 
@@ -76,11 +76,11 @@ export function EvaluationPage() {
 
   function navigateToFilters(next: EvaluationFilters) {
     const params = evaluationSearch(next);
-    navigate(`/evaluation${params.size > 0 ? `?${params.toString()}` : ""}`);
+    navigate(`/outcomes/evaluation${params.size > 0 ? `?${params.toString()}` : ""}`);
   }
 
   function clearFilters() {
-    navigate("/evaluation");
+    navigate("/outcomes/evaluation");
   }
 
   const first = filters.offset + 1;

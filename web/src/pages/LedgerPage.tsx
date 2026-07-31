@@ -43,21 +43,21 @@ export function LedgerPage() {
     if (draftQuery.trim().length > 0) next.set("query", draftQuery.trim());
     if (draftView !== "all") next.set("view", draftView);
     const suffix = next.size > 0 ? `?${next.toString()}` : "";
-    navigate(`/ledger${suffix}`);
+    navigate(`/forecasts/runs${suffix}`);
   }
 
   function move(nextOffset: number) {
     const next = new URLSearchParams(search);
     if (nextOffset === 0) next.delete("offset");
     else next.set("offset", String(nextOffset));
-    navigate(`/ledger${next.size > 0 ? `?${next.toString()}` : ""}`);
+    navigate(`/forecasts/runs${next.size > 0 ? `?${next.toString()}` : ""}`);
   }
 
   return (
     <>
       <header className="route-header">
         <div>
-          <h1>Run ledger</h1>
+          <h1>Forecast history</h1>
           <p>Find persisted runs by market, integrity state, or resolution.</p>
         </div>
       </header>

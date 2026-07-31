@@ -191,7 +191,7 @@ describe("ExperimentsPage", () => {
 });
 
 function renderExperiment() {
-  window.history.replaceState(null, "", "/experiments");
+  window.history.replaceState(null, "", "/lab/campaigns");
   return render(
     <RouterProvider>
       <ExperimentsPage />

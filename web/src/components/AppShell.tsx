@@ -2,18 +2,73 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import { getReadiness } from "../api/client";
 import { useApi, useRevalidationKey } from "../hooks/useApi";
-import { AppLink, matchRoute, routeLabel, useRouter } from "../utils/router";
+import {
+  AppLink,
+  matchRoute,
+  routeLabel,
+  type RouteMatch,
+  useRouter,
+} from "../utils/router";
 import { statusTone } from "./StatusPill";
 
-const NAVIGATION = [
-  { href: "/", label: "Forecast" },
-  { href: "/ledger", label: "Ledger" },
-  { href: "/operations", label: "Operations" },
-  { href: "/outcomes", label: "Outcomes" },
-  { href: "/evaluation", label: "Evaluation" },
-  { href: "/experiments", label: "Experiments" },
-  { href: "/lab", label: "Lab" },
+const DESTINATIONS = [
+  {
+    id: "forecasts",
+    stage: "01",
+    verb: "Ask",
+    label: "Forecasts",
+    href: "/",
+    description: "Frame the question and seal the estimate.",
+    routes: [
+      { href: "/", label: "New forecast" },
+      { href: "/forecasts/runs", label: "Run history" },
+    ],
+  },
+  {
+    id: "activity",
+    stage: "02",
+    verb: "Observe",
+    label: "Activity",
+    href: "/operations",
+    description: "Follow work, retries, and failures.",
+    routes: [{ href: "/operations", label: "Operations" }],
+  },
+  {
+    id: "outcomes",
+    stage: "03",
+    verb: "Resolve",
+    label: "Outcomes",
+    href: "/outcomes",
+    description: "Accept truth and measure calibration.",
+    routes: [
+      { href: "/outcomes", label: "Outcome register" },
+      { href: "/outcomes/evaluation", label: "Evaluation" },
+    ],
+  },
+  {
+    id: "lab",
+    stage: "04",
+    verb: "Test",
+    label: "Lab",
+    href: "/lab",
+    description: "Replay evidence and compare campaigns.",
+    routes: [
+      { href: "/lab", label: "Replay" },
+      { href: "/lab/campaigns", label: "Campaigns" },
+    ],
+  },
+  {
+    id: "system",
+    stage: "05",
+    verb: "Maintain",
+    label: "System",
+    href: "/system",
+    description: "Verify providers, custody, and readiness.",
+    routes: [{ href: "/system", label: "Readiness" }],
+  },
 ] as const;
+
+type DestinationId = (typeof DESTINATIONS)[number]["id"];
 
 interface RouteAnnouncement {
   readonly locationKey: string;
@@ -31,6 +86,8 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
   });
   const route = matchRoute(pathname);
   const currentRouteLabel = routeLabel(route);
+  const destinationId = destinationForRoute(route);
+  const currentDestination = DESTINATIONS.find((destination) => destination.id === destinationId);
   const readinessRefresh = useRevalidationKey("shell-readiness");
   const readiness = useApi(getReadiness, readinessRefresh.key);
   const systemStatus =
@@ -56,44 +113,95 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
       <a className="skip-link" href="#main-content">
         Skip to main content
       </a>
-      <header className="instrument-bar">
-        <AppLink to="/" className="wordmark">
-          <strong>Oracle</strong>
-        </AppLink>
-        <nav className="primary-navigation" aria-label="Primary navigation">
-          {NAVIGATION.map((item) => {
-            const isActive =
-              route.page !== "not-found" &&
-              (item.href === "/"
-                ? pathname === "/"
-                : pathname === item.href || pathname.startsWith(`${item.href}/`));
-            return (
-              <AppLink
-                key={item.href}
-                to={item.href}
-                className={isActive ? "instrument-link instrument-link-active" : "instrument-link"}
-                aria-current={isActive ? "page" : undefined}
-              >
-                {item.label}
-              </AppLink>
-            );
-          })}
-          <AppLink
-            to="/system"
-            className={
-              route.page === "system"
-                ? "instrument-link system-signal instrument-link-active"
-                : "instrument-link system-signal"
-            }
-            aria-current={route.page === "system" ? "page" : undefined}
-          >
-            <span>System</span>
-            <span className={`instrument-state signal-${systemStatus.tone}`}>
-              <span aria-hidden="true" />
-              {systemStatus.label}
-            </span>
+      <aside className="lifecycle-rail" aria-label="Forecast lifecycle">
+        <div className="rail-identity">
+          <AppLink to="/" className="wordmark">
+            <span className="wordmark-name">Oracle</span>
+            <span className="wordmark-purpose">Forecast evidence</span>
           </AppLink>
+          <p>From bounded question to accepted truth.</p>
+        </div>
+        <nav className="primary-navigation" aria-label="Primary navigation">
+          <ol>
+            {DESTINATIONS.map((destination) => {
+              const isActive = destination.id === destinationId;
+              const ariaLabel =
+                destination.id === "system"
+                  ? `${destination.label} ${systemStatus.label}`
+                  : destination.label;
+              return (
+                <li
+                  key={destination.id}
+                  className={isActive ? "destination destination-active" : "destination"}
+                >
+                  <AppLink
+                    to={destination.href}
+                    className="destination-link"
+                    aria-label={ariaLabel}
+                    aria-current={
+                      pathname === destination.href
+                        ? "page"
+                        : isActive
+                          ? "location"
+                          : undefined
+                    }
+                  >
+                    <span className="destination-stage" aria-hidden="true">
+                      {destination.stage}
+                    </span>
+                    <span className="destination-copy">
+                      <span className="destination-name">
+                        <strong>{destination.label}</strong>
+                        {destination.id === "system" && (
+                          <span className={`destination-signal signal-${systemStatus.tone}`}>
+                            <span aria-hidden="true" />
+                            {systemStatus.label}
+                          </span>
+                        )}
+                      </span>
+                      <span className="destination-verb">{destination.verb}</span>
+                      <small>{destination.description}</small>
+                    </span>
+                  </AppLink>
+                  {isActive && destination.routes.length > 1 && (
+                    <ul className="rail-subroutes">
+                      {destination.routes.map((child) => (
+                        <li key={child.href}>
+                          <AppLink
+                            to={child.href}
+                            aria-current={pathname === child.href ? "page" : undefined}
+                          >
+                            {child.label}
+                          </AppLink>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
         </nav>
+        <p className="rail-note">Local workspace. Provider spend requires confirmation.</p>
+      </aside>
+      <header className="context-bar">
+        <AppLink to="/" className="mobile-wordmark">
+          <span>Oracle</span>
+          <small>Forecast evidence</small>
+        </AppLink>
+        <div className="route-context">
+          <span>Current station</span>
+          <strong>
+            {currentDestination === undefined
+              ? "Outside the record"
+              : `${currentDestination.stage} / ${currentDestination.verb}`}
+          </strong>
+        </div>
+        <p>{currentRouteLabel}</p>
+        <span className={`mobile-system-state signal-${systemStatus.tone}`}>
+          <span aria-hidden="true" />
+          {systemStatus.label}
+        </span>
       </header>
       <div
         key={locationKey}
@@ -109,6 +217,29 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
       </main>
     </div>
   );
+}
+
+function destinationForRoute(route: RouteMatch): DestinationId | null {
+  switch (route.page) {
+    case "control":
+    case "ledger":
+    case "market":
+    case "run":
+      return "forecasts";
+    case "operations":
+    case "operation":
+      return "activity";
+    case "outcomes":
+    case "evaluation":
+      return "outcomes";
+    case "lab":
+    case "experiments":
+      return "lab";
+    case "system":
+      return "system";
+    case "not-found":
+      return null;
+  }
 }
 
 function navigationAnnouncement(label: string, pathname: string, search: string): string {

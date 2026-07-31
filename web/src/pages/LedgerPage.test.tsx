@@ -11,7 +11,7 @@ afterEach(() => {
 });
 
 it("synchronizes visible filters with browser navigation", async () => {
-  window.history.replaceState(null, "", "/ledger?query=first&view=attention");
+  window.history.replaceState(null, "", "/forecasts/runs?query=first&view=attention");
   vi.stubGlobal(
     "fetch",
     vi.fn<typeof fetch>().mockResolvedValue(
@@ -38,7 +38,7 @@ it("synchronizes visible filters with browser navigation", async () => {
   await user.click(screen.getByRole("button", { name: "Apply filters" }));
   expect(window.location.search).toBe("?query=second&view=resolved");
 
-  window.history.replaceState(null, "", "/ledger?query=first&view=attention");
+  window.history.replaceState(null, "", "/forecasts/runs?query=first&view=attention");
   window.dispatchEvent(new PopStateEvent("popstate"));
 
   await waitFor(() => expect(query).toHaveValue("first"));

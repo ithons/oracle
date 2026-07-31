@@ -155,6 +155,38 @@ test("keeps the preflight record within a mobile viewport", async ({ page }) => 
   expect(externalRequests).toEqual([]);
 });
 
+test("reflows the complete lifecycle navigation at 320 pixels", async ({ page }) => {
+  const externalRequests = captureExternalRequests(page);
+  await page.setViewportSize({ width: 320, height: 720 });
+
+  await page.goto("/", { waitUntil: "networkidle" });
+
+  const navigation = page.getByRole("navigation", { name: "Primary navigation" });
+  await expect(navigation).toBeVisible();
+  await expect(page.getByRole("link", { name: "Forecasts" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Activity" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Outcomes" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Lab" })).toBeVisible();
+  await expect(page.getByRole("link", { name: /System (ready|blocked|degraded)/i })).toBeVisible();
+  const bounds = await navigation.evaluate((element) => {
+    const rectangle = element.getBoundingClientRect();
+    return { bottom: rectangle.bottom, left: rectangle.left, right: rectangle.right };
+  });
+  expect(bounds.left).toBeGreaterThanOrEqual(0);
+  expect(bounds.right).toBeLessThanOrEqual(320);
+  expect(bounds.bottom).toBeLessThanOrEqual(720);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+
+  await page.getByRole("link", { name: "Activity" }).click();
+  await expect(page).toHaveURL(/\/operations$/);
+  await expect(page.getByRole("link", { name: "Activity" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await expectNoWcagViolations(page);
+  expect(externalRequests).toEqual([]);
+});
+
 test("keeps the system route focused on readiness", async ({ page }) => {
   const externalRequests = captureExternalRequests(page);
 
@@ -175,7 +207,7 @@ test("keeps the complete operation ledger contained on mobile", async ({ page })
 
   await expect(page.getByRole("heading", { name: "Operation ledger", level: 1 })).toBeVisible();
   await expect(page.getByRole("heading", { name: "No operations yet" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Operations" })).toHaveAttribute(
+  await expect(page.getByRole("link", { name: "Activity" })).toHaveAttribute(
     "aria-current",
     "page",
   );
@@ -315,12 +347,12 @@ test("presents evaluation evidence as an accessible chart and table on mobile", 
     });
   });
 
-  await page.goto("/evaluation", { waitUntil: "networkidle" });
+  await page.goto("/outcomes/evaluation", { waitUntil: "networkidle" });
 
   await expect(page.getByRole("heading", { name: "Evaluation evidence", level: 1 })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Evaluation" })).toHaveAttribute(
+  await expect(page.getByRole("link", { name: "Outcomes" })).toHaveAttribute(
     "aria-current",
-    "page",
+    "location",
   );
   await expect(
     page.getByRole("img", { name: /Calibration plot for agent:base-rate:blind/ }),
@@ -405,7 +437,7 @@ test("uses keyboard confirmation for an exact hash-bound experiment campaign on 
     });
   });
 
-  await page.goto("/experiments", { waitUntil: "networkidle" });
+  await page.goto("/lab/campaigns", { waitUntil: "networkidle" });
   const choice = page.getByRole("radio", { name: /edge_audit_e2e/ });
   await choice.focus();
   await page.keyboard.press("Space");

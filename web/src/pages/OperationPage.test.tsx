@@ -370,14 +370,14 @@ describe("OperationPage", () => {
     const user = userEvent.setup();
 
     expect(await screen.findByRole("heading", { name: "Edge audit experiment" })).toBeVisible();
-    expect(screen.getByRole("link", { name: "Experiment workbench" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "Campaigns" })).toHaveAttribute(
       "href",
-      "/experiments",
+      "/lab/campaigns",
     );
     expect(
       await screen.findByRole("heading", { name: "Integrity-checked experiment summary" }),
     ).toBeVisible();
-    expect(screen.getByText("Observed usage against authorization")).toBeVisible();
+    expect(await screen.findByText("Observed usage against authorization")).toBeVisible();
     const usage = screen
       .getByRole("heading", { name: "Observed usage against authorization" })
       .closest("section");

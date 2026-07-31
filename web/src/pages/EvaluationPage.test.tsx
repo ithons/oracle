@@ -86,7 +86,7 @@ describe("EvaluationPage", () => {
         "&target_kind=agent&agent_id=rates%2Fresearcher" +
         "&phase=blind_revision&domain=macro+policy",
     );
-    expect(window.location.pathname).toBe("/evaluation");
+    expect(window.location.pathname).toBe("/outcomes/evaluation");
     expect(window.location.search).toBe(
       "?target_kind=agent&agent_id=rates%2Fresearcher&phase=blind_revision" +
         "&domain=macro+policy",
@@ -101,7 +101,7 @@ describe("EvaluationPage", () => {
       ),
     );
 
-    renderEvaluation("/evaluation?bucket_count=20&domain=macro");
+    renderEvaluation("/outcomes/evaluation?bucket_count=20&domain=macro");
 
     await screen.findByRole("heading", { name: "No matching cohorts" });
     await waitFor(() => expect(window.location.search).toBe("?domain=macro"));
@@ -124,7 +124,7 @@ describe("EvaluationPage", () => {
   });
 });
 
-function renderEvaluation(path = "/evaluation") {
+function renderEvaluation(path = "/outcomes/evaluation") {
   window.history.replaceState(null, "", path);
   return render(
     <RouterProvider>

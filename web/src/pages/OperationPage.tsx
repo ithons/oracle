@@ -1433,7 +1433,7 @@ function formatSignedScore(value: number | null): string {
 function operationHome(kind: OperationKind): { readonly href: string; readonly label: string } {
   if (kind === "outcome_sync") return { href: "/outcomes", label: "Outcome register" };
   if (kind === "replay") return { href: "/lab", label: "Replay lab" };
-  if (kind === "experiment") return { href: "/experiments", label: "Experiment workbench" };
+  if (kind === "experiment") return { href: "/lab/campaigns", label: "Campaigns" };
   return { href: "/", label: "Forecast desk" };
 }
 

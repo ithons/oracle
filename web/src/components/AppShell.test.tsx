@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -26,14 +26,53 @@ describe("AppShell", () => {
       </RouterProvider>,
     );
 
-    await waitFor(() => expect(document.title).toBe("Forecast desk | Oracle"));
-    await userEvent.setup().click(screen.getByRole("link", { name: "Operations" }));
+    await waitFor(() => expect(document.title).toBe("Forecasts | Oracle"));
+    await userEvent.setup().click(screen.getByRole("link", { name: "Activity" }));
 
     const main = screen.getByRole("main");
     await waitFor(() => expect(main).toHaveFocus());
-    expect(document.title).toBe("Operation ledger | Oracle");
-    expect(screen.getByRole("status")).toHaveTextContent("Operation ledger page 1 loaded.");
+    expect(document.title).toBe("Activity | Oracle");
+    expect(screen.getByRole("status")).toHaveTextContent("Activity page 1 loaded.");
     expect(screen.getByRole("heading", { name: "Operations route" })).toBeVisible();
+  });
+
+  it("presents the five forecast lifecycle destinations", async () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(readinessResponse())));
+    window.history.replaceState(null, "", "/outcomes/evaluation");
+    render(
+      <RouterProvider>
+        <AppShell>
+          <h1>Evaluation route</h1>
+        </AppShell>
+      </RouterProvider>,
+    );
+
+    const lifecycle = screen.getByRole("complementary", { name: "Forecast lifecycle" });
+    const navigation = within(lifecycle).getByRole("navigation", { name: "Primary navigation" });
+    expect(within(navigation).getByRole("link", { name: "Forecasts" })).toBeVisible();
+    expect(within(navigation).getByRole("link", { name: "Activity" })).toBeVisible();
+    expect(within(navigation).getByRole("link", { name: "Outcomes" })).toHaveAttribute(
+      "aria-current",
+      "location",
+    );
+    expect(within(navigation).getByRole("link", { name: "Lab" })).toBeVisible();
+    expect(await within(navigation).findByRole("link", { name: /System ready/i })).toBeVisible();
+  });
+
+  it("replaces legacy locations while preserving query and fragment", () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(readinessResponse())));
+    window.history.replaceState(null, "", "/ledger?offset=25#history");
+    render(
+      <RouterProvider>
+        <AppShell>
+          <h1>Forecast history</h1>
+        </AppShell>
+      </RouterProvider>,
+    );
+
+    expect(window.location.pathname).toBe("/forecasts/runs");
+    expect(window.location.search).toBe("?offset=25");
+    expect(window.location.hash).toBe("#history");
   });
 
   it("announces and restores focus when only the query changes", async () => {
@@ -60,7 +99,7 @@ describe("AppShell", () => {
 
     await waitFor(() => expect(screen.getByRole("main")).toHaveFocus());
     expect(window.location.search).toBe("?offset=25");
-    expect(screen.getByRole("status")).toHaveTextContent("Operation ledger page 2 loaded.");
+    expect(screen.getByRole("status")).toHaveTextContent("Activity page 2 loaded.");
   });
 
   it("rechecks the global readiness signal when the browser regains focus", async () => {
