@@ -611,6 +611,11 @@ class VertexGeminiStructuredClient:
             token_input, token_output = _usage_counts(response_payload)
             if attempt_start is not None:
                 provider_facts = _gemini_response_facts(response_payload)
+                if provider_facts.model_version != GEMINI_MODEL:
+                    raise _invalid_response(
+                        "Vertex Gemini served a model other than "
+                        f"{GEMINI_MODEL}"
+                    )
                 if provider_facts.finish_reason is not ProviderFinishReason.STOP:
                     raise GeminiClientError(
                         "Vertex Gemini response did not finish normally",

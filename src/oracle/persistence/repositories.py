@@ -616,15 +616,11 @@ class OperationRepository:
         )
         status_filter = set(statuses) if statuses is not None else None
         kind_filter = set(kinds) if kinds is not None else None
-        records = tuple(
-            self._record(row)
-            for row in self._session.scalars(select(OperationRow)).all()
-        )
+        records = self._records_at(snapshot)
         selected = (
             record
             for record in records
-            if (snapshot is None or record.created_at <= snapshot)
-            and (status_filter is None or record.status in status_filter)
+            if (status_filter is None or record.status in status_filter)
             and (kind_filter is None or record.kind in kind_filter)
         )
         ordered = sorted(
@@ -648,14 +644,44 @@ class OperationRepository:
         )
         status_filter = set(statuses) if statuses is not None else None
         kind_filter = set(kinds) if kinds is not None else None
-        rows = self._session.scalars(select(OperationRow)).all()
-        records = tuple(self._record(row) for row in rows)
+        records = self._records_at(snapshot)
         return sum(
-            (snapshot is None or record.created_at <= snapshot)
-            and (status_filter is None or record.status in status_filter)
+            (status_filter is None or record.status in status_filter)
             and (kind_filter is None or record.kind in kind_filter)
             for record in records
         )
+
+    def _records_at(
+        self,
+        snapshot: datetime | None,
+    ) -> tuple[OperationRecord, ...]:
+        rows = self._session.scalars(select(OperationRow)).all()
+        records: list[OperationRecord] = []
+        for row in rows:
+            current = self._record(row)
+            if snapshot is None:
+                records.append(current)
+                continue
+            if current.created_at > snapshot:
+                continue
+            visible_events = tuple(
+                event
+                for event in self._event_rows(row.id)
+                if _stored_utc(event.created_at) <= snapshot
+            )
+            if not visible_events:
+                raise OperationStateError(
+                    f"operation {row.id!r} has no event at its listing snapshot"
+                )
+            projection = _derive_operation_projection(row.id, visible_events)
+            records.append(
+                _operation_record_from_projection(
+                    row,
+                    projection,
+                    current=current,
+                )
+            )
+        return tuple(records)
 
     def list_active_operations(
         self,
@@ -1284,6 +1310,11 @@ class OperationRepository:
         ).all()
         _verify_operation_event_chain(operation.id, existing)
         previous = existing[-1] if existing else None
+        timestamp = _require_aware_utc("operation event created_at", created_at)
+        if previous is not None and timestamp < _stored_utc(previous.created_at):
+            raise OperationStateError(
+                f"operation {operation.id!r} event timestamp precedes its event history"
+            )
         sequence = previous.sequence + 1 if previous is not None else 1
         previous_hash = previous.event_hash if previous is not None else None
         event_payload = dict(payload or {})
@@ -1297,7 +1328,7 @@ class OperationRepository:
             stage_name=stage_name,
             stage_status=stage_status.value if stage_status is not None else None,
             payload=event_payload,
-            created_at=created_at,
+            created_at=timestamp,
             previous_hash=previous_hash,
         )
         row = OperationEventRow(
@@ -1308,7 +1339,7 @@ class OperationRepository:
             stage_name=stage_name,
             stage_status=stage_status.value if stage_status is not None else None,
             payload=_json_object(event_payload),
-            created_at=created_at,
+            created_at=timestamp,
             previous_hash=previous_hash,
             event_hash=event_hash,
         )
@@ -1491,8 +1522,32 @@ class ForecastRunRepository:
 
     def save_llm_calls(self, *, run_id: str, calls: tuple[LLMCallRecord, ...]) -> None:
         self._require_running_run(run_id)
+        provider_attempt_ids: set[str] = set()
         for call in calls:
-            self._require_provider_attempt_for_run(run_id, call.provider_attempt_id)
+            attempt = self._require_provider_attempt_for_run(
+                run_id,
+                call.provider_attempt_id,
+            )
+            if attempt is None:
+                continue
+            if attempt.attempt_id in provider_attempt_ids:
+                raise ValueError(
+                    f"provider attempt {attempt.attempt_id!r} cannot be reused"
+                )
+            provider_attempt_ids.add(attempt.attempt_id)
+            if (
+                attempt.provider != "vertex"
+                or attempt.provider_operation != "generate_content"
+            ):
+                raise ValueError(
+                    f"provider attempt {attempt.attempt_id!r} cannot correlate "
+                    "to an LLM call"
+                )
+            if call.provider != "vertex-gemini" or call.model != attempt.model:
+                raise ValueError(
+                    f"LLM call does not match provider attempt {attempt.attempt_id!r}"
+                )
+            self._require_unclaimed_provider_attempt(attempt.attempt_id)
         sequences: set[int] = set()
         for call in calls:
             if call.sequence in sequences or self._llm_call_exists(run_id, call.sequence):
@@ -1577,9 +1632,9 @@ class ForecastRunRepository:
         self,
         run_id: str,
         provider_attempt_id: str | None,
-    ) -> None:
+    ) -> ProviderAttemptRow | None:
         if provider_attempt_id is None:
-            return
+            return None
         pending = next(
             (
                 row
@@ -1596,6 +1651,27 @@ class ForecastRunRepository:
             raise ValueError(
                 f"provider attempt {provider_attempt_id!r} belongs to run "
                 f"{attempt.run_id!r}, not {run_id!r}"
+            )
+        return attempt
+
+    def _require_unclaimed_provider_attempt(self, provider_attempt_id: str) -> None:
+        pending = any(
+            isinstance(row, (LLMCallRow, ToolCallRow))
+            and row.provider_attempt_id == provider_attempt_id
+            for row in self._session.new
+        )
+        stored = any(
+            self._session.scalar(
+                select(table.provider_attempt_id).where(
+                    table.provider_attempt_id == provider_attempt_id
+                )
+            )
+            is not None
+            for table in (LLMCallRow, ToolCallRow)
+        )
+        if pending or stored:
+            raise ValueError(
+                f"provider attempt {provider_attempt_id!r} is already correlated"
             )
 
     def _save_checkpoint(
@@ -1796,8 +1872,34 @@ class ForecastRunRepository:
             return
         if self._blob_store is None:
             raise ValueError("tool result persistence requires a blob store")
+        provider_attempt_ids: set[str] = set()
         for result in results:
-            self._require_provider_attempt_for_run(run_id, result.provider_attempt_id)
+            attempt = self._require_provider_attempt_for_run(
+                run_id,
+                result.provider_attempt_id,
+            )
+            if attempt is None:
+                continue
+            if result.cached:
+                raise ValueError("cached tool results cannot claim provider attempts")
+            if attempt.attempt_id in provider_attempt_ids:
+                raise ValueError(
+                    f"provider attempt {attempt.attempt_id!r} cannot be reused"
+                )
+            provider_attempt_ids.add(attempt.attempt_id)
+            expected_operation = {
+                "web_search": "search",
+                "web_fetch": "scrape",
+            }.get(result.request.tool_id)
+            if (
+                attempt.provider != "firecrawl"
+                or attempt.provider_operation != expected_operation
+            ):
+                raise ValueError(
+                    f"provider attempt {attempt.attempt_id!r} cannot correlate "
+                    f"to tool {result.request.tool_id!r}"
+                )
+            self._require_unclaimed_provider_attempt(attempt.attempt_id)
         for result in results:
             output_payload = result.payload.model_dump(mode="json")
             json_payload = _json_value(output_payload)
@@ -5334,6 +5436,32 @@ def _operation_record(row: OperationRow) -> OperationRecord:
     )
 
 
+def _operation_record_from_projection(
+    row: OperationRow,
+    projection: _OperationProjection,
+    *,
+    current: OperationRecord,
+) -> OperationRecord:
+    return OperationRecord(
+        operation_id=row.id,
+        kind=projection.kind,
+        status=projection.status,
+        idempotency_key=projection.idempotency_key,
+        request=current.request,
+        result=current.result if projection.result_hash is not None else None,
+        run_id=projection.run_id,
+        current_stage=projection.current_stage,
+        created_at=projection.created_at,
+        started_at=projection.started_at,
+        completed_at=projection.completed_at,
+        cancel_requested_at=projection.cancel_requested_at,
+        error_type=projection.error_type,
+        error_message=projection.error_message,
+        acknowledged_at=projection.acknowledged_at,
+        retry_of_operation_id=projection.retry_of_operation_id,
+    )
+
+
 def _operation_request_hash_matches(row: OperationRow) -> bool:
     raw_payload: object = row.request_payload
     if not isinstance(raw_payload, dict):
@@ -5369,6 +5497,7 @@ def _verify_operation_event_chain(
     rows: Sequence[OperationEventRow],
 ) -> None:
     previous_hash: str | None = None
+    previous_created_at: datetime | None = None
     expected_sequence = 1
     for row in rows:
         if row.operation_id != operation_id or row.sequence != expected_sequence:
@@ -5395,7 +5524,13 @@ def _verify_operation_event_chain(
             raise OperationStateError(
                 f"operation {operation_id!r} event {row.sequence} failed its integrity check"
             )
+        created_at = _stored_utc(row.created_at)
+        if previous_created_at is not None and created_at < previous_created_at:
+            raise OperationStateError(
+                f"operation {operation_id!r} event timestamps failed their integrity check"
+            )
         previous_hash = row.event_hash
+        previous_created_at = created_at
         expected_sequence += 1
 
 

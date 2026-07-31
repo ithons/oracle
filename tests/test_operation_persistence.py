@@ -140,6 +140,74 @@ def test_operation_submission_is_idempotent_and_events_are_sequenced() -> None:
             )
 
 
+def test_operation_listing_replays_status_at_its_snapshot() -> None:
+    factory = _session_factory()
+    created_at = datetime(2026, 1, 2, tzinfo=UTC)
+    snapshot_at = created_at + timedelta(seconds=2)
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="snapshot-status",
+            kind=OperationKind.REPLAY,
+            idempotency_key="snapshot-status-key",
+            request={"catalog_id": "snapshot"},
+            created_at=created_at,
+        )
+        claimed = repository.claim_next(started_at=created_at + timedelta(seconds=1))
+        assert claimed is not None
+        repository.mark_failed(
+            claimed.operation_id,
+            error_type="LaterFailure",
+            error_message="failed after the listing snapshot",
+            failed_at=created_at + timedelta(seconds=3),
+        )
+
+        historical = repository.list_operations(
+            statuses=(OperationStatus.RUNNING,),
+            created_at_or_before=snapshot_at,
+        )
+        historical_failed = repository.count_operations(
+            statuses=(OperationStatus.FAILED,),
+            created_at_or_before=snapshot_at,
+        )
+        current = repository.list_operations(statuses=(OperationStatus.FAILED,))
+
+    assert [record.operation_id for record in historical] == ["snapshot-status"]
+    assert historical[0].status is OperationStatus.RUNNING
+    assert historical[0].completed_at is None
+    assert historical_failed == 0
+    assert [record.operation_id for record in current] == ["snapshot-status"]
+
+
+def test_operation_event_timestamps_cannot_move_backwards() -> None:
+    factory = _session_factory()
+    created_at = datetime(2026, 1, 2, tzinfo=UTC)
+
+    with (
+        pytest.raises(OperationStateError, match="timestamp precedes"),
+        session_scope(factory) as session,
+    ):
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="backdated-event",
+            kind=OperationKind.REPLAY,
+            idempotency_key="backdated-event-key",
+            request={"catalog_id": "snapshot"},
+            created_at=created_at,
+        )
+        claimed = repository.claim_next(
+            started_at=created_at + timedelta(seconds=2)
+        )
+        assert claimed is not None
+        repository.mark_failed(
+            claimed.operation_id,
+            error_type="BackdatedFailure",
+            error_message="must not predate the running event",
+            failed_at=created_at + timedelta(seconds=1),
+        )
+
+
 def test_operation_events_are_hash_chained_and_append_only() -> None:
     factory = _session_factory()
     created_at = datetime(2026, 1, 2, tzinfo=UTC)
@@ -848,6 +916,7 @@ def test_terminal_acknowledgement_and_manual_retry_are_durable() -> None:
             kind=OperationKind.FORECAST,
             idempotency_key="forecast-original-key",
             request={"market": "KXTEST", "model": "gemini-3.6-flash"},
+            created_at=failed_at - timedelta(minutes=2),
         )
         with pytest.raises(OperationStateError, match="must be terminal"):
             repository.acknowledge_terminal("failed-operation")
@@ -857,7 +926,7 @@ def test_terminal_acknowledgement_and_manual_retry_are_durable() -> None:
                 new_operation_id="premature-retry",
                 idempotency_key="forecast-premature-key",
             )
-        repository.claim_next()
+        repository.claim_next(started_at=failed_at - timedelta(minutes=1))
         repository.mark_failed(
             "failed-operation",
             error_type="ResearchFailure",
@@ -952,13 +1021,15 @@ def test_restart_reconciliation_interrupts_active_work_and_linked_run() -> None:
             idempotency_key="forecast:active",
             request={"market": "KXTEST"},
             run_id="run-1",
+            created_at=interrupted_at - timedelta(seconds=45),
         )
-        repository.claim_next()
+        repository.claim_next(started_at=interrupted_at - timedelta(seconds=30))
         repository.submit(
             operation_id="queued-operation",
             kind=OperationKind.OUTCOME_SYNC,
             idempotency_key="outcomes:queued",
             request={},
+            created_at=interrupted_at - timedelta(seconds=15),
         )
 
     with session_scope(factory) as session:
@@ -1006,8 +1077,9 @@ def test_terminal_operation_failure_also_terminalizes_its_linked_run() -> None:
             idempotency_key="forecast:linked-failure",
             request={"market": "KXTEST"},
             run_id="linked-running-run",
+            created_at=failed_at - timedelta(seconds=45),
         )
-        repository.claim_next()
+        repository.claim_next(started_at=failed_at - timedelta(seconds=30))
         repository.mark_failed(
             "linked-failing-operation",
             error_type="PersistenceFailure",

@@ -313,6 +313,7 @@ def test_telemetry_sink_persists_stage_events_for_browser_consumers() -> None:
             kind=OperationKind.FORECAST,
             idempotency_key="forecast-stage-test",
             request={"market": _MARKET},
+            created_at=started_at - timedelta(seconds=1),
         )
         repository.claim_next(started_at=started_at)
 
@@ -1050,6 +1051,55 @@ def test_operation_history_snapshot_excludes_later_insertions() -> None:
         "snapshot-operation-1",
         "snapshot-operation-0",
     ]
+
+
+def test_filtered_operation_snapshot_replays_later_status_changes() -> None:
+    factory = _sqlite_memory_factory()
+    manager = _DormantForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+    )
+    created_at = datetime(2026, 7, 30, 14, 0, tzinfo=UTC)
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="status-snapshot-operation",
+            kind=OperationKind.REPLAY,
+            idempotency_key="status-snapshot-operation-key",
+            request={"catalog_id": "snapshot"},
+            created_at=created_at,
+        )
+        claimed = repository.claim_next(started_at=created_at + timedelta(seconds=1))
+        assert claimed is not None
+
+    with _client(factory, manager=manager) as client:
+        first = client.get(
+            "/api/v1/operations",
+            params={"status": "running"},
+        )
+        assert first.status_code == 200
+        snapshot_at = first.json()["snapshot_at"]
+        with session_scope(factory) as session:
+            OperationRepository(session).mark_failed(
+                "status-snapshot-operation",
+                error_type="LaterFailure",
+                error_message="failed after the response snapshot",
+                failed_at=datetime.fromisoformat(snapshot_at) + timedelta(microseconds=1),
+            )
+        historical = client.get(
+            "/api/v1/operations",
+            params={"status": "running", "snapshot_at": snapshot_at},
+        )
+        historical_failed = client.get(
+            "/api/v1/operations",
+            params={"status": "failed", "snapshot_at": snapshot_at},
+        )
+
+    assert historical.status_code == 200
+    assert historical.json()["total"] == 1
+    assert historical.json()["operations"][0]["status"] == "running"
+    assert historical_failed.status_code == 200
+    assert historical_failed.json()["total"] == 0
 
 
 def test_operation_history_rejects_future_snapshot() -> None:

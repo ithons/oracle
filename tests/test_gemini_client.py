@@ -491,9 +491,42 @@ async def test_journaled_vertex_success_records_exact_served_usage() -> None:
     assert receipt.observed_usage.gemini_tool_tokens == 2
     assert receipt.observed_usage.gemini_total_tokens == 22
     assert receipt.observed_usage.gemini_cache_tokens == 3
-    assert receipt.metadata.provider_model_version == "gemini-3.6-flash-001"
+    assert receipt.metadata.provider_model_version == GEMINI_MODEL
     assert receipt.metadata.provider_response_id_hash is not None
     assert client.llm_call_records[0].provider_attempt_id == receipt.attempt_id
+
+
+async def test_journaled_vertex_rejects_a_mismatched_served_model() -> None:
+    mismatched_model = "unexpected-model"
+    journal = _RecordingProviderJournal(request_limit=1)
+    client = VertexGeminiStructuredClient(
+        project="test-project",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                json=_journaled_gemini_response(model_version=mismatched_model),
+            )
+        ),
+        provider_journal=journal,
+        max_retries=0,
+    )
+
+    with pytest.raises(GeminiClientError, match="served a model other than") as caught:
+        await client.complete_schema(
+            prompt_name="blind_forecast",
+            prompt_version="1",
+            messages=("Return JSON.",),
+            response_model=ForecastDraft,
+            metadata={"phase": "blind"},
+        )
+
+    assert caught.value.provider_error_code is ProviderErrorCode.INVALID_RESPONSE
+    receipt = journal.receipts[0]
+    assert receipt.terminal_status is ProviderTerminalStatus.ERROR
+    assert receipt.terminal_error_code is ProviderErrorCode.INVALID_RESPONSE
+    assert receipt.metadata.provider_model_version == mismatched_model
+    assert client.llm_call_records[0].status == "failed"
 
 
 async def test_journaled_vertex_retry_preserves_incomplete_total_usage() -> None:
@@ -818,10 +851,13 @@ class _RecordingProviderJournal:
         self.receipts.append(receipt)
 
 
-def _journaled_gemini_response() -> dict[str, object]:
+def _journaled_gemini_response(
+    *,
+    model_version: str = GEMINI_MODEL,
+) -> dict[str, object]:
     return {
         "responseId": "response-1",
-        "modelVersion": "gemini-3.6-flash-001",
+        "modelVersion": model_version,
         "candidates": [
             {
                 "finishReason": "STOP",

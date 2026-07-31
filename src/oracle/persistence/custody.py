@@ -40,7 +40,10 @@ from sqlalchemy.orm import Session
 from oracle.core.hashing import canonical_json, sha256_json
 from oracle.core.time import normalize_utc, utc_iso, utc_now
 from oracle.core.types import JsonValue
-from oracle.observability.provider_receipts import ProviderAttemptStart
+from oracle.observability.provider_receipts import (
+    ProviderAttemptReceipt,
+    ProviderAttemptStart,
+)
 from oracle.persistence.blob_store import BlobIntegrityError, BlobStore
 from oracle.persistence.integrity import build_operation_event_hash
 from oracle.persistence.migrations import (
@@ -53,11 +56,13 @@ from oracle.persistence.migrations import (
 from oracle.persistence.models import (
     ArtifactRow,
     ConfigSnapshotRow,
+    LLMCallRow,
     OperationEventRow,
     OperationRow,
     OperationStatus,
     ProviderAttemptReceiptRow,
     ProviderAttemptRow,
+    ToolCallRow,
 )
 from oracle.persistence.provider_receipts import (
     ProviderReceiptIntegrityError,
@@ -97,7 +102,7 @@ _CORE_INTEGRITY_CHECKS = frozenset(
         "sqlite.integrity",
     }
 )
-_PROVIDER_JOURNAL_CHECK_ID = "hash.provider-attempt-journal.v1"
+_PROVIDER_JOURNAL_CHECK_ID = "hash.provider-attempt-journal.v2"
 
 
 class CustodyError(RuntimeError):
@@ -1627,6 +1632,7 @@ def _snapshot_adapter_findings(
 def _provider_journal_findings(connection: Connection) -> tuple[AuditFinding, ...]:
     findings: list[AuditFinding] = []
     starts: dict[str, ProviderAttemptStart] = {}
+    receipts: dict[str, ProviderAttemptReceipt] = {}
     table_names = set(inspect(connection).get_table_names())
     start_columns = {column.name for column in ProviderAttemptRow.__table__.columns}
     if "provider_attempts" in table_names and _has_columns(
@@ -1658,43 +1664,312 @@ def _provider_journal_findings(connection: Connection) -> tuple[AuditFinding, ..
     receipt_columns = {
         column.name for column in ProviderAttemptReceiptRow.__table__.columns
     }
-    if "provider_attempt_receipts" not in table_names or not _has_columns(
+    if "provider_attempt_receipts" in table_names and _has_columns(
         connection,
         "provider_attempt_receipts",
         receipt_columns,
     ):
-        return tuple(findings)
-    receipt_statement = select(ProviderAttemptReceiptRow.__table__).order_by(
-        ProviderAttemptReceiptRow.attempt_id
+        receipt_statement = select(ProviderAttemptReceiptRow.__table__).order_by(
+            ProviderAttemptReceiptRow.attempt_id
+        )
+        for row in connection.execute(receipt_statement).mappings():
+            attempt_id = str(row["attempt_id"])
+            terminal_start = starts.get(attempt_id)
+            if terminal_start is None:
+                findings.append(
+                    AuditFinding(
+                        code="provider_terminal_start_invalid",
+                        severity=FindingSeverity.ERROR,
+                        subject=f"provider_attempt/{attempt_id}/terminal",
+                        detail="terminal receipt has no integrity-validated start row",
+                    )
+                )
+                continue
+            try:
+                receipt = validate_provider_receipt_mapping(
+                    cast(Mapping[str, object], row),
+                    start=terminal_start,
+                )
+            except ProviderReceiptIntegrityError as exc:
+                findings.append(
+                    AuditFinding(
+                        code="provider_terminal_integrity_error",
+                        severity=FindingSeverity.ERROR,
+                        subject=f"provider_attempt/{attempt_id}/terminal",
+                        detail=str(exc),
+                    )
+                )
+                continue
+            receipts[attempt_id] = receipt
+    findings.extend(
+        _provider_trace_correlation_findings(
+            connection,
+            starts=starts,
+            receipts=receipts,
+        )
     )
-    for row in connection.execute(receipt_statement).mappings():
-        attempt_id = str(row["attempt_id"])
-        terminal_start = starts.get(attempt_id)
-        if terminal_start is None:
-            findings.append(
-                AuditFinding(
-                    code="provider_terminal_start_invalid",
-                    severity=FindingSeverity.ERROR,
-                    subject=f"provider_attempt/{attempt_id}/terminal",
-                    detail="terminal receipt has no integrity-validated start row",
-                )
-            )
-            continue
-        try:
-            validate_provider_receipt_mapping(
-                cast(Mapping[str, object], row),
-                start=terminal_start,
-            )
-        except ProviderReceiptIntegrityError as exc:
-            findings.append(
-                AuditFinding(
-                    code="provider_terminal_integrity_error",
-                    severity=FindingSeverity.ERROR,
-                    subject=f"provider_attempt/{attempt_id}/terminal",
-                    detail=str(exc),
-                )
-            )
     return tuple(findings)
+
+
+def _provider_trace_correlation_findings(
+    connection: Connection,
+    *,
+    starts: Mapping[str, ProviderAttemptStart],
+    receipts: Mapping[str, ProviderAttemptReceipt],
+) -> list[AuditFinding]:
+    findings: list[AuditFinding] = []
+    references: dict[str, int] = {}
+    table_names = set(inspect(connection).get_table_names())
+
+    llm_columns = {
+        "run_id",
+        "sequence",
+        "provider_attempt_id",
+        "provider",
+        "model",
+        "input_tokens",
+        "output_tokens",
+        "retry_count",
+        "provider_request_count",
+        "status",
+    }
+    if "llm_calls" in table_names and _has_columns(
+        connection,
+        "llm_calls",
+        llm_columns,
+    ):
+        llm_statement = select(
+            LLMCallRow.run_id,
+            LLMCallRow.sequence,
+            LLMCallRow.provider_attempt_id,
+            LLMCallRow.provider,
+            LLMCallRow.model,
+            LLMCallRow.input_tokens,
+            LLMCallRow.output_tokens,
+            LLMCallRow.retry_count,
+            LLMCallRow.provider_request_count,
+            LLMCallRow.status,
+        ).where(LLMCallRow.provider_attempt_id.is_not(None))
+        for row in connection.execute(llm_statement).mappings():
+            attempt_id = str(row["provider_attempt_id"])
+            references[attempt_id] = references.get(attempt_id, 0) + 1
+            subject = f"llm_call/{row['run_id']}/{row['sequence']}"
+            start = starts.get(attempt_id)
+            if start is None:
+                findings.append(
+                    AuditFinding(
+                        code="provider_trace_start_invalid",
+                        severity=FindingSeverity.ERROR,
+                        subject=subject,
+                        detail="trace has no integrity-validated provider start",
+                    )
+                )
+                continue
+            if (
+                str(row["run_id"]) != start.run_id
+                or start.provider.value != "vertex"
+                or start.provider_operation.value != "generate_content"
+                or row["provider"] != "vertex-gemini"
+                or row["model"] != start.model
+            ):
+                findings.append(
+                    AuditFinding(
+                        code="provider_trace_shape_mismatch",
+                        severity=FindingSeverity.ERROR,
+                        subject=subject,
+                        detail=(
+                            "LLM trace does not match its Vertex generate_content start"
+                        ),
+                    )
+                )
+            receipt = receipts.get(attempt_id)
+            if receipt is not None:
+                findings.extend(
+                    _llm_receipt_correlation_findings(
+                        row=cast(Mapping[str, object], row),
+                        receipt=receipt,
+                        subject=subject,
+                    )
+                )
+
+    tool_columns = {
+        "id",
+        "run_id",
+        "provider_attempt_id",
+        "tool_id",
+        "cached",
+        "succeeded",
+    }
+    if "tool_calls" in table_names and _has_columns(
+        connection,
+        "tool_calls",
+        tool_columns,
+    ):
+        tool_statement = select(
+            ToolCallRow.id,
+            ToolCallRow.run_id,
+            ToolCallRow.provider_attempt_id,
+            ToolCallRow.tool_id,
+            ToolCallRow.cached,
+            ToolCallRow.succeeded,
+        ).where(ToolCallRow.provider_attempt_id.is_not(None))
+        for row in connection.execute(tool_statement).mappings():
+            attempt_id = str(row["provider_attempt_id"])
+            references[attempt_id] = references.get(attempt_id, 0) + 1
+            subject = f"tool_call/{row['id']}"
+            start = starts.get(attempt_id)
+            if start is None:
+                findings.append(
+                    AuditFinding(
+                        code="provider_trace_start_invalid",
+                        severity=FindingSeverity.ERROR,
+                        subject=subject,
+                        detail="trace has no integrity-validated provider start",
+                    )
+                )
+                continue
+            expected_operation = {
+                "web_search": "search",
+                "web_fetch": "scrape",
+            }.get(str(row["tool_id"]))
+            if (
+                bool(row["cached"])
+                or str(row["run_id"]) != start.run_id
+                or start.provider.value != "firecrawl"
+                or start.provider_operation.value != expected_operation
+            ):
+                findings.append(
+                    AuditFinding(
+                        code="provider_trace_shape_mismatch",
+                        severity=FindingSeverity.ERROR,
+                        subject=subject,
+                        detail="tool trace does not match its Firecrawl provider start",
+                    )
+                )
+            receipt = receipts.get(attempt_id)
+            if (
+                receipt is not None
+                and bool(row["succeeded"])
+                and receipt.terminal_status.value != "succeeded"
+            ):
+                findings.append(
+                    AuditFinding(
+                        code="provider_trace_terminal_mismatch",
+                        severity=FindingSeverity.ERROR,
+                        subject=subject,
+                        detail=(
+                            "successful tool trace disagrees with provider terminal status"
+                        ),
+                    )
+                )
+
+    for attempt_id, count in sorted(references.items()):
+        if count > 1:
+            findings.append(
+                AuditFinding(
+                    code="provider_trace_reused",
+                    severity=FindingSeverity.ERROR,
+                    subject=f"provider_attempt/{attempt_id}",
+                    detail=f"provider attempt is referenced by {count} traces",
+                )
+            )
+        if attempt_id in starts and attempt_id not in receipts:
+            findings.append(
+                AuditFinding(
+                    code="provider_trace_terminal_missing",
+                    severity=FindingSeverity.ERROR,
+                    subject=f"provider_attempt/{attempt_id}",
+                    detail="terminal trace references an open provider attempt",
+                )
+            )
+
+    for attempt_id, receipt in sorted(receipts.items()):
+        status = receipt.terminal_status.value
+        if status in {"succeeded", "error"} and references.get(attempt_id, 0) == 0:
+            findings.append(
+                AuditFinding(
+                    code="provider_terminal_trace_missing",
+                    severity=FindingSeverity.ERROR,
+                    subject=f"provider_attempt/{attempt_id}/terminal",
+                    detail="terminal provider attempt has no execution trace",
+                )
+            )
+    return findings
+
+
+def _llm_receipt_correlation_findings(
+    *,
+    row: Mapping[str, object],
+    receipt: ProviderAttemptReceipt,
+    subject: str,
+) -> list[AuditFinding]:
+    findings: list[AuditFinding] = []
+    trace_status = row["status"]
+    terminal_status = receipt.terminal_status.value
+    if (
+        trace_status not in {"completed", "failed"}
+        or (trace_status == "completed" and terminal_status != "succeeded")
+        or (trace_status == "failed" and terminal_status == "succeeded")
+    ):
+        findings.append(
+            AuditFinding(
+                code="provider_trace_terminal_mismatch",
+                severity=FindingSeverity.ERROR,
+                subject=subject,
+                detail="LLM trace status disagrees with provider terminal status",
+            )
+        )
+
+    usage = receipt.observed_usage
+    request_count = row["provider_request_count"]
+    request_count_valid = (
+        isinstance(request_count, int)
+        and not isinstance(request_count, bool)
+        and request_count >= usage.request_count_min
+        and (
+            usage.request_count_max is None
+            or request_count <= usage.request_count_max
+        )
+    )
+    if not request_count_valid:
+        findings.append(
+            AuditFinding(
+                code="provider_trace_usage_mismatch",
+                severity=FindingSeverity.ERROR,
+                subject=subject,
+                detail="LLM request count falls outside the provider receipt range",
+            )
+        )
+
+    metadata_retry_count = receipt.metadata.retry_count
+    if (
+        metadata_retry_count is not None
+        and row["retry_count"] != metadata_retry_count
+    ):
+        findings.append(
+            AuditFinding(
+                code="provider_trace_usage_mismatch",
+                severity=FindingSeverity.ERROR,
+                subject=subject,
+                detail="LLM retry count disagrees with the provider receipt",
+            )
+        )
+
+    token_pairs = (
+        ("input", row["input_tokens"], usage.gemini_prompt_tokens),
+        ("output", row["output_tokens"], usage.gemini_output_tokens),
+    )
+    for label, trace_tokens, receipt_tokens in token_pairs:
+        if receipt_tokens is not None and trace_tokens != receipt_tokens:
+            findings.append(
+                AuditFinding(
+                    code="provider_trace_usage_mismatch",
+                    severity=FindingSeverity.ERROR,
+                    subject=subject,
+                    detail=f"LLM {label} tokens disagree with the provider receipt",
+                )
+            )
+    return findings
 
 
 def _validated_adapters(

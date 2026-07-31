@@ -634,6 +634,16 @@ def test_vertex_usage_requires_exact_reconciled_provider_counters() -> None:
     with pytest.raises(ValueError, match="cannot be marked estimated"):
         validate_provider_receipt_for_start(start, estimated)
 
+    wrong_model = terminal.model_copy(
+        update={
+            "metadata": terminal.metadata.model_copy(
+                update={"provider_model_version": "unexpected-model"}
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="authorized served model"):
+        validate_provider_receipt_for_start(start, wrong_model)
+
 
 def test_zero_requests_cannot_claim_positive_tokens_or_credits() -> None:
     with pytest.raises(ValidationError, match="positive usage"):
@@ -660,11 +670,11 @@ def test_metadata_has_no_free_form_secret_or_payload_fields() -> None:
         )
 
     metadata = RedactedProviderTerminalMetadata(
-        provider_model_version="gemini-3.6-flash-002",
+        provider_model_version=GEMINI_MODEL,
         provider_response_id_hash=sha256_json({"response_id": "provider-id"}),
         finish_reason=ProviderFinishReason.STOP,
     )
-    assert metadata.provider_model_version != GEMINI_MODEL
+    assert metadata.provider_model_version == GEMINI_MODEL
 
 
 @pytest.mark.parametrize(
@@ -1220,7 +1230,7 @@ def _vertex_terminal(start: ProviderAttemptStart) -> ProviderAttemptReceipt:
             retry_count=1,
             finish_reason=ProviderFinishReason.STOP,
             provider_response_id_hash=sha256_json({"response": "vertex"}),
-            provider_model_version="gemini-3.6-flash-001",
+            provider_model_version=GEMINI_MODEL,
         ),
     )
 

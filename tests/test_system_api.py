@@ -128,8 +128,10 @@ def test_provider_attempts_are_filterable_paginated_and_summarized(
     assert [item["id"] for item in second.json()["attempts"]] == [
         vertex.identity.attempt_id
     ]
+    assert second.json()["attempts"][0]["served_model"] == GEMINI_MODEL
     assert firecrawl.status_code == 200
     assert firecrawl.json()["total"] == 2
+    assert all(item["served_model"] is None for item in firecrawl.json()["attempts"])
     assert open_only.status_code == 200
     assert [item["id"] for item in open_only.json()["attempts"]] == [
         opened.identity.attempt_id
@@ -240,6 +242,7 @@ def test_historical_provider_snapshot_ignores_a_future_corrupt_terminal(
     payload = response.json()["attempts"][0]
     assert payload["terminal_status"] is None
     assert payload["usage_status"] is None
+    assert payload["served_model"] is None
     assert payload["breach_status"] == "possible"
     engine.dispose()
 
@@ -307,7 +310,7 @@ def test_custody_audits_and_backup_mutations_are_verified_and_protected(
     assert audit_payload["database"]["schema_version"] is not None
     assert audit_payload["database"]["byte_count"] == database.stat().st_size
     assert audit_payload["database"]["table_count"] > 0
-    assert "hash.provider-attempt-journal.v1" in audit_payload["integrity_checks"]
+    assert "hash.provider-attempt-journal.v2" in audit_payload["integrity_checks"]
     assert str(tmp_path) not in audit.text
 
     assert empty.status_code == 200
@@ -619,7 +622,7 @@ def _vertex_terminal(
             retry_count=1,
             finish_reason=ProviderFinishReason.STOP,
             provider_response_id_hash=sha256_json({"response": "system-test"}),
-            provider_model_version="gemini-3.6-flash-001",
+            provider_model_version=GEMINI_MODEL,
         ),
     )
 

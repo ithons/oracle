@@ -69,6 +69,7 @@ class ProviderAttemptPayload(OracleModel):
     run_id: str
     provider: ProviderName
     model: str | None
+    served_model: str | None
     provider_operation: ProviderOperation
     started_at: AwareDatetime
     terminal_status: ProviderTerminalStatus | None
@@ -493,6 +494,9 @@ def _provider_attempt_payload(record: ProviderAttemptRecord) -> ProviderAttemptP
         run_id=record.start.run_id,
         provider=record.start.provider,
         model=record.start.model,
+        served_model=(
+            receipt.metadata.provider_model_version if receipt is not None else None
+        ),
         provider_operation=record.start.provider_operation,
         started_at=record.start.started_at,
         terminal_status=receipt.terminal_status if receipt is not None else None,

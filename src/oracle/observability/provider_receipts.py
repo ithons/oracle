@@ -541,7 +541,6 @@ def _validate_vertex_usage(
     start: ProviderAttemptStart,
     receipt: ProviderAttemptReceipt,
 ) -> None:
-    del start
     usage = receipt.observed_usage
     if any(value is not None for value in usage.firecrawl_values()):
         raise ValueError("Vertex receipts cannot contain Firecrawl usage")
@@ -574,9 +573,12 @@ def _validate_vertex_usage(
     if receipt.terminal_status is ProviderTerminalStatus.SUCCEEDED and (
         metadata.finish_reason is None
         or metadata.provider_response_id_hash is None
-        or metadata.provider_model_version is None
+        or metadata.provider_model_version != start.model
+        or start.model != GEMINI_MODEL
     ):
-        raise ValueError("successful Vertex receipts require served-model response metadata")
+        raise ValueError(
+            "successful Vertex receipts require the authorized served model and response metadata"
+        )
 
 
 def _validate_firecrawl_usage(

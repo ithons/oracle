@@ -23,12 +23,14 @@ from oracle.observability.provider_receipts import (
     ProviderAttemptReceipt,
     ProviderAttemptStart,
     ProviderAuthorization,
+    ProviderFinishReason,
     ProviderName,
     ProviderObservedUsage,
     ProviderOperation,
     ProviderTerminalStatus,
     ProviderUsageStatus,
     RedactedProviderStartMetadata,
+    RedactedProviderTerminalMetadata,
     provider_attempt_start_hash,
 )
 from oracle.persistence.blob_store import BlobStore
@@ -57,8 +59,10 @@ from oracle.persistence.migrations import (
 from oracle.persistence.models import (
     CacheEntryRow,
     ConfigSnapshotRow,
+    LLMCallRow,
     MarketRow,
     OperationKind,
+    ToolCallRow,
 )
 from oracle.persistence.provider_receipts import ProviderAttemptReceiptRepository
 from oracle.persistence.repositories import (
@@ -167,6 +171,56 @@ def _provider_record() -> tuple[ProviderAttemptStart, ProviderAttemptReceipt]:
     return start, receipt
 
 
+def _vertex_provider_record() -> tuple[ProviderAttemptStart, ProviderAttemptReceipt]:
+    authorized_at = datetime(2026, 4, 6, 6, 7, tzinfo=UTC)
+    identity = ProviderAttemptIdentity.from_idempotency_key("custody-vertex-call")
+    start = ProviderAttemptStart(
+        identity=identity,
+        owner_operation_id=f"op_{identity.idempotency_key_hash[:40]}",
+        run_id=f"run_{identity.idempotency_key_hash[:40]}",
+        provider=ProviderName.VERTEX,
+        model=GEMINI_MODEL,
+        provider_operation=ProviderOperation.GENERATE_CONTENT,
+        authorization=ProviderAuthorization(
+            scope_hash=sha256_json({"scope": "custody-vertex-test"}),
+            request_limit=3,
+        ),
+        authorized_at=authorized_at,
+        started_at=authorized_at + timedelta(seconds=1),
+        recorded_at=authorized_at + timedelta(seconds=2),
+        metadata=RedactedProviderStartMetadata(
+            region="global",
+            thinking_level="high",
+        ),
+    )
+    receipt = ProviderAttemptReceipt(
+        attempt_id=start.identity.attempt_id,
+        start_hash=provider_attempt_start_hash(start),
+        authorization_scope_hash=start.authorization.scope_hash,
+        terminal_status=ProviderTerminalStatus.SUCCEEDED,
+        usage_status=ProviderUsageStatus.EXACT,
+        observed_usage=ProviderObservedUsage(
+            request_count_min=1,
+            request_count_max=1,
+            gemini_prompt_tokens=2,
+            gemini_thought_tokens=1,
+            gemini_output_tokens=3,
+            gemini_total_tokens=6,
+            gemini_cache_tokens=0,
+            gemini_tool_tokens=0,
+        ),
+        finished_at=start.recorded_at + timedelta(seconds=1),
+        recorded_at=start.recorded_at + timedelta(seconds=2),
+        metadata=RedactedProviderTerminalMetadata(
+            retry_count=0,
+            finish_reason=ProviderFinishReason.STOP,
+            provider_response_id_hash=sha256_json({"response": "custody-test"}),
+            provider_model_version=GEMINI_MODEL,
+        ),
+    )
+    return start, receipt
+
+
 def _authorize_provider_record(engine: Engine, start: ProviderAttemptStart) -> None:
     market_ticker = "CUSTODY-MARKET"
     request: dict[str, JsonValue] = {
@@ -176,6 +230,7 @@ def _authorize_provider_record(engine: Engine, start: ProviderAttemptStart) -> N
         "model": GEMINI_MODEL,
         "thinking_level": "high",
         "max_retries": 2,
+        "gemini_call_ceiling": 10,
         "gemini_provider_request_ceiling": 100,
         "firecrawl_search_request_ceiling": 4,
         "firecrawl_scrape_request_ceiling": 6,
@@ -243,7 +298,7 @@ def test_whole_store_audit_requires_provider_journal_validation(
     audit = audit_store(engine, blob_store)
 
     assert not audit.ok
-    assert "hash.provider-attempt-journal.v1" not in audit.integrity_checks
+    assert "hash.provider-attempt-journal.v2" not in audit.integrity_checks
     assert any(
         finding.code == "required_integrity_adapter_missing"
         and finding.subject == "database/provider_attempt_journal"
@@ -251,7 +306,7 @@ def test_whole_store_audit_requires_provider_journal_validation(
     )
 
     spoofed = RowIntegrityAdapter(
-        check_id="hash.provider-attempt-journal.v1",
+        check_id="hash.provider-attempt-journal.v2",
         table="config_snapshots",
         identity_column="hash",
         finding_code="not_provider_validation",
@@ -298,11 +353,26 @@ def test_provider_journal_audit_validates_rows_and_detects_tampering(
         repository = ProviderAttemptReceiptRepository(session)
         repository.reserve_start(start)
         repository.append_terminal(receipt)
+        session.add(
+            ToolCallRow(
+                id="custody-provider-trace",
+                run_id=start.run_id,
+                provider_attempt_id=start.identity.attempt_id,
+                tool_id="web_fetch",
+                phase="blind",
+                input_hash="b" * 64,
+                output_hash=None,
+                cached=False,
+                succeeded=True,
+                error=None,
+                latency_ms=1,
+            )
+        )
 
     valid = _audit_store(engine, blob_store)
 
     assert valid.ok
-    assert "hash.provider-attempt-journal.v1" in valid.integrity_checks
+    assert "hash.provider-attempt-journal.v2" in valid.integrity_checks
 
     with engine.connect() as connection:
         connection.exec_driver_sql(
@@ -321,6 +391,97 @@ def test_provider_journal_audit_validates_rows_and_detects_tampering(
     assert not tampered.ok
     assert "missing_integrity_trigger" in codes
     assert "provider_terminal_integrity_error" in codes
+
+
+def test_provider_journal_audit_rejects_orphaned_and_reused_attempts(
+    tmp_path: Path,
+) -> None:
+    _, engine, blob_store = _new_store(tmp_path)
+    start, receipt = _provider_record()
+    _authorize_provider_record(engine, start)
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        repository = ProviderAttemptReceiptRepository(session)
+        repository.reserve_start(start)
+        repository.append_terminal(receipt)
+
+    orphaned = _audit_store(engine, blob_store)
+
+    assert not orphaned.ok
+    assert any(
+        finding.code == "provider_terminal_trace_missing"
+        for finding in orphaned.findings
+    )
+
+    with session_scope(factory) as session:
+        for suffix, tool_id in (("a", "web_search"), ("b", "web_fetch")):
+            session.add(
+                ToolCallRow(
+                    id=f"reused-provider-trace-{suffix}",
+                    run_id=start.run_id,
+                    provider_attempt_id=start.identity.attempt_id,
+                    tool_id=tool_id,
+                    phase="blind",
+                    input_hash=suffix * 64,
+                    output_hash=None,
+                    cached=False,
+                    succeeded=True,
+                    error=None,
+                    latency_ms=1,
+                )
+            )
+
+    reused = _audit_store(engine, blob_store)
+
+    assert not reused.ok
+    assert any(finding.code == "provider_trace_reused" for finding in reused.findings)
+    assert any(
+        finding.code == "provider_trace_shape_mismatch"
+        for finding in reused.findings
+    )
+
+
+def test_provider_journal_audit_cross_checks_trace_status_and_usage(
+    tmp_path: Path,
+) -> None:
+    _, engine, blob_store = _new_store(tmp_path)
+    start, receipt = _vertex_provider_record()
+    _authorize_provider_record(engine, start)
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        repository = ProviderAttemptReceiptRepository(session)
+        repository.reserve_start(start)
+        repository.append_terminal(receipt)
+        session.add(
+            LLMCallRow(
+                run_id=start.run_id,
+                sequence=1,
+                provider_attempt_id=start.identity.attempt_id,
+                prompt_name="custody-trace",
+                prompt_version="1",
+                provider="vertex-gemini",
+                model=GEMINI_MODEL,
+                input_hash="c" * 64,
+                output_hash="d" * 64,
+                latency_ms=1,
+                input_tokens=99,
+                output_tokens=3,
+                retry_count=1,
+                provider_request_count=2,
+                status="failed",
+                error_type="UnexpectedFailure",
+                error_message="corrupt cross-record facts",
+                raw_artifact_hash=None,
+                metadata_json={"provider_thinking_level": "high"},
+            )
+        )
+
+    audit = _audit_store(engine, blob_store)
+    codes = [finding.code for finding in audit.findings]
+
+    assert not audit.ok
+    assert "provider_trace_terminal_mismatch" in codes
+    assert codes.count("provider_trace_usage_mismatch") == 3
 
 
 def test_whole_store_audit_rejects_weakened_provider_trigger_with_intact_ledger(

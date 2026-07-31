@@ -101,6 +101,12 @@ def test_trace_persistence_requires_attempts_from_the_same_run(tmp_path: Path) -
     blob_store = BlobStore(tmp_path / "blobs")
     with session_scope(factory) as session:
         first_attempt = _add_run_and_attempt(session, run_id="trace-run-a", hex_digit="a")
+        tool_attempt = _add_firecrawl_attempt(
+            session,
+            run_id="trace-run-a",
+            owner_operation_id="trace-operation-a",
+            hex_digit="c",
+        )
         second_attempt = _add_run_and_attempt(session, run_id="trace-run-b", hex_digit="b")
 
     with session_scope(factory) as session:
@@ -113,7 +119,7 @@ def test_trace_persistence_requires_attempts_from_the_same_run(tmp_path: Path) -
         with pytest.raises(ValueError, match="unknown provider attempt"):
             repository.save_llm_calls(
                 run_id="trace-run-a",
-                calls=(_llm_call(f"pat_{'c' * 40}"),),
+                calls=(_llm_call(f"pat_{'d' * 40}"),),
             )
         with pytest.raises(ValueError, match="belongs to run 'trace-run-b'"):
             repository.mark_failed(
@@ -138,11 +144,11 @@ def test_trace_persistence_requires_attempts_from_the_same_run(tmp_path: Path) -
             failed_at=_STARTED_AT + timedelta(minutes=2),
             error_type="ExpectedFailure",
             error_message="persist correlated traces",
-            checkpoint=ForecastRunCheckpoint(
-                execution_mode=RunExecutionMode.LIVE,
-                tool_results=(_tool_result(first_attempt),),
-            ),
-        )
+                checkpoint=ForecastRunCheckpoint(
+                    execution_mode=RunExecutionMode.LIVE,
+                    tool_results=(_tool_result(tool_attempt),),
+                ),
+            )
 
     with session_scope(factory) as session:
         llm_call = session.scalar(select(LLMCallRow))
@@ -152,7 +158,7 @@ def test_trace_persistence_requires_attempts_from_the_same_run(tmp_path: Path) -
     assert llm_call is not None
     assert llm_call.provider_attempt_id == first_attempt
     assert tool_call is not None
-    assert tool_call.provider_attempt_id == first_attempt
+    assert tool_call.provider_attempt_id == tool_attempt
     assert detail is not None
     llm_payload = detail["llm_calls"]
     tool_payload = detail["tool_calls"]
@@ -161,7 +167,60 @@ def test_trace_persistence_requires_attempts_from_the_same_run(tmp_path: Path) -
     assert llm_payload[0]["provider_attempt_id"] == first_attempt
     assert isinstance(tool_payload, list)
     assert isinstance(tool_payload[0], dict)
-    assert tool_payload[0]["provider_attempt_id"] == first_attempt
+    assert tool_payload[0]["provider_attempt_id"] == tool_attempt
+
+
+def test_trace_persistence_rejects_wrong_surfaces_and_attempt_reuse(
+    tmp_path: Path,
+) -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    blob_store = BlobStore(tmp_path / "blobs")
+    with session_scope(factory) as session:
+        llm_attempt = _add_run_and_attempt(
+            session,
+            run_id="trace-shape-run",
+            hex_digit="e",
+        )
+        tool_attempt = _add_firecrawl_attempt(
+            session,
+            run_id="trace-shape-run",
+            owner_operation_id="trace-operation-e",
+            hex_digit="f",
+        )
+
+    with session_scope(factory) as session:
+        repository = ForecastRunRepository(session, blob_store)
+        with pytest.raises(ValueError, match="cannot correlate to an LLM call"):
+            repository.save_llm_calls(
+                run_id="trace-shape-run",
+                calls=(_llm_call(tool_attempt),),
+            )
+        repository.save_llm_calls(
+            run_id="trace-shape-run",
+            calls=(_llm_call(llm_attempt),),
+        )
+        with pytest.raises(ValueError, match="already correlated"):
+            repository.save_llm_calls(
+                run_id="trace-shape-run",
+                calls=(_llm_call(llm_attempt),),
+            )
+
+    with session_scope(factory) as session:
+        repository = ForecastRunRepository(session, blob_store)
+        with pytest.raises(ValueError, match="cannot correlate to tool 'web_search'"):
+            repository.mark_failed(
+                run_id="trace-shape-run",
+                failed_at=_STARTED_AT + timedelta(minutes=1),
+                error_type="ExpectedFailure",
+                error_message="reject wrong trace surface",
+                checkpoint=ForecastRunCheckpoint(
+                    execution_mode=RunExecutionMode.LIVE,
+                    tool_results=(_tool_result(llm_attempt),),
+                ),
+            )
+        session.rollback()
 
 
 def test_terminal_run_graph_still_rejects_correlated_trace_mutation(
@@ -302,6 +361,39 @@ def _llm_call(provider_attempt_id: str) -> LLMCallRecord:
         provider_request_count=1,
         status="completed",
     )
+
+
+def _add_firecrawl_attempt(
+    session: Session,
+    *,
+    run_id: str,
+    owner_operation_id: str,
+    hex_digit: str,
+) -> str:
+    attempt_id = f"pat_{hex_digit * 40}"
+    session.add(
+        ProviderAttemptRow(
+            attempt_id=attempt_id,
+            idempotency_key_hash=hex_digit * 64,
+            start_hash=hex_digit * 64,
+            schema_version="oracle.provider-attempt.start.v1",
+            owner_operation_id=owner_operation_id,
+            run_id=run_id,
+            provider="firecrawl",
+            model=None,
+            provider_operation="search",
+            authorization_scope_hash=hex_digit * 64,
+            authorized_request_limit=1,
+            authorized_firecrawl_credit_estimate=2,
+            authorized_firecrawl_credit_limit=2,
+            authorized_at=_STARTED_AT,
+            started_at=_STARTED_AT,
+            recorded_at=_STARTED_AT,
+            metadata_json={"tool_id": "web_search"},
+        )
+    )
+    session.flush()
+    return attempt_id
 
 
 def _tool_result(provider_attempt_id: str) -> ToolExecutionResult:
