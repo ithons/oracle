@@ -1,1 +1,0 @@
-"""Forecast report rendering."""

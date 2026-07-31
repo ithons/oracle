@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import TypeVar, cast
 
 import pytest
+from pydantic import BaseModel
 from pytest import MonkeyPatch
+from typer.core import TyperGroup
+from typer.main import get_command
 from typer.testing import CliRunner
 
 import oracle.cli.main as cli_main
+import oracle.services.runtime as runtime_service
 from oracle.config import (
     DatabaseSettings,
     ForecastingSettings,
@@ -18,17 +24,17 @@ from oracle.config import (
     ToolSettings,
     load_settings,
 )
-from oracle.core.types import ForecastPhase
+from oracle.core.types import ForecastPhase, JsonValue
 from oracle.evidence.schemas import EvidenceGraph
+from oracle.forecasting.drafts import ForecastDraft
 from oracle.market.schemas import ForecastQuestion
 from oracle.persistence.blob_store import BlobStore
 from oracle.recommendation.fees import KalshiMemberType
+from oracle.research.drafts import EvidenceGraphDraft
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 from oracle.runtime_inputs import capture_runtime_inputs
 from oracle.services.readiness import real_forecast_mode_blockers
 from oracle.services.runtime import (
-    ForecastEngineChoice,
-    ResearchEngineChoice,
     RuntimeConfigurationError,
     build_forecasting_engine,
     build_llm_client,
@@ -40,9 +46,15 @@ from oracle.services.runtime import (
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolSpec
 from oracle.tools.web import FirecrawlScrapeTool, FirecrawlSearchTool
+from tests.support.research_tool import SyntheticResearchTool
+
+T = TypeVar("T", bound=BaseModel)
 
 
-async def test_build_research_engine_uses_configured_tool_cache(tmp_path: Path) -> None:
+async def test_build_research_engine_uses_configured_tool_cache(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
     registry_path = tmp_path / "tools.toml"
     registry_path.write_text(
         """
@@ -57,10 +69,18 @@ cache_ttl_seconds = 300
         encoding="utf-8",
     )
     settings = _settings(tmp_path=tmp_path, registry_path=registry_path)
+    runtime_inputs = capture_runtime_inputs(settings)
+    spec = runtime_inputs.tool_registry.get("web_search")
+    monkeypatch.setattr(
+        runtime_service,
+        "build_research_tools",
+        lambda *args, **kwargs: (SyntheticResearchTool(spec),),
+    )
     engine = build_research_engine(
-        ResearchEngineChoice.DETERMINISTIC,
         settings,
         BlobStore(settings.storage.blob_dir),
+        llm_client=_BuilderLLMClient(),
+        runtime_inputs=runtime_inputs,
     )
     plan = ResearchPlan(
         market_ticker="KXABC-26DEC31-T1",
@@ -76,10 +96,14 @@ cache_ttl_seconds = 300
     )
 
     first = await engine.gather(plan)
+    first_trace = engine.tool_results
     second = await engine.gather(plan)
+    second_trace = engine.tool_results
 
     assert first.fetches[0].metadata["tool_cache_hit"] is False
     assert second.fetches[0].metadata["tool_cache_hit"] is True
+    assert not first_trace[0].cached
+    assert second_trace[0].cached
     assert any(settings.tools.cache_dir.iterdir())
 
 
@@ -102,7 +126,12 @@ weight = 0.7
         registry_path=registry_path,
         agent_registry_path=agents_path,
     )
-    engine = build_forecasting_engine(ForecastEngineChoice.DETERMINISTIC, settings)
+    runtime_inputs = capture_runtime_inputs(settings)
+    engine = build_forecasting_engine(
+        settings,
+        llm_client=_BuilderLLMClient(),
+        runtime_inputs=runtime_inputs,
+    )
 
     forecasts = await engine.blind_forecasts(
         ForecastQuestion(
@@ -117,6 +146,33 @@ weight = 0.7
 
     assert [forecast.agent_id for forecast in forecasts] == ["custom_skeptic"]
     assert forecasts[0].agent_weight == 0.7
+
+
+class _BuilderLLMClient:
+    async def complete_schema(
+        self,
+        *,
+        prompt_name: str,
+        prompt_version: str,
+        messages: tuple[str, ...],
+        response_model: type[T],
+        metadata: Mapping[str, JsonValue],
+    ) -> T:
+        del prompt_name, prompt_version, messages, metadata
+        if response_model is ForecastDraft:
+            return cast(
+                T,
+                ForecastDraft(
+                    probability=0.5,
+                    interval_lower=0.4,
+                    interval_upper=0.6,
+                    confidence=0.5,
+                    reasoning_summary="Test-only structured forecast.",
+                ),
+            )
+        if response_model is EvidenceGraphDraft:
+            return cast(T, EvidenceGraphDraft())
+        raise AssertionError(f"unexpected response model: {response_model}")
 
 
 def test_build_recommendation_config_carries_execution_settings(tmp_path: Path) -> None:
@@ -169,26 +225,15 @@ def test_init_db_is_explicit_and_idempotent(
     assert database_path.is_file()
 
 
-def test_live_forecast_cli_redirects_to_the_durable_workbench(
-    tmp_path: Path,
-    monkeypatch: MonkeyPatch,
-) -> None:
-    registry_path = tmp_path / "tools.toml"
-    registry_path.write_text("tools = []\n", encoding="utf-8")
-    settings = _settings(tmp_path=tmp_path, registry_path=registry_path)
-    monkeypatch.setattr(cli_main, "load_settings", lambda: settings)
+def test_public_cli_contains_only_owner_runtime_commands() -> None:
+    result = CliRunner().invoke(cli_main.app, ["--help"])
+    command = cast(TyperGroup, get_command(cli_main.app))
 
-    result = CliRunner().invoke(
-        cli_main.app,
-        ["forecast", "KXABC-26DEC31-T1"],
-    )
-
-    assert result.exit_code == 2
-    assert "Live forecasts must use the durable browser workbench" in result.output
-    assert "oracle gui" in result.output
+    assert result.exit_code == 0
+    assert set(command.commands) == {"doctor", "gui", "init-db"}
 
 
-def test_real_forecast_mode_blocks_smoke_test_components(
+def test_real_forecast_mode_reports_missing_runtime_requirements(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -198,16 +243,9 @@ def test_real_forecast_mode_blocks_smoke_test_components(
     registry_path.write_text("tools = []\n", encoding="utf-8")
     settings = _settings(tmp_path=tmp_path, registry_path=registry_path)
 
-    blockers = real_forecast_mode_blockers(
-        forecast_engine_choice=ForecastEngineChoice.DETERMINISTIC,
-        research_engine_choice=ResearchEngineChoice.DETERMINISTIC,
-        settings=settings,
-    )
+    blockers = real_forecast_mode_blockers(settings=settings)
 
     assert blockers == (
-        "forecasting engine is deterministic",
-        "research engine is deterministic",
-        "bootstrap research fallback is enabled",
         "no general research search tool is runnable",
         "missing Vertex project in llm.vertex_project, "
         "GOOGLE_VERTEX_PROJECT, or GOOGLE_CLOUD_PROJECT",
@@ -224,15 +262,10 @@ def test_real_forecast_mode_rejects_enabled_but_unregistered_live_tools(
     settings = _settings(
         tmp_path=tmp_path,
         registry_path=registry_path,
-        bootstrap_enabled=False,
         live_api_enabled=True,
     )
 
-    blockers = real_forecast_mode_blockers(
-        forecast_engine_choice=ForecastEngineChoice.LLM,
-        research_engine_choice=ResearchEngineChoice.LLM,
-        settings=settings,
-    )
+    blockers = real_forecast_mode_blockers(settings=settings)
 
     assert blockers == ("no general research search tool is runnable",)
 
@@ -267,15 +300,10 @@ cache_ttl_seconds = 300
     settings = _settings(
         tmp_path=tmp_path,
         registry_path=registry_path,
-        bootstrap_enabled=False,
         live_web_enabled=True,
     )
 
-    blockers = real_forecast_mode_blockers(
-        forecast_engine_choice=ForecastEngineChoice.LLM,
-        research_engine_choice=ResearchEngineChoice.LLM,
-        settings=settings,
-    )
+    blockers = real_forecast_mode_blockers(settings=settings)
 
     assert blockers == ()
 
@@ -302,15 +330,10 @@ cache_ttl_seconds = 300
     settings = _settings(
         tmp_path=tmp_path,
         registry_path=registry_path,
-        bootstrap_enabled=False,
         live_web_enabled=True,
     )
 
-    blockers = real_forecast_mode_blockers(
-        forecast_engine_choice=ForecastEngineChoice.LLM,
-        research_engine_choice=ResearchEngineChoice.LLM,
-        settings=settings,
-    )
+    blockers = real_forecast_mode_blockers(settings=settings)
 
     assert blockers == ("no general research search tool is runnable",)
 
@@ -462,7 +485,6 @@ def _settings(
     tmp_path: Path,
     registry_path: Path,
     agent_registry_path: Path | None = None,
-    bootstrap_enabled: bool = True,
     live_api_enabled: bool = False,
     live_web_enabled: bool = False,
 ) -> Settings:
@@ -472,7 +494,6 @@ def _settings(
         tools=ToolSettings(
             registry_path=registry_path,
             cache_dir=tmp_path / "tool-cache",
-            bootstrap_enabled=bootstrap_enabled,
             live_api_enabled=live_api_enabled,
             live_web_enabled=live_web_enabled,
         ),

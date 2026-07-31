@@ -55,7 +55,7 @@ from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
 from oracle.market.kalshi_client import KalshiClientError
-from oracle.market.urls import MarketIdentifierError, parse_market_identifier
+from oracle.market.urls import MarketIdentifierError
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.models import ArtifactRow, OperationKind, OperationStatus
@@ -256,18 +256,6 @@ def create_app(
             checks=checks,
             csrf_token=browser_security.csrf_token,
         )
-
-    @app.get("/api/v1/markets/parse")
-    async def parse_market(value: str) -> dict[str, str]:
-        try:
-            identifier = parse_market_identifier(value)
-        except MarketIdentifierError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {
-            "status": "ok",
-            "ticker": identifier.ticker,
-            "source": identifier.source,
-        }
 
     @app.get("/api/v1/runs")
     async def list_runs(

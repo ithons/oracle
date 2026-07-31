@@ -26,7 +26,6 @@ class StorageSettings(OracleModel):
 class ToolSettings(OracleModel):
     registry_path: Path = Path("config/tools.toml")
     cache_dir: Path = Path("data/tool-cache")
-    bootstrap_enabled: bool = True
     live_api_enabled: bool = False
     live_web_enabled: bool = False
     firecrawl_api_key_env: str = "FIRECRAWL_API_KEY"

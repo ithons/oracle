@@ -302,13 +302,12 @@ describe("API client", () => {
       agentId: "rates/researcher",
       phase: "blind_revision",
       domain: "macro policy",
-      bucketCount: 20,
       limit: 25,
       offset: 50,
     });
 
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      "/api/v1/evaluations/cohorts?bucket_count=20&limit=25&offset=50" +
+      "/api/v1/evaluations/cohorts?limit=25&offset=50" +
         `&cohort_id=${"a".repeat(64)}&target_kind=agent&agent_id=rates%2Fresearcher` +
         "&phase=blind_revision&domain=macro+policy",
     );

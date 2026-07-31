@@ -11,7 +11,6 @@ from oracle.core.types import (
     ForecastPhase,
     JsonValue,
     OracleModel,
-    PositiveFloat,
     Probability,
 )
 from oracle.orchestration.workflow import RunExecutionMode
@@ -284,19 +283,4 @@ class EvaluationCohortSummary(OracleModel):
             self.mean_paired_brier_delta_vs_market is None
         ):
             raise ValueError("paired Brier delta requires at least one paired forecast")
-        return self
-
-
-class CalibrationWeightAdvice(OracleModel):
-    evaluator_version: Literal[2] = EVALUATOR_VERSION
-    weights: dict[str, PositiveFloat]
-    supporting_forecast_count: int = Field(ge=0)
-    supporting_unique_market_count: int = Field(ge=0)
-    usage: Literal["advisory_only"] = "advisory_only"
-    auto_apply: Literal[False] = False
-
-    @model_validator(mode="after")
-    def supporting_counts_are_consistent(self) -> CalibrationWeightAdvice:
-        if self.supporting_unique_market_count > self.supporting_forecast_count:
-            raise ValueError("supporting unique market count cannot exceed forecast count")
         return self

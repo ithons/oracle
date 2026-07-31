@@ -336,7 +336,6 @@ class ForecastServiceMarketRunner:
         self.max_retries = settings.llm.max_retries
         self.firecrawl_enabled = (
             settings.tools.live_web_enabled
-            and not settings.tools.bootstrap_enabled
             and inputs.provider_routing.firecrawl_api_key is not None
         )
         self.runtime_blockers = paid_runtime_input_blockers(settings, inputs)
@@ -423,7 +422,6 @@ class ForecastServiceMarketRunner:
         response = await self._service.run(
             ForecastRequest(
                 market=resolved_ticker,
-                persist=True,
                 execution_mode=RunExecutionMode.EXPERIMENT,
                 telemetry_sink=self._telemetry_sink,
                 expected_config_fingerprint=self.runtime_config_fingerprint,
@@ -819,7 +817,7 @@ class EdgeAuditExperimentService:
         blockers = list(entry.validation_issues)
         blockers.extend(getattr(self._market_runner, "runtime_blockers", ()))
         if entry.valid and availability is None:
-            blockers.append("market availability has not been verified")
+            blockers.append("market availability has not been checked")
         elif availability is not None:
             blockers.extend(
                 f"{market.ticker}: {market.blocker or 'market is unavailable'}"
@@ -880,7 +878,7 @@ class EdgeAuditExperimentService:
             firecrawl_scrape_request_ceiling=scrape_requests,
             firecrawl_credit_ceiling=firecrawl_credits,
             confirmation_text=(
-                f"This basket can make {gemini_calls} Gemini logical generation calls "
+                f"This campaign can make {gemini_calls} Gemini logical generation calls "
                 f"({gemini_calls * (self._market_runner.max_retries + 1)} provider "
                 f"HTTP attempts including retries), {search_requests} Firecrawl "
                 f"searches, and {scrape_requests} Firecrawl scrapes, using at most "
@@ -909,7 +907,7 @@ def _authorized_contract_fingerprints(
     actual_tickers = tuple(market.ticker for market in preflight.market_availability)
     if expected_tickers != actual_tickers:
         raise ExperimentAuthorizationChangedError(
-            "experiment market contracts do not match the authorized basket"
+            "experiment market contracts do not match the authorized market set"
         )
     contracts: list[tuple[str, str]] = []
     for market in preflight.market_availability:
@@ -1249,7 +1247,7 @@ def _attach_incomplete_usage_receipt(
                 verified_traces.append(trace)
         except Exception as load_error:
             logger.warning(
-                "Could not load the verified experiment usage trace for %s after %s.",
+                "Could not load the integrity-checked experiment usage trace for %s after %s.",
                 spec.ticker,
                 type(load_error).__name__,
             )
@@ -1380,7 +1378,7 @@ def _validate_market_execution(
 def _config_issues(config: EdgeAuditExperimentConfig) -> tuple[str, ...]:
     issues: list[str] = []
     if config.min_valid_markets > len(config.markets):
-        issues.append("min_valid_markets exceeds the experiment basket size")
+        issues.append("min_valid_markets exceeds the experiment market count")
     if config.output_dir.is_absolute() or ".." in config.output_dir.parts:
         issues.append("experiment output_dir must be repository-relative")
     return tuple(issues)

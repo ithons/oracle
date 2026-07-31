@@ -110,7 +110,7 @@ export function ExperimentsPage() {
     if (csrfToken === undefined) {
       setInspection({
         status: "error",
-        message: "System readiness must finish before Oracle can verify this basket.",
+        message: "System readiness must finish before Oracle can check this campaign.",
       });
       return;
     }
@@ -149,7 +149,7 @@ export function ExperimentsPage() {
         setInspection({
           status: "error",
           message:
-            error instanceof Error ? error.message : "Oracle could not verify this experiment.",
+            error instanceof Error ? error.message : "Oracle could not check this experiment.",
         });
       }
     } finally {
@@ -226,7 +226,7 @@ export function ExperimentsPage() {
         <div>
           <h1>Experiment workbench</h1>
           <p>
-            Inspect a repository-owned basket, verify every live market, and authorize a fixed
+            Inspect a repository-owned campaign, check every live market, and authorize a fixed
             ceiling for Gemini and Firecrawl before any experiment work is queued.
           </p>
         </div>
@@ -242,7 +242,7 @@ export function ExperimentsPage() {
             <div>
               <h2 id="experiment-catalog-heading">Read-only catalog</h2>
               <p className="section-description">
-                Basket definitions come only from versioned experiment configuration. This
+                Campaign definitions come only from versioned experiment configuration. This
                 interface cannot add markets or alter weights.
               </p>
             </div>
@@ -284,7 +284,7 @@ export function ExperimentsPage() {
         <section className="experiment-inspection-panel" aria-labelledby="experiment-inspection-heading">
           <div className="section-heading">
             <div>
-              <h2 id="experiment-inspection-heading">Basket authorization</h2>
+              <h2 id="experiment-inspection-heading">Campaign authorization</h2>
               <p className="section-description">
                 Preflight checks current market availability and seals the exact provider budget.
               </p>
@@ -297,7 +297,7 @@ export function ExperimentsPage() {
 
           {selected === null && (
             <EmptyState
-              title="Select a basket"
+              title="Select a campaign"
               detail="Choose one catalog entry to inspect its immutable market list and cost boundary."
             />
           )}
@@ -309,7 +309,7 @@ export function ExperimentsPage() {
               disabled={launching}
             />
           )}
-          {inspection.status === "checking" && <LoadingState label="Verifying live experiment basket" />}
+          {inspection.status === "checking" && <LoadingState label="Checking live campaign markets" />}
           {inspection.status === "error" && (
             <div className="state-panel state-panel-error" role="alert">
               <span className="fault-mark" aria-hidden="true">!</span>
@@ -337,7 +337,7 @@ export function ExperimentsPage() {
           <span className="eyebrow">Irreversible spend gate</span>
           <h2 id="experiment-launch-heading">Queue exact authorization</h2>
           <p>
-            Oracle re-verifies the catalog fingerprint, market basket, agent roster, and cost
+            Oracle rechecks the catalog fingerprint, market set, agent roster, and cost
             authorization before execution. A changed boundary expires this approval.
           </p>
         </div>
@@ -347,7 +347,7 @@ export function ExperimentsPage() {
           disabled={!launchReady}
           onClick={() => void launchExperiment()}
         >
-          {launching ? "Queuing experiment" : "Launch confirmed basket"}
+          {launching ? "Queuing experiment" : "Launch confirmed campaign"}
         </button>
         {launchError !== null && <p className="inline-error" role="alert">{launchError}</p>}
         {createdOperation !== null && (
@@ -416,7 +416,7 @@ function ExperimentSpecimen({
         <code>{experiment.catalog_id}</code>
       </header>
       <dl className="experiment-definition-facts">
-        <Fact label="Basket size" value={String(experiment.basket_size)} />
+        <Fact label="Market count" value={String(experiment.basket_size)} />
         <Fact label="Minimum valid" value={experiment.min_valid_markets === null ? "Not set" : String(experiment.min_valid_markets)} />
         <Fact label="Config fingerprint" value={experiment.config_fingerprint ?? "Unavailable"} code />
       </dl>
@@ -438,7 +438,7 @@ function ExperimentSpecimen({
           onClick={onInspect}
           disabled={checking || disabled}
         >
-          {checking ? "Verifying basket" : "Run live preflight"}
+          {checking ? "Checking campaign" : "Run live preflight"}
         </button>
         <p>Preflight reads market availability but does not call Gemini or Firecrawl.</p>
       </div>
@@ -475,13 +475,13 @@ function ExperimentAuthorization({
       <section className={preflight.ready ? "cost-seal" : "cost-seal cost-seal-blocked"} aria-labelledby="cost-seal-heading">
         <header>
           <div>
-            <span>Verified live ceiling</span>
+            <span>Checked live ceiling</span>
             <h3 id="cost-seal-heading">{preflight.ready ? "Ready for confirmation" : "Preflight blocked"}</h3>
           </div>
           <StatusPill status={preflight.ready ? "ready" : "blocked"} />
         </header>
         <dl className="cost-ledger">
-          <Fact label="Markets verified" value={`${preflight.verified_market_count}/${preflight.markets.length}`} />
+          <Fact label="Markets available" value={`${preflight.verified_market_count}/${preflight.markets.length}`} />
           <Fact label="Gemini logical calls" value={String(preflight.gemini_call_ceiling)} />
           <Fact label="Provider HTTP attempts" value={String(preflight.gemini_provider_request_ceiling)} />
           <Fact label="Firecrawl searches" value={String(preflight.firecrawl_search_request_ceiling)} />
@@ -509,10 +509,10 @@ function ExperimentAuthorization({
         )}
       </section>
 
-      <section className="verified-basket" aria-labelledby="verified-basket-heading">
+      <section className="checked-market-set" aria-labelledby="checked-market-set-heading">
         <div className="section-heading">
           <div>
-            <h3 id="verified-basket-heading">Exact basket</h3>
+            <h3 id="checked-market-set-heading">Authorized market set</h3>
             <p className="section-description">Order and ticker identity are part of the authorization.</p>
           </div>
           <span>{preflight.verified_market_count} available</span>
@@ -523,7 +523,7 @@ function ExperimentAuthorization({
             const available = availability?.available === true;
             return (
               <li key={market.ticker}>
-                <span className="basket-index" aria-hidden="true">
+                <span className="market-set-index" aria-hidden="true">
                   {String(index + 1).padStart(2, "0")}
                 </span>
                 <div>
@@ -535,7 +535,7 @@ function ExperimentAuthorization({
                     )}
                   {availability?.blocker !== null && availability?.blocker !== undefined && <small>{availability.blocker}</small>}
                 </div>
-                <StatusPill status={available ? "verified" : "blocked"} />
+                <StatusPill status={available ? "checked" : "blocked"} />
               </li>
             );
           })}

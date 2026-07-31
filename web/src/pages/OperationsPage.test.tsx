@@ -7,7 +7,7 @@ import { RouterProvider } from "../utils/router";
 import { OperationsPage } from "./OperationsPage";
 
 describe("OperationsPage", () => {
-  it("renders every status on a truthful paginated ledger", async () => {
+  it("renders every status on a complete paginated ledger", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
       const url = String(input);
       if (url.endsWith("/system/readiness")) {

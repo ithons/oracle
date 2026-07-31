@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable
 from dataclasses import replace
@@ -23,6 +24,7 @@ from oracle.config import (
 )
 from oracle.core.types import ForecastPhase, JsonValue, VisibilityPhase
 from oracle.llm.provider import LLMCallRecord
+from oracle.market.kalshi_client import parse_kalshi_market
 from oracle.market.liveness import MarketLivenessError
 from oracle.market.schemas import ForecastQuestion, KalshiMarket, MarketStatus
 from oracle.observability.telemetry import InMemoryTelemetrySink, StageTelemetryEvent
@@ -37,6 +39,7 @@ from oracle.orchestration.workflow import (
     OracleWorkflow,
     RunExecutionMode,
 )
+from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.manifest import ImplementationIdentityCheck, build_run_config_snapshot
 from oracle.persistence.models import ForecastRunRow, LLMCallRow, RunStageRow, ToolCallRow
 from oracle.persistence.repositories import build_config_hash
@@ -47,80 +50,19 @@ from oracle.persistence.session import (
     session_scope,
 )
 from oracle.research.schemas import ResearchPlan
-from oracle.runtime_inputs import RuntimeInputs
+from oracle.research.source_cache import SourceCache
+from oracle.runtime_inputs import RuntimeInputs, capture_runtime_inputs
 from oracle.services import forecasting as forecasting_service
 from oracle.services.forecasting import (
     ForecastRequest,
     ForecastRequestError,
     ForecastRunConflictError,
     ForecastService,
+    PreparedForecast,
+    start_persisted_run,
 )
 from oracle.services.readiness import ReadinessService
 from oracle.tools.schemas import ToolExecutionResult, ToolRequest, ToolResultPayload
-
-
-async def test_forecast_service_runs_smoke_test_without_cli(tmp_path: Path) -> None:
-    telemetry = InMemoryTelemetrySink()
-    response = await ForecastService(_settings(tmp_path)).run(
-        ForecastRequest(
-            market="KXABC-26DEC31-T1",
-            market_json=Path("tests/fixtures/kalshi_market.json"),
-            smoke_test=True,
-            telemetry_sink=telemetry,
-        )
-    )
-
-    assert response.market_ticker == "KXABC-26DEC31-T1"
-    assert response.run_id is None
-    assert not response.persisted
-    assert response.result.question.market_ticker == response.market_ticker
-    assert response.result.stage_events == telemetry.events
-    assert telemetry.events[-1].stage_name == "recommendation"
-    assert telemetry.events[-1].status == "completed"
-
-
-async def test_forecast_service_rejects_mismatched_fixture(tmp_path: Path) -> None:
-    with pytest.raises(ForecastRequestError, match="does not match requested"):
-        await ForecastService(_settings(tmp_path)).run(
-            ForecastRequest(
-                market="KXOTHER-26DEC31-T1",
-                market_json=Path("tests/fixtures/kalshi_market.json"),
-                smoke_test=True,
-            )
-        )
-
-
-async def test_forecast_service_rejects_second_fetch_contract_drift_before_research(
-    tmp_path: Path,
-) -> None:
-    telemetry = InMemoryTelemetrySink()
-    validation_calls = 0
-
-    def validate_authorized_question(question: object) -> None:
-        nonlocal validation_calls
-        validation_calls += 1
-        title = getattr(question, "title", None)
-        if title != "Previously authorized title":
-            raise ForecastRequestError("live market contract changed after provider authorization")
-
-    with pytest.raises(ForecastRequestError, match="market contract changed"):
-        await ForecastService(_settings(tmp_path)).run(
-            ForecastRequest(
-                market="KXABC-26DEC31-T1",
-                market_json=Path("tests/fixtures/kalshi_market.json"),
-                smoke_test=True,
-                telemetry_sink=telemetry,
-                question_validator=validate_authorized_question,
-            )
-        )
-
-    assert validation_calls == 1
-    completed = [event.stage_name for event in telemetry.events if event.status == "completed"]
-    failed = [event for event in telemetry.events if event.status == "failed"]
-    assert completed == ["market_ingestion", "question_compilation"]
-    assert len(failed) == 1
-    assert failed[0].stage_name == "question_authorization"
-    assert not any(event.stage_name == "research_planning" for event in telemetry.events)
 
 
 @pytest.mark.parametrize(
@@ -266,14 +208,6 @@ def test_forecast_request_allows_only_explicit_live_or_experiment_modes() -> Non
 
     assert forecasting_service._request_execution_mode(default) is RunExecutionMode.LIVE
     assert forecasting_service._request_execution_mode(experiment) is RunExecutionMode.EXPERIMENT
-    with pytest.raises(ForecastRequestError, match="non-smoke"):
-        forecasting_service._request_execution_mode(
-            ForecastRequest(
-                market="KXABC-26DEC31-T1",
-                smoke_test=True,
-                execution_mode=RunExecutionMode.EXPERIMENT,
-            )
-        )
     with pytest.raises(ForecastRequestError, match="live or experiment"):
         forecasting_service._request_execution_mode(
             ForecastRequest(
@@ -286,20 +220,6 @@ def test_forecast_request_allows_only_explicit_live_or_experiment_modes() -> Non
 def test_forecast_service_rejects_unbound_live_provider_work(tmp_path: Path) -> None:
     with pytest.raises(ForecastRequestError, match="exact authorized configuration"):
         ForecastService(_settings(tmp_path)).prepare(ForecastRequest(market="KXABC-26DEC31-T1"))
-
-
-def test_forecast_service_rejects_local_market_payload_for_paid_work(
-    tmp_path: Path,
-) -> None:
-    with pytest.raises(ForecastRequestError, match="caller-supplied market payload"):
-        ForecastService(_settings(tmp_path)).prepare(
-            ForecastRequest(
-                market="KXABC-26DEC31-T1",
-                market_json=Path("tests/fixtures/kalshi_market.json"),
-                persist=True,
-                expected_config_fingerprint="c" * 64,
-            )
-        )
 
 
 def test_forecast_service_rejects_source_drift_before_paid_setup(
@@ -322,20 +242,70 @@ def test_forecast_service_rejects_source_drift_before_paid_setup(
         ForecastService(_settings(tmp_path)).prepare(
             ForecastRequest(
                 market="KXABC-26DEC31-T1",
-                persist=True,
                 expected_config_fingerprint="c" * 64,
             )
         )
 
 
-def test_prepare_reuses_caller_supplied_running_run_id(tmp_path: Path) -> None:
+async def test_forecast_service_rejects_contract_drift_before_research() -> None:
+    validation_calls = 0
+
+    class CountingResearchEngine(DeterministicResearchEngine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.plan_calls = 0
+
+        async def plan(self, question: ForecastQuestion) -> ResearchPlan:
+            self.plan_calls += 1
+            return await super().plan(question)
+
+    def reject_changed_question(question: ForecastQuestion) -> None:
+        nonlocal validation_calls
+        validation_calls += 1
+        raise ForecastRequestError(
+            f"live market contract changed after provider authorization: {question.title}"
+        )
+
+    market = KalshiMarket(
+        ticker="KXABC-26DEC31-T1",
+        title="Will the event happen?",
+        rules_primary="Resolves Yes if the event happens.",
+        settlement_sources=("Official source",),
+        status=MarketStatus.ACTIVE,
+    )
+    research = CountingResearchEngine()
+    workflow = OracleWorkflow(
+        market_client=StaticMarketClient(market),
+        research_engine=research,
+        forecasting_engine=DeterministicForecastingEngine(),
+        execution_mode=RunExecutionMode.LIVE,
+        question_validator=reject_changed_question,
+    )
+
+    with pytest.raises(ForecastRequestError, match="market contract changed"):
+        await workflow.run(market.ticker)
+
+    assert validation_calls == 1
+    completed = [
+        event.stage_name for event in workflow.stage_events if event.status == "completed"
+    ]
+    failed = [event for event in workflow.stage_events if event.status == "failed"]
+    assert completed == ["market_ingestion", "market_liveness", "question_compilation"]
+    assert len(failed) == 1
+    assert failed[0].stage_name == "question_authorization"
+    assert research.plan_calls == 0
+
+
+def test_prepare_reuses_caller_supplied_running_run_id(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
     settings = _persistent_settings(tmp_path)
-    service = ForecastService(settings)
+    config_fingerprint = _stub_live_preparation(settings, monkeypatch)
+    service = _AuthorizedForecastService(settings)
     request = ForecastRequest(
         market="KXABC-26DEC31-T1",
-        market_json=Path("tests/fixtures/kalshi_market.json"),
-        persist=True,
-        smoke_test=True,
+        expected_config_fingerprint=config_fingerprint,
     )
 
     first = service.prepare(request, run_id="run:operation-1")
@@ -383,6 +353,7 @@ def test_prepare_terminalizes_config_drift_during_runtime_construction(
     monkeypatch: MonkeyPatch,
 ) -> None:
     settings = _persistent_settings(tmp_path)
+    config_fingerprint = _stub_live_preparation(settings, monkeypatch)
     snapshot_calls = 0
 
     def snapshot_then_change_config(
@@ -410,17 +381,16 @@ def test_prepare_terminalizes_config_drift_during_runtime_construction(
         return snapshot
 
     monkeypatch.setattr(
-        "oracle.services.forecasting.build_run_config_snapshot",
+        forecasting_service,
+        "build_run_config_snapshot",
         snapshot_then_change_config,
     )
 
     with pytest.raises(ForecastRequestError, match="changed while preparing"):
-        ForecastService(settings).prepare(
+        _AuthorizedForecastService(settings).prepare(
             ForecastRequest(
                 market="KXABC-26DEC31-T1",
-                market_json=Path("tests/fixtures/kalshi_market.json"),
-                persist=True,
-                smoke_test=True,
+                expected_config_fingerprint=config_fingerprint,
             ),
             run_id="run:preparation-drift",
         )
@@ -439,6 +409,7 @@ def test_prepare_announces_run_before_later_setup_failure(
     monkeypatch: MonkeyPatch,
 ) -> None:
     settings = _persistent_settings(tmp_path)
+    config_fingerprint = _stub_live_preparation(settings, monkeypatch)
     started: list[str] = []
 
     def fail_engine(*args: object, **kwargs: object) -> None:
@@ -448,12 +419,10 @@ def test_prepare_announces_run_before_later_setup_failure(
     monkeypatch.setattr(forecasting_service, "build_forecasting_engine", fail_engine)
 
     with pytest.raises(RuntimeError, match="engine setup failed"):
-        ForecastService(settings).prepare(
+        _AuthorizedForecastService(settings).prepare(
             ForecastRequest(
                 market="KXABC-26DEC31-T1",
-                market_json=Path("tests/fixtures/kalshi_market.json"),
-                persist=True,
-                smoke_test=True,
+                expected_config_fingerprint=config_fingerprint,
             ),
             run_id="run:prepare-failure",
             on_run_started=started.append,
@@ -481,6 +450,9 @@ def test_prepare_does_not_mask_setup_error_when_failure_trace_write_fails(
     class FailureTracePersistenceError(RuntimeError):
         pass
 
+    settings = _persistent_settings(tmp_path)
+    config_fingerprint = _stub_live_preparation(settings, monkeypatch)
+
     def fail_engine(*args: object, **kwargs: object) -> None:
         del args, kwargs
         raise PreparationError("sensitive preparation detail")
@@ -498,12 +470,10 @@ def test_prepare_does_not_mask_setup_error_when_failure_trace_write_fails(
     caplog.set_level(logging.ERROR, logger="oracle.services.forecasting")
 
     with pytest.raises(PreparationError, match="sensitive preparation detail"):
-        ForecastService(_persistent_settings(tmp_path)).prepare(
+        _AuthorizedForecastService(settings).prepare(
             ForecastRequest(
                 market="KXABC-26DEC31-T1",
-                market_json=Path("tests/fixtures/kalshi_market.json"),
-                persist=True,
-                smoke_test=True,
+                expected_config_fingerprint=config_fingerprint,
             ),
             run_id="run:prepare-double-failure",
         )
@@ -517,20 +487,13 @@ def test_prepare_does_not_mask_setup_error_when_failure_trace_write_fails(
 
 async def test_execute_persists_cancelled_run_failure(
     tmp_path: Path,
-    monkeypatch: MonkeyPatch,
 ) -> None:
     settings = _persistent_settings(tmp_path)
-    monkeypatch.setattr(forecasting_service, "OracleWorkflow", BlockingWorkflow)
-    service = ForecastService(settings)
-    prepared = service.prepare(
-        ForecastRequest(
-            market="KXABC-26DEC31-T1",
-            market_json=Path("tests/fixtures/kalshi_market.json"),
-            persist=True,
-            smoke_test=True,
-        ),
+    service, prepared = _prepared_forecast(
+        settings,
         run_id="run:cancelled-operation",
     )
+    prepared = replace(prepared, workflow=cast(OracleWorkflow, BlockingWorkflow()))
 
     task = asyncio.create_task(service.execute(prepared))
     await asyncio.sleep(0)
@@ -570,14 +533,8 @@ async def test_execute_does_not_mask_workflow_error_when_failure_trace_write_fai
         raise FailureTracePersistenceError("sensitive persistence detail")
 
     settings = _persistent_settings(tmp_path)
-    service = ForecastService(settings)
-    prepared = service.prepare(
-        ForecastRequest(
-            market="KXABC-26DEC31-T1",
-            market_json=Path("tests/fixtures/kalshi_market.json"),
-            persist=True,
-            smoke_test=True,
-        ),
+    service, prepared = _prepared_forecast(
+        settings,
         run_id="run:workflow-double-failure",
     )
     prepared = replace(prepared, workflow=cast(OracleWorkflow, FailingWorkflow()))
@@ -611,17 +568,11 @@ async def test_execute_does_not_mask_cancellation_when_failure_trace_write_fails
         raise FailureTracePersistenceError("sensitive persistence detail")
 
     settings = _persistent_settings(tmp_path)
-    monkeypatch.setattr(forecasting_service, "OracleWorkflow", BlockingWorkflow)
-    service = ForecastService(settings)
-    prepared = service.prepare(
-        ForecastRequest(
-            market="KXABC-26DEC31-T1",
-            market_json=Path("tests/fixtures/kalshi_market.json"),
-            persist=True,
-            smoke_test=True,
-        ),
+    service, prepared = _prepared_forecast(
+        settings,
         run_id="run:cancel-double-failure",
     )
+    prepared = replace(prepared, workflow=cast(OracleWorkflow, BlockingWorkflow()))
     monkeypatch.setattr(
         forecasting_service,
         "persist_forecast_failure",
@@ -646,14 +597,8 @@ async def test_execute_persists_completed_trace_when_result_persistence_fails(
     monkeypatch: MonkeyPatch,
 ) -> None:
     settings = _persistent_settings(tmp_path)
-    service = ForecastService(settings)
-    prepared = service.prepare(
-        ForecastRequest(
-            market="KXABC-26DEC31-T1",
-            market_json=Path("tests/fixtures/kalshi_market.json"),
-            persist=True,
-            smoke_test=True,
-        ),
+    service, prepared = _prepared_forecast(
+        settings,
         run_id="run:result-persistence-failure",
     )
     prepared = replace(
@@ -717,14 +662,8 @@ async def test_execute_preserves_committed_result_when_persistence_raises_after_
     monkeypatch: MonkeyPatch,
 ) -> None:
     settings = _persistent_settings(tmp_path)
-    service = ForecastService(settings)
-    prepared = service.prepare(
-        ForecastRequest(
-            market="KXABC-26DEC31-T1",
-            market_json=Path("tests/fixtures/kalshi_market.json"),
-            persist=True,
-            smoke_test=True,
-        ),
+    service, prepared = _prepared_forecast(
+        settings,
         run_id="run:committed-result",
     )
     real_persist_result = cast(
@@ -763,14 +702,8 @@ async def test_execute_does_not_mask_result_error_when_failure_trace_write_fails
         pass
 
     settings = _persistent_settings(tmp_path)
-    service = ForecastService(settings)
-    prepared = service.prepare(
-        ForecastRequest(
-            market="KXABC-26DEC31-T1",
-            market_json=Path("tests/fixtures/kalshi_market.json"),
-            persist=True,
-            smoke_test=True,
-        ),
+    service, prepared = _prepared_forecast(
+        settings,
         run_id="run:double-persistence-failure",
     )
 
@@ -812,7 +745,6 @@ def _settings(tmp_path: Path) -> Settings:
         tools=ToolSettings(
             registry_path=registry_path,
             cache_dir=tmp_path / "tool-cache",
-            bootstrap_enabled=True,
         ),
         kalshi=KalshiSettings(
             base_url="https://kalshi.test/trade-api/v2",
@@ -829,6 +761,123 @@ def _persistent_settings(tmp_path: Path) -> Settings:
             "database": DatabaseSettings(url=f"sqlite+pysqlite:///{tmp_path / 'oracle.sqlite3'}")
         }
     )
+
+
+class _AuthorizedForecastService(ForecastService):
+    def _validate_paid_operation(
+        self,
+        request: ForecastRequest,
+        *,
+        market_ticker: str,
+        execution_mode: RunExecutionMode,
+        requested_run_id: str | None,
+        require_link: bool,
+    ) -> Callable[[ForecastQuestion], None]:
+        del market_ticker, execution_mode, requested_run_id, require_link
+        return request.question_validator or (lambda _question: None)
+
+
+def _stub_live_preparation(settings: Settings, monkeypatch: MonkeyPatch) -> str:
+    original_capture = capture_runtime_inputs
+
+    def capture_without_credentials(
+        runtime_settings: Settings,
+        *,
+        bind_vertex_credentials: bool = False,
+    ) -> RuntimeInputs:
+        del bind_vertex_credentials
+        return original_capture(runtime_settings, bind_vertex_credentials=False)
+
+    monkeypatch.setattr(
+        forecasting_service,
+        "validate_real_forecast_mode",
+        lambda **kwargs: None,
+    )
+    monkeypatch.setattr(
+        forecasting_service,
+        "paid_runtime_input_blockers",
+        lambda *args, **kwargs: (),
+    )
+    monkeypatch.setattr(
+        forecasting_service,
+        "capture_runtime_inputs",
+        capture_without_credentials,
+    )
+    monkeypatch.setattr(
+        forecasting_service,
+        "build_llm_client",
+        lambda *args, **kwargs: object(),
+    )
+    monkeypatch.setattr(
+        forecasting_service,
+        "build_market_client",
+        lambda *args, **kwargs: StaticMarketClient(_fixture_market()),
+    )
+    monkeypatch.setattr(
+        forecasting_service,
+        "build_research_engine",
+        lambda *args, **kwargs: DeterministicResearchEngine(),
+    )
+    monkeypatch.setattr(
+        forecasting_service,
+        "build_forecasting_engine",
+        lambda *args, **kwargs: DeterministicForecastingEngine(),
+    )
+    runtime_inputs = capture_without_credentials(settings)
+    snapshot = build_run_config_snapshot(
+        settings,
+        execution_mode=RunExecutionMode.LIVE,
+        runtime_inputs=runtime_inputs,
+    )
+    return build_config_hash(snapshot)
+
+
+def _prepared_forecast(
+    settings: Settings,
+    *,
+    run_id: str,
+) -> tuple[ForecastService, PreparedForecast]:
+    market = _fixture_market()
+    blob_store = BlobStore(settings.storage.blob_dir)
+    market_client = StaticMarketClient(market)
+    execution_mode = RunExecutionMode.REPLAY
+    snapshot = build_run_config_snapshot(settings, execution_mode=execution_mode)
+    run_start = start_persisted_run(
+        settings=settings,
+        market_ticker=market.ticker,
+        run_id=run_id,
+        execution_mode=execution_mode,
+        config_snapshot=snapshot,
+    )
+    request = ForecastRequest(
+        market=market.ticker,
+        expected_config_fingerprint=run_start.config_hash,
+    )
+    workflow = OracleWorkflow(
+        market_client=market_client,
+        research_engine=DeterministicResearchEngine(
+            source_cache=SourceCache(blob_store),
+        ),
+        forecasting_engine=DeterministicForecastingEngine(),
+        execution_mode=execution_mode,
+    )
+    return _AuthorizedForecastService(settings), PreparedForecast(
+        request=request,
+        market_ticker=market.ticker,
+        execution_mode=execution_mode,
+        blob_store=blob_store,
+        market_client=market_client,
+        workflow=workflow,
+        llm_client=None,
+        run_id=run_start.run_id,
+        run_created=run_start.created,
+    )
+
+
+def _fixture_market() -> KalshiMarket:
+    payload = json.loads(Path("tests/fixtures/kalshi_market.json").read_text(encoding="utf-8"))
+    assert isinstance(payload, dict)
+    return parse_kalshi_market(payload)
 
 
 class BlockingWorkflow:

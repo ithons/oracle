@@ -134,8 +134,8 @@ export function OutcomesPage() {
         <div>
           <h1>Outcome register</h1>
           <p>
-            Reconcile finalized markets with immutable provider observations. Accepted truth is
-            always tied to the exact observation that established it.
+            Reconcile finalized markets with immutable provider observations. Each accepted outcome
+            is tied to the exact observation that established it.
           </p>
         </div>
         <div className="route-status">
@@ -147,7 +147,7 @@ export function OutcomesPage() {
       <section className="outcome-sync-bench" aria-labelledby="outcome-sync-heading">
         <div className="section-heading">
           <div>
-            <h2 id="outcome-sync-heading">Sync resolution truth</h2>
+            <h2 id="outcome-sync-heading">Sync market resolutions</h2>
             <p className="section-description">
               The ceiling limits new Kalshi outcome requests. Oracle may also repair up to the
               same number of previously observed markets without additional provider requests.
@@ -214,7 +214,7 @@ export function OutcomesPage() {
       <section className="instrument-section" aria-labelledby="accepted-outcomes-heading">
         <div className="section-heading">
           <div>
-            <h2 id="accepted-outcomes-heading">Market truth</h2>
+            <h2 id="accepted-outcomes-heading">Accepted outcomes</h2>
             <p className="section-description">
               Accepted outcomes and the latest observation for each tracked market.
             </p>
@@ -242,7 +242,7 @@ export function OutcomesPage() {
               statusOffset > 0
                 ? "Return to the previous page. No fallback or repeated records are shown."
                 : "Start a sync to observe unresolved markets. " +
-                  "Oracle does not create manual truth records."
+                  "Oracle does not accept manually entered outcomes."
             }
           />
         )}
@@ -401,8 +401,8 @@ function OutcomeMarketRecord({
           <StatusPill status={market.accepted === null ? "unresolved" : "accepted"} />
         </header>
         <div className="outcome-market-grid">
-          <section aria-label={`Accepted truth for ${market.market_ticker}`}>
-            <span className="record-kicker">Accepted truth</span>
+          <section aria-label={`Accepted outcome for ${market.market_ticker}`}>
+            <span className="record-kicker">Accepted outcome</span>
             {market.accepted === null ? (
               <p className="outcome-unresolved">Not accepted</p>
             ) : (

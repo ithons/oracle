@@ -21,7 +21,7 @@ the blind aggregate is locked.
 - `persistence` stores immutable run graphs, provider traces, content-addressed artifacts, durable
   operations, accepted outcomes, observations, and evaluation records in SQLite.
 - `evaluation` derives manifested targets from accepted outcomes, records scored or excluded v2
-  evaluations, summarizes truthful cohorts, and runs deterministic dataset replay.
+  evaluations, summarizes provenance-separated cohorts, and runs deterministic dataset replay.
 - `services` owns forecast, outcome, replay, experiment, readiness, and execution boundaries.
 - `api` exposes a loopback-only operation and inspection surface with Host, origin, CSRF, and
   content-security enforcement.
@@ -38,15 +38,15 @@ Startup marks abandoned work interrupted instead of pretending it completed.
 Paid operations require an explicit fresh confirmation. Forecast requests bind the exact market
 contract, prompt and tool configuration, agent roster, model, retry count, Gemini call and HTTP
 attempt ceilings, Firecrawl request and credit ceilings, authorization fingerprint, and full
-preflight hash. Experiment requests additionally bind the exact basket. Execution rechecks these
+preflight hash. Experiment requests additionally bind the exact market set. Execution rechecks these
 facts before the first paid call. Gemini ceilings do not claim a token or dollar limit. Exact
 idempotent replays return the original operation even if readiness later changes; new work remains
 blocked.
 
-## Truth and Evaluation
+## Outcomes and Evaluation
 
 An accepted outcome must point to the immutable Kalshi observation that established it. Provider
-payloads are stored by SHA-256, and conflicting truth cannot overwrite an accepted record. Outcome
+payloads are stored by SHA-256, and conflicting outcomes cannot overwrite an accepted record. Outcome
 repair revalidates stored artifacts before deriving any missing evaluation.
 
 Evaluation schema v2 emits every manifested target: each agent at blind, blind revision, and
@@ -67,7 +67,7 @@ roots and reject cross-root catalog ID collisions. Preflight checks every exact 
 and computes worst-case Gemini calls, HTTP attempts, and Firecrawl credits. Any unavailable
 market, stale config, changed roster, or changed authorization blocks execution. Each market is
 persisted immediately. Before success, Oracle rebuilds every record and observed provider usage
-from the forecast traces, verifies the exact basket partition and ceilings, and registers only a
+from the forecast traces, checks the exact market-set partition and ceilings, and registers only a
 content-addressed summary. Partial failures remain explicit.
 
 ## Remaining Scientific Requirement

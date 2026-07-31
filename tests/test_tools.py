@@ -19,7 +19,6 @@ from oracle.research.schemas import (
     SourcePriority,
 )
 from oracle.research.source_cache import SourceCache, SourceDocument
-from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache, ToolCacheIntegrityError
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.kalshi import KalshiMarketMetadataTool
@@ -31,6 +30,7 @@ from oracle.tools.schemas import (
     ToolResultPayload,
 )
 from oracle.tools.web import FirecrawlScrapeTool, FirecrawlSearchTool, WebToolError
+from tests.support.research_tool import SyntheticResearchTool
 
 
 def test_tool_registry_loads_config_and_enforces_visibility() -> None:
@@ -340,7 +340,7 @@ async def test_research_engine_uses_tool_executor_cache(tmp_path: Path) -> None:
     )
     executor = ToolExecutor(
         registry=ToolRegistry((spec,)),
-        tools=(BootstrapResearchTool(spec),),
+        tools=(SyntheticResearchTool(spec),),
         cache=LocalToolCache(
             root=tmp_path / "tool-cache",
             blob_store=BlobStore(tmp_path / "tool-blobs"),
@@ -367,7 +367,7 @@ async def test_research_engine_uses_tool_executor_cache(tmp_path: Path) -> None:
     second = await engine.gather(plan)
 
     assert first.claims[0].text == (
-        "Synthetic smoke-test evidence only; no live source was queried: Find current evidence."
+        "Synthetic test evidence only; no live source was queried: Find current evidence."
     )
     assert first.fetches[0].metadata["tool_cache_hit"] is False
     assert second.fetches[0].metadata["tool_cache_hit"] is True

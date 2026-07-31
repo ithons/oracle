@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import math
+from typing import Final, Literal
 
 from oracle.core.probability import clamp_probability
+
+CALIBRATION_BUCKET_COUNT: Final[Literal[10]] = 10
 
 
 def brier_score(probability: float, outcome: bool) -> float:
@@ -16,10 +19,8 @@ def log_loss(probability: float, outcome: bool) -> float:
     return -math.log(observed_probability)
 
 
-def calibration_bucket(probability: float, bucket_count: int = 10) -> int:
-    if bucket_count <= 0:
-        raise ValueError("bucket_count must be positive")
+def calibration_bucket(probability: float) -> int:
     p = min(1.0, max(0.0, probability))
     if p == 1.0:
-        return bucket_count - 1
-    return int(p * bucket_count)
+        return CALIBRATION_BUCKET_COUNT - 1
+    return int(p * CALIBRATION_BUCKET_COUNT)

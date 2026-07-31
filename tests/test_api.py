@@ -126,15 +126,10 @@ def test_api_v1_returns_explicit_errors_for_missing_and_invalid_inputs() -> None
         missing_run = client.get("/api/v1/runs/missing")
         missing_market = client.get("/api/v1/markets/KXMISSING/runs")
         invalid_limit = client.get("/api/v1/runs", params={"limit": 0})
-        invalid_market = client.get(
-            "/api/v1/markets/parse",
-            params={"value": "https://example.com/foo"},
-        )
 
     assert missing_run.status_code == 404
     assert missing_market.status_code == 404
     assert invalid_limit.status_code == 422
-    assert invalid_market.status_code == 422
 
 
 def test_api_does_not_create_or_migrate_a_missing_database(

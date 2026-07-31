@@ -315,7 +315,6 @@ export interface EvaluationCohortQuery {
   readonly agentId?: string | undefined;
   readonly phase?: ForecastPhase | undefined;
   readonly domain?: string | undefined;
-  readonly bucketCount: number;
   readonly limit: number;
   readonly offset: number;
 }
@@ -325,7 +324,6 @@ export function getEvaluationCohorts(
   signal?: AbortSignal,
 ): Promise<EvaluationCohortListResponse> {
   const params = new URLSearchParams({
-    bucket_count: String(query.bucketCount),
     limit: String(query.limit),
     offset: String(query.offset),
   });

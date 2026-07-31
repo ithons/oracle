@@ -15,7 +15,7 @@ const CONFIG_FINGERPRINT = "a".repeat(64);
 const AUTHORIZATION_FINGERPRINT = "b".repeat(64);
 const PREFLIGHT_HASH = "c".repeat(64);
 const CONFIRMATION =
-  "This basket can make 52 Gemini logical generation calls (156 provider HTTP attempts including retries), 8 Firecrawl searches, and 12 Firecrawl scrapes, using at most 28 Firecrawl credits before cache hits.";
+  "This campaign can make 52 Gemini logical generation calls (156 provider HTTP attempts including retries), 8 Firecrawl searches, and 12 Firecrawl scrapes, using at most 28 Firecrawl credits before cache hits.";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -23,7 +23,7 @@ afterEach(() => {
 });
 
 describe("ExperimentsPage", () => {
-  it("binds an explicit launch to the exact basket and server preflight hash", async () => {
+  it("binds an explicit launch to the exact market set and server preflight hash", async () => {
     const entry = experimentEntry();
     const preflight = experimentPreflight(entry);
     const fetchMock = experimentFetch(entry, preflight);
@@ -43,13 +43,13 @@ describe("ExperimentsPage", () => {
     expect(within(seal as HTMLElement).getByText("Firecrawl credits").parentElement).toHaveTextContent("28");
     expect(within(seal as HTMLElement).getByText("9".repeat(64))).toBeVisible();
     expect(within(seal as HTMLElement).getByText(PREFLIGHT_HASH)).toBeVisible();
-    const basket = screen.getByRole("heading", { name: "Exact basket" }).closest("section");
+    const basket = screen.getByRole("heading", { name: "Authorized market set" }).closest("section");
     expect(basket).not.toBeNull();
     expect(within(basket as HTMLElement).getByText("KXRATE-26DEC-T4.5")).toBeVisible();
     expect(within(basket as HTMLElement).getByText("KXGDP-26-Q3-T2.0")).toBeVisible();
     expect(within(basket as HTMLElement).getByText("e".repeat(64))).toBeVisible();
 
-    const launch = screen.getByRole("button", { name: "Launch confirmed basket" });
+    const launch = screen.getByRole("button", { name: "Launch confirmed campaign" });
     expect(launch).toBeDisabled();
     await user.click(screen.getByRole("checkbox", { name: /Authorize this exact live ceiling/ }));
     expect(launch).toBeEnabled();
@@ -105,12 +105,12 @@ describe("ExperimentsPage", () => {
       name: /Authorize this exact live ceiling/,
     });
     await user.click(confirmation);
-    await user.click(screen.getByRole("button", { name: "Launch confirmed basket" }));
+    await user.click(screen.getByRole("button", { name: "Launch confirmed campaign" }));
 
     expect(await screen.findByText(/Authorization expired/)).toBeVisible();
     expect(screen.getByText(/preflight changed after confirmation/i)).toBeVisible();
     expect(screen.getByRole("checkbox", { name: /Authorize this exact live ceiling/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Launch confirmed basket" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Launch confirmed campaign" })).toBeDisabled();
   });
 
   it("reuses its idempotency key after an ambiguous launch failure", async () => {
@@ -137,7 +137,7 @@ describe("ExperimentsPage", () => {
     await user.click(
       await screen.findByRole("checkbox", { name: /Authorize this exact live ceiling/ }),
     );
-    const launch = screen.getByRole("button", { name: "Launch confirmed basket" });
+    const launch = screen.getByRole("button", { name: "Launch confirmed campaign" });
     await user.click(launch);
     expect(await screen.findByText("Oracle could not reach its local service.")).toBeVisible();
     await user.click(launch);
@@ -152,7 +152,7 @@ describe("ExperimentsPage", () => {
     );
   });
 
-  it("shows readiness and basket blockers without offering confirmation", async () => {
+  it("shows readiness and campaign blockers without offering confirmation", async () => {
     const entry = experimentEntry();
     const blocked = experimentPreflight(entry, {
       ready: false,
@@ -186,7 +186,7 @@ describe("ExperimentsPage", () => {
     expect(screen.getAllByText(/market is unavailable/i).length).toBeGreaterThan(0);
     expect(screen.getByText("No operation worker is available.")).toBeVisible();
     expect(screen.getByRole("checkbox", { name: /Authorize this exact live ceiling/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Launch confirmed basket" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Launch confirmed campaign" })).toBeDisabled();
   });
 });
 

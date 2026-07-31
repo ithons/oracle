@@ -8,7 +8,6 @@ from pydantic import ValidationError
 from oracle.core.types import ForecastPhase
 from oracle.evaluation.schemas import (
     ActualModelIdentity,
-    CalibrationWeightAdvice,
     EvaluationCohortIdentity,
     EvaluationExclusionReason,
     EvaluationExclusionV2,
@@ -20,7 +19,6 @@ from oracle.evaluation.schemas import (
 )
 from oracle.evaluation.service import (
     actual_model_fingerprint,
-    build_calibration_weight_advice,
     evaluate_target_v2,
     summarize_evaluation_cohorts,
 )
@@ -633,26 +631,3 @@ def test_outcome_without_an_observation_id_is_an_explicit_exclusion() -> None:
     assert record.reason is EvaluationExclusionReason.MISSING_OUTCOME_OBSERVATION_ID
     assert record.outcome_observation_id is None
     assert record.outcome is None
-
-
-def test_calibration_weight_advice_cannot_be_marked_for_automatic_application() -> None:
-    advice = build_calibration_weight_advice(
-        {"base_rate": 1.1},
-        supporting_forecast_count=50,
-        supporting_unique_market_count=42,
-    )
-
-    assert advice.usage == "advisory_only"
-    assert advice.auto_apply is False
-    with pytest.raises(ValidationError):
-        CalibrationWeightAdvice(
-            weights={"base_rate": 1.1},
-            supporting_forecast_count=50,
-            supporting_unique_market_count=42,
-            auto_apply=True,
-        )
-
-
-def test_calibration_bucket_count_is_bounded() -> None:
-    with pytest.raises(ValueError, match="between 1 and 100"):
-        summarize_evaluation_cohorts((), bucket_count=101)

@@ -168,7 +168,6 @@ def _blocked_settings() -> Settings:
             "database": DatabaseSettings(url="sqlite+pysqlite:///:memory:"),
             "tools": settings.tools.model_copy(
                 update={
-                    "bootstrap_enabled": True,
                     "live_api_enabled": False,
                     "live_web_enabled": False,
                 }

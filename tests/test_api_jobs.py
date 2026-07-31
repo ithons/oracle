@@ -46,7 +46,6 @@ from oracle.services.preflight import (
     forecast_question_from_preflight,
 )
 from oracle.services.readiness import ReadinessService
-from oracle.services.runtime import ForecastEngineChoice, ResearchEngineChoice
 from oracle.tools.schemas import ToolCostCeilingError
 
 _CSRF_TOKEN = "jobs-test-csrf-token"
@@ -149,7 +148,6 @@ async def test_paid_service_derives_contract_validator_from_browser_operation(
 
     request = ForecastRequest(
         market=_MARKET,
-        persist=True,
         question_validator=lambda question: None,
         expected_config_fingerprint=preflight.config_fingerprint,
         operation_id=submitted.operation_id,
@@ -1256,21 +1254,13 @@ def _api_authorization(preflight: ForecastPreflight) -> dict[str, str]:
 
 def _no_blockers(
     _: ReadinessService,
-    *,
-    forecast_engine: ForecastEngineChoice,
-    research_engine: ResearchEngineChoice,
 ) -> tuple[str, ...]:
-    del forecast_engine, research_engine
     return ()
 
 
 def _blocked(
     _: ReadinessService,
-    *,
-    forecast_engine: ForecastEngineChoice,
-    research_engine: ResearchEngineChoice,
 ) -> tuple[str, ...]:
-    del forecast_engine, research_engine
     return ("credentials disappeared",)
 
 

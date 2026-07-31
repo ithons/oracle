@@ -17,7 +17,7 @@ describe("BeliefTrace", () => {
     expect(cells.map((cell) => cell.textContent)).toEqual(["42%", "47%", "45%", "No"]);
   });
 
-  it("labels unavailable stages truthfully", () => {
+  it("labels unavailable stages explicitly", () => {
     render(<BeliefTrace blind={null} market={null} final={null} />);
 
     const table = screen.getByRole("table", { name: "Belief trace values" });

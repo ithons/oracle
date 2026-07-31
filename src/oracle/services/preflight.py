@@ -22,11 +22,7 @@ from oracle.research.gathering import (
 )
 from oracle.runtime_inputs import capture_runtime_inputs
 from oracle.services.readiness import ReadinessService
-from oracle.services.runtime import (
-    ForecastEngineChoice,
-    ResearchEngineChoice,
-    paid_runtime_input_blockers,
-)
+from oracle.services.runtime import paid_runtime_input_blockers
 from oracle.tools.web import (
     FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
     FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
@@ -156,10 +152,7 @@ class ForecastPreflightService:
         except MarketLivenessError as exc:
             blockers.append(str(exc))
         blockers.extend(
-            ReadinessService(self._settings).paid_forecast_blockers(
-                forecast_engine=ForecastEngineChoice.LLM,
-                research_engine=ResearchEngineChoice.LLM,
-            )
+            ReadinessService(self._settings).paid_forecast_blockers()
         )
         config_fingerprint: str | None = None
         roster_fingerprint: str | None = None

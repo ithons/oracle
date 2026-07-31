@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import Field
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.core.types import ForecastPhase, OracleModel
+from oracle.evaluation.metrics import CALIBRATION_BUCKET_COUNT
 from oracle.evaluation.schemas import EvaluationCohortSummary, EvaluationTargetKind
-from oracle.evaluation.service import MAX_CALIBRATION_BUCKETS, summarize_evaluation_cohorts
+from oracle.evaluation.service import summarize_evaluation_cohorts
 from oracle.persistence.repositories import EvaluationConflictError, EvaluationRepository
 from oracle.persistence.session import session_scope
 
@@ -21,7 +23,7 @@ class EvaluationCohortListPayload(OracleModel):
     total: int = Field(ge=0)
     limit: int = Field(ge=1, le=MAX_COHORT_SUMMARIES_PER_PAGE)
     offset: int = Field(ge=0, le=MAX_COHORT_SUMMARY_OFFSET)
-    bucket_count: int = Field(ge=1, le=MAX_CALIBRATION_BUCKETS)
+    bucket_count: Literal[10] = CALIBRATION_BUCKET_COUNT
 
 
 class EvaluationCohortService:
@@ -36,13 +38,12 @@ class EvaluationCohortService:
         agent_id: str | None = None,
         phase: ForecastPhase | None = None,
         domain: str | None = None,
-        bucket_count: int = 10,
         limit: int = 100,
         offset: int = 0,
     ) -> EvaluationCohortListPayload:
         with session_scope(self._session_factory) as session:
             records = EvaluationRepository(session).list_evaluation_records()
-        summaries = summarize_evaluation_cohorts(records, bucket_count=bucket_count)
+        summaries = summarize_evaluation_cohorts(records)
         normalized_agent_id = agent_id.strip() if agent_id is not None else None
         normalized_domain = domain.strip().casefold() if domain is not None else None
         filtered = tuple(
@@ -59,7 +60,7 @@ class EvaluationCohortService:
             total=len(filtered),
             limit=limit,
             offset=offset,
-            bucket_count=bucket_count,
+            bucket_count=CALIBRATION_BUCKET_COUNT,
         )
 
 
@@ -80,7 +81,7 @@ def create_evaluation_cohort_router(
         agent_id: str | None = Query(default=None, min_length=1, max_length=128),
         phase: ForecastPhase | None = None,
         domain: str | None = Query(default=None, min_length=1, max_length=128),
-        bucket_count: int = Query(default=10, ge=1, le=MAX_CALIBRATION_BUCKETS),
+        bucket_count: Literal[10] = Query(default=CALIBRATION_BUCKET_COUNT),
         limit: int = Query(default=100, ge=1, le=MAX_COHORT_SUMMARIES_PER_PAGE),
         offset: int = Query(default=0, ge=0, le=MAX_COHORT_SUMMARY_OFFSET),
     ) -> EvaluationCohortListPayload:
@@ -91,7 +92,6 @@ def create_evaluation_cohort_router(
                 agent_id=agent_id,
                 phase=phase,
                 domain=domain,
-                bucket_count=bucket_count,
                 limit=limit,
                 offset=offset,
             )

@@ -47,7 +47,6 @@ _settings = _base_settings.model_copy(
         "tools": ToolSettings(
             registry_path=_REPOSITORY_ROOT / "config" / "tools.toml",
             cache_dir=_STATE_ROOT / "tool-cache",
-            bootstrap_enabled=False,
             live_api_enabled=False,
             live_web_enabled=False,
         ),

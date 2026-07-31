@@ -69,14 +69,13 @@ class StructuredLLMResearchEngine:
         prompts: PromptRegistry,
         source_cache: SourceCache,
         tool_executor: ToolExecutor | None = None,
-        allow_bootstrap_fallback: bool = True,
     ) -> None:
         self._planner = StructuredLLMResearchPlanner(client=client, prompts=prompts)
         self._extractor = StructuredLLMEvidenceExtractor(client=client, prompts=prompts)
         self._source_cache = source_cache
         self._gatherer = ResearchDocumentGatherer(
             tool_executor,
-            allow_bootstrap_fallback=allow_bootstrap_fallback,
+            allow_bootstrap_fallback=False,
         )
 
     @property

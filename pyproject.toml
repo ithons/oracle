@@ -37,7 +37,6 @@ packages = ["src/oracle"]
 "config/default.toml" = "oracle/_assets/config/default.toml"
 "config/tools.toml" = "oracle/_assets/config/tools.toml"
 "config/agents.toml" = "oracle/_assets/config/agents.toml"
-"config/experiments" = "oracle/_assets/config/experiments"
 "prompts" = "oracle/_assets/prompts"
 "examples/backtests" = "oracle/_assets/examples/backtests"
 "web/package.json" = "oracle/_assets/web/package.json"

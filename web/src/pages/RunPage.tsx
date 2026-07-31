@@ -233,7 +233,7 @@ export function RunPage({ runId }: { readonly runId: string }) {
         <div>
           <section id="evidence" className="instrument-section" aria-labelledby="evidence-heading">
             <div className="section-heading">
-              <h2 id="evidence-heading">Evidence ledger</h2>
+              <h2 id="evidence-heading">Extracted research claims</h2>
               <span className="section-note">{detail.evidence_claims.length} claims</span>
             </div>
             {detail.research_tasks.length > 0 && (

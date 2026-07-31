@@ -1179,7 +1179,6 @@ async def test_forecast_service_runner_persists_experiment_request_and_handoff(
     assert execution.run_id == runner.run_id_for(spec.ticker)
     assert execution.result.execution_mode is RunExecutionMode.EXPERIMENT
     request = forecast_service.requests[0]
-    assert request.persist
     assert request.execution_mode is RunExecutionMode.EXPERIMENT
     assert request.telemetry_sink is telemetry
     assert request.expected_config_fingerprint == runner.runtime_config_fingerprint
@@ -1234,7 +1233,6 @@ async def test_forecast_service_runner_failure_keeps_durable_request_contract(
             authorized_contract_fingerprint="c" * 64,
         )
 
-    assert forecast_service.requests[0].persist
     assert forecast_service.requests[0].execution_mode is RunExecutionMode.EXPERIMENT
     assert forecast_service.run_ids == [runner.run_id_for(spec.ticker)]
 
@@ -1513,7 +1511,6 @@ weight = 1.0
         database=DatabaseSettings(url=f"sqlite:///{tmp_path / 'oracle.sqlite3'}"),
         storage=StorageSettings(blob_dir=tmp_path / "blobs"),
         tools=ToolSettings(
-            bootstrap_enabled=False,
             live_api_enabled=True,
             live_web_enabled=True,
         ),

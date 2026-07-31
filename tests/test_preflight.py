@@ -20,7 +20,6 @@ from oracle.market.kalshi_client import KalshiClientError
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.services.preflight import ForecastPreflightService
 from oracle.services.readiness import ReadinessCheck, ReadinessReport, ReadinessService
-from oracle.services.runtime import ForecastEngineChoice, ResearchEngineChoice
 
 _CSRF_TOKEN = "preflight-test-token"
 
@@ -175,10 +174,7 @@ def test_paid_readiness_blocks_failures_but_not_warnings(
         ),
     )
 
-    blockers = service.paid_forecast_blockers(
-        forecast_engine=ForecastEngineChoice.LLM,
-        research_engine=ResearchEngineChoice.LLM,
-    )
+    blockers = service.paid_forecast_blockers()
 
     assert blockers == ("database: schema is stale",)
 
@@ -310,7 +306,6 @@ def _ready_settings(tmp_path: Path, monkeypatch: MonkeyPatch) -> Settings:
             "storage": StorageSettings(blob_dir=tmp_path / "blobs"),
             "tools": settings.tools.model_copy(
                 update={
-                    "bootstrap_enabled": False,
                     "live_api_enabled": True,
                     "live_web_enabled": True,
                 }

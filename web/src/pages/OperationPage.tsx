@@ -295,7 +295,7 @@ export function OperationPage({ operationId }: { readonly operationId: string })
     if (csrfToken === undefined) {
       setExperimentRetryInspection({
         status: "error",
-        message: "System readiness must finish before the basket can be re-authorized.",
+        message: "System readiness must finish before the campaign can be re-authorized.",
       });
       return;
     }
@@ -705,7 +705,7 @@ export function OperationPage({ operationId }: { readonly operationId: string })
                         </p>
                       ) : detail.kind === "experiment" ? (
                         <p className="inline-warning">
-                          Refresh and verify the current basket before authorizing another paid
+                          Refresh and check the current market set before authorizing another paid
                           attempt.
                         </p>
                       ) : (
@@ -809,14 +809,14 @@ function ReplayResult({ operationId }: { readonly operationId: string }) {
     <section className="instrument-section replay-result" aria-labelledby="replay-result-heading">
       <div className="section-heading">
         <div>
-          <h2 id="replay-result-heading">Verified replay result</h2>
+          <h2 id="replay-result-heading">Integrity-checked replay summary</h2>
           <p className="section-description">
             Aggregate scores loaded from the content-addressed summary artifact.
           </p>
         </div>
-        {result.status === "ready" && <StatusPill status="verified" />}
+        {result.status === "ready" && <StatusPill status="checked" />}
       </div>
-      {result.status === "loading" && <LoadingState label="Loading verified replay summary" />}
+      {result.status === "loading" && <LoadingState label="Loading replay summary" />}
       {result.status === "error" && (
         <ErrorState title="Replay summary is unavailable" error={result.error} />
       )}
@@ -850,7 +850,7 @@ function ExperimentRetryAuthorization({
         <StatusPill status={preflight.ready ? "ready" : "blocked"} />
       </header>
       <p>
-        {preflight.verified_market_count} of {preflight.markets.length} markets verified.
+        {preflight.verified_market_count} of {preflight.markets.length} markets available now.
       </p>
       <dl className="experiment-retry-costs">
         <div><dt>Gemini logical calls</dt><dd>{preflight.gemini_call_ceiling}</dd></div>
@@ -859,8 +859,8 @@ function ExperimentRetryAuthorization({
         <div><dt>Firecrawl scrapes</dt><dd>{preflight.firecrawl_scrape_request_ceiling}</dd></div>
         <div><dt>Firecrawl credits</dt><dd>{preflight.firecrawl_credit_ceiling}</dd></div>
       </dl>
-      <div className="experiment-retry-basket">
-        <strong>Exact basket</strong>
+      <div className="experiment-retry-market-set">
+        <strong>Authorized market set</strong>
         <ol>
           {preflight.markets.map((market) => (
             <li key={market.ticker}>
@@ -1041,7 +1041,7 @@ function ReplaySummaryRecord({
       )}
 
       <p className="replay-artifact-reference">
-        Verified summary artifact <code>{artifactHash}</code>
+        Content-addressed summary artifact <code>{artifactHash}</code>
       </p>
     </article>
   );
@@ -1060,16 +1060,16 @@ function ExperimentResult({ operationId }: { readonly operationId: string }) {
     >
       <div className="section-heading">
         <div>
-          <h2 id="experiment-result-heading">Verified experiment artifact</h2>
+          <h2 id="experiment-result-heading">Integrity-checked experiment summary</h2>
           <p className="section-description">
-            Basket results and observed provider usage loaded from the integrity-checked,
+            Market-set results and observed provider usage loaded from the integrity-checked,
             content-addressed summary.
           </p>
         </div>
-        {result.status === "ready" && <StatusPill status="verified" />}
+        {result.status === "ready" && <StatusPill status="checked" />}
       </div>
       {result.status === "loading" && (
-        <LoadingState label="Loading verified experiment summary" />
+        <LoadingState label="Loading experiment summary" />
       )}
       {result.status === "error" && (
         <ErrorState title="Experiment summary is unavailable" error={result.error} />
@@ -1100,7 +1100,7 @@ function ExperimentSummaryRecord({
           <span className="record-kicker">{summary.schema_version}</span>
           <h3>{aggregate.experiment_id}</h3>
           <p>
-            {aggregate.valid_records} completed records from an authorized basket of {summary.basket.length} markets.
+            {aggregate.valid_records} completed records from an authorized market set of {summary.basket.length} markets.
           </p>
         </div>
         <StatusPill status={aggregate.cohort_complete ? "complete" : "incomplete"} />
@@ -1119,8 +1119,8 @@ function ExperimentSummaryRecord({
             <h4 id="experiment-usage-heading">Observed usage against authorization</h4>
             <p className="section-description">
               {summary.observed_usage.complete
-                ? "Every persisted provider trace in the authorized basket is included."
-                : "Verified lower bounds are shown. Some provider usage could not be recovered or verified."}
+                ? "Every persisted provider trace in the authorized market set is included."
+                : "Recorded usage is shown. Some provider activity may be missing, and estimates may differ from billed usage."}
             </p>
           </div>
           <StatusPill status={summary.observed_usage.complete ? "complete" : "incomplete"} />
@@ -1200,7 +1200,7 @@ function ExperimentSummaryRecord({
       )}
 
       <details className="experiment-result-provenance">
-        <summary>Verified authorization identity</summary>
+        <summary>Bound authorization identity</summary>
         <dl>
           <div><dt>Catalog</dt><dd>{summary.catalog_id}</dd></div>
           <div><dt>Config fingerprint</dt><dd><code>{summary.config_fingerprint}</code></dd></div>
@@ -1242,11 +1242,11 @@ function ExperimentIncompleteUsage({
       <div className="section-heading">
         <div>
           <h2 id="experiment-incomplete-usage-heading">
-            Verified provider usage before {terminalEvent}
+            Recorded provider usage before {terminalEvent}
           </h2>
           <p className="section-description">
-            These counts are verified lower bounds. Additional provider usage may have occurred
-            but could not be recovered or verified after {terminalEvent}.
+            These counts come from recoverable records. Additional activity may be missing after
+            {terminalEvent}, and estimates can differ from billed usage.
           </p>
         </div>
         <StatusPill status="incomplete" />

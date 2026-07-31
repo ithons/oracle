@@ -3081,15 +3081,15 @@ h3 {
   font-size: 0.62rem;
 }
 
-.verified-basket {
+.checked-market-set {
   padding: 1.2rem;
 }
 
-.verified-basket .section-heading {
+.checked-market-set .section-heading {
   min-height: 0;
 }
 
-.verified-basket ol {
+.checked-market-set ol {
   display: grid;
   gap: 0;
   padding: 0;
@@ -3098,7 +3098,7 @@ h3 {
   border: 1px solid var(--line);
 }
 
-.verified-basket li {
+.checked-market-set li {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 0.8rem;
@@ -3107,35 +3107,35 @@ h3 {
   border-top: 1px solid var(--line);
 }
 
-.verified-basket li:first-child {
+.checked-market-set li:first-child {
   border-top: 0;
 }
 
-.basket-index {
+.market-set-index {
   color: var(--color-evidence);
   font-family: var(--font-data);
   font-size: 0.62rem;
   font-weight: 750;
 }
 
-.verified-basket li > div {
+.checked-market-set li > div {
   display: grid;
   min-width: 0;
   gap: 0.15rem;
 }
 
-.verified-basket li strong {
+.checked-market-set li strong {
   font-family: var(--font-data);
   font-size: 0.72rem;
 }
 
-.verified-basket li span:not(.status-pill),
-.verified-basket li small {
+.checked-market-set li span:not(.status-pill),
+.checked-market-set li small {
   color: var(--muted);
   font-size: 0.68rem;
 }
 
-.verified-basket li small {
+.checked-market-set li small {
   color: var(--color-fault);
 }
 
@@ -3240,7 +3240,7 @@ h3 {
 }
 
 .experiment-retry-authorization > header > strong,
-.experiment-retry-basket > strong {
+.experiment-retry-market-set > strong {
   font-family: var(--font-data);
   font-size: 0.64rem;
   letter-spacing: 0.06em;
@@ -3283,7 +3283,7 @@ h3 {
   font-size: 0.68rem;
 }
 
-.experiment-retry-basket ol {
+.experiment-retry-market-set ol {
   display: grid;
   gap: 0.4rem;
   margin: 0.45rem 0 0;
@@ -3291,20 +3291,20 @@ h3 {
   list-style: none;
 }
 
-.experiment-retry-basket li {
+.experiment-retry-market-set li {
   display: grid;
   gap: 0.1rem;
   padding-top: 0.4rem;
   border-top: 1px solid var(--line);
 }
 
-.experiment-retry-basket code,
+.experiment-retry-market-set code,
 .experiment-retry-identity code {
   overflow-wrap: anywhere;
   font-size: 0.62rem;
 }
 
-.experiment-retry-basket span {
+.experiment-retry-market-set span {
   color: var(--muted);
   font-size: 0.65rem;
 }

@@ -75,24 +75,36 @@ describe("EvaluationPage", () => {
     await user.selectOptions(screen.getByLabelText("Phase"), "blind_revision");
     await user.type(screen.getByLabelText("Agent ID"), "rates/researcher");
     await user.type(screen.getByLabelText("Domain"), "macro policy");
-    await user.clear(screen.getByLabelText("Calibration bins"));
-    await user.type(screen.getByLabelText("Calibration bins"), "20");
     await user.click(screen.getByRole("button", { name: "Apply filters" }));
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      "/api/v1/evaluations/cohorts?bucket_count=10&limit=25&offset=0",
+      "/api/v1/evaluations/cohorts?limit=25&offset=0",
     );
     expect(fetchMock.mock.calls[1]?.[0]).toBe(
-      "/api/v1/evaluations/cohorts?bucket_count=20&limit=25&offset=0" +
+      "/api/v1/evaluations/cohorts?limit=25&offset=0" +
         "&target_kind=agent&agent_id=rates%2Fresearcher" +
         "&phase=blind_revision&domain=macro+policy",
     );
     expect(window.location.pathname).toBe("/evaluation");
     expect(window.location.search).toBe(
       "?target_kind=agent&agent_id=rates%2Fresearcher&phase=blind_revision" +
-        "&domain=macro+policy&bucket_count=20",
+        "&domain=macro+policy",
     );
+  });
+
+  it("removes legacy calibration-bin state from the URL", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        jsonResponse({ summaries: [], total: 0, limit: 25, offset: 0, bucket_count: 10 }),
+      ),
+    );
+
+    renderEvaluation("/evaluation?bucket_count=20&domain=macro");
+
+    await screen.findByRole("heading", { name: "No matching cohorts" });
+    await waitFor(() => expect(window.location.search).toBe("?domain=macro"));
   });
 
   it("reports service failures without fabricating an empty result", async () => {
@@ -112,8 +124,8 @@ describe("EvaluationPage", () => {
   });
 });
 
-function renderEvaluation() {
-  window.history.replaceState(null, "", "/evaluation");
+function renderEvaluation(path = "/evaluation") {
+  window.history.replaceState(null, "", path);
   return render(
     <RouterProvider>
       <EvaluationPage />

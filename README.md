@@ -44,7 +44,7 @@ The launcher builds the React client, binds a single durable worker to `127.0.0.
 browser. Use `--no-open` when needed. The server refuses a missing or stale database instead of
 creating or migrating state implicitly.
 
-Installed wheels include the default configuration, prompts, experiment and replay catalogs, and
+Installed wheels include the default configuration, prompts, replay catalog, and
 frontend sources. `oracle gui` copies the frontend into a fingerprinted directory under the user
 cache before running `npm ci` and building it, so the installed package remains read-only.
 Packaged replay examples remain available under `examples:*`; the workbench also discovers local
@@ -56,7 +56,7 @@ The workbench provides:
 - a forecast desk with a hash-bound market contract, exact Gemini request counts, Firecrawl
   request and credit ceilings, and explicit fresh confirmation;
 - a durable operation view with progress, cancellation, sanitized failures, and restart recovery;
-- a truth ledger that preserves blind, revealed, evidence, model, and configuration provenance;
+- a provenance ledger that preserves blind, revealed, research, model, and configuration inputs;
 - an outcome register backed only by immutable Kalshi observations and content-addressed payloads;
 - deterministic replay with exact dataset fingerprints and zero Gemini, Firecrawl, or network use;
 - request-bounded experiments that refuse stale configs, substituted tickers, or changed
@@ -69,23 +69,8 @@ computes Gemini generation calls and maximum HTTP attempts from the current rost
 configuration. A standard forecast can use up to four Firecrawl searches and six selected-page
 scrapes, with a hard 14-credit pre-cache ceiling. PDF parsing is disabled and the basic proxy is
 required so one scrape cannot expand into per-page or enhanced-proxy charges. Experiment
-preflight computes a separate exact basket envelope before confirmation. Gemini ceilings bound
+preflight computes a separate exact campaign envelope before confirmation. Gemini ceilings bound
 calls and attempts, not input/output tokens or dollar spend.
-
-## Advanced Local Utilities
-
-The browser is the normal operating surface. These CLI commands remain for dataset preparation
-and offline inspection:
-
-```bash
-uv run oracle validate-replay examples/backtests/synthetic/manifest.toml
-uv run oracle replay examples/backtests/synthetic/manifest.toml
-uv run oracle make-replay-record --help
-uv run oracle policy-report --limit 50
-```
-
-The `forecast` command accepts only `--smoke-test`; paid live forecasts must enter the durable
-browser queue.
 
 Deterministic replay validates temporal provenance and rejects resolution leakage, but it does not
 recreate historical Gemini calls or web research. Synthetic examples must not be used as evidence

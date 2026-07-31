@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from oracle.aggregation.aggregator import AggregatorConfig, aggregate_forecasts
+from oracle.aggregation.aggregator import aggregate_forecasts
 from oracle.core.types import ForecastPhase
 from oracle.forecasting.schemas import AgentRole, ForecastEstimate
 
@@ -65,28 +65,6 @@ def test_aggregation_rejects_unlocked_forecasts() -> None:
         assert "locked" in str(exc)
     else:
         raise AssertionError("expected unlocked forecast to be rejected")
-
-
-def test_aggregation_uses_configured_agent_calibration_weights() -> None:
-    unweighted = aggregate_forecasts(
-        (
-            estimate("low", 0.2),
-            estimate("high", 0.8),
-        ),
-        ForecastPhase.BLIND_REVISION,
-    )
-    weighted = aggregate_forecasts(
-        (
-            estimate("low", 0.2),
-            estimate("high", 0.8),
-        ),
-        ForecastPhase.BLIND_REVISION,
-        AggregatorConfig(agent_calibration_weights={"high": 8.0}),
-    )
-
-    assert weighted.probability > unweighted.probability
-    assert weighted.weights["high"] > unweighted.weights["high"]
-    assert weighted.diagnostics["agent_calibration_weights"] == {"high": 8.0}
 
 
 def test_aggregation_uses_agent_prior_weights() -> None:

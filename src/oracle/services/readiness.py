@@ -16,11 +16,7 @@ from oracle.persistence.manifest import check_implementation_identity
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.session import create_db_engine
 from oracle.runtime_assets import resolve_runtime_path
-from oracle.services.runtime import (
-    ForecastEngineChoice,
-    ResearchEngineChoice,
-    build_research_tools,
-)
+from oracle.services.runtime import build_research_tools
 from oracle.tools.registry import ToolRegistry
 
 ReadinessStatus = Literal["ok", "warn", "fail"]
@@ -43,7 +39,7 @@ class ReadinessReport:
 
 
 class ForecastModeError(ValueError):
-    """Raised when a request presents smoke-test components as a real forecast."""
+    """Raised when the paid forecast runtime is incomplete."""
 
 
 class ReadinessService:
@@ -53,28 +49,11 @@ class ReadinessService:
     def inspect(self) -> ReadinessReport:
         return ReadinessReport(checks=readiness_checks(self._settings))
 
-    def real_forecast_blockers(
-        self,
-        *,
-        forecast_engine: ForecastEngineChoice,
-        research_engine: ResearchEngineChoice,
-    ) -> tuple[str, ...]:
-        return real_forecast_mode_blockers(
-            forecast_engine_choice=forecast_engine,
-            research_engine_choice=research_engine,
-            settings=self._settings,
-        )
+    def real_forecast_blockers(self) -> tuple[str, ...]:
+        return real_forecast_mode_blockers(settings=self._settings)
 
-    def paid_forecast_blockers(
-        self,
-        *,
-        forecast_engine: ForecastEngineChoice,
-        research_engine: ResearchEngineChoice,
-    ) -> tuple[str, ...]:
-        mode_blockers = self.real_forecast_blockers(
-            forecast_engine=forecast_engine,
-            research_engine=research_engine,
-        )
+    def paid_forecast_blockers(self) -> tuple[str, ...]:
+        mode_blockers = self.real_forecast_blockers()
         readiness_blockers = tuple(
             f"{check.name}: {check.detail}"
             for check in self.inspect().checks
@@ -85,40 +64,24 @@ class ReadinessService:
 
 def validate_real_forecast_mode(
     *,
-    forecast_engine_choice: ForecastEngineChoice,
-    research_engine_choice: ResearchEngineChoice,
     settings: Settings,
 ) -> None:
-    blockers = real_forecast_mode_blockers(
-        forecast_engine_choice=forecast_engine_choice,
-        research_engine_choice=research_engine_choice,
-        settings=settings,
-    )
+    blockers = real_forecast_mode_blockers(settings=settings)
     if not blockers:
         return
     raise ForecastModeError(
         "Refusing to run a real forecast until setup is complete: "
         f"{'; '.join(blockers)}. "
         "For Vertex, set GOOGLE_VERTEX_PROJECT or llm.vertex_project. "
-        "GOOGLE_CLOUD_PROJECT is also accepted as a fallback. Disable "
-        "tools.bootstrap_enabled, set FIRECRAWL_API_KEY, "
-        "or pass --smoke-test for plumbing output only."
+        "GOOGLE_CLOUD_PROJECT is also accepted as a fallback. Set FIRECRAWL_API_KEY."
     )
 
 
 def real_forecast_mode_blockers(
     *,
-    forecast_engine_choice: ForecastEngineChoice,
-    research_engine_choice: ResearchEngineChoice,
     settings: Settings,
 ) -> tuple[str, ...]:
     blockers: list[str] = []
-    if forecast_engine_choice is not ForecastEngineChoice.LLM:
-        blockers.append("forecasting engine is deterministic")
-    if research_engine_choice is not ResearchEngineChoice.LLM:
-        blockers.append("research engine is deterministic")
-    if settings.tools.bootstrap_enabled:
-        blockers.append("bootstrap research fallback is enabled")
     if not _has_live_research_tool(settings):
         blockers.append("no general research search tool is runnable")
     if settings.llm.provider == "vertex" and vertex_project_from_settings(settings.llm) is None:

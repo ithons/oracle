@@ -15,7 +15,7 @@ afterEach(() => {
 });
 
 describe("OutcomesPage", () => {
-  it("shows immutable truth and starts a bounded sync despite paid-provider blockers", async () => {
+  it("shows immutable outcomes and starts a bounded sync despite paid-provider blockers", async () => {
     vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
     const latest = observation();
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {

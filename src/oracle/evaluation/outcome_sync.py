@@ -113,7 +113,7 @@ class _SelectedWork:
 
 
 class OutcomeSyncService:
-    """Turns provider responses into durable truth without coupling evidence to scoring."""
+    """Stores provider observations without coupling acceptance to scoring."""
 
     def __init__(
         self,

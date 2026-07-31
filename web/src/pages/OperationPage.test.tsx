@@ -221,7 +221,7 @@ describe("OperationPage", () => {
     });
   });
 
-  it("loads a verified summary only for a successful replay operation", async () => {
+  it("loads an integrity-checked summary only for a successful replay operation", async () => {
     const detail: OperationDetail = {
       ...operationDetail({ kind: "replay" }),
       status: "succeeded",
@@ -238,7 +238,7 @@ describe("OperationPage", () => {
     expect(await screen.findByRole("heading", { name: "Deterministic replay" })).toBeVisible();
     expect(screen.getByRole("link", { name: "Replay lab" })).toHaveAttribute("href", "/lab");
     expect(
-      await screen.findByRole("heading", { name: "Verified replay result" }),
+      await screen.findByRole("heading", { name: "Integrity-checked replay summary" }),
     ).toBeVisible();
     expect(screen.getByRole("table", { name: "Mean replay scores by forecast target" }))
       .toHaveTextContent("0.1800");
@@ -275,12 +275,12 @@ describe("OperationPage", () => {
     );
 
     const confirmation = await screen.findByRole("checkbox", {
-      name: /This basket can make 26 Gemini logical generation calls/,
+      name: /This campaign can make 26 Gemini logical generation calls/,
     });
     const authorization = screen.getByRole("region", {
       name: "Fresh experiment authorization",
     });
-    expect(within(authorization).getByText("1 of 1 markets verified.")).toBeVisible();
+    expect(within(authorization).getByText("1 of 1 markets available now.")).toBeVisible();
     expect(within(authorization).getByText("KXRATE-26DEC-T4.5")).toBeVisible();
     expect(within(authorization).getByText("c".repeat(64))).toBeVisible();
     expect(within(authorization).getByText("b".repeat(64))).toBeVisible();
@@ -352,7 +352,7 @@ describe("OperationPage", () => {
     expect(retryKeys[1]).not.toBe(retryKeys[0]);
   });
 
-  it("loads verified usage and records only for a successful experiment", async () => {
+  it("loads checked usage and records only for a successful experiment", async () => {
     const detail: OperationDetail = {
       ...operationDetail({ kind: "experiment" }),
       status: "succeeded",
@@ -375,7 +375,7 @@ describe("OperationPage", () => {
       "/experiments",
     );
     expect(
-      await screen.findByRole("heading", { name: "Verified experiment artifact" }),
+      await screen.findByRole("heading", { name: "Integrity-checked experiment summary" }),
     ).toBeVisible();
     expect(screen.getByText("Observed usage against authorization")).toBeVisible();
     const usage = screen
@@ -386,7 +386,7 @@ describe("OperationPage", () => {
       .toHaveTextContent("3 / 26 ceiling");
     expect(screen.getByRole("table", { name: "Experiment result records by market" }))
       .toHaveTextContent("KXRATE-26DEC-T4.5");
-    await user.click(screen.getByText("Verified authorization identity"));
+    await user.click(screen.getByText("Bound authorization identity"));
     expect(screen.getByText("KXRATE-26DEC-T4.5 contract").parentElement).toHaveTextContent(
       "e".repeat(64),
     );
@@ -399,7 +399,7 @@ describe("OperationPage", () => {
   });
 
   it.each(["failed", "cancelled", "interrupted"] as const)(
-    "labels %s experiment usage as verified lower bounds",
+    "labels %s experiment usage as incomplete recorded usage",
     async (status) => {
     const base = operationDetail({ kind: "experiment" });
     const detail: OperationDetail = {
@@ -428,7 +428,7 @@ describe("OperationPage", () => {
 
     expect(
       await screen.findByRole("heading", {
-        name: `Verified provider usage before ${
+        name: `Recorded provider usage before ${
           status === "cancelled"
             ? "cancellation"
             : status === "interrupted"
@@ -437,7 +437,7 @@ describe("OperationPage", () => {
         }`,
       }),
     ).toBeVisible();
-    expect(screen.getByText(/verified lower bounds/i)).toBeVisible();
+    expect(screen.getByText(/estimates can differ from billed usage/i)).toBeVisible();
     const usage = screen.getByLabelText("Incomplete experiment provider usage");
     expect(within(usage).getByText("Gemini logical calls").parentElement)
       .toHaveTextContent("7");
@@ -594,7 +594,7 @@ describe("OperationPage", () => {
       .not.toBeInTheDocument();
   });
 
-  it("preserves terminal cancellation truth when the detail refresh fails", async () => {
+  it("preserves terminal cancellation state when the detail refresh fails", async () => {
     const queued = queuedOperationDetail();
     const refresh = deferred<Response>();
     const fetchMock = operationFetch(queued, {
@@ -894,7 +894,7 @@ function experimentPreflight(): ExperimentPreflight {
     firecrawl_scrape_request_ceiling: 6,
     firecrawl_credit_ceiling: 14,
     confirmation_text:
-      "This basket can make 26 Gemini logical generation calls (78 provider HTTP attempts including retries), 4 Firecrawl searches, and 6 Firecrawl scrapes, using at most 14 Firecrawl credits before cache hits.",
+      "This campaign can make 26 Gemini logical generation calls (78 provider HTTP attempts including retries), 4 Firecrawl searches, and 6 Firecrawl scrapes, using at most 14 Firecrawl credits before cache hits.",
   };
 }
 

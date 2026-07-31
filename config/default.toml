@@ -7,7 +7,6 @@ blob_dir = "data/blobs"
 [tools]
 registry_path = "config/tools.toml"
 cache_dir = "data/tool-cache"
-bootstrap_enabled = false
 live_api_enabled = true
 live_web_enabled = true
 firecrawl_api_key_env = "FIRECRAWL_API_KEY"

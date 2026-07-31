@@ -428,7 +428,7 @@ export interface EvaluationCohortListResponse {
   readonly total: number;
   readonly limit: number;
   readonly offset: number;
-  readonly bucket_count: number;
+  readonly bucket_count: 10;
 }
 
 export interface ExperimentCatalogEntry {

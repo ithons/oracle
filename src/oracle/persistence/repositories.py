@@ -2188,7 +2188,7 @@ class OutcomeRepository:
             or observation.fetched_at is None
         ):
             raise ValueError(
-                f"observation {observation_id!r} is not eligible to become accepted truth"
+                f"observation {observation_id!r} is not eligible to become an accepted outcome"
             )
         if observation.fetched_at > accepted_at_utc:
             raise ValueError("accepted_at must not precede the observation fetch")
@@ -5631,7 +5631,7 @@ def _validated_outcome_observation(
                 "accepted observations require outcome, resolution, fetch time, and no issue"
             )
     elif observed_outcome is not None:
-        raise ValueError("non-accepted observations cannot carry observed truth")
+        raise ValueError("non-accepted observations cannot carry an observed outcome")
     if disposition is OutcomeDisposition.UNRESOLVED and observation.provider_status == "finalized":
         raise ValueError("unresolved observations cannot claim finalized provider status")
 

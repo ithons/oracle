@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import cast
 
 from pydantic import ValidationError
@@ -16,7 +14,7 @@ from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, RunStatus
 from oracle.llm.provider import StructuredLLMClient
-from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
+from oracle.market.kalshi_client import KalshiClient
 from oracle.market.live_client import LiveKalshiMarketClient
 from oracle.market.schemas import ForecastQuestion
 from oracle.market.urls import parse_market_identifier
@@ -64,8 +62,6 @@ from oracle.services.preflight import (
 )
 from oracle.services.readiness import validate_real_forecast_mode
 from oracle.services.runtime import (
-    ForecastEngineChoice,
-    ResearchEngineChoice,
     build_forecasting_engine,
     build_llm_client,
     build_recommendation_config,
@@ -92,11 +88,6 @@ class ForecastRunConflictError(ForecastRequestError):
 @dataclass(frozen=True, slots=True)
 class ForecastRequest:
     market: str
-    market_json: Path | None = None
-    persist: bool = False
-    forecast_engine: ForecastEngineChoice = ForecastEngineChoice.LLM
-    research_engine: ResearchEngineChoice = ResearchEngineChoice.LLM
-    smoke_test: bool = False
     execution_mode: RunExecutionMode | None = None
     telemetry_sink: TelemetrySink | None = None
     question_validator: Callable[[ForecastQuestion], None] | None = None
@@ -108,22 +99,19 @@ class ForecastRequest:
 class ForecastResponse:
     market_ticker: str
     result: ForecastRunResult
-    run_id: str | None
-
-    @property
-    def persisted(self) -> bool:
-        return self.run_id is not None
+    run_id: str
 
 
 @dataclass(frozen=True, slots=True)
 class PreparedForecast:
     request: ForecastRequest
     market_ticker: str
+    execution_mode: RunExecutionMode
     blob_store: BlobStore
     market_client: StaticMarketClient | LiveKalshiMarketClient
     workflow: OracleWorkflow
     llm_client: StructuredLLMClient | None
-    run_id: str | None
+    run_id: str
     run_created: bool
 
 
@@ -144,59 +132,39 @@ class ForecastService:
         run_id: str | None = None,
         on_run_started: Callable[[str], None] | None = None,
     ) -> PreparedForecast:
-        if run_id is not None and not request.persist:
-            raise ForecastRequestError("run_id requires a persisted forecast request")
-        if request.expected_config_fingerprint is not None and not request.persist:
-            raise ForecastRequestError(
-                "expected_config_fingerprint requires a persisted forecast request"
-            )
-        if request.operation_id is not None and not request.persist:
-            raise ForecastRequestError("operation_id requires a persisted forecast request")
         identifier = parse_market_identifier(request.market)
-        forecast_engine, research_engine = _engine_choices(request)
         execution_mode = _request_execution_mode(request)
-        question_validator = request.question_validator
-        if not request.smoke_test:
-            if request.market_json is not None:
-                raise ForecastRequestError(
-                    "live provider work cannot use a caller-supplied market payload"
-                )
-            if request.expected_config_fingerprint is None:
-                raise ForecastRequestError(
-                    "live provider work requires an exact authorized configuration"
-                )
-            implementation = check_implementation_identity()
-            if not implementation.matches_frozen_snapshot:
-                raise ForecastRequestError(
-                    "Oracle source changed after process start; restart Oracle before paid work"
-                )
-            validate_real_forecast_mode(
-                forecast_engine_choice=forecast_engine,
-                research_engine_choice=research_engine,
-                settings=self._settings,
+        if request.expected_config_fingerprint is None:
+            raise ForecastRequestError(
+                "live provider work requires an exact authorized configuration"
             )
-            question_validator = self._validate_paid_operation(
-                request,
-                market_ticker=identifier.ticker,
-                execution_mode=execution_mode,
-                requested_run_id=run_id,
-                require_link=False,
+        implementation = check_implementation_identity()
+        if not implementation.matches_frozen_snapshot:
+            raise ForecastRequestError(
+                "Oracle source changed after process start; restart Oracle before paid work"
             )
+        validate_real_forecast_mode(settings=self._settings)
+        question_validator = self._validate_paid_operation(
+            request,
+            market_ticker=identifier.ticker,
+            execution_mode=execution_mode,
+            requested_run_id=run_id,
+            require_link=False,
+        )
 
         runtime_inputs = capture_runtime_inputs(
             self._settings,
-            bind_vertex_credentials=not request.smoke_test,
+            bind_vertex_credentials=True,
         )
-        if not request.smoke_test:
-            captured_blockers = paid_runtime_input_blockers(
-                self._settings,
-                runtime_inputs,
+        captured_blockers = paid_runtime_input_blockers(
+            self._settings,
+            runtime_inputs,
+        )
+        if captured_blockers:
+            raise ForecastRequestError(
+                "captured paid runtime is blocked: "
+                f"{'; '.join(captured_blockers)}"
             )
-            if captured_blockers:
-                raise ForecastRequestError(
-                    "captured paid runtime is blocked: "
-                    f"{'; '.join(captured_blockers)}"
-                )
         config_snapshot = build_run_config_snapshot(
             self._settings,
             execution_mode=execution_mode,
@@ -213,46 +181,34 @@ class ForecastService:
 
         blob_store = BlobStore(self._settings.storage.blob_dir)
         market_client = build_market_client(
-            identifier_ticker=identifier.ticker,
-            market_json=request.market_json,
             settings=self._settings,
             blob_store=blob_store,
         )
-        run_start: PersistedRunStart | None = (
-            start_persisted_run(
-                settings=self._settings,
-                market_ticker=identifier.ticker,
-                run_id=run_id,
-                execution_mode=execution_mode,
-                expected_config_hash=request.expected_config_fingerprint,
-                config_snapshot=config_snapshot,
-            )
-            if request.persist
-            else None
+        run_start = start_persisted_run(
+            settings=self._settings,
+            market_ticker=identifier.ticker,
+            run_id=run_id,
+            execution_mode=execution_mode,
+            expected_config_hash=request.expected_config_fingerprint,
+            config_snapshot=config_snapshot,
         )
         llm_client: StructuredLLMClient | None = None
         try:
-            if run_start is not None and on_run_started is not None:
+            if on_run_started is not None:
                 on_run_started(run_start.run_id)
-            llm_client = (
-                build_llm_client(
-                    self._settings,
-                    runtime_inputs=runtime_inputs,
-                )
-                if forecast_engine is ForecastEngineChoice.LLM
-                else None
+            llm_client = build_llm_client(
+                self._settings,
+                runtime_inputs=runtime_inputs,
             )
             workflow = OracleWorkflow(
                 market_client=market_client,
                 research_engine=build_research_engine(
-                    research_engine,
                     self._settings,
                     blob_store,
                     llm_client=llm_client,
                     runtime_inputs=runtime_inputs,
                 ),
                 forecasting_engine=build_forecasting_engine(
-                    forecast_engine,
                     self._settings,
                     llm_client=llm_client,
                     runtime_inputs=runtime_inputs,
@@ -263,24 +219,23 @@ class ForecastService:
                 execution_mode=execution_mode,
                 question_validator=question_validator,
             )
-            if run_start is not None:
-                current_runtime_inputs = capture_runtime_inputs(
+            current_runtime_inputs = capture_runtime_inputs(
+                self._settings,
+                bind_vertex_credentials=True,
+            )
+            current_config_hash = build_config_hash(
+                build_run_config_snapshot(
                     self._settings,
-                    bind_vertex_credentials=not request.smoke_test,
+                    execution_mode=execution_mode,
+                    runtime_inputs=current_runtime_inputs,
                 )
-                current_config_hash = build_config_hash(
-                    build_run_config_snapshot(
-                        self._settings,
-                        execution_mode=execution_mode,
-                        runtime_inputs=current_runtime_inputs,
-                    )
+            )
+            if current_config_hash != run_start.config_hash:
+                raise ForecastRequestError(
+                    "runtime configuration changed while preparing the forecast"
                 )
-                if current_config_hash != run_start.config_hash:
-                    raise ForecastRequestError(
-                        "runtime configuration changed while preparing the forecast"
-                    )
         except Exception as exc:
-            if run_start is not None and run_start.created:
+            if run_start.created:
                 try:
                     persist_forecast_failure(
                         settings=self._settings,
@@ -304,33 +259,33 @@ class ForecastService:
         return PreparedForecast(
             request=request,
             market_ticker=identifier.ticker,
+            execution_mode=execution_mode,
             blob_store=blob_store,
             market_client=market_client,
             workflow=workflow,
             llm_client=llm_client,
-            run_id=run_start.run_id if run_start is not None else None,
-            run_created=run_start.created if run_start is not None else False,
+            run_id=run_start.run_id,
+            run_created=run_start.created,
         )
 
     async def execute(self, prepared: PreparedForecast) -> ForecastResponse:
-        if prepared.run_id is not None and not prepared.run_created:
+        if not prepared.run_created:
             raise ForecastRunConflictError(
                 f"run_id {prepared.run_id!r} is already owned by another execution"
             )
         try:
-            if not prepared.request.smoke_test:
-                implementation = check_implementation_identity()
-                if not implementation.matches_frozen_snapshot:
-                    raise ForecastRequestError(
-                        "Oracle source changed after preparation; restart Oracle before paid work"
-                    )
-                self._validate_paid_operation(
-                    prepared.request,
-                    market_ticker=prepared.market_ticker,
-                    execution_mode=_request_execution_mode(prepared.request),
-                    requested_run_id=prepared.run_id,
-                    require_link=True,
+            implementation = check_implementation_identity()
+            if not implementation.matches_frozen_snapshot:
+                raise ForecastRequestError(
+                    "Oracle source changed after preparation; restart Oracle before paid work"
                 )
+            self._validate_paid_operation(
+                prepared.request,
+                market_ticker=prepared.market_ticker,
+                execution_mode=prepared.execution_mode,
+                requested_run_id=prepared.run_id,
+                require_link=True,
+            )
             result = await prepared.workflow.run(prepared.market_ticker)
         except asyncio.CancelledError as exc:
             self._persist_failure(
@@ -343,18 +298,17 @@ class ForecastService:
             self._persist_failure(prepared, exc)
             raise
 
-        if prepared.run_id is not None:
-            try:
-                persist_forecast_result(
-                    settings=self._settings,
-                    blob_store=prepared.blob_store,
-                    market_client=prepared.market_client,
-                    run_id=prepared.run_id,
-                    result=result,
-                )
-            except Exception as exc:
-                self._persist_result_failure(prepared, exc)
-                raise
+        try:
+            persist_forecast_result(
+                settings=self._settings,
+                blob_store=prepared.blob_store,
+                market_client=prepared.market_client,
+                run_id=prepared.run_id,
+                result=result,
+            )
+        except Exception as exc:
+            self._persist_result_failure(prepared, exc)
+            raise
         return ForecastResponse(
             market_ticker=prepared.market_ticker,
             result=result,
@@ -444,8 +398,6 @@ class ForecastService:
         *,
         error_message: str | None = None,
     ) -> None:
-        if prepared.run_id is None:
-            return
         try:
             persist_forecast_failure(
                 settings=self._settings,
@@ -470,8 +422,6 @@ class ForecastService:
         prepared: PreparedForecast,
         exc: Exception,
     ) -> None:
-        if prepared.run_id is None:
-            return
         try:
             persisted = persist_forecast_failure(
                 settings=self._settings,
@@ -501,19 +451,7 @@ class ForecastService:
             )
 
 
-def _engine_choices(
-    request: ForecastRequest,
-) -> tuple[ForecastEngineChoice, ResearchEngineChoice]:
-    if request.smoke_test:
-        return ForecastEngineChoice.DETERMINISTIC, ResearchEngineChoice.DETERMINISTIC
-    return request.forecast_engine, request.research_engine
-
-
 def _request_execution_mode(request: ForecastRequest) -> RunExecutionMode:
-    if request.smoke_test:
-        if request.execution_mode not in {None, RunExecutionMode.SMOKE}:
-            raise ForecastRequestError("smoke_test cannot use a non-smoke execution mode")
-        return RunExecutionMode.SMOKE
     if request.execution_mode is None:
         return RunExecutionMode.LIVE
     if request.execution_mode not in {
@@ -798,22 +736,9 @@ def _experiment_run_id(operation_id: str, market_ticker: str) -> str:
 
 def build_market_client(
     *,
-    identifier_ticker: str,
-    market_json: Path | None,
     settings: Settings,
     blob_store: BlobStore,
-) -> StaticMarketClient | LiveKalshiMarketClient:
-    if market_json is not None:
-        payload = json.loads(market_json.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
-            raise ForecastRequestError("market_json must contain a JSON object")
-        market = parse_kalshi_market(payload)
-        if market.ticker != identifier_ticker:
-            raise ForecastRequestError(
-                f"market_json ticker {market.ticker} does not match requested {identifier_ticker}"
-            )
-        return StaticMarketClient(market)
-
+) -> LiveKalshiMarketClient:
     return LiveKalshiMarketClient(
         client=KalshiClient(
             base_url=settings.kalshi.base_url,

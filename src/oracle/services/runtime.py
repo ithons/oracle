@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-from enum import StrEnum
 
 from oracle.config import VERTEX_LOCATION, Settings
 from oracle.core.types import ForecastPhase
@@ -9,31 +8,16 @@ from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
 from oracle.llm.gemini import GCloudADCAccessTokenProvider, VertexGeminiStructuredClient
 from oracle.llm.provider import LLMTraceProvider, StructuredLLMClient
 from oracle.market.kalshi_client import KalshiClient
-from oracle.orchestration.local import (
-    DeterministicForecastingEngine,
-    DeterministicResearchEngine,
-)
 from oracle.persistence.blob_store import BlobStore
 from oracle.recommendation.schemas import RecommendationConfig
 from oracle.research.llm import StructuredLLMResearchEngine
 from oracle.research.source_cache import SourceCache
 from oracle.runtime_inputs import RuntimeInputs, capture_runtime_inputs
-from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.executor import ResearchTool, ToolExecutor
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolSpec
 from oracle.tools.web import FirecrawlScrapeTool, FirecrawlSearchTool
-
-
-class ForecastEngineChoice(StrEnum):
-    DETERMINISTIC = "deterministic"
-    LLM = "llm"
-
-
-class ResearchEngineChoice(StrEnum):
-    DETERMINISTIC = "deterministic"
-    LLM = "llm"
 
 
 class RuntimeConfigurationError(ValueError):
@@ -74,8 +58,6 @@ def paid_runtime_input_blockers(
             "captured runtime has no verified Vertex credential binding"
             + (f": {detail}" if detail else "")
         )
-    if settings.tools.bootstrap_enabled:
-        blockers.append("captured runtime permits bootstrap research")
     if not settings.tools.live_web_enabled:
         blockers.append("captured runtime has live web research disabled")
     if runtime_inputs.provider_routing.firecrawl_api_key is None:
@@ -135,33 +117,26 @@ def paid_runtime_input_blockers(
 
 
 def build_forecasting_engine(
-    choice: ForecastEngineChoice,
     settings: Settings,
     *,
     llm_client: StructuredLLMClient | None = None,
     runtime_inputs: RuntimeInputs | None = None,
-) -> DeterministicForecastingEngine | StructuredLLMForecastingEngine:
+) -> StructuredLLMForecastingEngine:
     inputs = runtime_inputs or capture_runtime_inputs(settings)
-    agents = inputs.agents
-    if choice == ForecastEngineChoice.DETERMINISTIC:
-        return DeterministicForecastingEngine(agents=agents)
-    if choice == ForecastEngineChoice.LLM:
-        return StructuredLLMForecastingEngine(
-            client=llm_client or build_llm_client(settings, runtime_inputs=inputs),
-            prompts=inputs.prompts,
-            agents=agents,
-        )
-    raise RuntimeConfigurationError(f"unknown forecasting engine: {choice}")
+    return StructuredLLMForecastingEngine(
+        client=llm_client or build_llm_client(settings, runtime_inputs=inputs),
+        prompts=inputs.prompts,
+        agents=inputs.agents,
+    )
 
 
 def build_research_engine(
-    choice: ResearchEngineChoice,
     settings: Settings,
     blob_store: BlobStore,
     *,
     llm_client: StructuredLLMClient | None = None,
     runtime_inputs: RuntimeInputs | None = None,
-) -> DeterministicResearchEngine | StructuredLLMResearchEngine:
+) -> StructuredLLMResearchEngine:
     inputs = runtime_inputs or capture_runtime_inputs(settings)
     tool_executor = build_tool_executor(
         settings,
@@ -169,21 +144,12 @@ def build_research_engine(
         runtime_inputs=inputs,
     )
     source_cache = SourceCache(blob_store)
-    if choice == ResearchEngineChoice.DETERMINISTIC:
-        return DeterministicResearchEngine(
-            source_cache=source_cache,
-            tool_executor=tool_executor,
-            allow_bootstrap_fallback=True,
-        )
-    if choice == ResearchEngineChoice.LLM:
-        return StructuredLLMResearchEngine(
-            client=llm_client or build_llm_client(settings, runtime_inputs=inputs),
-            prompts=inputs.prompts,
-            source_cache=source_cache,
-            tool_executor=tool_executor,
-            allow_bootstrap_fallback=settings.tools.bootstrap_enabled,
-        )
-    raise RuntimeConfigurationError(f"unknown research engine: {choice}")
+    return StructuredLLMResearchEngine(
+        client=llm_client or build_llm_client(settings, runtime_inputs=inputs),
+        prompts=inputs.prompts,
+        source_cache=source_cache,
+        tool_executor=tool_executor,
+    )
 
 
 def build_recommendation_config(settings: Settings) -> RecommendationConfig:
@@ -281,8 +247,6 @@ def build_research_tools(
         )
         if live_tool is not None:
             tools.append(live_tool)
-        elif settings.tools.bootstrap_enabled:
-            tools.append(BootstrapResearchTool(spec))
     return tuple(tools)
 
 

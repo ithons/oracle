@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import math
 import statistics
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.probability import clamp_probability, inv_logit, logit
@@ -20,7 +19,6 @@ class AggregatorConfig:
     no_source_provenance_consensus_penalty: float = 0.25
     source_overlap_consensus_penalty: float = 0.15
     market_aware_consensus_penalty: float = 0.10
-    agent_calibration_weights: Mapping[str, float] = field(default_factory=dict)
 
 
 def aggregate_forecasts(
@@ -67,7 +65,6 @@ def aggregate_forecasts(
         "logit_pool": weighted_logit,
         "pre_trim_weights": pre_trim_weight_diagnostics,
         "disagreement_weight_basis": "pre_trim",
-        "agent_calibration_weights": dict(config.agent_calibration_weights),
         "agent_prior_weights": {
             estimate.agent_id: estimate.agent_weight for estimate in estimates
         },
@@ -107,15 +104,11 @@ def _normalized_weights(
 ) -> dict[str, float]:
     raw: dict[str, float] = {}
     for estimate in estimates:
-        historical_weight = max(
-            config.minimum_weight,
-            config.agent_calibration_weights.get(estimate.agent_id, 1.0),
-        )
         agent_prior_weight = max(config.minimum_weight, estimate.agent_weight)
         independence_weight = _independence_weight(estimate, estimates, config)
         raw[estimate.agent_id] = max(
             config.minimum_weight,
-            historical_weight * agent_prior_weight * independence_weight,
+            agent_prior_weight * independence_weight,
         )
     total = sum(raw.values())
     return {agent_id: weight / total for agent_id, weight in raw.items()}

@@ -46,7 +46,7 @@ def test_installed_catalogs_overlay_packaged_and_workspace_sources(
     local_experiments = workspace / "config/experiments"
     local_experiments.mkdir(parents=True)
     shutil.copy2(
-        assets / "config/experiments/edge_audit_v1.toml",
+        _experiment_fixture(),
         local_experiments / "workspace_audit.toml",
     )
     shutil.copy2(
@@ -56,7 +56,7 @@ def test_installed_catalogs_overlay_packaged_and_workspace_sources(
     ignored_config = workspace / "ignored/config/experiments"
     ignored_config.mkdir(parents=True)
     shutil.copy2(
-        assets / "config/experiments/edge_audit_v1.toml",
+        _experiment_fixture(),
         ignored_config / "ignored.toml",
     )
     monkeypatch.chdir(workspace)
@@ -75,7 +75,6 @@ def test_installed_catalogs_overlay_packaged_and_workspace_sources(
         "data/replays/local/manifest.toml",
     ]
     assert [entry.source_path for entry in experiment_entries] == [
-        "config/experiments/edge_audit_v1.toml",
         "config/experiments/workspace_audit.toml",
     ]
     assert all(entry.validation.valid for entry in replay_entries)
@@ -93,9 +92,15 @@ def test_installed_experiment_overlay_rejects_cross_root_catalog_id_collision(
     local_experiments.mkdir(parents=True)
     monkeypatch.setattr(runtime_assets, "_PACKAGE_ROOT", package_root)
     assets = runtime_assets.runtime_asset_root()
+    packaged_experiments = assets / "config/experiments"
+    packaged_experiments.mkdir(parents=True, exist_ok=True)
     shutil.copy2(
-        assets / "config/experiments/edge_audit_v1.toml",
-        local_experiments / "edge_audit_v1.toml",
+        _experiment_fixture(),
+        packaged_experiments / "fixture.toml",
+    )
+    shutil.copy2(
+        _experiment_fixture(),
+        local_experiments / "fixture.toml",
     )
 
     catalog = ExperimentCatalog(assets, workspace_root=workspace)
@@ -120,7 +125,7 @@ def test_app_threads_installed_and_workspace_roots_through_both_catalogs(
     local_experiments = workspace / "config/experiments"
     local_experiments.mkdir(parents=True)
     shutil.copy2(
-        assets / "config/experiments/edge_audit_v1.toml",
+        _experiment_fixture(),
         local_experiments / "workspace_audit.toml",
     )
     settings = load_settings().model_copy(
@@ -151,7 +156,6 @@ def test_app_threads_installed_and_workspace_roots_through_both_catalogs(
     ]
     assert experiments.status_code == 200
     assert [entry["source_path"] for entry in experiments.json()["experiments"]] == [
-        "config/experiments/edge_audit_v1.toml",
         "config/experiments/workspace_audit.toml",
     ]
 
@@ -164,8 +168,8 @@ def test_catalog_overlay_collapses_an_identical_source_and_workspace_root(
     experiments.mkdir(parents=True)
     source = runtime_assets.runtime_asset_root()
     shutil.copy2(
-        source / "config/experiments/edge_audit_v1.toml",
-        experiments / "edge_audit_v1.toml",
+        _experiment_fixture(),
+        experiments / "fixture.toml",
     )
     shutil.copytree(
         source / "examples/backtests/synthetic",
@@ -237,11 +241,14 @@ def _session_factory() -> sessionmaker[Session]:
 
 
 def _installed_package_fixture(tmp_path: Path) -> Path:
-    repository = runtime_assets.source_checkout_root()
-    assert repository is not None
+    repository = Path(__file__).resolve().parents[1]
     package_root = tmp_path / "site-packages/oracle"
     assets = package_root / "_assets"
     package_root.mkdir(parents=True)
     shutil.copytree(repository / "config", assets / "config")
     shutil.copytree(repository / "examples/backtests", assets / "examples/backtests")
     return package_root
+
+
+def _experiment_fixture() -> Path:
+    return Path(__file__).resolve().parent / "fixtures/experiment.toml"

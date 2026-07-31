@@ -21,10 +21,10 @@ from oracle.research.drafts import (
 from oracle.research.llm import StructuredLLMResearchEngine
 from oracle.research.schemas import ResearchTaskStatus, SourcePriority
 from oracle.research.source_cache import SourceCache
-from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.registry import ToolRegistry, ToolSpec
+from tests.support.research_tool import SyntheticResearchTool
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -47,7 +47,7 @@ async def test_structured_llm_research_engine_plans_extracts_and_tracks_tools(
         source_cache=SourceCache(BlobStore(tmp_path / "source-blobs")),
         tool_executor=ToolExecutor(
             registry=ToolRegistry((tool_spec,)),
-            tools=(BootstrapResearchTool(tool_spec),),
+            tools=(SyntheticResearchTool(tool_spec),),
             cache=LocalToolCache(
                 root=tmp_path / "tool-cache",
                 blob_store=BlobStore(tmp_path / "tool-blobs"),
@@ -73,9 +73,9 @@ async def test_structured_llm_research_engine_plans_extracts_and_tracks_tools(
     assert graph.claims[0].excerpt_verified
     assert graph.sources
     assert graph.research_coverage is not None
-    assert graph.research_coverage.degraded
-    assert graph.research_coverage.tasks[0].status is ResearchTaskStatus.DEGRADED
-    assert graph.research_coverage.tasks[0].bootstrap_used
+    assert not graph.research_coverage.degraded
+    assert graph.research_coverage.tasks[0].status is ResearchTaskStatus.COMPLETED
+    assert not graph.research_coverage.tasks[0].bootstrap_used
     assert len(engine.tool_results) == 1
     assert [call.prompt_name for call in client.calls] == [
         "research_plan",
@@ -130,7 +130,7 @@ class FakeResearchLLMClient:
                             source_id=source_id,
                             fetch_id=fetch_id,
                             supporting_excerpt=(
-                                "Synthetic smoke-test evidence only; no live source was queried:"
+                                "Synthetic test evidence only; no live source was queried:"
                             ),
                             stance=EvidenceStance.SUPPORTS,
                             confidence=0.74,

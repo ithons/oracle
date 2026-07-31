@@ -10,7 +10,7 @@ const OK = new Set([
   "pass",
   "accepted",
   "valid",
-  "verified",
+  "checked",
   "complete",
 ]);
 const ACTIVE = new Set(["queued", "running", "cancel_requested", "in_progress"]);

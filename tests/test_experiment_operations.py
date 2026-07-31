@@ -69,7 +69,6 @@ from oracle.services.experiments import (
     experiment_run_id,
 )
 from oracle.services.readiness import ReadinessService
-from oracle.services.runtime import ForecastEngineChoice, ResearchEngineChoice
 
 _CSRF_TOKEN = "experiment-operation-csrf-token"
 _CATALOG_ID = "experiment_test_catalog"
@@ -1206,21 +1205,13 @@ def _session_factory() -> sessionmaker[Session]:
 
 def _no_blockers(
     _: ReadinessService,
-    *,
-    forecast_engine: ForecastEngineChoice,
-    research_engine: ResearchEngineChoice,
 ) -> tuple[str, ...]:
-    del forecast_engine, research_engine
     return ()
 
 
 def _blocked(
     _: ReadinessService,
-    *,
-    forecast_engine: ForecastEngineChoice,
-    research_engine: ResearchEngineChoice,
 ) -> tuple[str, ...]:
-    del forecast_engine, research_engine
     return ("credentials disappeared",)
 
 

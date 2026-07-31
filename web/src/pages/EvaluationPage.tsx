@@ -14,7 +14,6 @@ import { sentenceCase, shortId } from "../utils/format";
 import { useRouter } from "../utils/router";
 
 const PAGE_SIZE = 25;
-const DEFAULT_BUCKET_COUNT = 10;
 const TARGET_KINDS = [
   "agent",
   "blind_aggregate",
@@ -35,7 +34,6 @@ interface EvaluationFilters {
   readonly agentId: string;
   readonly phase: ForecastPhase | "";
   readonly domain: string;
-  readonly bucketCount: number;
   readonly offset: number;
 }
 
@@ -45,6 +43,13 @@ export function EvaluationPage() {
   const [draft, setDraft] = useState(filters);
 
   useEffect(() => setDraft(filters), [filters]);
+  useEffect(() => {
+    const params = evaluationSearch(filters);
+    const canonicalSearch = params.size > 0 ? `?${params.toString()}` : "";
+    if (search !== canonicalSearch) {
+      navigate(`/evaluation${canonicalSearch}`, { replace: true });
+    }
+  }, [filters, navigate, search]);
 
   const queryKey = evaluationSearch(filters).toString();
   const cohorts = useApi(
@@ -56,7 +61,6 @@ export function EvaluationPage() {
           agentId: optionalFilter(filters.agentId),
           phase: filters.phase || undefined,
           domain: optionalFilter(filters.domain),
-          bucketCount: filters.bucketCount,
           limit: PAGE_SIZE,
           offset: filters.offset,
         },
@@ -179,20 +183,6 @@ export function EvaluationPage() {
             pattern="[0-9a-f]{64}"
             placeholder="64-character fingerprint"
             onChange={(event) => setDraft({ ...draft, cohortId: event.target.value })}
-          />
-        </label>
-        <label>
-          <span>Calibration bins</span>
-          <input
-            type="number"
-            min={1}
-            max={100}
-            step={1}
-            required
-            value={draft.bucketCount}
-            onChange={(event) =>
-              setDraft({ ...draft, bucketCount: Number(event.target.value) })
-            }
           />
         </label>
         <div className="evaluation-filter-actions">
@@ -468,7 +458,6 @@ function filtersFromSearch(search: string): EvaluationFilters {
   const params = new URLSearchParams(search);
   const target = params.get("target_kind") ?? "";
   const phase = params.get("phase") ?? "";
-  const bucketCount = Number(params.get("bucket_count"));
   const offset = Number(params.get("offset"));
   return {
     cohortId: params.get("cohort_id") ?? "",
@@ -478,10 +467,6 @@ function filtersFromSearch(search: string): EvaluationFilters {
     agentId: params.get("agent_id") ?? "",
     phase: PHASES.includes(phase as ForecastPhase) ? (phase as ForecastPhase) : "",
     domain: params.get("domain") ?? "",
-    bucketCount:
-      Number.isInteger(bucketCount) && bucketCount >= 1 && bucketCount <= 100
-        ? bucketCount
-        : DEFAULT_BUCKET_COUNT,
     offset: Number.isInteger(offset) && offset >= 0 ? offset : 0,
   };
 }
@@ -493,9 +478,6 @@ function evaluationSearch(filters: EvaluationFilters): URLSearchParams {
   if (filters.agentId.trim() !== "") params.set("agent_id", filters.agentId.trim());
   if (filters.phase !== "") params.set("phase", filters.phase);
   if (filters.domain.trim() !== "") params.set("domain", filters.domain.trim());
-  if (filters.bucketCount !== DEFAULT_BUCKET_COUNT) {
-    params.set("bucket_count", String(filters.bucketCount));
-  }
   if (filters.offset > 0) params.set("offset", String(filters.offset));
   return params;
 }

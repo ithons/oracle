@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import pytest
 
-from oracle.aggregation.aggregator import AggregatorConfig
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, RecommendationAction
 from oracle.evidence.schemas import EvidenceGraph
@@ -119,23 +118,6 @@ async def test_workflow_emits_failed_stage_telemetry() -> None:
     assert failed[0].stage_name == "research_planning"
     assert failed[0].error_type == "RuntimeError"
     assert failed[0].error_message == "planner failed"
-
-
-@pytest.mark.asyncio
-async def test_workflow_passes_aggregator_config_to_aggregation() -> None:
-    result = await OracleWorkflow(
-        market_client=_market_client(),
-        research_engine=DeterministicResearchEngine(),
-        forecasting_engine=DeterministicForecastingEngine(),
-        aggregator_config=AggregatorConfig(agent_calibration_weights={"integrator": 3.0}),
-    ).run("KXABC-26DEC31-T1")
-
-    assert result.raw_aggregation.diagnostics["agent_calibration_weights"] == {
-        "integrator": 3.0
-    }
-    assert result.final_aggregation.diagnostics["agent_calibration_weights"] == {
-        "integrator": 3.0
-    }
 
 
 class FailingResearchEngine:

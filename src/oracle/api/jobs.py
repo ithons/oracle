@@ -76,7 +76,6 @@ from oracle.services.replay import (
     ReplayPreflight,
     ReplayService,
 )
-from oracle.services.runtime import ForecastEngineChoice, ResearchEngineChoice
 from oracle.tools.schemas import ToolCostCeilingError
 
 logger = logging.getLogger(__name__)
@@ -727,10 +726,7 @@ class ForecastOperationManager:
 
     def _require_live_readiness(self, label: str) -> None:
         blockers = list(
-            ReadinessService(self._settings).paid_forecast_blockers(
-                forecast_engine=ForecastEngineChoice.LLM,
-                research_engine=ResearchEngineChoice.LLM,
-            )
+            ReadinessService(self._settings).paid_forecast_blockers()
         )
         if self._worker_started_once and (self._worker is None or self._worker.done()):
             blockers.append("operation worker is not running")
@@ -863,7 +859,6 @@ class ForecastOperationManager:
             prepared = self._service.prepare(
                 ForecastRequest(
                     market=market,
-                    persist=True,
                     telemetry_sink=sink,
                     expected_config_fingerprint=(authorized_preflight.config_fingerprint),
                     operation_id=operation.operation_id,

@@ -89,11 +89,11 @@ from oracle.research.quality import (
     ResearchQualityStatus,
 )
 from oracle.research.source_cache import SourceCache
-from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.registry import ToolRegistry, ToolSpec
 from oracle.tools.schemas import ToolExecutionResult, ToolRequest, ToolResultPayload
+from tests.support.research_tool import SyntheticResearchTool
 
 
 def test_create_db_engine_creates_sqlite_parent_directory(tmp_path: Path) -> None:
@@ -1291,7 +1291,7 @@ async def test_inspection_repository_returns_ordered_truth_ledger(tmp_path: Path
             source_cache=SourceCache(blob_store),
             tool_executor=ToolExecutor(
                 registry=ToolRegistry((tool_spec,)),
-                tools=(BootstrapResearchTool(tool_spec),),
+                tools=(SyntheticResearchTool(tool_spec),),
                 cache=LocalToolCache(
                     root=tmp_path / "tool-cache",
                     blob_store=blob_store,
@@ -1662,7 +1662,7 @@ async def test_repository_persists_tool_results(tmp_path: Path) -> None:
             source_cache=SourceCache(blob_store),
             tool_executor=ToolExecutor(
                 registry=ToolRegistry((tool_spec,)),
-                tools=(BootstrapResearchTool(tool_spec),),
+                tools=(SyntheticResearchTool(tool_spec),),
                 cache=LocalToolCache(
                     root=tmp_path / "tool-cache",
                     blob_store=blob_store,

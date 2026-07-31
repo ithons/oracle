@@ -8,12 +8,16 @@ from typing import cast
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import ForecastPhase, JsonValue
-from oracle.evaluation.metrics import brier_score, calibration_bucket, log_loss
+from oracle.evaluation.metrics import (
+    CALIBRATION_BUCKET_COUNT,
+    brier_score,
+    calibration_bucket,
+    log_loss,
+)
 from oracle.evaluation.schemas import (
     ActualModelIdentity,
     AgentForecastEvaluation,
     CalibrationBinSummary,
-    CalibrationWeightAdvice,
     EvaluationCohortIdentity,
     EvaluationCohortSummary,
     EvaluationExclusionCount,
@@ -28,8 +32,6 @@ from oracle.evaluation.schemas import (
     evaluation_target_id,
 )
 from oracle.forecasting.schemas import ForecastEstimate
-
-MAX_CALIBRATION_BUCKETS = 100
 
 
 def evaluate_probability(
@@ -251,13 +253,7 @@ def evaluate_target_v2(
 
 def summarize_evaluation_cohorts(
     records: Iterable[EvaluationRecordV2],
-    *,
-    bucket_count: int = 10,
 ) -> tuple[EvaluationCohortSummary, ...]:
-    if not 1 <= bucket_count <= MAX_CALIBRATION_BUCKETS:
-        raise ValueError(
-            f"bucket_count must be between 1 and {MAX_CALIBRATION_BUCKETS}"
-        )
     materialized = tuple(records)
     grouped: dict[tuple[str, str], list[EvaluationRecordV2]] = {}
     for record in materialized:
@@ -304,26 +300,13 @@ def summarize_evaluation_cohorts(
                 ),
                 mean_brier_score=_mean(tuple(score.brier_score for score in scores)),
                 mean_log_loss=_mean(tuple(score.log_loss for score in scores)),
-                calibration_bins=_calibration_bins(scores, bucket_count=bucket_count),
+                calibration_bins=_calibration_bins(scores),
                 paired_market_baseline_count=len(paired_deltas),
                 paired_market_baseline_unique_market_count=len(paired_markets),
                 mean_paired_brier_delta_vs_market=_mean(tuple(paired_deltas)),
             )
         )
     return tuple(summaries)
-
-
-def build_calibration_weight_advice(
-    weights: Mapping[str, float],
-    *,
-    supporting_forecast_count: int,
-    supporting_unique_market_count: int,
-) -> CalibrationWeightAdvice:
-    return CalibrationWeightAdvice(
-        weights=dict(weights),
-        supporting_forecast_count=supporting_forecast_count,
-        supporting_unique_market_count=supporting_unique_market_count,
-    )
 
 
 def _is_aware(value: datetime) -> bool:
@@ -412,18 +395,18 @@ def _validate_price_seal_order(
 
 def _calibration_bins(
     scores: Sequence[ForecastEvaluationV2],
-    *,
-    bucket_count: int,
 ) -> tuple[CalibrationBinSummary, ...]:
-    grouped: list[list[ForecastEvaluationV2]] = [[] for _ in range(bucket_count)]
+    grouped: list[list[ForecastEvaluationV2]] = [
+        [] for _ in range(CALIBRATION_BUCKET_COUNT)
+    ]
     for score in scores:
-        grouped[calibration_bucket(score.probability, bucket_count)].append(score)
+        grouped[calibration_bucket(score.probability)].append(score)
     return tuple(
         CalibrationBinSummary(
             bin_index=index,
-            lower_bound=index / bucket_count,
-            upper_bound=(index + 1) / bucket_count,
-            includes_upper_bound=index == bucket_count - 1,
+            lower_bound=index / CALIBRATION_BUCKET_COUNT,
+            upper_bound=(index + 1) / CALIBRATION_BUCKET_COUNT,
+            includes_upper_bound=index == CALIBRATION_BUCKET_COUNT - 1,
             forecast_count=len(rows),
             unique_market_count=len({row.market_ticker for row in rows}),
             mean_probability=_mean(tuple(row.probability for row in rows)),

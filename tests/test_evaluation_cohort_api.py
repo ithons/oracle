@@ -53,21 +53,17 @@ async def test_evaluation_cohort_api_preserves_complete_summary_denominators(
     with session_scope(factory) as session:
         expected = summarize_evaluation_cohorts(
             EvaluationRepository(session).list_evaluation_records(),
-            bucket_count=5,
         )
 
     with _client(factory) as client:
-        response = client.get(
-            "/api/v1/evaluations/cohorts",
-            params={"bucket_count": 5},
-        )
+        response = client.get("/api/v1/evaluations/cohorts")
 
     assert response.status_code == 200
     payload = response.json()
     assert payload["total"] == 21
     assert payload["limit"] == 100
     assert payload["offset"] == 0
-    assert payload["bucket_count"] == 5
+    assert payload["bucket_count"] == 10
     assert len(payload["summaries"]) == 21
     assert payload["summaries"] == [
         summary.model_dump(mode="json") for summary in expected
@@ -83,7 +79,7 @@ async def test_evaluation_cohort_api_preserves_complete_summary_denominators(
     assert blind["excluded_count"] == 0
     assert blind["mean_brier_score"] is not None
     assert blind["mean_log_loss"] is not None
-    assert len(blind["calibration_bins"]) == 5
+    assert len(blind["calibration_bins"]) == 10
     assert sum(bin_["forecast_count"] for bin_ in blind["calibration_bins"]) == 2
     assert blind["paired_market_baseline_count"] == 2
     assert blind["paired_market_baseline_unique_market_count"] == 1
@@ -142,7 +138,7 @@ async def test_evaluation_cohort_api_filters_after_complete_summarization(
         )
         invalid_bucket_count = client.get(
             "/api/v1/evaluations/cohorts",
-            params={"bucket_count": 0},
+            params={"bucket_count": 20},
         )
         invalid_offset = client.get(
             "/api/v1/evaluations/cohorts",

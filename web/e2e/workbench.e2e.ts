@@ -185,7 +185,7 @@ test("keeps the complete operation ledger contained on mobile", async ({ page })
   expect(externalRequests).toEqual([]);
 });
 
-test("presents accepted truth and outcome provenance on mobile", async ({ page }) => {
+test("presents accepted outcomes and provider provenance on mobile", async ({ page }) => {
   const externalRequests = captureExternalRequests(page);
   await page.setViewportSize({ width: 390, height: 844 });
   const observation = outcomeObservationFixture();
@@ -293,7 +293,7 @@ test("uses a keyboard-operable exact replay preflight with a zero-spend seal", a
   expect(externalRequests).toEqual([]);
 });
 
-test("presents truthful evaluation evidence as an accessible chart and table on mobile", async ({
+test("presents evaluation evidence as an accessible chart and table on mobile", async ({
   page,
 }) => {
   const externalRequests = captureExternalRequests(page);
@@ -301,7 +301,7 @@ test("presents truthful evaluation evidence as an accessible chart and table on 
   const summary = evaluationSummaryFixture();
   await page.route("**/api/v1/evaluations/cohorts**", async (route) => {
     const url = new URL(route.request().url());
-    expect(url.searchParams.get("bucket_count")).toBe("10");
+    expect(url.searchParams.has("bucket_count")).toBe(false);
     expect(url.searchParams.get("limit")).toBe("25");
     expect(url.searchParams.get("offset")).toBe("0");
     await route.fulfill({
@@ -340,7 +340,7 @@ test("presents truthful evaluation evidence as an accessible chart and table on 
   expect(externalRequests).toEqual([]);
 });
 
-test("uses keyboard confirmation for an exact hash-bound experiment basket on mobile", async ({
+test("uses keyboard confirmation for an exact hash-bound experiment campaign on mobile", async ({
   page,
 }) => {
   const externalRequests = captureExternalRequests(page);
@@ -422,7 +422,7 @@ test("uses keyboard confirmation for an exact hash-bound experiment basket on mo
   await confirmation.focus();
   await page.keyboard.press("Space");
   await expect(confirmation).toBeChecked();
-  const launch = page.getByRole("button", { name: "Launch confirmed basket" });
+  const launch = page.getByRole("button", { name: "Launch confirmed campaign" });
   await expect(launch).toBeEnabled();
   await launch.focus();
   await page.keyboard.press("Enter");
@@ -579,6 +579,6 @@ function experimentPreflightFixture(entry: ReturnType<typeof experimentCatalogFi
     firecrawl_scrape_request_ceiling: 6,
     firecrawl_credit_ceiling: 14,
     confirmation_text:
-      "This basket can make 26 Gemini logical generation calls (78 provider HTTP attempts including retries), 4 Firecrawl searches, and 6 Firecrawl scrapes, using at most 14 Firecrawl credits before cache hits.",
+      "This campaign can make 26 Gemini logical generation calls (78 provider HTTP attempts including retries), 4 Firecrawl searches, and 6 Firecrawl scrapes, using at most 14 Firecrawl credits before cache hits.",
   } as const;
 }

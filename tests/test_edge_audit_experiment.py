@@ -87,7 +87,7 @@ async def test_resolve_edge_audit_ticker_refuses_implicit_replacement() -> None:
         series_ticker="KXSERIES",
     )
 
-    with pytest.raises(ValueError, match="update the experiment basket explicitly"):
+    with pytest.raises(ValueError, match="update the campaign explicitly"):
         await resolve_edge_audit_ticker(spec, FakeListingClient())
 
 

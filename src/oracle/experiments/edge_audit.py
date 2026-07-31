@@ -61,7 +61,7 @@ class EdgeAuditExperimentConfig(OracleModel):
         )
         if duplicates:
             raise ValueError(
-                f"experiment basket contains duplicate tickers: {', '.join(duplicates)}"
+                f"experiment market set contains duplicate tickers: {', '.join(duplicates)}"
             )
         return self
 
@@ -196,7 +196,7 @@ async def resolve_edge_audit_ticker(
     else:
         raise ValueError("market listing exceeded its bounded pagination limit")
     raise ValueError(
-        f"configured market is not open: {spec.ticker}; update the experiment basket explicitly"
+        f"configured market is not open: {spec.ticker}; update the campaign explicitly"
     )
 
 
@@ -213,7 +213,7 @@ async def run_edge_audit_basket(
 ) -> EdgeAuditBasketExecution:
     configured_tickers = tuple(spec.ticker for spec in config.markets)
     if verified_tickers is not None and verified_tickers != configured_tickers:
-        raise ValueError("verified experiment basket does not match the configured basket")
+        raise ValueError("checked experiment market set does not match the configured market set")
     completed: list[EdgeAuditCompletedMarket] = []
     failures: list[EdgeAuditFailure] = []
     market_count = len(config.markets)

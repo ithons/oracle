@@ -62,8 +62,7 @@ def test_installed_resources_supply_all_default_runtime_inputs(
         "market_aware_revision",
         "research_plan",
     }
-    assert len(experiments) == 1
-    assert experiments[0].valid
+    assert experiments == ()
     assert {entry.catalog_id for entry in replays} == {"examples:synthetic"}
 
 
@@ -316,9 +315,7 @@ def test_wheel_force_includes_only_required_runtime_resources() -> None:
     assert force_include["config/default.toml"] == (
         "oracle/_assets/config/default.toml"
     )
-    assert force_include["config/experiments"] == (
-        "oracle/_assets/config/experiments"
-    )
+    assert "config/experiments" not in force_include
     assert force_include["prompts"] == "oracle/_assets/prompts"
     assert force_include["examples/backtests"] == (
         "oracle/_assets/examples/backtests"
