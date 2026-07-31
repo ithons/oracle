@@ -368,6 +368,46 @@ async def test_run_evaluation_failure_keeps_truth_and_healthy_run_scores(
         assert session.scalar(select(func.count()).select_from(EvaluationRecordRow)) == 12
 
 
+async def test_partial_evaluation_event_records_every_failed_run_in_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = _factory()
+    _seed_completed_runs(factory, _TICKER, ("run-one", "run-two", "run-three"))
+    _seed_operation(factory, "sync-batch-failure")
+    _fail_evaluations_once(monkeypatch, run_ids=("run-one", "run-three"))
+    progress = _RecordingProgress()
+    provider = _SequenceProvider((_accepted_result(_TICKER, OutcomeEndpointTier.LIVE),))
+
+    with pytest.raises(OutcomeSyncPartialError) as raised:
+        await _service(factory, provider, tmp_path).synchronize(
+            operation_id="sync-batch-failure",
+            progress=progress,
+        )
+
+    assert [failure.run_id for failure in raised.value.summary.failures] == [
+        "run-one",
+        "run-three",
+    ]
+    assert raised.value.summary.evaluated_runs == 1
+    failed_events = [
+        payload
+        for stage, status, payload in progress.events
+        if stage == "outcome_evaluation" and status is StageStatus.FAILED
+    ]
+    assert failed_events == [
+        {
+            "market_ticker": _TICKER,
+            "evaluated_runs": 1,
+            "failed_runs": 2,
+            "evaluated_run_ids": ["run-two"],
+            "run_id": "run-one",
+            "failed_run_ids": ["run-one", "run-three"],
+            "error_type": "RuntimeError",
+        }
+    ]
+
+
 async def test_policy_evaluation_failure_keeps_accepted_truth(
     tmp_path: Path,
 ) -> None:
@@ -670,6 +710,20 @@ class _NeverProvider:
         raise AssertionError("evaluation debt must not call the outcome provider")
 
 
+class _RecordingProgress:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, StageStatus, dict[str, JsonValue]]] = []
+
+    def emit(
+        self,
+        *,
+        stage: str,
+        status: StageStatus,
+        payload: dict[str, JsonValue],
+    ) -> None:
+        self.events.append((stage, status, dict(payload)))
+
+
 class _CancelAfterFirstProvider(_SequenceProvider):
     def __init__(self, result: OutcomeObservationResult) -> None:
         super().__init__((result,))
@@ -709,8 +763,16 @@ def _fail_evaluation_once(
     *,
     run_id: str,
 ) -> None:
+    _fail_evaluations_once(monkeypatch, run_ids=(run_id,))
+
+
+def _fail_evaluations_once(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    run_ids: tuple[str, ...],
+) -> None:
     original = EvaluationRepository.evaluate_accepted_run
-    failure_pending = True
+    pending_failures = set(run_ids)
 
     def evaluate_with_transient_failure(
         repository: EvaluationRepository,
@@ -719,9 +781,8 @@ def _fail_evaluation_once(
         evaluated_at: datetime | None = None,
         expected_market_ticker: str | None = None,
     ) -> RunEvaluationResult:
-        nonlocal failure_pending
-        if candidate_run_id == run_id and failure_pending:
-            failure_pending = False
+        if candidate_run_id in pending_failures:
+            pending_failures.remove(candidate_run_id)
             raise RuntimeError("simulated transient run evaluation failure")
         return original(
             repository,

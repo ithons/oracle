@@ -22,7 +22,7 @@ from oracle.persistence.repositories import EvaluationConflictError
 from oracle.persistence.session import create_schema, create_session_factory
 
 
-def test_evaluation_debt_api_filters_before_pagination_with_global_totals(
+def test_evaluation_debt_api_filters_one_current_view_with_global_totals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runs = _coverage_fixture()
@@ -38,8 +38,6 @@ def test_evaluation_debt_api_filters_before_pagination_with_global_totals(
             params=[
                 ("status", "debt"),
                 ("status", "blocked"),
-                ("limit", "1"),
-                ("offset", "1"),
             ],
         )
         market_response = client.get(
@@ -51,14 +49,20 @@ def test_evaluation_debt_api_filters_before_pagination_with_global_totals(
     payload = response.json()
     assert payload["total_run_count"] == 4
     assert payload["filtered_run_count"] == 2
-    assert payload["limit"] == 1
-    assert payload["offset"] == 1
-    assert [run["run_id"] for run in payload["runs"]] == ["blocked-run"]
+    assert payload["limit"] == 500
+    assert payload["offset"] == 0
+    assert [run["run_id"] for run in payload["runs"]] == [
+        "debt-run",
+        "blocked-run",
+    ]
     assert payload["summary"]["completed_run_count"] == 4
     assert payload["summary"]["debt_run_count"] == 2
     assert payload["summary"]["no_accepted_outcome_run_count"] == 1
     assert payload["summary"]["complete_with_exclusions_run_count"] == 1
-    assert len(payload["markets"]) == 3
+    assert [market["market_ticker"] for market in payload["markets"]] == [
+        "KX-MARKET-A",
+        "KX-MARKET-B",
+    ]
 
     assert market_response.status_code == 200
     market_payload = market_response.json()
@@ -101,6 +105,8 @@ def test_evaluation_debt_api_keeps_non_debt_states_truthful(
         {"market": "X" * 129},
         {"retryable": "sometimes"},
         {"limit": "0"},
+        {"limit": "499"},
+        {"offset": "1"},
         {"offset": "1000001"},
     ],
 )
@@ -176,7 +182,10 @@ def test_evaluation_debt_api_reports_database_unavailability(
 
 def test_evaluation_debt_api_returns_an_explicit_empty_report() -> None:
     with _client(_factory()) as client:
-        response = client.get("/api/v1/evaluations/debt")
+        response = client.get(
+            "/api/v1/evaluations/debt",
+            params={"limit": 500, "offset": 0},
+        )
 
     assert response.status_code == 200
     payload = response.json()
@@ -186,8 +195,74 @@ def test_evaluation_debt_api_returns_an_explicit_empty_report() -> None:
     assert payload["filtered_run_count"] == 0
     assert payload["summary"]["completed_run_count"] == 0
     assert payload["summary"]["debt_run_count"] == 0
-    assert payload["limit"] == 100
+    assert payload["limit"] == 500
     assert payload["offset"] == 0
+
+
+def test_evaluation_debt_api_rejects_over_cap_views_without_leaking_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    template = _coverage_fixture()[0]
+    runs = tuple(
+        template.model_copy(update={"run_id": f"secret-over-cap-run-{index}"})
+        for index in range(501)
+    )
+    monkeypatch.setattr(
+        EvaluationDebtRepository,
+        "list_run_coverage",
+        lambda _repository: runs,
+    )
+
+    with _client(_factory()) as client:
+        response = client.get("/api/v1/evaluations/debt")
+        narrowed = client.get(
+            "/api/v1/evaluations/debt",
+            params={"status": "debt"},
+        )
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": (
+            "More than 500 runs match this evaluation view. "
+            "Narrow the status, market, or retryable filters."
+        )
+    }
+    assert "secret-over-cap-run" not in response.text
+    assert narrowed.status_code == 200
+    narrowed_payload = narrowed.json()
+    assert narrowed_payload["total_run_count"] == 501
+    assert narrowed_payload["filtered_run_count"] == 0
+    assert narrowed_payload["summary"]["completed_run_count"] == 501
+    assert narrowed_payload["summary"]["market_count"] == 1
+
+
+def test_evaluation_debt_read_materializes_a_sqlite_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = EvaluationDebtRepository.list_run_coverage
+    observed_transactions: list[bool] = []
+
+    def inspect_transaction(
+        repository: EvaluationDebtRepository,
+    ) -> tuple[EvaluationRunCoverage, ...]:
+        connection = repository._session.connection()
+        driver_connection = connection.connection.driver_connection
+        observed_transactions.append(
+            getattr(driver_connection, "in_transaction", None) is True
+        )
+        return original(repository)
+
+    monkeypatch.setattr(
+        EvaluationDebtRepository,
+        "list_run_coverage",
+        inspect_transaction,
+    )
+
+    with _client(_factory()) as client:
+        response = client.get("/api/v1/evaluations/debt")
+
+    assert response.status_code == 200
+    assert observed_transactions == [True]
 
 
 def _coverage_fixture() -> tuple[EvaluationRunCoverage, ...]:

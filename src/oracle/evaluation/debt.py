@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 
@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.core.time import normalize_utc, utc_now
-from oracle.core.types import OracleModel, RunStatus, StageStatus
+from oracle.core.types import JsonValue, OracleModel, RunStatus, StageStatus
 from oracle.evaluation.policy import evaluate_policy_decision
 from oracle.evaluation.schemas import EvaluationExclusionV2, ForecastEvaluationV2
 from oracle.persistence.models import (
@@ -58,6 +58,13 @@ class EvaluationDebtReason(StrEnum):
 
 class EvaluationDebtIntegrityError(RuntimeError):
     pass
+
+
+class EvaluationDebtViewTooLargeError(RuntimeError):
+    pass
+
+
+EVALUATION_DEBT_VIEW_LIMIT = 500
 
 
 class EvaluationRunCoverage(OracleModel):
@@ -455,6 +462,7 @@ class EvaluationDebtRepository:
             )
         )
         repository = OperationRepository(self._session)
+        details: dict[str, OperationDetailRecord] = {}
         attempts: dict[str, list[_ScoringAttempt]] = defaultdict(list)
         for operation_id in operation_ids:
             try:
@@ -467,6 +475,7 @@ class EvaluationDebtRepository:
                 raise EvaluationDebtIntegrityError(
                     f"outcome operation {operation_id!r} disappeared during debt inspection"
                 )
+            details[operation_id] = detail
             for attempt in _operation_scoring_attempts(detail):
                 if attempt.run_id is not None:
                     run = self._session.get(ForecastRunRow, attempt.run_id)
@@ -476,7 +485,15 @@ class EvaluationDebtRepository:
                         )
                 attempts[attempt.market_ticker].append(attempt)
         return {
-            market_ticker: tuple(sorted(items, key=_attempt_sort_key))
+            market_ticker: tuple(
+                sorted(
+                    (
+                        _resolve_retry_lineage(attempt, details=details)
+                        for attempt in items
+                    ),
+                    key=_attempt_sort_key,
+                )
+            )
             for market_ticker, items in attempts.items()
         }
 
@@ -487,21 +504,22 @@ def read_evaluation_debt(
     statuses: tuple[EvaluationCoverageStatus, ...] | None = None,
     market: str | None = None,
     retryable: bool | None = None,
-    limit: int = 100,
+    limit: int = EVALUATION_DEBT_VIEW_LIMIT,
     offset: int = 0,
     clock: Callable[[], datetime] = utc_now,
 ) -> EvaluationDebtReport:
-    if not 1 <= limit <= 500:
-        raise ValueError("limit must be from 1 through 500")
-    if not 0 <= offset <= 1_000_000:
-        raise ValueError("offset must be from 0 through 1000000")
+    if limit != EVALUATION_DEBT_VIEW_LIMIT:
+        raise ValueError("evaluation debt views require limit 500")
+    if offset != 0:
+        raise ValueError("evaluation debt views require offset 0")
     normalized_market = market.strip() if market is not None else None
     if normalized_market is not None and not 1 <= len(normalized_market) <= 128:
         raise ValueError("market must contain from 1 through 128 characters")
     with session_factory() as session:
+        _materialize_consistent_read(session)
         runs = EvaluationDebtRepository(session).list_run_coverage()
-    markets = _summarize_markets(runs)
-    summary = _summarize_runs(runs, markets)
+    global_markets = _summarize_markets(runs)
+    summary = _summarize_runs(runs, global_markets)
     selected_statuses = frozenset(statuses or ())
     filtered_runs = tuple(
         run
@@ -510,16 +528,30 @@ def read_evaluation_debt(
         and (normalized_market is None or run.market_ticker == normalized_market)
         and (retryable is None or run.retryable is retryable)
     )
+    if len(filtered_runs) > EVALUATION_DEBT_VIEW_LIMIT:
+        raise EvaluationDebtViewTooLargeError(
+            "evaluation debt view exceeds its bounded response"
+        )
     return EvaluationDebtReport(
         observed_at=_utc(clock()),
         summary=summary,
-        markets=markets,
-        runs=filtered_runs[offset : offset + limit],
+        markets=_summarize_markets(filtered_runs),
+        runs=filtered_runs,
         total_run_count=len(runs),
         filtered_run_count=len(filtered_runs),
         limit=limit,
         offset=offset,
     )
+
+
+def _materialize_consistent_read(session: Session) -> None:
+    connection = session.connection()
+    if connection.dialect.name != "sqlite":
+        return
+    driver_connection = connection.connection.driver_connection
+    # sqlite3 legacy transaction control does not start a transaction for SELECT.
+    if getattr(driver_connection, "in_transaction", None) is False:
+        connection.exec_driver_sql("BEGIN")
 
 
 def _operation_scoring_attempts(
@@ -537,9 +569,46 @@ def _operation_scoring_attempts(
                 f"outcome operation {operation.operation_id!r} has an unscoped evaluation event"
             )
         run_id_value = event.payload.get("run_id")
-        if run_id_value is not None and not isinstance(run_id_value, str):
+        if run_id_value is not None and (
+            not isinstance(run_id_value, str)
+            or not run_id_value
+            or run_id_value != run_id_value.strip()
+        ):
             raise EvaluationDebtIntegrityError(
                 f"outcome operation {operation.operation_id!r} has an invalid evaluation run"
+            )
+        evaluated_run_ids = _event_run_ids(
+            event.payload,
+            key="evaluated_run_ids",
+            allow_empty=True,
+            operation_id=operation.operation_id,
+        )
+        failed_run_ids = _event_run_ids(
+            event.payload,
+            key="failed_run_ids",
+            allow_empty=False,
+            operation_id=operation.operation_id,
+        )
+        _validate_event_run_count(
+            event.payload,
+            run_ids=evaluated_run_ids,
+            count_key="evaluated_runs",
+            operation_id=operation.operation_id,
+        )
+        _validate_event_run_count(
+            event.payload,
+            run_ids=failed_run_ids,
+            count_key="failed_runs",
+            operation_id=operation.operation_id,
+        )
+        if (
+            evaluated_run_ids is not None
+            and failed_run_ids is not None
+            and set(evaluated_run_ids) & set(failed_run_ids)
+        ):
+            raise EvaluationDebtIntegrityError(
+                f"outcome operation {operation.operation_id!r} attributes scoring "
+                "success and failure to the same run"
             )
         error_type_value = event.payload.get("error_type")
         if error_type_value is not None and not isinstance(error_type_value, str):
@@ -547,6 +616,19 @@ def _operation_scoring_attempts(
                 f"outcome operation {operation.operation_id!r} has an invalid scoring error"
             )
         stage_status = event.stage_status
+        if (
+            (evaluated_run_ids is not None or failed_run_ids is not None)
+            and stage_status is StageStatus.RUNNING
+        ):
+            raise EvaluationDebtIntegrityError(
+                f"outcome operation {operation.operation_id!r} records terminal runs "
+                "while scoring is still running"
+            )
+        if failed_run_ids is not None and stage_status is not StageStatus.FAILED:
+            raise EvaluationDebtIntegrityError(
+                f"outcome operation {operation.operation_id!r} records failed runs "
+                "outside a failed scoring event"
+            )
         if stage_status is StageStatus.RUNNING:
             if market_ticker in open_attempts:
                 raise EvaluationDebtIntegrityError(
@@ -558,6 +640,12 @@ def _operation_scoring_attempts(
             raise EvaluationDebtIntegrityError(
                 f"outcome operation {operation.operation_id!r} has an invalid scoring stage"
             )
+        if stage_status is StageStatus.FAILED and (
+            (evaluated_run_ids is None) != (failed_run_ids is None)
+        ):
+            raise EvaluationDebtIntegrityError(
+                f"outcome operation {operation.operation_id!r} has incomplete run attribution"
+            )
         opened = open_attempts.pop(market_ticker, None)
         if opened is None:
             raise EvaluationDebtIntegrityError(
@@ -568,18 +656,57 @@ def _operation_scoring_attempts(
             raise EvaluationDebtIntegrityError(
                 f"outcome operation {operation.operation_id!r} changes scoring runs mid-attempt"
             )
-        attempts.append(
+        singular_run_id = run_id_value or started_run_id
+        if (
+            failed_run_ids is not None
+            and singular_run_id is not None
+            and failed_run_ids[0] != singular_run_id
+        ):
+            raise EvaluationDebtIntegrityError(
+                f"outcome operation {operation.operation_id!r} has incoherent failed run IDs"
+            )
+        if evaluated_run_ids is None and failed_run_ids is None:
+            attempts.append(
+                _ScoringAttempt(
+                    operation_id=operation.operation_id,
+                    operation_status=operation.status,
+                    market_ticker=market_ticker,
+                    run_id=singular_run_id,
+                    started_at=_utc(started_at),
+                    observed_at=_utc(event.created_at),
+                    stage_status=stage_status,
+                    retried_by_operation_id=detail.lineage.retried_by_operation_id,
+                    error_type=error_type_value or started_error_type,
+                )
+            )
+            continue
+        attempts.extend(
             _ScoringAttempt(
                 operation_id=operation.operation_id,
                 operation_status=operation.status,
                 market_ticker=market_ticker,
-                run_id=run_id_value or started_run_id,
+                run_id=attributed_run_id,
                 started_at=_utc(started_at),
                 observed_at=_utc(event.created_at),
-                stage_status=stage_status,
+                stage_status=StageStatus.COMPLETED,
+                retried_by_operation_id=detail.lineage.retried_by_operation_id,
+                error_type=None,
+            )
+            for attributed_run_id in evaluated_run_ids or ()
+        )
+        attempts.extend(
+            _ScoringAttempt(
+                operation_id=operation.operation_id,
+                operation_status=operation.status,
+                market_ticker=market_ticker,
+                run_id=attributed_run_id,
+                started_at=_utc(started_at),
+                observed_at=_utc(event.created_at),
+                stage_status=StageStatus.FAILED,
                 retried_by_operation_id=detail.lineage.retried_by_operation_id,
                 error_type=error_type_value or started_error_type,
             )
+            for attributed_run_id in failed_run_ids or ()
         )
 
     if open_attempts:
@@ -618,6 +745,56 @@ def _operation_scoring_attempts(
     return tuple(attempts)
 
 
+def _event_run_ids(
+    payload: dict[str, JsonValue],
+    *,
+    key: str,
+    allow_empty: bool,
+    operation_id: str,
+) -> tuple[str, ...] | None:
+    if key not in payload:
+        return None
+    raw_ids = payload[key]
+    label = key.replace("_", " ")
+    if not isinstance(raw_ids, list) or (not allow_empty and not raw_ids):
+        raise EvaluationDebtIntegrityError(
+            f"outcome operation {operation_id!r} has invalid {label}"
+        )
+    run_ids: list[str] = []
+    for raw_id in raw_ids:
+        if (
+            not isinstance(raw_id, str)
+            or not raw_id
+            or raw_id != raw_id.strip()
+        ):
+            raise EvaluationDebtIntegrityError(
+                f"outcome operation {operation_id!r} has invalid {label}"
+            )
+        run_ids.append(raw_id)
+    if len(set(run_ids)) != len(run_ids):
+        raise EvaluationDebtIntegrityError(
+            f"outcome operation {operation_id!r} has duplicate {label}"
+        )
+    return tuple(run_ids)
+
+
+def _validate_event_run_count(
+    payload: dict[str, JsonValue],
+    *,
+    run_ids: tuple[str, ...] | None,
+    count_key: str,
+    operation_id: str,
+) -> None:
+    if run_ids is None:
+        return
+    count = payload.get(count_key)
+    if isinstance(count, bool) or not isinstance(count, int) or count != len(run_ids):
+        label = count_key.replace("_", " ")
+        raise EvaluationDebtIntegrityError(
+            f"outcome operation {operation_id!r} has an invalid {label} count"
+        )
+
+
 def _attempt_reasons(
     attempts: tuple[_ScoringAttempt, ...],
 ) -> tuple[EvaluationDebtReason, ...]:
@@ -634,6 +811,62 @@ def _attempt_reasons(
     if latest.stage_status is StageStatus.FAILED:
         return (EvaluationDebtReason.FAILED_SCORING,)
     return ()
+
+
+def _resolve_retry_lineage(
+    attempt: _ScoringAttempt,
+    *,
+    details: dict[str, OperationDetailRecord],
+) -> _ScoringAttempt:
+    successor_id = attempt.retried_by_operation_id
+    if successor_id is None:
+        return attempt
+    visited = {attempt.operation_id}
+    while successor_id is not None:
+        if successor_id in visited:
+            raise EvaluationDebtIntegrityError("scoring retry lineage contains a cycle")
+        visited.add(successor_id)
+        successor = details.get(successor_id)
+        if successor is None:
+            raise EvaluationDebtIntegrityError("scoring retry lineage is incomplete")
+        if _operation_has_scoring_attempt(
+            successor,
+            market_ticker=attempt.market_ticker,
+            run_id=attempt.run_id,
+        ):
+            return attempt
+        status = successor.operation.status
+        if status in {
+            OperationStatus.QUEUED,
+            OperationStatus.RUNNING,
+            OperationStatus.CANCEL_REQUESTED,
+        }:
+            return attempt
+        if status is OperationStatus.SUCCEEDED:
+            raise EvaluationDebtIntegrityError(
+                "successful scoring retry has no evaluation event for its market"
+            )
+        successor_id = successor.lineage.retried_by_operation_id
+    return replace(attempt, retried_by_operation_id=None)
+
+
+def _operation_has_scoring_attempt(
+    detail: OperationDetailRecord,
+    *,
+    market_ticker: str,
+    run_id: str | None,
+) -> bool:
+    return any(
+        attempt.market_ticker == market_ticker
+        and (
+            (run_id is None and attempt.run_id is None)
+            or (
+                run_id is not None
+                and (attempt.run_id is None or attempt.run_id == run_id)
+            )
+        )
+        for attempt in _operation_scoring_attempts(detail)
+    )
 
 
 def _is_retryable(attempt: _ScoringAttempt | None) -> bool:

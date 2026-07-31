@@ -8,9 +8,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.evaluation.debt import (
+    EVALUATION_DEBT_VIEW_LIMIT,
     EvaluationCoverageStatus,
     EvaluationDebtIntegrityError,
     EvaluationDebtReport,
+    EvaluationDebtViewTooLargeError,
     read_evaluation_debt,
 )
 from oracle.persistence.repositories import (
@@ -19,8 +21,6 @@ from oracle.persistence.repositories import (
     OperationStateError,
 )
 
-MAX_EVALUATION_DEBT_RUNS_PER_PAGE = 500
-MAX_EVALUATION_DEBT_OFFSET = 1_000_000
 MAX_MARKET_TICKER_LENGTH = 128
 
 
@@ -39,16 +39,16 @@ def create_evaluation_debt_router(
         retryable: bool | None = None,
         limit: Annotated[
             int,
-            Query(ge=1, le=MAX_EVALUATION_DEBT_RUNS_PER_PAGE),
-        ] = 100,
-        offset: Annotated[
-            int,
-            Query(ge=0, le=MAX_EVALUATION_DEBT_OFFSET),
-        ] = 0,
+            Query(
+                ge=EVALUATION_DEBT_VIEW_LIMIT,
+                le=EVALUATION_DEBT_VIEW_LIMIT,
+            ),
+        ] = EVALUATION_DEBT_VIEW_LIMIT,
+        offset: Annotated[int, Query(ge=0, le=0)] = 0,
     ) -> EvaluationDebtReport:
         normalized_market = _market_filter(market)
         try:
-            return read_evaluation_debt(
+            report = read_evaluation_debt(
                 session_factory_provider(),
                 statuses=tuple(status) if status else None,
                 market=normalized_market,
@@ -56,6 +56,14 @@ def create_evaluation_debt_router(
                 limit=limit,
                 offset=offset,
             )
+        except EvaluationDebtViewTooLargeError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "More than 500 runs match this evaluation view. "
+                    "Narrow the status, market, or retryable filters."
+                ),
+            ) from exc
         except (
             EvaluationConflictError,
             EvaluationDebtIntegrityError,
@@ -72,6 +80,7 @@ def create_evaluation_debt_router(
                 status_code=503,
                 detail="Evaluation debt records are unavailable.",
             ) from exc
+        return report
 
     return router
 

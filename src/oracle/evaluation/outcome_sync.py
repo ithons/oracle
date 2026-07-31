@@ -124,6 +124,7 @@ class _RunEvaluationFailure:
 @dataclass(frozen=True, slots=True)
 class _MarketEvaluationAttempt:
     evaluated_runs: int
+    evaluated_run_ids: tuple[str, ...]
     forecast_evaluations: int
     policy_evaluations: int
     failures: tuple[_RunEvaluationFailure, ...]
@@ -341,6 +342,10 @@ class OutcomeSyncService:
                     )
                 )
             first = attempt.failures[0]
+            failed_run_ids: list[JsonValue] = [
+                failure.run_id for failure in attempt.failures
+            ]
+            evaluated_run_ids: list[JsonValue] = list(attempt.evaluated_run_ids)
             _emit(
                 progress,
                 "outcome_evaluation",
@@ -349,11 +354,14 @@ class OutcomeSyncService:
                     "market_ticker": market_ticker,
                     "evaluated_runs": attempt.evaluated_runs,
                     "failed_runs": len(attempt.failures),
+                    "evaluated_run_ids": evaluated_run_ids,
                     "run_id": first.run_id,
+                    "failed_run_ids": failed_run_ids,
                     "error_type": type(first.error).__name__,
                 },
             )
             return
+        completed_run_ids: list[JsonValue] = list(attempt.evaluated_run_ids)
         _emit(
             progress,
             "outcome_evaluation",
@@ -361,6 +369,7 @@ class OutcomeSyncService:
             {
                 "market_ticker": market_ticker,
                 "evaluated_runs": attempt.evaluated_runs,
+                "evaluated_run_ids": completed_run_ids,
             },
         )
 
@@ -499,6 +508,7 @@ class OutcomeSyncService:
 
         evaluated_at = self._clock()
         evaluated_runs = 0
+        evaluated_run_ids: list[str] = []
         forecast_evaluations = 0
         policy_evaluations = 0
         failures: list[_RunEvaluationFailure] = []
@@ -518,10 +528,12 @@ class OutcomeSyncService:
                 failures.append(_RunEvaluationFailure(run_id=run_id, error=exc))
                 continue
             evaluated_runs += 1
+            evaluated_run_ids.append(run_id)
             forecast_evaluations += result.forecast_evaluation_count
             policy_evaluations += result.policy_evaluation_count
         return _MarketEvaluationAttempt(
             evaluated_runs=evaluated_runs,
+            evaluated_run_ids=tuple(evaluated_run_ids),
             forecast_evaluations=forecast_evaluations,
             policy_evaluations=policy_evaluations,
             failures=tuple(failures),

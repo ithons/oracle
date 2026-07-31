@@ -194,6 +194,187 @@ async def test_failed_retry_chain_preserves_attempt_history_and_retryability(
     assert report.summary.failed_scoring_run_count == 1
 
 
+@pytest.mark.parametrize(
+    "terminal_status",
+    (
+        OperationStatus.FAILED,
+        OperationStatus.CANCELLED,
+        OperationStatus.INTERRUPTED,
+    ),
+)
+async def test_terminal_retry_without_scoring_reopens_retryability(
+    tmp_path: Path,
+    terminal_status: OperationStatus,
+) -> None:
+    scenario = await _scenario(tmp_path, run_id="terminal-retry-run")
+    original = _failed_scoring_operation(
+        scenario,
+        operation_id="score-original-failure",
+        started_at=scenario.evaluated_at + timedelta(minutes=1),
+    )
+    _retry_without_scoring(
+        scenario,
+        source_operation_id=original,
+        operation_id=f"score-retry-{terminal_status.value}",
+        status=terminal_status,
+        created_at=scenario.evaluated_at + timedelta(minutes=3),
+    )
+
+    report = read_evaluation_debt(scenario.factory)
+
+    run = report.runs[0]
+    assert run.retryable is True
+    assert run.scoring_attempt_count == 1
+    assert run.last_operation_id == original
+    assert EvaluationDebtReason.FAILED_SCORING in run.reasons
+
+
+@pytest.mark.parametrize(
+    "active_status",
+    (OperationStatus.QUEUED, OperationStatus.RUNNING),
+)
+async def test_active_retry_without_scoring_remains_non_retryable(
+    tmp_path: Path,
+    active_status: OperationStatus,
+) -> None:
+    scenario = await _scenario(tmp_path, run_id="active-retry-run")
+    original = _failed_scoring_operation(
+        scenario,
+        operation_id="score-active-original",
+        started_at=scenario.evaluated_at + timedelta(minutes=1),
+    )
+    _retry_without_scoring(
+        scenario,
+        source_operation_id=original,
+        operation_id=f"score-retry-{active_status.value}",
+        status=active_status,
+        created_at=scenario.evaluated_at + timedelta(minutes=3),
+    )
+
+    report = read_evaluation_debt(scenario.factory)
+
+    assert report.runs[0].retryable is False
+
+
+async def test_retry_lineage_follows_no_scoring_successors_to_current_state(
+    tmp_path: Path,
+) -> None:
+    scenario = await _scenario(tmp_path, run_id="lineage-retry-run")
+    original = _failed_scoring_operation(
+        scenario,
+        operation_id="score-lineage-original",
+        started_at=scenario.evaluated_at + timedelta(minutes=1),
+    )
+    failed_retry = _retry_without_scoring(
+        scenario,
+        source_operation_id=original,
+        operation_id="score-lineage-failed-retry",
+        status=OperationStatus.FAILED,
+        created_at=scenario.evaluated_at + timedelta(minutes=3),
+    )
+    active_retry = _retry_without_scoring(
+        scenario,
+        source_operation_id=failed_retry,
+        operation_id="score-lineage-active-retry",
+        status=OperationStatus.QUEUED,
+        created_at=scenario.evaluated_at + timedelta(minutes=5),
+    )
+
+    assert read_evaluation_debt(scenario.factory).runs[0].retryable is False
+
+    _finish_retry_without_scoring(
+        scenario,
+        operation_id=active_retry,
+        status=OperationStatus.FAILED,
+        finished_at=scenario.evaluated_at + timedelta(minutes=6),
+    )
+    assert read_evaluation_debt(scenario.factory).runs[0].retryable is True
+
+
+async def test_successful_retry_without_scoring_fails_closed(
+    tmp_path: Path,
+) -> None:
+    scenario = await _scenario(tmp_path, run_id="missing-success-event-run")
+    original = _failed_scoring_operation(
+        scenario,
+        operation_id="score-success-original",
+        started_at=scenario.evaluated_at + timedelta(minutes=1),
+    )
+    _retry_without_scoring(
+        scenario,
+        source_operation_id=original,
+        operation_id="score-success-without-event",
+        status=OperationStatus.SUCCEEDED,
+        created_at=scenario.evaluated_at + timedelta(minutes=3),
+    )
+
+    with pytest.raises(EvaluationDebtIntegrityError, match="no evaluation event"):
+        read_evaluation_debt(scenario.factory)
+
+
+async def test_interrupted_attempt_reopens_after_terminal_retry_without_scoring(
+    tmp_path: Path,
+) -> None:
+    scenario = await _scenario(tmp_path, run_id="interrupted-retry-run")
+    original = _interrupted_scoring_operation(
+        scenario,
+        operation_id="score-interrupted-original",
+        started_at=scenario.evaluated_at + timedelta(minutes=1),
+    )
+    _retry_without_scoring(
+        scenario,
+        source_operation_id=original,
+        operation_id="score-interrupted-terminal-retry",
+        status=OperationStatus.INTERRUPTED,
+        created_at=scenario.evaluated_at + timedelta(minutes=3),
+    )
+
+    run = read_evaluation_debt(scenario.factory).runs[0]
+
+    assert run.retryable is True
+    assert EvaluationDebtReason.INTERRUPTED_SCORING in run.reasons
+    assert run.scoring_attempt_count == 1
+
+
+async def test_failed_batch_attempt_is_attributed_to_every_persisted_run(
+    tmp_path: Path,
+) -> None:
+    scenario = await _scenario(tmp_path, run_id="batch-run-one")
+    await _add_completed_run(scenario, run_id="batch-run-two")
+    await _add_completed_run(scenario, run_id="batch-run-three")
+    started_at = scenario.evaluated_at + timedelta(minutes=1)
+    _evaluate(scenario, run_id="batch-run-two", evaluated_at=started_at)
+    _failed_scoring_operation(
+        scenario,
+        operation_id="score-batch-failed",
+        started_at=started_at,
+        evaluated_run_ids=["batch-run-two"],
+        failed_run_ids=["batch-run-one", "batch-run-three"],
+    )
+
+    report = read_evaluation_debt(scenario.factory)
+
+    runs = {run.run_id: run for run in report.runs}
+    for run_id in ("batch-run-one", "batch-run-three"):
+        run = runs[run_id]
+        assert EvaluationDebtReason.FAILED_SCORING in run.reasons
+        assert run.scoring_attempt_count == 1
+        assert run.first_attempted_at == started_at
+        assert run.last_attempted_at == started_at + timedelta(minutes=1)
+        assert run.last_operation_id == "score-batch-failed"
+        assert run.retryable is True
+    successful = runs["batch-run-two"]
+    assert successful.status is EvaluationCoverageStatus.COMPLETE
+    assert successful.is_debt is False
+    assert successful.scoring_attempt_count == 1
+    assert successful.first_attempted_at == started_at
+    assert successful.last_attempted_at == started_at + timedelta(minutes=1)
+    assert successful.last_operation_id == "score-batch-failed"
+    assert successful.last_operation_status is OperationStatus.FAILED
+    assert successful.retryable is False
+    assert report.summary.failed_scoring_run_count == 2
+
+
 async def test_interrupted_scoring_is_visible_and_not_mislabeled_as_failure(
     tmp_path: Path,
 ) -> None:
@@ -267,6 +448,74 @@ async def test_claimed_completion_and_corrupt_operation_history_fail_closed(
         read_evaluation_debt(corrupt.factory)
 
 
+@pytest.mark.parametrize(
+    "failed_run_ids",
+    (
+        [],
+        [""],
+        [" malformed-run "],
+        ["malformed-run", "malformed-run"],
+        ["different-run"],
+        "malformed-run",
+        [7],
+    ),
+)
+async def test_malformed_failed_run_lists_fail_closed(
+    tmp_path: Path,
+    failed_run_ids: JsonValue,
+) -> None:
+    scenario = await _scenario(tmp_path, run_id="malformed-run")
+    _failed_scoring_operation(
+        scenario,
+        operation_id="score-malformed-batch",
+        started_at=scenario.evaluated_at + timedelta(minutes=1),
+        failed_run_ids=failed_run_ids,
+    )
+
+    with pytest.raises(EvaluationDebtIntegrityError, match="failed run"):
+        read_evaluation_debt(scenario.factory)
+
+
+@pytest.mark.parametrize(
+    ("evaluated_run_count", "failed_run_count"),
+    ((1, 1), (0, 2)),
+)
+async def test_batch_run_counts_must_match_persisted_identities(
+    tmp_path: Path,
+    evaluated_run_count: int,
+    failed_run_count: int,
+) -> None:
+    scenario = await _scenario(tmp_path, run_id="counted-run")
+    _failed_scoring_operation(
+        scenario,
+        operation_id="score-invalid-count",
+        started_at=scenario.evaluated_at + timedelta(minutes=1),
+        evaluated_run_ids=[],
+        failed_run_ids=["counted-run"],
+        evaluated_run_count=evaluated_run_count,
+        failed_run_count=failed_run_count,
+    )
+
+    with pytest.raises(EvaluationDebtIntegrityError, match="count"):
+        read_evaluation_debt(scenario.factory)
+
+
+async def test_batch_success_and_failure_identities_must_be_disjoint(
+    tmp_path: Path,
+) -> None:
+    scenario = await _scenario(tmp_path, run_id="overlapping-run")
+    _failed_scoring_operation(
+        scenario,
+        operation_id="score-overlapping-batch",
+        started_at=scenario.evaluated_at + timedelta(minutes=1),
+        evaluated_run_ids=["overlapping-run"],
+        failed_run_ids=["overlapping-run"],
+    )
+
+    with pytest.raises(EvaluationDebtIntegrityError, match="same run"):
+        read_evaluation_debt(scenario.factory)
+
+
 async def _scenario(
     path: Path,
     *,
@@ -309,6 +558,18 @@ async def _scenario(
         run_id=run_id,
         evaluated_at=evaluated_at,
     )
+
+
+async def _add_completed_run(scenario: _Scenario, *, run_id: str) -> None:
+    result = await _completed_result()
+    with session_scope(scenario.factory) as session:
+        existing = session.get(ForecastRunRow, scenario.run_id)
+        assert existing is not None
+        ForecastRunRepository(session).save_result(
+            run_id=run_id,
+            config_hash=existing.config_hash,
+            result=result,
+        )
 
 
 async def _completed_result() -> ForecastRunResult:
@@ -421,11 +682,12 @@ def _append_outcome(
 def _evaluate(
     scenario: _Scenario,
     *,
+    run_id: str | None = None,
     evaluated_at: datetime | None = None,
 ) -> None:
     with session_scope(scenario.factory) as session:
         EvaluationRepository(session).evaluate_accepted_run(
-            scenario.run_id,
+            run_id or scenario.run_id,
             evaluated_at=evaluated_at or scenario.evaluated_at,
         )
 
@@ -505,6 +767,10 @@ def _failed_scoring_operation(
     operation_id: str,
     started_at: datetime,
     retry_of: str | None = None,
+    evaluated_run_ids: JsonValue | None = None,
+    failed_run_ids: JsonValue | None = None,
+    evaluated_run_count: int | None = None,
+    failed_run_count: int | None = None,
 ) -> str:
     with session_scope(scenario.factory) as session:
         operations = OperationRepository(session)
@@ -533,15 +799,40 @@ def _failed_scoring_operation(
             created_at=started_at,
         )
         failed_at = started_at + timedelta(minutes=1)
+        failed_payload: dict[str, JsonValue] = {
+            "market_ticker": _TICKER,
+            "run_id": scenario.run_id,
+            "error_type": "RuntimeError",
+        }
+        if failed_run_ids is not None:
+            persisted_evaluated_run_ids = (
+                evaluated_run_ids if evaluated_run_ids is not None else []
+            )
+            failed_payload["evaluated_run_ids"] = persisted_evaluated_run_ids
+            failed_payload["failed_run_ids"] = failed_run_ids
+            inferred_evaluated_count = (
+                len(persisted_evaluated_run_ids)
+                if isinstance(persisted_evaluated_run_ids, list)
+                else 0
+            )
+            inferred_failed_count = (
+                len(failed_run_ids) if isinstance(failed_run_ids, list) else 0
+            )
+            failed_payload["evaluated_runs"] = (
+                evaluated_run_count
+                if evaluated_run_count is not None
+                else inferred_evaluated_count
+            )
+            failed_payload["failed_runs"] = (
+                failed_run_count
+                if failed_run_count is not None
+                else inferred_failed_count
+            )
         operations.record_stage(
             operation_id,
             stage_name="outcome_evaluation",
             status=StageStatus.FAILED,
-            payload={
-                "market_ticker": _TICKER,
-                "run_id": scenario.run_id,
-                "error_type": "RuntimeError",
-            },
+            payload=failed_payload,
             created_at=failed_at,
         )
         operations.mark_failed(
@@ -558,7 +849,7 @@ def _interrupted_scoring_operation(
     *,
     operation_id: str,
     started_at: datetime,
-) -> None:
+) -> str:
     with session_scope(scenario.factory) as session:
         operations = OperationRepository(session)
         operations.submit(
@@ -581,6 +872,80 @@ def _interrupted_scoring_operation(
             operation_id,
             interrupted_at=started_at + timedelta(minutes=1),
         )
+    return operation_id
+
+
+def _retry_without_scoring(
+    scenario: _Scenario,
+    *,
+    source_operation_id: str,
+    operation_id: str,
+    status: OperationStatus,
+    created_at: datetime,
+) -> str:
+    with session_scope(scenario.factory) as session:
+        operations = OperationRepository(session)
+        operations.retry_terminal(
+            source_operation_id,
+            new_operation_id=operation_id,
+            idempotency_key=operation_id,
+            created_at=created_at,
+        )
+        if status is not OperationStatus.QUEUED:
+            _finish_retry_operation(
+                operations,
+                operation_id=operation_id,
+                status=status,
+                finished_at=created_at + timedelta(minutes=1),
+            )
+    return operation_id
+
+
+def _finish_retry_without_scoring(
+    scenario: _Scenario,
+    *,
+    operation_id: str,
+    status: OperationStatus,
+    finished_at: datetime,
+) -> None:
+    with session_scope(scenario.factory) as session:
+        _finish_retry_operation(
+            OperationRepository(session),
+            operation_id=operation_id,
+            status=status,
+            finished_at=finished_at,
+        )
+
+
+def _finish_retry_operation(
+    operations: OperationRepository,
+    *,
+    operation_id: str,
+    status: OperationStatus,
+    finished_at: datetime,
+) -> None:
+    if status is OperationStatus.CANCELLED:
+        operations.request_cancellation(operation_id, requested_at=finished_at)
+        return
+    claimed = operations.claim_next(started_at=finished_at - timedelta(seconds=1))
+    assert claimed is not None and claimed.operation_id == operation_id
+    if status is OperationStatus.RUNNING:
+        return
+    if status is OperationStatus.FAILED:
+        operations.mark_failed(
+            operation_id,
+            error_type="TransientRetryError",
+            error_message="Retry failed before scoring started.",
+            failed_at=finished_at,
+        )
+        return
+    if status is OperationStatus.INTERRUPTED:
+        operations.mark_interrupted(operation_id, interrupted_at=finished_at)
+        return
+    if status is OperationStatus.SUCCEEDED:
+        operations.mark_succeeded(operation_id, completed_at=finished_at)
+        return
+    raise AssertionError(f"unsupported retry status: {status}")
 
 
 def _completed_scoring_operation(
