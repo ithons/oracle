@@ -951,6 +951,63 @@ def test_operation_history_reports_truthful_pagination() -> None:
     ]
 
 
+def test_operation_history_filters_kind_and_status_before_pagination() -> None:
+    factory = _sqlite_memory_factory()
+    manager = _DormantForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+    )
+    created_at = datetime(2026, 7, 30, 14, 0, tzinfo=UTC)
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="failed-forecast",
+            kind=OperationKind.FORECAST,
+            idempotency_key="failed-forecast-key",
+            request={"market": _MARKET},
+            created_at=created_at,
+        )
+        repository.submit(
+            operation_id="queued-replay",
+            kind=OperationKind.REPLAY,
+            idempotency_key="queued-replay-key",
+            request={"catalog_id": "example"},
+            created_at=created_at + timedelta(seconds=1),
+        )
+        claimed = repository.claim_next(started_at=created_at + timedelta(seconds=2))
+        assert claimed is not None
+        repository.mark_failed(
+            claimed.operation_id,
+            error_type="FixtureFailure",
+            error_message="expected test failure",
+            failed_at=created_at + timedelta(seconds=3),
+        )
+
+    with _client(factory, manager=manager) as client:
+        filtered = client.get(
+            "/api/v1/operations",
+            params={"kind": "forecast", "status": "failed", "limit": 1},
+        )
+        empty = client.get(
+            "/api/v1/operations",
+            params={"kind": "replay", "status": "failed"},
+        )
+        invalid = client.get(
+            "/api/v1/operations",
+            params={"status": "unknown"},
+        )
+
+    assert filtered.status_code == 200
+    assert filtered.json()["total"] == 1
+    assert [item["id"] for item in filtered.json()["operations"]] == [
+        "failed-forecast"
+    ]
+    assert empty.status_code == 200
+    assert empty.json()["total"] == 0
+    assert empty.json()["operations"] == []
+    assert invalid.status_code == 422
+
+
 def test_operation_history_snapshot_excludes_later_insertions() -> None:
     factory = _sqlite_memory_factory()
     manager = _DormantForecastOperationManager(

@@ -119,6 +119,19 @@ def test_operation_submission_is_idempotent_and_events_are_sequenced() -> None:
             statuses=(OperationStatus.SUCCEEDED,)
         )
         assert [operation.operation_id for operation in succeeded_rows] == ["operation-1"]
+        assert repository.count_operations(
+            statuses=(OperationStatus.SUCCEEDED,),
+            kinds=(OperationKind.FORECAST,),
+        ) == 1
+        assert repository.count_operations(
+            statuses=(OperationStatus.FAILED,),
+        ) == 0
+        assert repository.count_operations(
+            kinds=(OperationKind.REPLAY,),
+        ) == 0
+        assert repository.count_operations(
+            created_at_or_before=started_at - timedelta(microseconds=1),
+        ) == 0
         with pytest.raises(OperationStateError, match="expected cancel_requested, running"):
             repository.mark_failed(
                 "operation-1",

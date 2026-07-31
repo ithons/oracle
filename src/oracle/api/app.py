@@ -604,6 +604,14 @@ def create_app(
 
     @app.get("/api/v1/operations")
     async def list_operations(
+        statuses: Annotated[
+            tuple[OperationStatus, ...] | None,
+            Query(alias="status"),
+        ] = None,
+        kinds: Annotated[
+            tuple[OperationKind, ...] | None,
+            Query(alias="kind"),
+        ] = None,
         limit: Annotated[int, Query(ge=1, le=500)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
         snapshot_at: Annotated[AwareDatetime | None, Query()] = None,
@@ -615,11 +623,17 @@ def create_app(
         with session_scope(_ready_factory(get_session_factory)) as session:
             repository = OperationRepository(session)
             operations = repository.list_operations(
+                statuses=statuses,
+                kinds=kinds,
                 created_at_or_before=effective_snapshot,
                 limit=limit,
                 offset=offset,
             )
-            total = repository.count_operations(created_at_or_before=effective_snapshot)
+            total = repository.count_operations(
+                statuses=statuses,
+                kinds=kinds,
+                created_at_or_before=effective_snapshot,
+            )
         return OperationListPayload(
             operations=tuple(OperationPayload.from_record(item) for item in operations),
             total=total,

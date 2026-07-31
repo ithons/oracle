@@ -634,16 +634,26 @@ class OperationRepository:
         )
         return tuple(ordered[offset : offset + limit])
 
-    def count_operations(self, *, created_at_or_before: datetime | None = None) -> int:
+    def count_operations(
+        self,
+        *,
+        statuses: tuple[OperationStatus, ...] | None = None,
+        kinds: tuple[OperationKind, ...] | None = None,
+        created_at_or_before: datetime | None = None,
+    ) -> int:
         snapshot = (
             _require_aware_utc("operation snapshot", created_at_or_before)
             if created_at_or_before is not None
             else None
         )
+        status_filter = set(statuses) if statuses is not None else None
+        kind_filter = set(kinds) if kinds is not None else None
         rows = self._session.scalars(select(OperationRow)).all()
         records = tuple(self._record(row) for row in rows)
         return sum(
-            snapshot is None or record.created_at <= snapshot
+            (snapshot is None or record.created_at <= snapshot)
+            and (status_filter is None or record.status in status_filter)
+            and (kind_filter is None or record.kind in kind_filter)
             for record in records
         )
 
