@@ -11,7 +11,7 @@ from typing import Any, Literal, TypeVar
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from oracle.config import LLMSettings
+from oracle.config import GEMINI_MODEL, GEMINI_THINKING_LEVEL, LLMSettings
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
 from oracle.llm.provider import LLMCallRecord
@@ -115,12 +115,10 @@ class VertexGeminiStructuredClient:
     def __init__(
         self,
         *,
-        model: str,
         project: str,
         location: str = "us-central1",
         quota_project: str | None = None,
         base_url: str | None = None,
-        temperature: float = 0.2,
         timeout_seconds: float = 120.0,
         max_retries: int = 2,
         retry_base_delay_seconds: float = 0.5,
@@ -133,7 +131,6 @@ class VertexGeminiStructuredClient:
             )
         if not location.strip():
             raise GeminiClientError("missing Vertex location")
-        self._model = model
         self._project = project.strip()
         self._location = location.strip()
         self._quota_project = _optional_str(quota_project)
@@ -142,7 +139,6 @@ class VertexGeminiStructuredClient:
             if base_url
             else _default_vertex_base_url(self._location)
         )
-        self._temperature = temperature
         self._timeout = httpx.Timeout(timeout_seconds)
         self._max_retries = max(0, max_retries)
         self._retry_base_delay_seconds = max(0.0, retry_base_delay_seconds)
@@ -168,12 +164,10 @@ class VertexGeminiStructuredClient:
                 f"missing Vertex project. Set llm.vertex_project or {settings.vertex_project_env}."
             )
         return cls(
-            model=settings.model,
             project=project,
             location=vertex_location_from_settings(settings),
             quota_project=vertex_quota_project_from_settings(settings),
             base_url=settings.vertex_base_url,
-            temperature=settings.temperature,
             timeout_seconds=settings.timeout_seconds,
             max_retries=settings.max_retries,
             retry_base_delay_seconds=settings.retry_base_delay_seconds,
@@ -202,7 +196,7 @@ class VertexGeminiStructuredClient:
         )
         url = (
             f"{self._base_url}/projects/{self._project}/locations/{self._location}"
-            f"/publishers/google/models/{self._model}:generateContent"
+            f"/publishers/google/models/{GEMINI_MODEL}:generateContent"
         )
         output_hash: str | None = None
         token_input: int | None = None
@@ -291,7 +285,7 @@ class VertexGeminiStructuredClient:
                 prompt_name=prompt_name,
                 prompt_version=prompt_version,
                 provider="vertex-gemini",
-                model=self._model,
+                model=GEMINI_MODEL,
                 input_hash=input_hash,
                 output_hash=output_hash,
                 latency_ms=latency_ms,
@@ -318,7 +312,7 @@ class VertexGeminiStructuredClient:
                 },
             ],
             "generationConfig": {
-                "temperature": self._temperature,
+                "thinkingConfig": {"thinkingLevel": GEMINI_THINKING_LEVEL},
                 "responseMimeType": "application/json",
                 "responseSchema": _sanitize_schema(response_model.model_json_schema()),
             },

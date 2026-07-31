@@ -154,7 +154,10 @@ async def _persist_run(factory: sessionmaker[Session], run_id: str) -> None:
     ).run("KXABC-26DEC31-T1")
     with session_scope(factory) as session:
         config_hash = ConfigSnapshotRepository(session).save(
-            {"database": {"url": "<redacted>"}, "llm": {"model": "test"}}
+            {
+                "database": {"url": "<redacted>"},
+                "llm": {"model": "gemini-3.6-flash", "thinking_level": "high"},
+            }
         )
         ForecastRunRepository(session).save_result(
             run_id=run_id,

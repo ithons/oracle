@@ -26,6 +26,9 @@ uv sync --all-groups
 
 Live forecasts use Vertex AI through Google Application Default Credentials:
 
+Oracle supports one model configuration: Gemini 3.6 Flash with `high` thinking. Sampling
+parameters are intentionally left to the model.
+
 ```bash
 gcloud auth application-default login
 export GOOGLE_VERTEX_PROJECT=your-project-id

@@ -68,7 +68,8 @@ timeout_seconds = 20
 
 [llm]
 provider = "vertex"
-model = "gemini-test"
+model = "gemini-3.6-flash"
+thinking_level = "high"
 
 [forecasting]
 min_recommendation_edge = 0.02

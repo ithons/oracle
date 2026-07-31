@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+from pydantic import ValidationError
+
 from oracle.config import (
     DatabaseSettings,
     ForecastingSettings,
@@ -12,6 +15,19 @@ from oracle.config import (
     ToolSettings,
     build_settings_snapshot,
 )
+
+
+def test_llm_settings_fix_supported_model_and_thinking_level() -> None:
+    settings = LLMSettings()
+
+    assert settings.model == "gemini-3.6-flash"
+    assert settings.thinking_level == "high"
+
+    with pytest.raises(ValidationError):
+        LLMSettings.model_validate({"model": "unsupported-model"})
+
+    with pytest.raises(ValidationError):
+        LLMSettings.model_validate({"thinking_level": "medium"})
 
 
 def test_build_settings_snapshot_redacts_database_url_and_keeps_env_names(

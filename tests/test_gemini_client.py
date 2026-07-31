@@ -7,7 +7,7 @@ import httpx
 import pytest
 from pytest import MonkeyPatch
 
-from oracle.config import LLMSettings
+from oracle.config import GEMINI_MODEL, GEMINI_THINKING_LEVEL, LLMSettings
 from oracle.forecasting.drafts import ForecastDraft
 from oracle.llm.gemini import (
     GeminiClientError,
@@ -64,7 +64,6 @@ async def test_vertex_gemini_client_posts_generate_content_request() -> None:
         )
 
     client = VertexGeminiStructuredClient(
-        model="gemini-test",
         project="test-project",
         location="us-central1",
         quota_project="quota-project",
@@ -84,12 +83,18 @@ async def test_vertex_gemini_client_posts_generate_content_request() -> None:
     assert captured["method"] == "POST"
     assert captured["url"] == (
         "https://us-central1-aiplatform.googleapis.com/v1/projects/test-project/"
-        "locations/us-central1/publishers/google/models/gemini-test:generateContent"
+        f"locations/us-central1/publishers/google/models/{GEMINI_MODEL}:generateContent"
     )
     assert captured["authorization"] == "Bearer adc-token"
     assert captured["quota_project"] == "quota-project"
     assert payload["contents"][0]["parts"][0]["text"] == "Return JSON."
     assert payload["generationConfig"]["responseMimeType"] == "application/json"
+    assert payload["generationConfig"]["thinkingConfig"] == {
+        "thinkingLevel": GEMINI_THINKING_LEVEL
+    }
+    assert "temperature" not in payload["generationConfig"]
+    assert "topP" not in payload["generationConfig"]
+    assert "topK" not in payload["generationConfig"]
     assert payload["generationConfig"]["responseSchema"]["type"] == "object"
     schema_text = json.dumps(payload["generationConfig"]["responseSchema"])
     assert "exclusiveMinimum" not in schema_text
@@ -103,7 +108,7 @@ async def test_vertex_gemini_client_posts_generate_content_request() -> None:
     assert call.prompt_name == "blind_forecast"
     assert call.prompt_version == "1"
     assert call.provider == "vertex-gemini"
-    assert call.model == "gemini-test"
+    assert call.model == GEMINI_MODEL
     assert call.status == "completed"
     assert call.output_hash is not None
     assert call.token_input == 23
@@ -137,7 +142,6 @@ async def test_vertex_gemini_client_uses_global_host_for_global_location() -> No
         )
 
     client = VertexGeminiStructuredClient(
-        model="gemini-test",
         project="test-project",
         location="global",
         token_provider=StaticAccessTokenProvider("adc-token"),
@@ -154,7 +158,7 @@ async def test_vertex_gemini_client_uses_global_host_for_global_location() -> No
 
     assert captured["url"] == (
         "https://aiplatform.googleapis.com/v1/projects/test-project/locations/global/"
-        "publishers/google/models/gemini-test:generateContent"
+        f"publishers/google/models/{GEMINI_MODEL}:generateContent"
     )
 
 
@@ -181,7 +185,6 @@ async def test_vertex_gemini_client_inlines_schema_refs() -> None:
         )
 
     client = VertexGeminiStructuredClient(
-        model="gemini-test",
         project="test-project",
         location="global",
         token_provider=StaticAccessTokenProvider("adc-token"),
@@ -204,7 +207,6 @@ async def test_vertex_gemini_client_inlines_schema_refs() -> None:
 
 async def test_vertex_gemini_client_rejects_invalid_model_json() -> None:
     client = VertexGeminiStructuredClient(
-        model="gemini-test",
         project="test-project",
         location="global",
         token_provider=StaticAccessTokenProvider("adc-token"),
@@ -234,7 +236,6 @@ async def test_vertex_gemini_client_rejects_invalid_model_json() -> None:
 
 async def test_vertex_gemini_client_reports_validation_error_details() -> None:
     client = VertexGeminiStructuredClient(
-        model="gemini-test",
         project="test-project",
         location="global",
         token_provider=StaticAccessTokenProvider("adc-token"),
@@ -294,7 +295,6 @@ async def test_vertex_gemini_client_retries_transient_http_status() -> None:
         )
 
     client = VertexGeminiStructuredClient(
-        model="gemini-test",
         project="test-project",
         location="global",
         token_provider=StaticAccessTokenProvider("adc-token"),
@@ -318,7 +318,6 @@ async def test_vertex_gemini_client_retries_transient_http_status() -> None:
 
 async def test_vertex_gemini_client_names_empty_transport_errors() -> None:
     client = VertexGeminiStructuredClient(
-        model="gemini-test",
         project="test-project",
         location="global",
         token_provider=StaticAccessTokenProvider("adc-token"),

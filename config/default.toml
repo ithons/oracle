@@ -22,7 +22,8 @@ timeout_seconds = 20
 
 [llm]
 provider = "vertex"
-model = "gemini-3.1-pro-preview"
+model = "gemini-3.6-flash"
+thinking_level = "high"
 vertex_project_env = "GOOGLE_VERTEX_PROJECT"
 vertex_location = "global"
 vertex_location_env = "GOOGLE_VERTEX_LOCATION"
@@ -30,7 +31,6 @@ vertex_quota_project_env = "GOOGLE_VERTEX_QUOTA_PROJECT"
 timeout_seconds = 120.0
 max_retries = 2
 retry_base_delay_seconds = 0.5
-temperature = 0.2
 
 [forecasting]
 min_recommendation_edge = 0.02

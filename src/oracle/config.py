@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
-from typing import cast
+from typing import Final, Literal, cast
 
 from pydantic import Field
 
 from oracle.core.types import JsonValue, NonNegativeFloat, OracleModel, PositiveFloat
 from oracle.recommendation.fees import KalshiMemberType
+
+GEMINI_MODEL: Final = "gemini-3.6-flash"
+GEMINI_THINKING_LEVEL: Final = "high"
 
 
 class DatabaseSettings(OracleModel):
@@ -38,7 +41,8 @@ class KalshiSettings(OracleModel):
 
 class LLMSettings(OracleModel):
     provider: str = "vertex"
-    model: str = "gemini-3.1-pro-preview"
+    model: Literal["gemini-3.6-flash"] = GEMINI_MODEL
+    thinking_level: Literal["high"] = GEMINI_THINKING_LEVEL
     vertex_project: str | None = None
     vertex_project_env: str = "GOOGLE_VERTEX_PROJECT"
     vertex_location: str = "global"
@@ -49,7 +53,6 @@ class LLMSettings(OracleModel):
     timeout_seconds: PositiveFloat = 120.0
     max_retries: int = Field(default=2, ge=0)
     retry_base_delay_seconds: NonNegativeFloat = 0.5
-    temperature: NonNegativeFloat = 0.2
 
 
 class ForecastingSettings(OracleModel):
