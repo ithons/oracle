@@ -126,7 +126,81 @@ def test_telemetry_sink_persists_stage_events_for_browser_consumers() -> None:
     assert payload.kind == "operation.stage"
     assert payload.status == "running"
     assert payload.stage == "market_ingestion"
+    assert payload.stage_status == "completed"
+    assert payload.payload == {
+        "market_ticker": _MARKET,
+        "duration_ms": 17,
+    }
     assert payload.message == "completed"
+
+
+def test_manager_retries_only_after_fresh_cost_confirmation() -> None:
+    factory = _sqlite_memory_factory()
+    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="failed-forecast",
+            kind=OperationKind.FORECAST,
+            idempotency_key="failed-forecast-original",
+            request={"market": _MARKET},
+        )
+        repository.claim_next()
+        repository.mark_failed(
+            "failed-forecast",
+            error_type="ResearchFailure",
+            error_message="research failed",
+        )
+
+    with pytest.raises(OperationStateError, match="new confirmation"):
+        manager.retry_operation(
+            "failed-forecast",
+            idempotency_key="failed-forecast-retry",
+            confirm_live_cost=False,
+        )
+    with session_scope(factory) as session:
+        assert len(OperationRepository(session).list_operations()) == 1
+
+    retry = manager.retry_operation(
+        "failed-forecast",
+        idempotency_key="failed-forecast-retry",
+        confirm_live_cost=True,
+    )
+    repeated = manager.retry_operation(
+        "failed-forecast",
+        idempotency_key="failed-forecast-retry",
+        confirm_live_cost=True,
+    )
+
+    assert retry.operation_id == repeated.operation_id
+    assert retry.retry_of_operation_id == "failed-forecast"
+    with session_scope(factory) as session:
+        operations = OperationRepository(session).list_operations()
+    assert len(operations) == 2
+
+
+@pytest.mark.asyncio
+async def test_generic_dispatch_terminalizes_unsupported_operation_kind() -> None:
+    factory = _sqlite_memory_factory()
+    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="replay-not-live",
+            kind=OperationKind.REPLAY,
+            idempotency_key="replay-not-live-key",
+            request={"dataset": "fixture"},
+        )
+        operation = repository.claim_next()
+
+    assert operation is not None
+    await manager._dispatch_operation(operation)
+
+    with session_scope(factory) as session:
+        terminal = OperationRepository(session).get("replay-not-live")
+    assert terminal is not None
+    assert terminal.status is OperationStatus.FAILED
+    assert terminal.error_type == "UnsupportedOperationKind"
 
 
 @pytest.mark.asyncio
@@ -266,6 +340,137 @@ def test_forecast_api_matches_browser_contract_without_live_execution(
     assert cancelled.json()["status"] == "cancelled"
 
 
+def test_operation_detail_acknowledgement_and_retry_api(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    factory = _sqlite_memory_factory()
+    manager = _DormantForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+    )
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="terminal-for-browser",
+            kind=OperationKind.FORECAST,
+            idempotency_key="terminal-browser-original",
+            request={"market": _MARKET, "api_key": "must-not-be-exposed"},
+        )
+        repository.claim_next()
+        repository.record_stage(
+            "terminal-for-browser",
+            stage_name="research",
+            status=StageStatus.COMPLETED,
+            payload={
+                "document_count": 2,
+                "headers": {
+                    "authHeader": "must-not-be-exposed",
+                    "proxyAuthorization": "must-not-be-exposed",
+                },
+            },
+        )
+        repository.mark_succeeded(
+            "terminal-for-browser",
+            result={"run_id": "run-browser", "accessToken": "must-not-be-exposed"},
+        )
+    monkeypatch.setattr(ReadinessService, "real_forecast_blockers", _no_blockers)
+    headers = _mutation_headers()
+    retry_body = {
+        "idempotency_key": "terminal-browser-retry",
+        "confirm_live_cost": True,
+    }
+
+    with _client(factory, manager=manager) as client:
+        detail = client.get("/api/v1/operations/terminal-for-browser")
+        rejected_ack = client.post(
+            "/api/v1/operations/terminal-for-browser/acknowledge",
+            json={},
+        )
+        acknowledged = client.post(
+            "/api/v1/operations/terminal-for-browser/acknowledge",
+            json={},
+            headers=headers,
+        )
+        rejected_cost = client.post(
+            "/api/v1/operations/terminal-for-browser/retry",
+            json={**retry_body, "confirm_live_cost": False},
+            headers=headers,
+        )
+        rejected_csrf = client.post(
+            "/api/v1/operations/terminal-for-browser/retry",
+            json=retry_body,
+        )
+        retried = client.post(
+            "/api/v1/operations/terminal-for-browser/retry",
+            json=retry_body,
+            headers=headers,
+        )
+        repeated = client.post(
+            "/api/v1/operations/terminal-for-browser/retry",
+            json=retry_body,
+            headers=headers,
+        )
+        source_after_retry = client.get("/api/v1/operations/terminal-for-browser")
+        retry_detail = client.get(
+            f"/api/v1/operations/{retried.json()['operation']['id']}"
+        )
+
+    assert detail.status_code == 200
+    payload = detail.json()
+    assert payload["request"] == {"market": _MARKET, "api_key": "<redacted>"}
+    assert payload["result"] == {
+        "run_id": "run-browser",
+        "accessToken": "<redacted>",
+    }
+    assert [event["sequence"] for event in payload["events"]] == [1, 2, 3, 4]
+    stage_event = payload["events"][2]
+    assert stage_event["stage_status"] == "completed"
+    assert stage_event["payload"] == {
+        "document_count": 2,
+        "headers": {
+            "authHeader": "<redacted>",
+            "proxyAuthorization": "<redacted>",
+        },
+    }
+    assert payload["acknowledgement"] == {
+        "acknowledged": False,
+        "acknowledged_at": None,
+    }
+    assert payload["lineage"] == {
+        "root_operation_id": "terminal-for-browser",
+        "retry_of_operation_id": None,
+        "retried_by_operation_id": None,
+        "attempt": 1,
+    }
+    assert rejected_ack.status_code == 403
+    assert acknowledged.status_code == 200
+    assert acknowledged.json()["acknowledgement"]["acknowledged"] is True
+    acknowledgement_event = acknowledged.json()["events"][-1]
+    assert acknowledgement_event["message"] == "acknowledged"
+    assert acknowledgement_event["payload"] == {"action": "acknowledged"}
+    assert rejected_cost.status_code == 422
+    assert "again" in rejected_cost.json()["detail"]
+    assert rejected_csrf.status_code == 403
+    assert retried.status_code == 202
+    assert repeated.status_code == 202
+    assert repeated.json()["operation"]["id"] == retried.json()["operation"]["id"]
+    retry_id = retried.json()["operation"]["id"]
+    assert source_after_retry.json()["lineage"]["retried_by_operation_id"] == retry_id
+    retry_event = source_after_retry.json()["events"][-1]
+    assert retry_event["message"] == "retried"
+    assert retry_event["payload"] == {
+        "action": "retried",
+        "retried_by_operation_id": retry_id,
+    }
+    assert retry_detail.json()["lineage"] == {
+        "root_operation_id": "terminal-for-browser",
+        "retry_of_operation_id": "terminal-for-browser",
+        "retried_by_operation_id": None,
+        "attempt": 2,
+    }
+    assert retry_detail.json()["request"]["api_key"] == "<redacted>"
+
+
 def test_terminal_operation_events_resume_after_last_event_id() -> None:
     factory = _sqlite_memory_factory()
     with session_scope(factory) as session:
@@ -286,6 +491,7 @@ def test_terminal_operation_events_resume_after_last_event_id() -> None:
             "terminal-operation",
             result={"run_id": "run-terminal"},
         )
+        repository.acknowledge_terminal("terminal-operation")
 
     manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
     with _client(factory, manager=manager) as client:
@@ -306,10 +512,13 @@ def test_terminal_operation_events_resume_after_last_event_id() -> None:
         for line in response.text.splitlines()
         if line.startswith("data: ")
     ]
-    assert event_ids == [3, 4]
+    assert event_ids == [3, 4, 5]
     assert event_payloads[0]["kind"] == "operation.stage"
     assert event_payloads[0]["message"] == "completed"
     assert event_payloads[1]["status"] == "succeeded"
+    assert event_payloads[2]["status"] == "succeeded"
+    assert event_payloads[2]["message"] == "acknowledged"
+    assert event_payloads[2]["payload"] == {"action": "acknowledged"}
 
 
 class _DormantForecastOperationManager(ForecastOperationManager):

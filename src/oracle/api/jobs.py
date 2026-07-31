@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from uuid import uuid4
 
@@ -40,7 +40,7 @@ class OperationManagerClosedError(RuntimeError):
 
 
 class ForecastOperationManager:
-    """Runs one durable local forecast at a time without hiding interrupted work."""
+    """Runs one durable local operation at a time without hiding interrupted work."""
 
     def __init__(
         self,
@@ -160,6 +160,48 @@ class ForecastOperationManager:
         self._wake.set()
         return operation
 
+    def retry_operation(
+        self,
+        operation_id: str,
+        *,
+        idempotency_key: str,
+        confirm_live_cost: bool,
+    ) -> OperationRecord:
+        if self._stopping:
+            raise OperationManagerClosedError("Oracle is shutting down and cannot start work.")
+        with session_scope(self._session_factory) as session:
+            repository = OperationRepository(session)
+            source = repository.get(operation_id)
+            if source is None:
+                raise OperationStateError(f"unknown operation: {operation_id}")
+            if not source.status.is_terminal:
+                raise OperationStateError(
+                    f"operation {operation_id!r} must be terminal before it can be retried"
+                )
+            if idempotency_key == source.idempotency_key:
+                raise OperationStateError("a retry requires a fresh idempotency key")
+            if source.kind is OperationKind.FORECAST and not confirm_live_cost:
+                raise OperationStateError(
+                    "forecast retries require a new confirmation of live provider cost"
+                )
+            if self._handler_for(source.kind) is None:
+                raise OperationStateError(
+                    f"manual retries for {source.kind.value} operations are not available"
+                )
+
+            existing = repository.get_by_idempotency_key(idempotency_key)
+            if existing is None and repository.list_active_operations(limit=1):
+                raise OperationBusyError(
+                    "Oracle is already running work. Wait for it to finish or cancel it."
+                )
+            operation = repository.retry_terminal(
+                operation_id,
+                new_operation_id=f"op_{uuid4().hex}",
+                idempotency_key=idempotency_key,
+            )
+        self._wake.set()
+        return operation
+
     async def _worker_loop(self) -> None:
         while not self._stopping:
             if self._recovery_operation_id is not None:
@@ -180,7 +222,7 @@ class ForecastOperationManager:
 
             self._active_operation_id = operation.operation_id
             self._active_task = asyncio.create_task(
-                self._execute_forecast(operation),
+                self._dispatch_operation(operation),
                 name=f"oracle-{operation.operation_id}",
             )
             try:
@@ -193,7 +235,7 @@ class ForecastOperationManager:
                     )
             except Exception:
                 logger.exception(
-                    "Forecast operation %s escaped its terminal-state handler.",
+                    "Operation %s escaped its terminal-state handler.",
                     operation.operation_id,
                 )
                 self._recovery_operation_id = operation.operation_id
@@ -209,6 +251,29 @@ class ForecastOperationManager:
         self._wake.clear()
         with suppress(TimeoutError):
             await asyncio.wait_for(self._wake.wait(), timeout=1.0)
+
+    def _handler_for(
+        self,
+        kind: OperationKind,
+    ) -> Callable[[OperationRecord], Awaitable[None]] | None:
+        handlers: dict[OperationKind, Callable[[OperationRecord], Awaitable[None]]] = {
+            OperationKind.FORECAST: self._execute_forecast,
+        }
+        return handlers.get(kind)
+
+    async def _dispatch_operation(self, operation: OperationRecord) -> None:
+        handler = self._handler_for(operation.kind)
+        if handler is not None:
+            await handler(operation)
+            return
+        with session_scope(self._session_factory) as session:
+            OperationRepository(session).mark_failed(
+                operation.operation_id,
+                error_type="UnsupportedOperationKind",
+                error_message=(
+                    f"The local worker cannot execute {operation.kind.value} operations yet."
+                ),
+            )
 
     def _recover_operation(self, operation_id: str) -> bool:
         try:
@@ -227,7 +292,7 @@ class ForecastOperationManager:
                 )
         except Exception:
             logger.exception(
-                "Oracle could not recover operation %s; it will retry.",
+                "Oracle could not terminalize operation %s; recovery remains pending.",
                 operation_id,
             )
             return False

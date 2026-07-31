@@ -84,6 +84,9 @@ def test_provenance_migration_removes_legacy_guesses() -> None:
             "CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)"
         )
         connection.exec_driver_sql(
+            "CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)"
+        )
+        connection.exec_driver_sql(
             "INSERT INTO agents VALUES ('base_rate', 'deterministic-v1')"
         )
         connection.exec_driver_sql(

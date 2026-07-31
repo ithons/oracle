@@ -157,6 +157,103 @@ def test_operation_cancellation_is_truthful_for_queued_and_running_work() -> Non
         assert next_claim.operation_id == "waiting-operation"
 
 
+def test_terminal_acknowledgement_and_manual_retry_are_durable() -> None:
+    factory = _session_factory()
+    failed_at = datetime(2026, 1, 2, 12, 0, tzinfo=UTC)
+    acknowledged_at = failed_at + timedelta(minutes=1)
+    retried_at = failed_at + timedelta(minutes=2)
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="failed-operation",
+            kind=OperationKind.FORECAST,
+            idempotency_key="forecast-original-key",
+            request={"market": "KXTEST", "model": "gemini-3.6-flash"},
+        )
+        with pytest.raises(OperationStateError, match="must be terminal"):
+            repository.acknowledge_terminal("failed-operation")
+        with pytest.raises(OperationStateError, match="must be terminal"):
+            repository.retry_terminal(
+                "failed-operation",
+                new_operation_id="premature-retry",
+                idempotency_key="forecast-premature-key",
+            )
+        repository.claim_next()
+        repository.mark_failed(
+            "failed-operation",
+            error_type="ResearchFailure",
+            error_message="research failed",
+            failed_at=failed_at,
+        )
+
+        acknowledged = repository.acknowledge_terminal(
+            "failed-operation",
+            acknowledged_at=acknowledged_at,
+        )
+        repeated_acknowledgement = repository.acknowledge_terminal(
+            "failed-operation",
+            acknowledged_at=acknowledged_at + timedelta(hours=1),
+        )
+        with pytest.raises(OperationStateError, match="fresh idempotency key"):
+            repository.retry_terminal(
+                "failed-operation",
+                new_operation_id="invalid-retry",
+                idempotency_key="forecast-original-key",
+            )
+
+        retry = repository.retry_terminal(
+            "failed-operation",
+            new_operation_id="retry-operation",
+            idempotency_key="forecast-retry-key",
+            created_at=retried_at,
+        )
+        repeated_retry = repository.retry_terminal(
+            "failed-operation",
+            new_operation_id="ignored-retry-id",
+            idempotency_key="forecast-retry-key",
+            created_at=retried_at,
+        )
+        with pytest.raises(OperationStateError, match="already retried"):
+            repository.retry_terminal(
+                "failed-operation",
+                new_operation_id="branching-retry",
+                idempotency_key="forecast-branch-key",
+            )
+        source_detail = repository.get_detail("failed-operation")
+        retry_detail = repository.get_detail("retry-operation")
+
+    assert acknowledged.acknowledged_at == acknowledged_at
+    assert repeated_acknowledgement.acknowledged_at == acknowledged_at.replace(tzinfo=None)
+    assert retry.operation_id == repeated_retry.operation_id == "retry-operation"
+    assert retry.status is OperationStatus.QUEUED
+    assert retry.request == {"market": "KXTEST", "model": "gemini-3.6-flash"}
+    assert retry.result is None
+    assert retry.run_id is None
+    assert retry.retry_of_operation_id == "failed-operation"
+    assert source_detail is not None
+    assert source_detail.lineage.root_operation_id == "failed-operation"
+    assert source_detail.lineage.attempt == 1
+    assert source_detail.lineage.retried_by_operation_id == "retry-operation"
+    assert [event.sequence for event in source_detail.events] == [1, 2, 3, 4, 5]
+    assert [event.payload.get("action") for event in source_detail.events[-2:]] == [
+        "acknowledged",
+        "retried",
+    ]
+    assert source_detail.events[-1].payload["retried_by_operation_id"] == (
+        "retry-operation"
+    )
+    assert retry_detail is not None
+    assert retry_detail.lineage.root_operation_id == "failed-operation"
+    assert retry_detail.lineage.attempt == 2
+    assert retry_detail.lineage.retry_of_operation_id == "failed-operation"
+    assert retry_detail.lineage.retried_by_operation_id is None
+    assert [event.sequence for event in retry_detail.events] == [1]
+    assert retry_detail.events[0].payload == {
+        "retry_of_operation_id": "failed-operation"
+    }
+
+
 def test_restart_reconciliation_interrupts_active_work_and_linked_run() -> None:
     factory = _session_factory()
     interrupted_at = datetime(2026, 1, 2, tzinfo=UTC)

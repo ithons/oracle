@@ -106,6 +106,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (3, "durable_operations_and_research_coverage"),
         (4, "truthful_execution_provenance"),
         (5, "research_quality_truth_gate"),
+        (6, "durable_operation_lifecycle"),
     ]
     assert [row.version for row in first] == list(range(1, len(first) + 1))
 
@@ -199,6 +200,9 @@ def test_create_schema_adds_research_quality_truth_columns_to_version_four() -> 
         connection.exec_driver_sql(
             "INSERT INTO evidence_claims VALUES ('run-1', 'claim-1', 'legacy claim')"
         )
+        connection.exec_driver_sql(
+            "CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)"
+        )
 
     create_schema(engine)
     create_schema(engine)
@@ -224,6 +228,62 @@ def test_create_schema_adds_research_quality_truth_columns_to_version_four() -> 
     assert tuple(migrated_claim) == ("", 0, None)
     assert "research_quality_reports" in table_names
     assert migration_name == "research_quality_truth_gate"
+
+
+def test_create_schema_adds_operation_lifecycle_to_version_five() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, name VARCHAR(128) NOT NULL UNIQUE, "
+            "applied_at DATETIME NOT NULL)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO schema_migrations VALUES "
+            "(1, 'initial_runtime_schema', '2026-01-01'), "
+            "(2, 'market_reveal_purpose', '2026-01-01'), "
+            "(3, 'durable_operations_and_research_coverage', '2026-01-01'), "
+            "(4, 'truthful_execution_provenance', '2026-01-01'), "
+            "(5, 'research_quality_truth_gate', '2026-01-01')"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE operations ("
+            "id VARCHAR(64) PRIMARY KEY, kind VARCHAR(32) NOT NULL, "
+            "status VARCHAR(32) NOT NULL, idempotency_key VARCHAR(128) NOT NULL UNIQUE, "
+            "request_hash VARCHAR(64) NOT NULL, request_payload JSON NOT NULL, "
+            "result_payload JSON, run_id VARCHAR(64), current_stage VARCHAR(128), "
+            "created_at DATETIME NOT NULL, started_at DATETIME, completed_at DATETIME, "
+            "cancel_requested_at DATETIME, error_type VARCHAR(256), error_message TEXT)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO operations ("
+            "id, kind, status, idempotency_key, request_hash, request_payload, created_at"
+            ") VALUES ("
+            "'legacy-operation', 'forecast', 'failed', 'legacy-key', 'legacy-hash', "
+            "'{\"market\":\"KXLEGACY\"}', '2026-01-01')"
+        )
+
+    create_schema(engine)
+    create_schema(engine)
+
+    with engine.connect() as connection:
+        operation_columns = {
+            column["name"] for column in inspect(connection).get_columns("operations")
+        }
+        migrated = connection.exec_driver_sql(
+            "SELECT acknowledged_at, retry_of_operation_id FROM operations "
+            "WHERE id = 'legacy-operation'"
+        ).one()
+        migration_name = connection.exec_driver_sql(
+            "SELECT name FROM schema_migrations WHERE version = 6"
+        ).scalar_one()
+        indexes = {index["name"] for index in inspect(connection).get_indexes("operations")}
+
+    assert {"acknowledged_at", "retry_of_operation_id"} <= operation_columns
+    assert tuple(migrated) == (None, None)
+    assert "ix_operations_acknowledged_at" in indexes
+    assert "uq_operations_retry_of_operation_id" in indexes
+    assert migration_name == "durable_operation_lifecycle"
 
 
 def test_create_schema_rejects_unversioned_nonempty_database() -> None:

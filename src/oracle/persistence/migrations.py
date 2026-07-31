@@ -165,6 +165,31 @@ def _add_research_quality_truth_gate(connection: Connection) -> None:
     )
 
 
+def _add_operation_lifecycle(connection: Connection) -> None:
+    inspector = inspect(connection)
+    if "operations" not in inspector.get_table_names():
+        raise SchemaMigrationError("operations is missing from a version 5 database")
+
+    columns = {str(column["name"]) for column in inspector.get_columns("operations")}
+    if "acknowledged_at" not in columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE operations ADD COLUMN acknowledged_at DATETIME"
+        )
+    if "retry_of_operation_id" not in columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE operations ADD COLUMN retry_of_operation_id VARCHAR(64) "
+            "REFERENCES operations(id)"
+        )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_operations_acknowledged_at "
+        "ON operations (acknowledged_at)"
+    )
+    connection.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_operations_retry_of_operation_id "
+        "ON operations (retry_of_operation_id)"
+    )
+
+
 MIGRATIONS = (
     Migration(1, "initial_runtime_schema", _create_initial_schema),
     Migration(2, "market_reveal_purpose", _add_market_reveal_purpose),
@@ -175,6 +200,7 @@ MIGRATIONS = (
     ),
     Migration(4, "truthful_execution_provenance", _add_truthful_execution_provenance),
     Migration(5, "research_quality_truth_gate", _add_research_quality_truth_gate),
+    Migration(6, "durable_operation_lifecycle", _add_operation_lifecycle),
 )
 
 

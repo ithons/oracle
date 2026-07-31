@@ -106,6 +106,8 @@ class OperationRecord:
     cancel_requested_at: datetime | None
     error_type: str | None
     error_message: str | None
+    acknowledged_at: datetime | None
+    retry_of_operation_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +120,21 @@ class OperationEventRecord:
     stage_status: StageStatus | None
     payload: dict[str, JsonValue]
     created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class OperationLineageRecord:
+    root_operation_id: str
+    retry_of_operation_id: str | None
+    retried_by_operation_id: str | None
+    attempt: int
+
+
+@dataclass(frozen=True, slots=True)
+class OperationDetailRecord:
+    operation: OperationRecord
+    events: tuple[OperationEventRecord, ...]
+    lineage: OperationLineageRecord
 
 
 class OperationStateError(ValueError):
@@ -203,6 +220,8 @@ class OperationRepository:
             cancel_requested_at=None,
             error_type=None,
             error_message=None,
+            acknowledged_at=None,
+            retry_of_operation_id=None,
         )
         self._session.add(row)
         self._session.flush()
@@ -214,6 +233,82 @@ class OperationRepository:
         )
         return _operation_record(row)
 
+    def retry_terminal(
+        self,
+        operation_id: str,
+        *,
+        new_operation_id: str,
+        idempotency_key: str,
+        created_at: datetime | None = None,
+    ) -> OperationRecord:
+        _require_nonempty("operation ID", new_operation_id)
+        _require_nonempty("idempotency key", idempotency_key)
+        source = self._require_operation(operation_id)
+        if not OperationStatus(source.status).is_terminal:
+            raise OperationStateError(
+                f"operation {operation_id!r} must be terminal before it can be retried"
+            )
+        if idempotency_key == source.idempotency_key:
+            raise OperationStateError("a retry requires a fresh idempotency key")
+
+        existing = self._operation_for_idempotency_key(idempotency_key)
+        if existing is not None:
+            if existing.retry_of_operation_id != source.id:
+                raise OperationStateError(
+                    f"idempotency key {idempotency_key!r} was already used for "
+                    "a different operation"
+                )
+            return _operation_record(existing)
+
+        successor = self._retry_for_operation_id(source.id)
+        if successor is not None:
+            raise OperationStateError(
+                f"operation {operation_id!r} was already retried as {successor.id!r}"
+            )
+        if self._operation_for_id(new_operation_id) is not None:
+            raise OperationStateError(f"operation {new_operation_id!r} already exists")
+
+        timestamp = created_at or utc_now()
+        row = OperationRow(
+            id=new_operation_id,
+            kind=source.kind,
+            status=OperationStatus.QUEUED.value,
+            idempotency_key=idempotency_key,
+            request_hash=source.request_hash,
+            request_payload=_json_object(_json_diagnostics(source.request_payload)),
+            result_payload=None,
+            run_id=None,
+            current_stage=None,
+            created_at=timestamp,
+            started_at=None,
+            completed_at=None,
+            cancel_requested_at=None,
+            error_type=None,
+            error_message=None,
+            acknowledged_at=None,
+            retry_of_operation_id=source.id,
+        )
+        self._session.add(row)
+        self._session.flush()
+        self._append_event(
+            row,
+            event_kind=OperationEventKind.STATUS,
+            operation_status=OperationStatus.QUEUED,
+            payload={"retry_of_operation_id": source.id},
+            created_at=timestamp,
+        )
+        self._append_event(
+            source,
+            event_kind=OperationEventKind.STATUS,
+            operation_status=OperationStatus(source.status),
+            payload={
+                "action": "retried",
+                "retried_by_operation_id": row.id,
+            },
+            created_at=timestamp,
+        )
+        return _operation_record(row)
+
     def get(self, operation_id: str) -> OperationRecord | None:
         row = self._operation_for_id(operation_id)
         return _operation_record(row) if row is not None else None
@@ -221,6 +316,16 @@ class OperationRepository:
     def get_by_idempotency_key(self, idempotency_key: str) -> OperationRecord | None:
         row = self._operation_for_idempotency_key(idempotency_key)
         return _operation_record(row) if row is not None else None
+
+    def get_detail(self, operation_id: str) -> OperationDetailRecord | None:
+        row = self._operation_for_id(operation_id)
+        if row is None:
+            return None
+        return OperationDetailRecord(
+            operation=_operation_record(row),
+            events=self.list_events(operation_id, limit=None),
+            lineage=self._lineage_record(row),
+        )
 
     def list_operations(
         self,
@@ -373,6 +478,29 @@ class OperationRepository:
         )
         return _operation_record(row)
 
+    def acknowledge_terminal(
+        self,
+        operation_id: str,
+        *,
+        acknowledged_at: datetime | None = None,
+    ) -> OperationRecord:
+        row = self._require_operation(operation_id)
+        if not OperationStatus(row.status).is_terminal:
+            raise OperationStateError(
+                f"operation {operation_id!r} must be terminal before acknowledgement"
+            )
+        if row.acknowledged_at is None:
+            timestamp = acknowledged_at or utc_now()
+            row.acknowledged_at = timestamp
+            self._append_event(
+                row,
+                event_kind=OperationEventKind.STATUS,
+                operation_status=OperationStatus(row.status),
+                payload={"action": "acknowledged"},
+                created_at=timestamp,
+            )
+        return _operation_record(row)
+
     def mark_succeeded(
         self,
         operation_id: str,
@@ -509,23 +637,25 @@ class OperationRepository:
         operation_id: str,
         *,
         after_sequence: int = 0,
-        limit: int = 500,
+        limit: int | None = 500,
     ) -> tuple[OperationEventRecord, ...]:
         if after_sequence < 0:
             raise ValueError("after_sequence must be nonnegative")
-        if limit <= 0:
+        if limit is not None and limit <= 0:
             raise ValueError("limit must be positive")
         if self._operation_for_id(operation_id) is None:
             raise OperationStateError(f"unknown operation: {operation_id}")
-        rows = self._session.scalars(
+        statement = (
             select(OperationEventRow)
             .where(
                 OperationEventRow.operation_id == operation_id,
                 OperationEventRow.sequence > after_sequence,
             )
             .order_by(OperationEventRow.sequence)
-            .limit(limit)
         )
+        if limit is not None:
+            statement = statement.limit(limit)
+        rows = self._session.scalars(statement)
         return tuple(_operation_event_record(row) for row in rows)
 
     def _operation_for_id(self, operation_id: str) -> OperationRow | None:
@@ -552,6 +682,48 @@ class OperationRepository:
             return pending
         return self._session.scalar(
             select(OperationRow).where(OperationRow.idempotency_key == key)
+        )
+
+    def _retry_for_operation_id(self, operation_id: str) -> OperationRow | None:
+        pending = next(
+            (
+                row
+                for row in self._session.new
+                if isinstance(row, OperationRow)
+                and row.retry_of_operation_id == operation_id
+            ),
+            None,
+        )
+        if pending is not None:
+            return pending
+        return self._session.scalar(
+            select(OperationRow).where(
+                OperationRow.retry_of_operation_id == operation_id
+            )
+        )
+
+    def _lineage_record(self, operation: OperationRow) -> OperationLineageRecord:
+        root = operation
+        attempt = 1
+        visited = {root.id}
+        while root.retry_of_operation_id is not None:
+            parent = self._operation_for_id(root.retry_of_operation_id)
+            if parent is None:
+                raise OperationStateError(
+                    f"operation {root.id!r} has missing retry parent "
+                    f"{root.retry_of_operation_id!r}"
+                )
+            if parent.id in visited:
+                raise OperationStateError("operation retry lineage contains a cycle")
+            visited.add(parent.id)
+            root = parent
+            attempt += 1
+        successor = self._retry_for_operation_id(operation.id)
+        return OperationLineageRecord(
+            root_operation_id=root.id,
+            retry_of_operation_id=operation.retry_of_operation_id,
+            retried_by_operation_id=successor.id if successor is not None else None,
+            attempt=attempt,
         )
 
     def _require_operation(self, operation_id: str) -> OperationRow:
@@ -2434,6 +2606,8 @@ def _operation_record(row: OperationRow) -> OperationRecord:
         cancel_requested_at=row.cancel_requested_at,
         error_type=row.error_type,
         error_message=row.error_message,
+        acknowledged_at=row.acknowledged_at,
+        retry_of_operation_id=row.retry_of_operation_id,
     )
 
 

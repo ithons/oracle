@@ -22,9 +22,12 @@ from oracle.api.schemas import (
     ForecastPreflightRequest,
     ForecastStartPayload,
     ForecastStartRequest,
+    OperationDetailPayload,
     OperationEventPayload,
     OperationListPayload,
     OperationPayload,
+    OperationRetryPayload,
+    OperationRetryRequest,
     ReadinessCheckPayload,
     ReadinessPayload,
     RunListPayload,
@@ -36,6 +39,7 @@ from oracle.core.types import JsonValue
 from oracle.market.kalshi_client import KalshiClientError
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
+from oracle.persistence.models import OperationKind
 from oracle.persistence.repositories import (
     InspectionRepository,
     OperationRepository,
@@ -322,12 +326,12 @@ def create_app(
         )
 
     @app.get("/api/v1/operations/{operation_id}")
-    async def get_operation(operation_id: str) -> OperationPayload:
+    async def get_operation(operation_id: str) -> OperationDetailPayload:
         with session_scope(_ready_factory(get_session_factory)) as session:
-            operation = OperationRepository(session).get(operation_id)
-        if operation is None:
+            detail = OperationRepository(session).get_detail(operation_id)
+        if detail is None:
             raise HTTPException(status_code=404, detail=f"unknown operation: {operation_id}")
-        return OperationPayload.from_record(operation)
+        return OperationDetailPayload.from_detail(detail)
 
     @app.post("/api/v1/operations/{operation_id}/cancel")
     async def cancel_operation(operation_id: str) -> OperationPayload:
@@ -337,6 +341,72 @@ def create_app(
             status = 404 if "unknown operation" in str(exc) else 409
             raise HTTPException(status_code=status, detail=str(exc)) from exc
         return OperationPayload.from_record(operation)
+
+    @app.post("/api/v1/operations/{operation_id}/acknowledge")
+    async def acknowledge_operation(operation_id: str) -> OperationDetailPayload:
+        try:
+            with session_scope(_ready_factory(get_session_factory)) as session:
+                repository = OperationRepository(session)
+                repository.acknowledge_terminal(operation_id)
+                detail = repository.get_detail(operation_id)
+        except OperationStateError as exc:
+            status = 404 if "unknown operation" in str(exc) else 409
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"unknown operation: {operation_id}")
+        return OperationDetailPayload.from_detail(detail)
+
+    @app.post("/api/v1/operations/{operation_id}/retry", status_code=202)
+    async def retry_operation(
+        operation_id: str,
+        request: OperationRetryRequest,
+    ) -> OperationRetryPayload:
+        with session_scope(_ready_factory(get_session_factory)) as session:
+            source = OperationRepository(session).get(operation_id)
+        if source is None:
+            raise HTTPException(status_code=404, detail=f"unknown operation: {operation_id}")
+        if not source.status.is_terminal:
+            raise HTTPException(
+                status_code=409,
+                detail=f"operation {operation_id!r} must be terminal before it can be retried",
+            )
+        if request.idempotency_key == source.idempotency_key:
+            raise HTTPException(
+                status_code=409,
+                detail="a retry requires a fresh idempotency key",
+            )
+        if source.kind is OperationKind.FORECAST:
+            if not request.confirm_live_cost:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Confirm the live Gemini forecast cost again before retrying. "
+                        f"{LIVE_COST_CONFIRMATION_TEXT}"
+                    ),
+                )
+            blockers = ReadinessService(get_settings()).real_forecast_blockers(
+                forecast_engine=ForecastEngineChoice.LLM,
+                research_engine=ResearchEngineChoice.LLM,
+            )
+            if blockers:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Forecast retry blocked: " + "; ".join(blockers),
+                )
+        try:
+            operation = require_manager().retry_operation(
+                operation_id,
+                idempotency_key=request.idempotency_key,
+                confirm_live_cost=request.confirm_live_cost,
+            )
+        except OperationBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except OperationManagerClosedError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except OperationStateError as exc:
+            status = 404 if "unknown operation" in str(exc) else 409
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        return OperationRetryPayload(operation=OperationPayload.from_record(operation))
 
     @app.get("/api/v1/operations/{operation_id}/events")
     async def operation_events(request: Request, operation_id: str) -> StreamingResponse:

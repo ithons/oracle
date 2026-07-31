@@ -10,6 +10,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     Integer,
     String,
     Text,
@@ -105,6 +106,11 @@ class OperationRow(Base):
             "'failed', 'cancelled', 'interrupted')",
             name="ck_operation_status",
         ),
+        Index(
+            "uq_operations_retry_of_operation_id",
+            "retry_of_operation_id",
+            unique=True,
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -122,6 +128,13 @@ class OperationRow(Base):
     cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_type: Mapped[str | None] = mapped_column(String(256))
     error_message: Mapped[str | None] = mapped_column(Text)
+    acknowledged_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        index=True,
+    )
+    retry_of_operation_id: Mapped[str | None] = mapped_column(
+        ForeignKey("operations.id"),
+    )
 
 
 class OperationEventRow(Base):
