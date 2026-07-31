@@ -4,90 +4,72 @@ min_valid_markets = 12
 
 [[markets]]
 ticker = "KXPRESPERSON-28-GNEWS"
-label = "Politics long horizon"
+label = "Gavin Newsom wins the 2028 presidential election"
 domain = "politics"
 series_ticker = "KXPRESPERSON"
 
 [[markets]]
-ticker = "KXMENWORLDCUP-26-FR"
-label = "World Cup outright France"
-domain = "sports"
-series_ticker = "KXMENWORLDCUP"
-
-[[markets]]
-ticker = "KXMENWORLDCUP-26-PT"
-label = "World Cup outright Portugal"
-domain = "sports"
-series_ticker = "KXMENWORLDCUP"
-
-[[markets]]
-ticker = "KXWCADVANCE-26JUL09FRAMAR-FRA"
-label = "World Cup advance France"
-domain = "sports"
-series_ticker = "KXWCADVANCE"
-
-[[markets]]
-ticker = "KXWCADVANCE-26JUL09FRAMAR-MAR"
-label = "World Cup advance Morocco"
-domain = "sports"
-series_ticker = "KXWCADVANCE"
-
-[[markets]]
-ticker = "KXLOWTATL-26JUL06-B75.5"
-label = "Atlanta low temperature below 75.5"
-domain = "weather"
-series_ticker = "KXLOWTATL"
-
-[[markets]]
-ticker = "KXLOWTATL-26JUL06-B73.5"
-label = "Atlanta low temperature below 73.5"
-domain = "weather"
-series_ticker = "KXLOWTATL"
-
-[[markets]]
-ticker = "KXATPMATCH-26JUL06FRIBUB-FRI"
-label = "ATP match FRI"
-domain = "sports"
-series_ticker = "KXATPMATCH"
-
-[[markets]]
-ticker = "KXATPMATCH-26JUL06FRIBUB-BUB"
-label = "ATP match BUB"
-domain = "sports"
-series_ticker = "KXATPMATCH"
-
-[[markets]]
 ticker = "KXETHMAXY-27JAN01-4000.00"
-label = "ETH yearly maximum above 4000"
+label = "Ethereum reaches $4,000 before 2027"
 domain = "crypto"
 series_ticker = "KXETHMAXY"
 
 [[markets]]
 ticker = "KXWTIMIN-26DEC31-T60"
-label = "WTI oil minimum below 60"
+label = "WTI minimum falls below $60 before 2027"
 domain = "commodities"
 series_ticker = "KXWTIMIN"
 
 [[markets]]
 ticker = "KXDEFGDP-26OCT20-T5"
-label = "Deficit GDP share above 5"
-domain = "macro"
+label = "US FY2026 federal deficit is below 5% of GDP"
+domain = "economics"
 series_ticker = "KXDEFGDP"
 
 [[markets]]
 ticker = "KXTESLAROADSTER-27"
-label = "Tesla Roadster by 2027"
-domain = "company"
+label = "Tesla delivers a Roadster before 2027"
+domain = "companies"
 series_ticker = "KXTESLAROADSTER"
 
 [[markets]]
 ticker = "KXREACTOR-26DEC31"
-label = "Reactor regulatory science"
-domain = "regulatory"
+label = "A new US nuclear reactor is approved before 2027"
+domain = "science"
 series_ticker = "KXREACTOR"
 
 [[markets]]
 ticker = "KXOSCARACTR-27-SAN"
-label = "Oscar actor"
+label = "Sandra Hüller wins Best Actress at the Oscars"
 domain = "entertainment"
 series_ticker = "KXOSCARACTR"
+
+[[markets]]
+ticker = "KXFDAAPPROVE-MDMA-27JAN01"
+label = "FDA approves MDMA for PTSD before 2027"
+domain = "health"
+series_ticker = "KXFDAAPPROVE"
+
+[[markets]]
+ticker = "KXIPOBLOOMBERG-DATE-27JAN01"
+label = "Bloomberg announces an IPO before 2027"
+domain = "financials"
+series_ticker = "KXIPOBLOOMBERG"
+
+[[markets]]
+ticker = "KXNBARETIRE-LJAMES23-2728"
+label = "LeBron James retires before the 2027-28 season"
+domain = "sports"
+series_ticker = "KXNBARETIRE"
+
+[[markets]]
+ticker = "KXCHINAEUV-30-27JAN01"
+label = "China confirms a functional EUV lithography machine before 2027"
+domain = "technology"
+series_ticker = "KXCHINAEUV"
+
+[[markets]]
+ticker = "KXEARTHQUAKEJAPAN-30"
+label = "Japan has an earthquake of magnitude 8.0 or greater before 2030"
+domain = "climate"
+series_ticker = "KXEARTHQUAKEJAPAN"
