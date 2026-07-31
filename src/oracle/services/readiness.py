@@ -103,7 +103,7 @@ def readiness_checks(settings: Settings) -> tuple[ReadinessCheck, ...]:
     checks.append(
         _file_check(
             "prompts",
-            resolve_runtime_path(Path("prompts")),
+            resolve_runtime_path(settings.forecasting.prompt_dir),
             expect_directory=True,
         )
     )

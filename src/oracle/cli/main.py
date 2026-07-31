@@ -14,7 +14,7 @@ import httpx
 import typer
 from sqlalchemy.engine import make_url
 
-from oracle.config import load_settings
+from oracle.config import Settings, load_runtime_layout
 from oracle.core.hashing import sha256_bytes
 from oracle.core.types import JsonValue
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
@@ -26,19 +26,29 @@ from oracle.runtime_assets import (
     RuntimeAssetError,
     frontend_preparation_lock,
     frontend_workspace,
-    runtime_asset_root,
 )
 from oracle.services.readiness import ReadinessService
+from oracle.workspace import RuntimeLayout
 
 app = typer.Typer(no_args_is_help=True)
 
 _FRONTEND_INSTALL_MARKER_NAME = ".oracle-install-complete.json"
 _FRONTEND_INSTALL_MARKER_VERSION = 1
 
+WorkspaceOption = Annotated[
+    Path | None,
+    typer.Option(
+        "--workspace",
+        file_okay=False,
+        help="Workspace containing Oracle configuration and local state.",
+    ),
+]
+
 
 @app.command()
-def doctor() -> None:
-    report = ReadinessService(load_settings()).inspect()
+def doctor(workspace: WorkspaceOption = None) -> None:
+    layout = _load_cli_layout(workspace)
+    report = ReadinessService(layout.settings).inspect()
     for check in report.checks:
         typer.echo(f"{check.status.upper():4} {check.name}: {check.detail}")
     if not report.ready:
@@ -59,9 +69,11 @@ def gui(
         bool,
         typer.Option("--rebuild", help="Rebuild browser assets even when they are current."),
     ] = False,
+    workspace: WorkspaceOption = None,
 ) -> None:
     """Build and serve the local Oracle forecasting workbench."""
-    _require_current_database()
+    layout = _load_cli_layout(workspace)
+    _require_current_database(layout.settings)
     try:
         web_root = frontend_workspace()
     except (OSError, RuntimeAssetError) as exc:
@@ -82,8 +94,7 @@ def gui(
 
     uvicorn.run(
         create_app(
-            repository_root=runtime_asset_root(),
-            workspace_root=Path.cwd(),
+            runtime_layout=layout,
             frontend_dir=web_root / "dist",
         ),
         host="127.0.0.1",
@@ -94,9 +105,13 @@ def gui(
 
 
 @app.command("init-db")
-def init_db() -> None:
+def init_db(workspace: WorkspaceOption = None) -> None:
     """Create or migrate the configured database after an explicit request."""
-    settings = load_settings()
+    layout = _load_cli_layout(
+        workspace,
+        create_workspace=workspace is not None,
+    )
+    settings = layout.settings
     engine = create_db_engine(settings.database.url)
     create_schema(engine)
     with engine.connect() as connection:
@@ -106,8 +121,7 @@ def init_db() -> None:
     typer.echo(f"database ready: {database} (schema {version})")
 
 
-def _require_current_database() -> None:
-    settings = load_settings()
+def _require_current_database(settings: Settings) -> None:
     parsed = make_url(settings.database.url)
     if parsed.drivername.startswith("sqlite"):
         database = parsed.database
@@ -127,6 +141,20 @@ def _require_current_database() -> None:
             f"database schema is version {actual}, expected {expected}; "
             "run `oracle init-db`"
         )
+
+
+def _load_cli_layout(
+    workspace: Path | None,
+    *,
+    create_workspace: bool = False,
+) -> RuntimeLayout:
+    try:
+        return load_runtime_layout(
+            workspace=workspace,
+            create_workspace=create_workspace,
+        )
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 def _prepare_frontend(web_root: Path, *, rebuild: bool) -> None:

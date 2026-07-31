@@ -28,6 +28,15 @@ the blind aggregate is locked.
 - `web` is the primary operating interface for forecasts, operations, outcomes, replay,
   experiments, evaluation, and system readiness.
 
+## Runtime Boundaries
+
+Oracle resolves one canonical workspace at process start. Relative SQLite, blob, cache,
+experiment, replay, and lease paths remain inside that workspace. Explicit absolute state paths
+remain supported and are labeled as such in System. Runtime inputs prefer workspace configuration
+when present, then packaged defaults, while explicit configuration files take precedence over
+both. Packaged assets and owner-maintained workspace state are carried as separate frozen path
+types so changing the process directory cannot redirect a running workbench.
+
 ## Durable Operation Boundary
 
 Forecasts, outcome synchronization, replays, and experiments enter one persisted queue. Each

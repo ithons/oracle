@@ -48,6 +48,8 @@ from oracle.api.schemas import (
     ReplayStartRequest,
     ReplaySummaryPayload,
     RunListPayload,
+    SystemContextPayload,
+    SystemPathPayload,
 )
 from oracle.api.security import BrowserSecurity, LocalBrowserSecurityMiddleware
 from oracle.config import Settings, load_settings
@@ -83,6 +85,7 @@ from oracle.services.replay import (
     ReplayDatasetChangedError,
     ReplayService,
 )
+from oracle.workspace import ConfigSource, RuntimeLayout
 
 
 class DatabaseNotReadyError(RuntimeError):
@@ -97,12 +100,20 @@ def create_app(
     operation_manager: ForecastOperationManager | None = None,
     preflight_service: ForecastPreflightService | None = None,
     replay_service: ReplayService | None = None,
+    runtime_layout: RuntimeLayout | None = None,
     repository_root: Path | None = None,
     workspace_root: Path | None = None,
     frontend_dir: Path | None = None,
 ) -> FastAPI:
+    if runtime_layout is not None and settings is not None and settings != runtime_layout.settings:
+        raise ValueError("runtime_layout and settings must describe the same configuration")
+    if runtime_layout is not None and (repository_root is not None or workspace_root is not None):
+        raise ValueError("runtime_layout cannot be combined with independent runtime roots")
+    if runtime_layout is not None:
+        repository_root = runtime_layout.assets.root
+        workspace_root = runtime_layout.workspace.root
     factory = session_factory
-    runtime_settings = settings
+    runtime_settings = settings or (runtime_layout.settings if runtime_layout is not None else None)
     manager = operation_manager
     preflight = preflight_service
     replay = replay_service
@@ -255,6 +266,11 @@ def create_app(
             checked_at=utc_now(),
             checks=checks,
             csrf_token=browser_security.csrf_token,
+            runtime=(
+                _system_context_payload(runtime_layout)
+                if runtime_layout is not None
+                else None
+            ),
         )
 
     @app.get("/api/v1/runs")
@@ -843,6 +859,48 @@ def _readiness_check_payload(check: ReadinessCheck) -> ReadinessCheckPayload:
         status=mapped_status,
         detail=check.detail,
         action=action,
+    )
+
+
+def _system_context_payload(layout: RuntimeLayout) -> SystemContextPayload:
+    state_sources = (
+        ("database", "SQLite database", layout.workspace.database),
+        ("blob_store", "Blob store", layout.workspace.blob_store),
+        ("tool_cache", "Research cache", layout.workspace.tool_cache),
+        ("experiments", "Experiment catalog", layout.workspace.experiments),
+        ("replays", "Replay catalog", layout.workspace.replays),
+        ("execution_lease", "Execution lease", layout.workspace.execution_lease),
+    )
+    config_sources = (
+        ("settings", "Settings", layout.settings_config),
+        ("tool_registry", "Tool registry", layout.tool_registry),
+        ("agent_roster", "Agent roster", layout.agent_roster),
+        ("prompts", "Prompts", layout.prompts),
+    )
+    return SystemContextPayload(
+        workspace=str(layout.workspace.root),
+        state_paths=tuple(
+            _system_path_payload(identifier, label, source)
+            for identifier, label, source in state_sources
+            if source is not None
+        ),
+        config_sources=tuple(
+            _system_path_payload(identifier, label, source)
+            for identifier, label, source in config_sources
+        ),
+    )
+
+
+def _system_path_payload(
+    identifier: str,
+    label: str,
+    source: ConfigSource,
+) -> SystemPathPayload:
+    return SystemPathPayload(
+        id=identifier,
+        label=label,
+        path=str(source.path),
+        origin=source.origin,
     )
 
 

@@ -33,12 +33,26 @@ class ReadinessCheckPayload(OracleModel):
     action: str | None = None
 
 
+class SystemPathPayload(OracleModel):
+    id: str
+    label: str
+    path: str
+    origin: Literal["workspace", "packaged", "explicit"]
+
+
+class SystemContextPayload(OracleModel):
+    workspace: str
+    state_paths: tuple[SystemPathPayload, ...]
+    config_sources: tuple[SystemPathPayload, ...]
+
+
 class ReadinessPayload(OracleModel):
     status: Literal["ready", "degraded", "blocked"]
     version: str
     checked_at: AwareDatetime
     checks: tuple[ReadinessCheckPayload, ...]
     csrf_token: str
+    runtime: SystemContextPayload | None = None
 
 
 class ForecastStartRequest(OracleModel):

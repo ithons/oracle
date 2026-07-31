@@ -61,7 +61,7 @@ class RuntimeInputs:
 def capture_runtime_inputs(
     settings: Settings,
     *,
-    prompt_dir: Path = Path("prompts"),
+    prompt_dir: Path | None = None,
     bind_vertex_credentials: bool = False,
 ) -> RuntimeInputs:
     vertex_project = vertex_project_from_settings(settings.llm)
@@ -74,7 +74,9 @@ def capture_runtime_inputs(
         roster_source.content,
         source=roster_source.path,
     )
-    resolved_prompt_dir = resolve_runtime_path(prompt_dir)
+    resolved_prompt_dir = resolve_runtime_path(
+        prompt_dir or settings.forecasting.prompt_dir
+    )
     prompt_sources = tuple(
         _read_prompt_source(path) for path in sorted(resolved_prompt_dir.glob("*.md"))
     )

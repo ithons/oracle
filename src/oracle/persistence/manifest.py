@@ -47,7 +47,7 @@ def build_run_config_snapshot(
     settings: Settings,
     *,
     execution_mode: RunExecutionMode,
-    prompt_dir: Path = Path("prompts"),
+    prompt_dir: Path | None = None,
     implementation_root: Path | None = None,
     runtime_inputs: RuntimeInputs | None = None,
 ) -> dict[str, JsonValue]:

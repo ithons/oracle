@@ -1,4 +1,5 @@
 import { getReadiness } from "../api/client";
+import type { SystemPath } from "../api/contracts";
 import { ErrorState, LoadingState } from "../components/AsyncState";
 import { StatusPill } from "../components/StatusPill";
 import { useApi, useRevalidationKey } from "../hooks/useApi";
@@ -61,6 +62,41 @@ export function SystemPage() {
           </ul>
         )}
       </section>
+
+      {readiness.status === "ready" && readiness.data.runtime !== null && (
+        <section className="instrument-section" aria-labelledby="workspace-heading">
+          <div className="section-heading">
+            <div>
+              <h2 id="workspace-heading">Effective workspace</h2>
+              <p>Canonical paths used by this process. Credentials are never shown.</p>
+            </div>
+          </div>
+          <dl className="system-path-list">
+            <div>
+              <dt>Workspace root</dt>
+              <dd><code>{readiness.data.runtime.workspace}</code></dd>
+            </div>
+          </dl>
+          <h3>Local state</h3>
+          <PathList paths={readiness.data.runtime.state_paths} />
+          <h3>Configuration sources</h3>
+          <PathList paths={readiness.data.runtime.config_sources} />
+        </section>
+      )}
     </>
+  );
+}
+
+function PathList({ paths }: { readonly paths: readonly SystemPath[] }) {
+  return (
+    <dl className="system-path-list">
+      {paths.map((path) => (
+        <div key={path.id}>
+          <dt>{path.label}</dt>
+          <dd><code>{path.path}</code></dd>
+          <dd className="system-path-origin">{path.origin}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }

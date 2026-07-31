@@ -7,6 +7,7 @@ import sys
 import time
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import typer
@@ -50,9 +51,11 @@ def test_installed_resources_supply_all_default_runtime_inputs(
     assert runtime_assets.runtime_asset_root() == assets
     assert settings.tools.registry_path == assets / "config/tools.toml"
     assert settings.forecasting.agent_registry_path == assets / "config/agents.toml"
-    assert settings.database.url == "sqlite+pysqlite:///data/oracle.sqlite3"
-    assert settings.storage.blob_dir == Path("data/blobs")
-    assert settings.tools.cache_dir == Path("data/tool-cache")
+    assert settings.database.url == (
+        f"sqlite+pysqlite:///{working_directory / 'data/oracle.sqlite3'}"
+    )
+    assert settings.storage.blob_dir == working_directory / "data/blobs"
+    assert settings.tools.cache_dir == working_directory / "data/tool-cache"
     assert len(inputs.agents) > 0
     assert {prompt.template.name for prompt in inputs.prompt_sources} == {
         "blind_forecast",
@@ -90,8 +93,8 @@ def test_explicit_config_and_resource_paths_override_bundled_defaults(
 
     assert settings.tools.registry_path == tools_path
     assert settings.forecasting.agent_registry_path == agents_path
-    assert settings.storage.blob_dir == Path("data/blobs")
-    assert settings.tools.cache_dir == Path("data/tool-cache")
+    assert settings.storage.blob_dir == tmp_path / "data/blobs"
+    assert settings.tools.cache_dir == tmp_path / "data/tool-cache"
 
 
 def test_installed_frontend_is_materialized_in_fingerprinted_cache(
@@ -267,19 +270,18 @@ def test_gui_binds_api_to_the_exact_prepared_frontend(
     monkeypatch: MonkeyPatch,
 ) -> None:
     web_root = tmp_path / "web"
-    repository_root = tmp_path / "assets"
     web_root.mkdir()
-    repository_root.mkdir()
     application = object()
-    create_arguments: dict[str, Path] = {}
+    runtime_layout = SimpleNamespace(settings=object())
+    create_arguments: dict[str, object] = {}
     server_arguments: dict[str, object] = {}
 
-    monkeypatch.setattr(cli_main, "_require_current_database", lambda: None)
+    monkeypatch.setattr(cli_main, "_load_cli_layout", lambda _workspace: runtime_layout)
+    monkeypatch.setattr(cli_main, "_require_current_database", lambda _settings: None)
     monkeypatch.setattr(cli_main, "frontend_workspace", lambda: web_root)
-    monkeypatch.setattr(cli_main, "runtime_asset_root", lambda: repository_root)
     monkeypatch.setattr(cli_main, "_prepare_frontend", lambda _root, *, rebuild: None)
 
-    def create_app(**kwargs: Path) -> object:
+    def create_app(**kwargs: object) -> object:
         create_arguments.update(kwargs)
         return application
 
@@ -294,8 +296,7 @@ def test_gui_binds_api_to_the_exact_prepared_frontend(
 
     assert result.exit_code == 0
     assert create_arguments == {
-        "repository_root": repository_root,
-        "workspace_root": Path.cwd(),
+        "runtime_layout": runtime_layout,
         "frontend_dir": web_root / "dist",
     }
     assert server_arguments["app"] is application

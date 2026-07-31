@@ -275,6 +275,7 @@ function readinessResponse(overrides: Partial<ReadinessResponse> = {}): Readines
     checked_at: "2026-07-30T20:00:00Z",
     checks: [],
     csrf_token: "csrf-replay",
+    runtime: null,
     ...overrides,
   };
 }

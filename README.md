@@ -44,12 +44,25 @@ The launcher builds the React client, binds a single durable worker to `127.0.0.
 browser. Use `--no-open` when needed. The server refuses a missing or stale database instead of
 creating or migrating state implicitly.
 
+Use an explicit workspace to make configuration and state independent of the launch directory:
+
+```bash
+uv run oracle init-db --workspace /path/to/oracle-workspace
+uv run oracle doctor --workspace /path/to/oracle-workspace
+uv run oracle gui --workspace /path/to/oracle-workspace
+```
+
+Relative database, blob, cache, experiment, and replay paths are bound to the canonical workspace.
+The System page shows every effective state path and whether each configuration source came from
+the workspace, packaged defaults, or an explicit absolute path. Only `init-db` creates a missing
+explicit workspace.
+
 Installed wheels include the default configuration, prompts, replay catalog, and
 frontend sources. `oracle gui` copies the frontend into a fingerprinted directory under the user
 cache before running `npm ci` and building it, so the installed package remains read-only.
 Packaged replay examples remain available under `examples:*`; the workbench also discovers local
-datasets in `./data/replays` as `replays:*` and local experiment configs in
-`./config/experiments`. A local experiment cannot shadow a packaged catalog ID.
+datasets in `<workspace>/data/replays` as `replays:*` and local experiment configs in
+`<workspace>/config/experiments`. A local experiment cannot shadow a packaged catalog ID.
 
 The workbench provides:
 

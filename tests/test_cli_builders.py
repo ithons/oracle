@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TypeVar, cast
 
 import pytest
@@ -214,7 +215,11 @@ def test_init_db_is_explicit_and_idempotent(
             )
         }
     )
-    monkeypatch.setattr(cli_main, "load_settings", lambda: settings)
+    monkeypatch.setattr(
+        cli_main,
+        "_load_cli_layout",
+        lambda _workspace, *, create_workspace=False: SimpleNamespace(settings=settings),
+    )
 
     first = CliRunner().invoke(cli_main.app, ["init-db"])
     second = CliRunner().invoke(cli_main.app, ["init-db"])

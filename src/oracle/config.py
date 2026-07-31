@@ -8,7 +8,17 @@ from pydantic import Field
 
 from oracle.core.types import JsonValue, NonNegativeFloat, OracleModel, PositiveFloat
 from oracle.recommendation.fees import KalshiMemberType
-from oracle.runtime_assets import resolve_runtime_path
+from oracle.workspace import (
+    PackagedAssets,
+    RuntimeLayout,
+    canonical_workspace_root,
+    default_config_source,
+    explicit_config_source,
+    resolve_input_source,
+    resolve_sqlite_database,
+    resolve_workspace_state_path,
+    workspace_paths,
+)
 
 GEMINI_MODEL: Final = "gemini-3.6-flash"
 GEMINI_THINKING_LEVEL: Final = "high"
@@ -59,6 +69,7 @@ class ForecastingSettings(OracleModel):
     max_quote_age_seconds: PositiveFloat = 60.0
     kalshi_member_type: KalshiMemberType = KalshiMemberType.NON_DIRECT
     agent_registry_path: Path = Path("config/agents.toml")
+    prompt_dir: Path = Path("prompts")
 
 
 class Settings(OracleModel):
@@ -70,22 +81,90 @@ class Settings(OracleModel):
     forecasting: ForecastingSettings
 
 
-def load_settings(path: Path | None = None) -> Settings:
-    config_path = resolve_runtime_path(path or Path("config/default.toml"))
-    with config_path.open("rb") as file:
+def load_runtime_layout(
+    path: Path | None = None,
+    *,
+    workspace: Path | None = None,
+    create_workspace: bool = False,
+) -> RuntimeLayout:
+    workspace_root = canonical_workspace_root(workspace, create=create_workspace)
+    assets = PackagedAssets.discover()
+    config_source = (
+        explicit_config_source(path, workspace_root)
+        if path is not None
+        else default_config_source(workspace_root, assets)
+    )
+    with config_source.path.open("rb") as file:
         raw = tomllib.load(file)
     settings = Settings.model_validate(raw)
+    database_url, database_source = resolve_sqlite_database(
+        settings.database.url,
+        workspace_root,
+    )
+    blob_source = resolve_workspace_state_path(settings.storage.blob_dir, workspace_root)
+    cache_source = resolve_workspace_state_path(settings.tools.cache_dir, workspace_root)
+    tool_source = resolve_input_source(
+        settings.tools.registry_path,
+        workspace_root=workspace_root,
+        assets_root=assets.root,
+    )
+    agent_source = resolve_input_source(
+        settings.forecasting.agent_registry_path,
+        workspace_root=workspace_root,
+        assets_root=assets.root,
+    )
+    prompt_source = resolve_input_source(
+        settings.forecasting.prompt_dir,
+        workspace_root=workspace_root,
+        assets_root=assets.root,
+    )
     tools = settings.tools.model_copy(
-        update={"registry_path": resolve_runtime_path(settings.tools.registry_path)}
+        update={
+            "registry_path": tool_source.path,
+            "cache_dir": cache_source.path,
+        }
     )
     forecasting = settings.forecasting.model_copy(
         update={
-            "agent_registry_path": resolve_runtime_path(
-                settings.forecasting.agent_registry_path
-            )
+            "agent_registry_path": agent_source.path,
+            "prompt_dir": prompt_source.path,
         }
     )
-    return settings.model_copy(update={"tools": tools, "forecasting": forecasting})
+    resolved_settings = settings.model_copy(
+        update={
+            "database": settings.database.model_copy(update={"url": database_url}),
+            "storage": settings.storage.model_copy(update={"blob_dir": blob_source.path}),
+            "tools": tools,
+            "forecasting": forecasting,
+        }
+    )
+    return RuntimeLayout(
+        settings=resolved_settings,
+        assets=assets,
+        workspace=workspace_paths(
+            root=workspace_root,
+            database=database_source,
+            blob_store=blob_source,
+            tool_cache=cache_source,
+        ),
+        settings_config=config_source,
+        tool_registry=tool_source,
+        agent_roster=agent_source,
+        prompts=prompt_source,
+    )
+
+
+def load_settings(
+    path: Path | None = None,
+    *,
+    workspace: Path | None = None,
+    create_workspace: bool = False,
+) -> Settings:
+    return load_runtime_layout(
+        path,
+        workspace=workspace,
+        create_workspace=create_workspace,
+    ).settings
 
 
 def build_settings_snapshot(settings: Settings) -> dict[str, JsonValue]:

@@ -30,12 +30,28 @@ export interface ReadinessCheck {
   readonly action: string | null;
 }
 
+export type ConfigOrigin = "workspace" | "packaged" | "explicit";
+
+export interface SystemPath {
+  readonly id: string;
+  readonly label: string;
+  readonly path: string;
+  readonly origin: ConfigOrigin;
+}
+
+export interface SystemContext {
+  readonly workspace: string;
+  readonly state_paths: readonly SystemPath[];
+  readonly config_sources: readonly SystemPath[];
+}
+
 export interface ReadinessResponse {
   readonly status: ReadinessStatus;
   readonly version: string;
   readonly checked_at: string;
   readonly checks: readonly ReadinessCheck[];
   readonly csrf_token: string;
+  readonly runtime: SystemContext | null;
 }
 
 export interface OperationSummary {

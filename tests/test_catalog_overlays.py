@@ -19,7 +19,7 @@ from oracle.api.experiment_routes import (
     create_experiment_router,
 )
 from oracle.api.security import BrowserSecurity
-from oracle.config import DatabaseSettings, StorageSettings, load_settings
+from oracle.config import load_runtime_layout
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.services.experiments import (
     ExperimentCatalog,
@@ -128,20 +128,13 @@ def test_app_threads_installed_and_workspace_roots_through_both_catalogs(
         _experiment_fixture(),
         local_experiments / "workspace_audit.toml",
     )
-    settings = load_settings().model_copy(
-        update={
-            "database": DatabaseSettings(url="sqlite+pysqlite:///:memory:"),
-            "storage": StorageSettings(blob_dir=tmp_path / "blobs"),
-        }
-    )
+    layout = load_runtime_layout(workspace=workspace)
     frontend = tmp_path / "frontend"
     frontend.mkdir()
     app = create_app(
         _session_factory(),
-        settings=settings,
+        runtime_layout=layout,
         security=BrowserSecurity(allowed_hosts=("testserver",)),
-        repository_root=assets,
-        workspace_root=workspace,
         frontend_dir=frontend,
     )
 
