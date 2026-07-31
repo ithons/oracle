@@ -1,0 +1,37 @@
+import { AppShell } from "./components/AppShell";
+import { ControlRoomPage } from "./pages/ControlRoomPage";
+import { LedgerPage } from "./pages/LedgerPage";
+import { MarketPage } from "./pages/MarketPage";
+import { NotFoundPage } from "./pages/NotFoundPage";
+import { RunPage } from "./pages/RunPage";
+import { SystemPage } from "./pages/SystemPage";
+import { matchRoute, useRouter } from "./utils/router";
+
+export default function App() {
+  const { pathname } = useRouter();
+  const route = matchRoute(pathname);
+
+  let page;
+  switch (route.page) {
+    case "control":
+      page = <ControlRoomPage />;
+      break;
+    case "ledger":
+      page = <LedgerPage />;
+      break;
+    case "market":
+      page = <MarketPage ticker={route.ticker} />;
+      break;
+    case "run":
+      page = <RunPage runId={route.runId} />;
+      break;
+    case "system":
+      page = <SystemPage />;
+      break;
+    case "not-found":
+      page = <NotFoundPage />;
+      break;
+  }
+
+  return <AppShell>{page}</AppShell>;
+}

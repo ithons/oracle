@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -92,6 +93,7 @@ class ForecastService:
         request: ForecastRequest,
         *,
         run_id: str | None = None,
+        on_run_started: Callable[[str], None] | None = None,
     ) -> PreparedForecast:
         if run_id is not None and not request.persist:
             raise ForecastRequestError("run_id requires a persisted forecast request")
@@ -122,6 +124,8 @@ class ForecastService:
         )
         llm_client: StructuredLLMClient | None = None
         try:
+            if run_start is not None and on_run_started is not None:
+                on_run_started(run_start.run_id)
             llm_client = (
                 build_llm_client(self._settings)
                 if forecast_engine is ForecastEngineChoice.LLM

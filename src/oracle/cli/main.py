@@ -2,10 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import threading
+import time
+import webbrowser
+from collections.abc import Callable
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from typing import Annotated
 
+import httpx
 import typer
 from sqlalchemy.engine import make_url
 
@@ -39,7 +46,7 @@ from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.observability.telemetry import StageTelemetryEvent
 from oracle.orchestration.workflow import OracleWorkflow
 from oracle.persistence.blob_store import BlobStore
-from oracle.persistence.migrations import current_schema_version
+from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.repositories import (
     EvaluationRepository,
     MarketSnapshotRepository,
@@ -54,6 +61,11 @@ from oracle.persistence.session import (
 from oracle.reporting.markdown import render_terminal_report
 from oracle.reporting.policy import render_policy_report
 from oracle.research.gathering import ResearchGatheringError
+from oracle.services.execution import (
+    FileExecutionLease,
+    OperationBusyError,
+    execution_lease_path,
+)
 from oracle.services.forecasting import (
     ForecastRequest,
     ForecastRequestError,
@@ -82,6 +94,22 @@ app = typer.Typer(no_args_is_help=True)
 experiment_app = typer.Typer(no_args_is_help=True)
 app.add_typer(experiment_app, name="experiment")
 
+def _exclusive_forecast_command[**P, R](command: Callable[P, R]) -> Callable[P, R]:
+    @wraps(command)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        settings = load_settings()
+        lease = FileExecutionLease(execution_lease_path(settings))
+        try:
+            lease.acquire()
+        except OperationBusyError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        try:
+            return command(*args, **kwargs)
+        finally:
+            lease.release()
+
+    return wrapped
+
 
 class ConsoleTelemetrySink:
     def emit_stage(self, event: StageTelemetryEvent) -> None:
@@ -106,6 +134,45 @@ def doctor() -> None:
         typer.echo(f"{check.status.upper():4} {check.name}: {check.detail}")
     if not report.ready:
         raise typer.Exit(1)
+
+
+@app.command("gui")
+def gui(
+    port: Annotated[
+        int,
+        typer.Option("--port", min=1024, max=65535, help="Loopback browser port."),
+    ] = 8765,
+    no_open: Annotated[
+        bool,
+        typer.Option("--no-open", help="Start the server without opening a browser."),
+    ] = False,
+    rebuild: Annotated[
+        bool,
+        typer.Option("--rebuild", help="Rebuild browser assets even when they are current."),
+    ] = False,
+) -> None:
+    """Build and serve the local Oracle forecasting workbench."""
+    _require_current_database()
+    web_root = _repository_root() / "web"
+    _prepare_frontend(web_root, rebuild=rebuild)
+    url = f"http://127.0.0.1:{port}"
+    if not no_open:
+        threading.Thread(
+            target=_open_browser_when_ready,
+            args=(url,),
+            daemon=True,
+            name="oracle-browser-launcher",
+        ).start()
+    typer.echo(f"Oracle workbench: {url}")
+    import uvicorn
+
+    uvicorn.run(
+        "oracle.api.app:app",
+        host="127.0.0.1",
+        port=port,
+        reload=False,
+        workers=1,
+    )
 
 
 @app.command("init-db")
@@ -207,6 +274,7 @@ def ingest_market(
 
 
 @app.command()
+@_exclusive_forecast_command
 def forecast(
     value: str,
     market_json: Annotated[
@@ -292,6 +360,7 @@ def forecast(
 
 
 @experiment_app.command("edge-audit")
+@_exclusive_forecast_command
 def edge_audit_experiment(
     config_path: Annotated[
         Path,
@@ -698,3 +767,81 @@ def _json_value(value: object) -> JsonValue:
     if isinstance(value, dict):
         return {str(key): _json_value(item) for key, item in value.items()}
     return str(value)
+
+
+def _require_current_database() -> None:
+    settings = load_settings()
+    parsed = make_url(settings.database.url)
+    if parsed.drivername.startswith("sqlite"):
+        database = parsed.database
+        if database and database != ":memory:" and not Path(database).is_file():
+            raise typer.BadParameter(
+                f"database does not exist at {database}; run `uv run oracle init-db`"
+            )
+    engine = create_db_engine(settings.database.url)
+    try:
+        with engine.connect() as connection:
+            actual = current_schema_version(connection)
+    finally:
+        engine.dispose()
+    expected = max(migration.version for migration in MIGRATIONS)
+    if actual != expected:
+        raise typer.BadParameter(
+            f"database schema is version {actual}, expected {expected}; "
+            "run `uv run oracle init-db`"
+        )
+
+
+def _repository_root() -> Path:
+    return Path(__file__).resolve().parents[3]
+
+
+def _prepare_frontend(web_root: Path, *, rebuild: bool) -> None:
+    package = web_root / "package.json"
+    if not package.is_file():
+        raise typer.BadParameter(f"frontend manifest is missing: {package}")
+    if not (web_root / "node_modules").is_dir():
+        _run_npm(web_root, ("ci",))
+    if rebuild or _frontend_build_required(web_root):
+        _run_npm(web_root, ("run", "build"))
+
+
+def _frontend_build_required(web_root: Path) -> bool:
+    output = web_root / "dist" / "index.html"
+    if not output.is_file():
+        return True
+    source_paths = [
+        web_root / "index.html",
+        web_root / "package.json",
+        web_root / "package-lock.json",
+        web_root / "vite.config.ts",
+        *web_root.glob("tsconfig*.json"),
+        *(path for path in (web_root / "src").rglob("*") if path.is_file()),
+    ]
+    output_mtime = output.stat().st_mtime_ns
+    return any(path.is_file() and path.stat().st_mtime_ns > output_mtime for path in source_paths)
+
+
+def _run_npm(web_root: Path, arguments: tuple[str, ...]) -> None:
+    command = ("npm", *arguments)
+    try:
+        subprocess.run(command, cwd=web_root, check=True)
+    except FileNotFoundError as exc:
+        raise typer.BadParameter("npm is required to build Oracle's browser interface") from exc
+    except subprocess.CalledProcessError as exc:
+        rendered = " ".join(command)
+        raise typer.BadParameter(f"frontend command failed: {rendered}") from exc
+
+
+def _open_browser_when_ready(url: str) -> None:
+    health_url = f"{url}/api/v1/health"
+    for _ in range(100):
+        try:
+            response = httpx.get(health_url, timeout=1.0)
+            if response.status_code == 200:
+                webbrowser.open(url)
+                return
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.1)
+    typer.echo(f"Oracle started, but the browser did not open automatically. Visit {url}.")

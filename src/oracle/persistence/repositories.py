@@ -6,7 +6,7 @@ from datetime import datetime
 from math import isfinite
 from typing import cast
 
-from sqlalchemy import delete, exists, func, or_, select
+from sqlalchemy import and_, delete, exists, func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -381,6 +381,7 @@ class OperationRepository:
         row.completed_at = timestamp
         row.error_type = None
         row.error_message = None
+        self._require_completed_linked_run(row)
         self._append_event(
             row,
             event_kind=OperationEventKind.STATUS,
@@ -408,6 +409,12 @@ class OperationRepository:
         row.completed_at = timestamp
         row.error_type = error_type
         row.error_message = error_message
+        self._fail_linked_run(
+            row,
+            failed_at=timestamp,
+            error_type=error_type,
+            error_message=error_message,
+        )
         self._append_event(
             row,
             event_kind=OperationEventKind.STATUS,
@@ -433,6 +440,12 @@ class OperationRepository:
         timestamp = cancelled_at or utc_now()
         row.status = OperationStatus.CANCELLED.value
         row.completed_at = timestamp
+        self._fail_linked_run(
+            row,
+            failed_at=timestamp,
+            error_type="CancelledError",
+            error_message="Forecast execution was cancelled before completion.",
+        )
         self._append_event(
             row,
             event_kind=OperationEventKind.STATUS,
@@ -476,7 +489,12 @@ class OperationRepository:
                 },
                 created_at=timestamp,
             )
-            self._interrupt_linked_run(row, interrupted_at=timestamp)
+            self._fail_linked_run(
+                row,
+                failed_at=timestamp,
+                error_type="ProcessInterrupted",
+                error_message=row.error_message,
+            )
             reconciled.append(_operation_record(row))
         return tuple(reconciled)
 
@@ -581,11 +599,24 @@ class OperationRepository:
         self._session.flush()
         return _operation_event_record(row)
 
-    def _interrupt_linked_run(
+    def _require_completed_linked_run(self, operation: OperationRow) -> None:
+        if operation.run_id is None:
+            return
+        run = self._session.get(ForecastRunRow, operation.run_id)
+        if run is None or run.status != RunStatus.COMPLETED.value:
+            status = "missing" if run is None else run.status
+            raise OperationStateError(
+                f"operation {operation.id!r} cannot succeed while linked run "
+                f"{operation.run_id!r} is {status}"
+            )
+
+    def _fail_linked_run(
         self,
         operation: OperationRow,
         *,
-        interrupted_at: datetime,
+        failed_at: datetime,
+        error_type: str,
+        error_message: str,
     ) -> None:
         if operation.run_id is None:
             return
@@ -593,9 +624,9 @@ class OperationRepository:
         if run is None or run.status != RunStatus.RUNNING.value:
             return
         run.status = RunStatus.FAILED.value
-        run.completed_at = interrupted_at
-        run.error_type = "ProcessInterrupted"
-        run.error_message = operation.error_message
+        run.completed_at = failed_at
+        run.error_type = error_type
+        run.error_message = error_message
 
 
 class ForecastRunRepository:
@@ -1393,36 +1424,22 @@ class InspectionRepository:
         query: str | None = None,
         statuses: tuple[RunStatus, ...] | None = None,
         outcome_available: bool | None = None,
+        attention_only: bool = False,
     ) -> tuple[dict[str, JsonValue], ...]:
         _validate_page(limit=limit, offset=offset)
         statement = select(ForecastRunRow).outerjoin(
             MarketRow,
             MarketRow.ticker == ForecastRunRow.market_ticker,
         )
-        normalized_query = query.strip() if query is not None else ""
-        if normalized_query:
-            pattern = f"%{_escape_like(normalized_query)}%"
-            statement = statement.where(
-                or_(
-                    ForecastRunRow.id.ilike(pattern, escape="\\"),
-                    ForecastRunRow.requested_market.ilike(pattern, escape="\\"),
-                    ForecastRunRow.market_ticker.ilike(pattern, escape="\\"),
-                    MarketRow.title.ilike(pattern, escape="\\"),
-                )
-            )
-        if statuses is not None:
-            if not statuses:
-                return ()
-            statement = statement.where(
-                ForecastRunRow.status.in_(status.value for status in statuses)
-            )
-        if outcome_available is not None:
-            outcome_exists = exists().where(
-                OutcomeRow.market_ticker == ForecastRunRow.market_ticker
-            )
-            statement = statement.where(
-                outcome_exists if outcome_available else ~outcome_exists
-            )
+        conditions = _run_listing_conditions(
+            query=query,
+            statuses=statuses,
+            outcome_available=outcome_available,
+            attention_only=attention_only,
+        )
+        if conditions is None:
+            return ()
+        statement = statement.where(*conditions)
         rows = self._session.scalars(
             statement.order_by(
                 ForecastRunRow.created_at.desc(),
@@ -1432,6 +1449,30 @@ class InspectionRepository:
             .offset(offset)
         )
         return tuple(self._run_summary_payload(run) for run in rows)
+
+    def count_runs(
+        self,
+        *,
+        query: str | None = None,
+        statuses: tuple[RunStatus, ...] | None = None,
+        outcome_available: bool | None = None,
+        attention_only: bool = False,
+    ) -> int:
+        conditions = _run_listing_conditions(
+            query=query,
+            statuses=statuses,
+            outcome_available=outcome_available,
+            attention_only=attention_only,
+        )
+        if conditions is None:
+            return 0
+        count = self._session.scalar(
+            select(func.count(ForecastRunRow.id))
+            .select_from(ForecastRunRow)
+            .outerjoin(MarketRow, MarketRow.ticker == ForecastRunRow.market_ticker)
+            .where(*conditions)
+        )
+        return int(count or 0)
 
     def list_market_runs(
         self,
@@ -1454,6 +1495,21 @@ class InspectionRepository:
             .offset(offset)
         )
         return tuple(self._run_summary_payload(run) for run in rows)
+
+    def market_exists(self, market_ticker: str) -> bool:
+        if self._session.get(MarketRow, market_ticker) is not None:
+            return True
+        run_id = self._session.scalar(
+            select(ForecastRunRow.id)
+            .where(
+                or_(
+                    ForecastRunRow.market_ticker == market_ticker,
+                    ForecastRunRow.requested_market == market_ticker,
+                )
+            )
+            .limit(1)
+        )
+        return run_id is not None
 
     def get_run_detail(self, run_id: str) -> dict[str, JsonValue] | None:
         run = self._session.get(ForecastRunRow, run_id)
@@ -1532,7 +1588,11 @@ class InspectionRepository:
             (ResearchTaskRow.run_id == run_id)
             & (ResearchTaskRow.status == ResearchTaskStatus.DEGRADED.value)
         )
-        evaluation_count = self._count(EvaluationRow.run_id == run_id)
+        evaluations = self._session.scalars(
+            select(EvaluationRow)
+            .where(EvaluationRow.run_id == run_id)
+            .order_by(EvaluationRow.phase, EvaluationRow.id)
+        ).all()
         return {
             "id": run.id,
             "requested_market": run.requested_market,
@@ -1581,6 +1641,7 @@ class InspectionRepository:
             "llm_calls": [_llm_call_row_payload(row) for row in llm_calls],
             "policy_decisions": [_policy_decision_row_payload(row) for row in policy_decisions],
             "outcome": _outcome_row_payload(outcome) if outcome is not None else None,
+            "evaluations": [_evaluation_row_payload(row) for row in evaluations],
             "counts": {
                 "research_tasks": research_task_count,
                 "research_failures": research_failure_count,
@@ -1596,7 +1657,7 @@ class InspectionRepository:
                 "llm_calls": len(llm_calls),
                 "llm_failures": sum(row.status == "failed" for row in llm_calls),
                 "policy_decisions": len(policy_decisions),
-                "evaluations": evaluation_count,
+                "evaluations": len(evaluations),
             },
         }
 
@@ -1662,6 +1723,7 @@ class InspectionRepository:
             "market_ticker": run.market_ticker,
             "title": market.title if market is not None else run.requested_market,
             "status": run.status,
+            "config_hash": run.config_hash,
             "error_type": run.error_type,
             "created_at": _iso_or_none(run.created_at),
             "completed_at": _iso_or_none(run.completed_at),
@@ -2404,3 +2466,78 @@ def _validate_page(*, limit: int, offset: int) -> None:
 
 def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _run_listing_conditions(
+    *,
+    query: str | None,
+    statuses: tuple[RunStatus, ...] | None,
+    outcome_available: bool | None,
+    attention_only: bool,
+) -> tuple[ColumnElement[bool], ...] | None:
+    conditions: list[ColumnElement[bool]] = []
+    normalized_query = query.strip() if query is not None else ""
+    if normalized_query:
+        pattern = f"%{_escape_like(normalized_query)}%"
+        conditions.append(
+            or_(
+                ForecastRunRow.id.ilike(pattern, escape="\\"),
+                ForecastRunRow.requested_market.ilike(pattern, escape="\\"),
+                ForecastRunRow.market_ticker.ilike(pattern, escape="\\"),
+                MarketRow.title.ilike(pattern, escape="\\"),
+            )
+        )
+    if statuses is not None:
+        if not statuses:
+            return None
+        conditions.append(ForecastRunRow.status.in_(status.value for status in statuses))
+    if outcome_available is not None:
+        outcome_exists = exists().where(
+            OutcomeRow.market_ticker == ForecastRunRow.market_ticker
+        )
+        conditions.append(outcome_exists if outcome_available else ~outcome_exists)
+    if attention_only:
+        incomplete_research = exists().where(
+            ResearchTaskRow.run_id == ForecastRunRow.id,
+            ResearchTaskRow.status != ResearchTaskStatus.COMPLETED.value,
+        )
+        failed_tool = exists().where(
+            ToolCallRow.run_id == ForecastRunRow.id,
+            ToolCallRow.error.is_not(None),
+        )
+        research_without_evidence = and_(
+            exists().where(ResearchTaskRow.run_id == ForecastRunRow.id),
+            ~exists().where(EvidenceClaimRow.run_id == ForecastRunRow.id),
+        )
+        missing_final = ~exists().where(
+            AggregationRow.run_id == ForecastRunRow.id,
+            AggregationRow.phase == ForecastPhase.MARKET_AWARE.value,
+        )
+        missing_recommendation = ~exists().where(
+            RecommendationRow.run_id == ForecastRunRow.id
+        )
+        rejection_reason = RecommendationRow.diagnostics["edge_audit"][
+            "primary_rejection_reason"
+        ].as_string()
+        unexplained_no_edge = exists().where(
+            RecommendationRow.run_id == ForecastRunRow.id,
+            RecommendationRow.action == RecommendationAction.NO_EDGE.value,
+            or_(rejection_reason.is_(None), func.trim(rejection_reason) == ""),
+        )
+        conditions.append(
+            or_(
+                ForecastRunRow.status != RunStatus.COMPLETED.value,
+                incomplete_research,
+                failed_tool,
+                and_(
+                    ForecastRunRow.status == RunStatus.COMPLETED.value,
+                    or_(
+                        missing_final,
+                        missing_recommendation,
+                        research_without_evidence,
+                        unexplained_no_edge,
+                    ),
+                ),
+            )
+        )
+    return tuple(conditions)

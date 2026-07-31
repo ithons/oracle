@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -11,8 +12,10 @@ from sqlalchemy.pool import StaticPool
 
 import oracle.api.app as api_app
 from oracle.api.app import create_app
-from oracle.config import DatabaseSettings, load_settings
+from oracle.api.security import BrowserSecurity
+from oracle.config import DatabaseSettings, Settings, load_settings
 from oracle.core.time import utc_now
+from oracle.core.types import RunStatus
 from oracle.evaluation.schemas import MarketOutcome
 from oracle.market.schemas import KalshiMarket, PriceSnapshot
 from oracle.orchestration.local import (
@@ -21,6 +24,7 @@ from oracle.orchestration.local import (
     StaticMarketClient,
 )
 from oracle.orchestration.workflow import OracleWorkflow
+from oracle.persistence.models import ForecastRunRow, MarketRow
 from oracle.persistence.repositories import (
     ConfigSnapshotRepository,
     EvaluationRepository,
@@ -28,104 +32,136 @@ from oracle.persistence.repositories import (
 )
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
 
+_MARKET_TICKER = "KXABC-26DEC31-T1"
 
-def test_api_inspects_persisted_run_evaluations_and_outcome() -> None:
+
+def test_api_v1_inspects_persisted_run_evaluations_and_outcome() -> None:
     factory = _sqlite_memory_factory()
     run_id = "api-run"
     asyncio.run(_persist_run(factory, run_id))
-    app = create_app(factory)
+    _persist_newer_decoy_runs(factory)
 
-    with TestClient(app) as client:
-        index_response = client.get("/")
-        runs_response = client.get("/runs")
-        ui_detail_response = client.get(f"/ui/runs/{run_id}")
-        market_response = client.get("/ui/markets/KXABC-26DEC31-T1")
-        run_response = client.get(f"/runs/{run_id}")
-        evaluations_response = client.get(f"/runs/{run_id}/evaluations")
-        outcome_response = client.get("/markets/KXABC-26DEC31-T1/outcome")
+    with _client(factory) as client:
+        filtered_response = client.get(
+            "/api/v1/runs",
+            params={"query": "event happen", "limit": 1},
+        )
+        second_page_response = client.get(
+            "/api/v1/runs",
+            params={"limit": 1, "offset": 1},
+        )
+        resolved_response = client.get("/api/v1/runs", params={"view": "resolved"})
+        market_response = client.get(f"/api/v1/markets/{_MARKET_TICKER}/runs")
+        empty_market_page = client.get(
+            f"/api/v1/markets/{_MARKET_TICKER}/runs",
+            params={"offset": 100},
+        )
+        run_response = client.get(f"/api/v1/runs/{run_id}")
+        evaluations_response = client.get(f"/api/v1/runs/{run_id}/evaluations")
+        outcome_response = client.get(f"/api/v1/markets/{_MARKET_TICKER}/outcome")
 
-    assert index_response.status_code == 200
-    assert "What deserves belief?" in index_response.text
-    assert "Forecast ledger" in index_response.text
-    assert "Will the event happen?" in index_response.text
+    assert filtered_response.status_code == 200
+    filtered_payload = filtered_response.json()
+    assert filtered_payload["total"] == 1
+    assert filtered_payload["limit"] == 1
+    assert [row["id"] for row in filtered_payload["runs"]] == [run_id]
 
-    assert runs_response.status_code == 200
-    assert runs_response.json()["runs"][0]["id"] == run_id
+    assert second_page_response.status_code == 200
+    assert second_page_response.json()["runs"][0]["id"] == "decoy-newer"
 
-    assert ui_detail_response.status_code == 200
-    assert "Blind evidence" in ui_detail_response.text
-    assert "Price-aware conclusion" in ui_detail_response.text
-    assert "Recommendation gate" in ui_detail_response.text
-    assert "Evidence ledger" in ui_detail_response.text
+    assert resolved_response.status_code == 200
+    assert [row["id"] for row in resolved_response.json()["runs"]] == [run_id]
 
     assert market_response.status_code == 200
-    assert "Cohort comparison" in market_response.text
+    assert market_response.json()["market_ticker"] == _MARKET_TICKER
+    assert [row["id"] for row in market_response.json()["runs"]] == [run_id]
+    assert empty_market_page.status_code == 200
+    assert empty_market_page.json()["runs"] == []
 
     assert run_response.status_code == 200
     run_payload = run_response.json()
     assert run_payload["id"] == run_id
-    assert run_payload["market_ticker"] == "KXABC-26DEC31-T1"
     assert run_payload["market"]["title"] == "Will the event happen?"
     assert run_payload["config_snapshot"]["payload"]["database"]["url"] == "<redacted>"
     assert len(run_payload["aggregations"]) == 2
     assert run_payload["recommendation"]["action"] in {"BUY YES", "BUY NO", "NO EDGE"}
     assert run_payload["counts"]["forecasts"] == 18
+    assert len(run_payload["research_tasks"]) == run_payload["counts"]["research_tasks"]
+    assert len(run_payload["evaluations"]) == 2
 
     assert evaluations_response.status_code == 200
-    evaluations_payload = evaluations_response.json()
-    assert evaluations_payload["run_id"] == run_id
-    assert {row["phase"] for row in evaluations_payload["evaluations"]} == {
-        "blind_revision",
-        "market_aware",
-    }
+    assert {
+        row["phase"] for row in evaluations_response.json()["evaluations"]
+    } == {"blind_revision", "market_aware"}
 
     assert outcome_response.status_code == 200
     assert outcome_response.json()["outcome"] is False
 
 
-def test_api_returns_404_for_missing_run() -> None:
-    app = create_app(_sqlite_memory_factory())
+def test_api_v1_returns_explicit_errors_for_missing_and_invalid_inputs() -> None:
+    factory = _sqlite_memory_factory()
 
-    with TestClient(app) as client:
-        response = client.get("/runs/missing")
-
-    assert response.status_code == 404
-
-
-def test_api_rejects_invalid_inputs() -> None:
-    app = create_app(_sqlite_memory_factory())
-
-    with TestClient(app) as client:
-        invalid_limit = client.get("/runs?limit=0")
+    with _client(factory) as client:
+        missing_run = client.get("/api/v1/runs/missing")
+        missing_market = client.get("/api/v1/markets/KXMISSING/runs")
+        invalid_limit = client.get("/api/v1/runs", params={"limit": 0})
         invalid_market = client.get(
-            "/markets/parse",
+            "/api/v1/markets/parse",
             params={"value": "https://example.com/foo"},
         )
 
+    assert missing_run.status_code == 404
+    assert missing_market.status_code == 404
     assert invalid_limit.status_code == 422
     assert invalid_market.status_code == 422
 
 
-def test_default_ui_does_not_create_or_migrate_database(
+def test_api_does_not_create_or_migrate_a_missing_database(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
     database_path = tmp_path / "missing" / "oracle.sqlite3"
     settings = load_settings().model_copy(
         update={
-            "database": DatabaseSettings(
-                url=f"sqlite+pysqlite:///{database_path}",
-            )
+            "database": DatabaseSettings(url=f"sqlite+pysqlite:///{database_path}"),
         }
     )
     monkeypatch.setattr(api_app, "load_settings", lambda: settings)
 
-    with TestClient(create_app()) as client:
-        response = client.get("/")
+    with TestClient(
+        create_app(
+            security=BrowserSecurity(allowed_hosts=("testserver",)),
+        ),
+        base_url="http://testserver",
+    ) as client:
+        response = client.get("/api/v1/health")
 
     assert response.status_code == 503
-    assert "uv run oracle init-db" in response.text
+    assert "uv run oracle init-db" in response.json()["detail"]
     assert not database_path.exists()
+
+
+def _client(factory: sessionmaker[Session]) -> TestClient:
+    return TestClient(
+        create_app(
+            factory,
+            settings=_settings(),
+            security=BrowserSecurity(
+                allowed_hosts=("testserver",),
+                csrf_token="test-csrf-token",
+            ),
+        ),
+        base_url="http://testserver",
+    )
+
+
+def _settings() -> Settings:
+    settings = load_settings()
+    return settings.model_copy(
+        update={
+            "database": DatabaseSettings(url="sqlite+pysqlite:///:memory:"),
+        }
+    )
 
 
 def _sqlite_memory_factory() -> sessionmaker[Session]:
@@ -142,7 +178,7 @@ async def _persist_run(factory: sessionmaker[Session], run_id: str) -> None:
     result = await OracleWorkflow(
         market_client=StaticMarketClient(
             KalshiMarket(
-                ticker="KXABC-26DEC31-T1",
+                ticker=_MARKET_TICKER,
                 title="Will the event happen?",
                 rules_primary="Resolves Yes if the event happens.",
                 settlement_sources=("Official source",),
@@ -151,7 +187,7 @@ async def _persist_run(factory: sessionmaker[Session], run_id: str) -> None:
         ),
         research_engine=DeterministicResearchEngine(),
         forecasting_engine=DeterministicForecastingEngine(),
-    ).run("KXABC-26DEC31-T1")
+    ).run(_MARKET_TICKER)
     with session_scope(factory) as session:
         config_hash = ConfigSnapshotRepository(session).save(
             {
@@ -167,9 +203,59 @@ async def _persist_run(factory: sessionmaker[Session], run_id: str) -> None:
         repository = EvaluationRepository(session)
         repository.save_outcome(
             MarketOutcome(
-                market_ticker="KXABC-26DEC31-T1",
+                market_ticker=_MARKET_TICKER,
                 resolved_at=utc_now(),
                 outcome=False,
             )
         )
         repository.evaluate_run(run_id)
+
+
+def _persist_newer_decoy_runs(factory: sessionmaker[Session]) -> None:
+    now = utc_now()
+    with session_scope(factory) as session:
+        session.add(
+            MarketRow(
+                ticker="KXDECOY",
+                event_ticker=None,
+                title="A different question",
+                rules="Resolves from the official source.",
+                settlement_sources=["Official source"],
+                category="test",
+                close_time=None,
+                expected_expiration_time=None,
+            )
+        )
+        session.add_all(
+            (
+                _decoy_run(
+                    run_id="decoy-newer",
+                    status=RunStatus.COMPLETED,
+                    created_at=now + timedelta(minutes=1),
+                ),
+                _decoy_run(
+                    run_id="decoy-newest",
+                    status=RunStatus.FAILED,
+                    created_at=now + timedelta(minutes=2),
+                ),
+            )
+        )
+
+
+def _decoy_run(
+    *,
+    run_id: str,
+    status: RunStatus,
+    created_at: datetime,
+) -> ForecastRunRow:
+    return ForecastRunRow(
+        id=run_id,
+        requested_market="KXDECOY",
+        market_ticker="KXDECOY",
+        status=status.value,
+        config_hash="d" * 64,
+        created_at=created_at,
+        completed_at=created_at,
+        error_type="TestFailure" if status is RunStatus.FAILED else None,
+        error_message="failed for test" if status is RunStatus.FAILED else None,
+    )

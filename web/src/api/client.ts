@@ -1,0 +1,152 @@
+import type {
+  ForecastStartRequest,
+  ForecastStartResponse,
+  MarketRunsResponse,
+  OperationListResponse,
+  OperationSummary,
+  ReadinessResponse,
+  RunDetail,
+  RunListResponse,
+  RunView,
+} from "./contracts";
+
+const API_ROOT = "/api/v1";
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+interface RequestOptions {
+  readonly signal?: AbortSignal | undefined;
+  readonly csrfToken?: string | undefined;
+}
+
+async function requestJson<T>(
+  path: string,
+  init: RequestInit = {},
+  options: RequestOptions = {},
+): Promise<T> {
+  const headers = new Headers(init.headers);
+  headers.set("Accept", "application/json");
+  if (init.body !== undefined) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (options.csrfToken !== undefined) {
+    headers.set("X-CSRF-Token", options.csrfToken);
+  }
+
+  let response: Response;
+  try {
+    const request: RequestInit = {
+      ...init,
+      headers,
+    };
+    if (options.signal !== undefined) {
+      request.signal = options.signal;
+    }
+    response = await fetch(`${API_ROOT}${path}`, request);
+  } catch (error: unknown) {
+    if (error instanceof DOMException && error.name === "AbortError") {
+      throw error;
+    }
+    throw new ApiError("Oracle could not reach its local service.", 0);
+  }
+
+  if (!response.ok) {
+    const detail = await readErrorDetail(response);
+    throw new ApiError(detail, response.status);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+}
+
+async function readErrorDetail(response: Response): Promise<string> {
+  const fallback = `Oracle returned HTTP ${response.status}.`;
+  try {
+    const payload: unknown = await response.json();
+    if (isRecord(payload) && typeof payload.detail === "string") {
+      return payload.detail;
+    }
+  } catch {
+    return fallback;
+  }
+  return fallback;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+export function getReadiness(signal?: AbortSignal): Promise<ReadinessResponse> {
+  return requestJson("/system/readiness", {}, { signal });
+}
+
+export interface RunQuery {
+  readonly query: string;
+  readonly view: RunView;
+  readonly limit: number;
+  readonly offset: number;
+}
+
+export function getRuns(query: RunQuery, signal?: AbortSignal): Promise<RunListResponse> {
+  const params = new URLSearchParams({
+    query: query.query,
+    view: query.view,
+    limit: String(query.limit),
+    offset: String(query.offset),
+  });
+  return requestJson(`/runs?${params.toString()}`, {}, { signal });
+}
+
+export function getRun(runId: string, signal?: AbortSignal): Promise<RunDetail> {
+  return requestJson(`/runs/${encodeURIComponent(runId)}`, {}, { signal });
+}
+
+export function getMarketRuns(
+  ticker: string,
+  signal?: AbortSignal,
+): Promise<MarketRunsResponse> {
+  return requestJson(`/markets/${encodeURIComponent(ticker)}/runs`, {}, { signal });
+}
+
+export function getOperations(signal?: AbortSignal): Promise<OperationListResponse> {
+  return requestJson("/operations", {}, { signal });
+}
+
+export function getOperation(
+  operationId: string,
+  signal?: AbortSignal,
+): Promise<OperationSummary> {
+  return requestJson(`/operations/${encodeURIComponent(operationId)}`, {}, { signal });
+}
+
+export function startForecast(
+  request: ForecastStartRequest,
+  csrfToken?: string,
+): Promise<ForecastStartResponse> {
+  return requestJson(
+    "/forecasts",
+    { method: "POST", body: JSON.stringify(request) },
+    { csrfToken },
+  );
+}
+
+export function cancelOperation(
+  operationId: string,
+  csrfToken: string,
+): Promise<OperationSummary> {
+  return requestJson(
+    `/operations/${encodeURIComponent(operationId)}/cancel`,
+    { method: "POST", body: "{}" },
+    { csrfToken },
+  );
+}

@@ -91,6 +91,42 @@ def test_prepare_reuses_caller_supplied_running_run_id(tmp_path: Path) -> None:
         asyncio.run(service.execute(repeated))
 
 
+def test_prepare_announces_run_before_later_setup_failure(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    settings = _persistent_settings(tmp_path)
+    started: list[str] = []
+
+    def fail_engine(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise RuntimeError("engine setup failed")
+
+    monkeypatch.setattr(forecasting_service, "build_forecasting_engine", fail_engine)
+
+    with pytest.raises(RuntimeError, match="engine setup failed"):
+        ForecastService(settings).prepare(
+            ForecastRequest(
+                market="KXABC-26DEC31-T1",
+                market_json=Path("tests/fixtures/kalshi_market.json"),
+                persist=True,
+                smoke_test=True,
+            ),
+            run_id="run:prepare-failure",
+            on_run_started=started.append,
+        )
+
+    assert started == ["run:prepare-failure"]
+    engine = create_db_engine(settings.database.url)
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        row = session.get(ForecastRunRow, "run:prepare-failure")
+
+    assert row is not None
+    assert row.status == "failed"
+    assert row.error_type == "RuntimeError"
+
+
 async def test_execute_persists_cancelled_run_failure(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,

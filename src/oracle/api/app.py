@@ -1,40 +1,130 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle import __version__
-from oracle.api.ui import render_ledger, render_market, render_run, render_setup
-from oracle.config import load_settings
+from oracle.api.jobs import (
+    ForecastOperationManager,
+    OperationManagerClosedError,
+)
+from oracle.api.schemas import (
+    ForecastStartPayload,
+    ForecastStartRequest,
+    OperationEventPayload,
+    OperationListPayload,
+    OperationPayload,
+    ReadinessCheckPayload,
+    ReadinessPayload,
+    RunListPayload,
+)
+from oracle.api.security import BrowserSecurity, LocalBrowserSecurityMiddleware
+from oracle.config import Settings, load_settings
+from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
-from oracle.persistence.repositories import InspectionRepository
+from oracle.persistence.repositories import (
+    InspectionRepository,
+    OperationRepository,
+    OperationStateError,
+)
 from oracle.persistence.session import create_db_engine, create_session_factory, session_scope
+from oracle.services.execution import OperationBusyError
+from oracle.services.readiness import ReadinessCheck, ReadinessService
+from oracle.services.runtime import ForecastEngineChoice, ResearchEngineChoice
 
 
 class DatabaseNotReadyError(RuntimeError):
     pass
 
 
-def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
-    app = FastAPI(title="Oracle Forecasting", version=__version__)
+def create_app(
+    session_factory: sessionmaker[Session] | None = None,
+    *,
+    settings: Settings | None = None,
+    security: BrowserSecurity | None = None,
+    operation_manager: ForecastOperationManager | None = None,
+    frontend_dir: Path | None = None,
+) -> FastAPI:
     factory = session_factory
+    runtime_settings = settings
+    manager = operation_manager
+    startup_error: str | None = None
+
+    def get_settings() -> Settings:
+        nonlocal runtime_settings
+        if runtime_settings is None:
+            runtime_settings = load_settings()
+        return runtime_settings
 
     def get_session_factory() -> sessionmaker[Session]:
         nonlocal factory
         if factory is None:
-            factory = _default_session_factory()
+            factory = _default_session_factory(get_settings())
         return factory
 
-    @app.get("/health", response_model=None)
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        nonlocal manager, startup_error
+        try:
+            if manager is None:
+                manager = ForecastOperationManager(
+                    settings=get_settings(),
+                    session_factory=get_session_factory(),
+                )
+            await manager.start()
+            application.state.operation_manager = manager
+        except (
+            DatabaseNotReadyError,
+            OperationBusyError,
+            OSError,
+            SQLAlchemyError,
+            ValueError,
+        ) as exc:
+            startup_error = str(exc)
+            application.state.operation_manager = None
+        try:
+            yield
+        finally:
+            active_manager = application.state.operation_manager
+            if isinstance(active_manager, ForecastOperationManager):
+                await active_manager.stop()
+
+    app = FastAPI(
+        title="Oracle Forecasting Workbench",
+        version=__version__,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url="/api/openapi.json",
+        lifespan=lifespan,
+    )
+    browser_security = security or BrowserSecurity()
+    app.add_middleware(
+        LocalBrowserSecurityMiddleware,
+        security=browser_security,
+    )
+
+    def require_manager() -> ForecastOperationManager:
+        active_manager = getattr(app.state, "operation_manager", None)
+        if not isinstance(active_manager, ForecastOperationManager):
+            raise HTTPException(
+                status_code=503,
+                detail=startup_error or "Oracle operation services are not ready.",
+            )
+        return active_manager
+
+    @app.get("/api/v1/health", response_model=None)
     async def health() -> dict[str, str] | JSONResponse:
         try:
             with session_scope(get_session_factory()) as session:
@@ -42,11 +132,36 @@ def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
         except (DatabaseNotReadyError, SQLAlchemyError) as exc:
             return JSONResponse(
                 status_code=503,
-                content={"status": "setup_required", "version": __version__, "detail": str(exc)},
+                content={
+                    "status": "setup_required",
+                    "version": __version__,
+                    "detail": str(exc),
+                },
             )
         return {"status": "ok", "version": __version__}
 
-    @app.get("/markets/parse")
+    @app.get("/api/v1/system/readiness")
+    async def readiness() -> ReadinessPayload:
+        report = ReadinessService(get_settings()).inspect()
+        checks = (
+            *(_readiness_check_payload(check) for check in report.checks),
+            _operation_worker_check(app, startup_error),
+        )
+        if any(check.status == "blocked" for check in checks):
+            status: Literal["ready", "degraded", "blocked"] = "blocked"
+        elif any(check.status == "warning" for check in checks):
+            status = "degraded"
+        else:
+            status = "ready"
+        return ReadinessPayload(
+            status=status,
+            version=__version__,
+            checked_at=utc_now(),
+            checks=checks,
+            csrf_token=browser_security.csrf_token,
+        )
+
+    @app.get("/api/v1/markets/parse")
     async def parse_market(value: str) -> dict[str, str]:
         try:
             identifier = parse_market_identifier(value)
@@ -58,57 +173,40 @@ def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
             "source": identifier.source,
         }
 
-    @app.get("/", response_class=HTMLResponse)
-    async def ui_index(
-        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    @app.get("/api/v1/runs")
+    async def list_runs(
+        query: Annotated[str, Query(max_length=160)] = "",
         view: Literal["all", "attention", "resolved"] = "all",
-        q: Annotated[str, Query(max_length=160)] = "",
-    ) -> HTMLResponse:
-        try:
-            with session_scope(get_session_factory()) as session:
-                runs = InspectionRepository(session).list_runs(limit=limit)
-        except (DatabaseNotReadyError, SQLAlchemyError) as exc:
-            return HTMLResponse(render_setup(str(exc)), status_code=503)
-        return HTMLResponse(render_ledger(runs, view=view, query=q))
-
-    @app.get("/ui/markets/{market_ticker}", response_class=HTMLResponse)
-    async def ui_market_detail(
-        market_ticker: str,
         limit: Annotated[int, Query(ge=1, le=500)] = 100,
-    ) -> HTMLResponse:
-        with session_scope(_ready_factory(get_session_factory)) as session:
-            runs = InspectionRepository(session).list_market_runs(market_ticker, limit=limit)
-        if not runs:
-            raise HTTPException(status_code=404, detail=f"unknown market: {market_ticker}")
-        return HTMLResponse(render_market(runs, market_ticker))
-
-    @app.get("/ui/runs/{run_id}", response_class=HTMLResponse)
-    async def ui_run_detail(run_id: str) -> HTMLResponse:
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> RunListPayload:
         with session_scope(_ready_factory(get_session_factory)) as session:
             repository = InspectionRepository(session)
-            payload = repository.get_run_detail(run_id)
-            evaluations = repository.get_run_evaluations(run_id)
-        if payload is None or evaluations is None:
-            raise HTTPException(status_code=404, detail=f"unknown run: {run_id}")
-        return HTMLResponse(render_run(payload, evaluations))
+            outcome_available = True if view == "resolved" else None
+            attention_only = view == "attention"
+            runs = repository.list_runs(
+                limit=limit,
+                offset=offset,
+                query=query,
+                outcome_available=outcome_available,
+                attention_only=attention_only,
+            )
+            total = repository.count_runs(
+                query=query,
+                outcome_available=outcome_available,
+                attention_only=attention_only,
+            )
+        return RunListPayload(runs=runs, total=total, limit=limit, offset=offset)
 
-    @app.get("/runs")
-    async def list_runs(
-        limit: Annotated[int, Query(ge=1, le=500)] = 100,
-    ) -> dict[str, object]:
-        with session_scope(_ready_factory(get_session_factory)) as session:
-            runs = InspectionRepository(session).list_runs(limit=limit)
-        return {"runs": list(runs)}
-
-    @app.get("/runs/{run_id}")
+    @app.get("/api/v1/runs/{run_id}")
     async def get_run(run_id: str) -> dict[str, JsonValue]:
         with session_scope(_ready_factory(get_session_factory)) as session:
             payload = InspectionRepository(session).get_run_detail(run_id)
         if payload is None:
             raise HTTPException(status_code=404, detail=f"unknown run: {run_id}")
-        return payload
+        return _normalize_run_detail(payload)
 
-    @app.get("/runs/{run_id}/evaluations")
+    @app.get("/api/v1/runs/{run_id}/evaluations")
     async def get_run_evaluations(run_id: str) -> dict[str, object]:
         with session_scope(_ready_factory(get_session_factory)) as session:
             evaluations = InspectionRepository(session).get_run_evaluations(run_id)
@@ -116,7 +214,25 @@ def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"unknown run: {run_id}")
         return {"run_id": run_id, "evaluations": list(evaluations)}
 
-    @app.get("/markets/{market_ticker}/outcome")
+    @app.get("/api/v1/markets/{market_ticker}/runs")
+    async def get_market_runs(
+        market_ticker: str,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> dict[str, object]:
+        with session_scope(_ready_factory(get_session_factory)) as session:
+            repository = InspectionRepository(session)
+            runs = repository.list_market_runs(
+                market_ticker,
+                limit=limit,
+                offset=offset,
+            )
+            market_exists = repository.market_exists(market_ticker)
+        if not market_exists:
+            raise HTTPException(status_code=404, detail=f"unknown market: {market_ticker}")
+        return {"market_ticker": market_ticker, "runs": list(runs)}
+
+    @app.get("/api/v1/markets/{market_ticker}/outcome")
     async def get_market_outcome(market_ticker: str) -> dict[str, JsonValue]:
         with session_scope(_ready_factory(get_session_factory)) as session:
             outcome = InspectionRepository(session).get_market_outcome(market_ticker)
@@ -127,6 +243,102 @@ def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
             )
         return outcome
 
+    @app.post("/api/v1/forecasts", status_code=202)
+    async def start_forecast(request: ForecastStartRequest) -> ForecastStartPayload:
+        if not request.confirm_live_cost:
+            raise HTTPException(
+                status_code=422,
+                detail="Confirm the live Gemini forecast cost before starting.",
+            )
+        blockers = ReadinessService(get_settings()).real_forecast_blockers(
+            forecast_engine=ForecastEngineChoice.LLM,
+            research_engine=ResearchEngineChoice.LLM,
+        )
+        if blockers:
+            raise HTTPException(
+                status_code=409,
+                detail="Forecast blocked: " + "; ".join(blockers),
+            )
+        try:
+            operation = require_manager().submit_forecast(
+                market=request.market,
+                idempotency_key=request.idempotency_key,
+            )
+        except MarketIdentifierError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except OperationBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except OperationManagerClosedError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except OperationStateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return ForecastStartPayload(operation=OperationPayload.from_record(operation))
+
+    @app.get("/api/v1/operations")
+    async def list_operations(
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> OperationListPayload:
+        with session_scope(_ready_factory(get_session_factory)) as session:
+            operations = OperationRepository(session).list_operations(
+                limit=limit,
+                offset=offset,
+            )
+        return OperationListPayload(
+            operations=tuple(OperationPayload.from_record(item) for item in operations)
+        )
+
+    @app.get("/api/v1/operations/{operation_id}")
+    async def get_operation(operation_id: str) -> OperationPayload:
+        with session_scope(_ready_factory(get_session_factory)) as session:
+            operation = OperationRepository(session).get(operation_id)
+        if operation is None:
+            raise HTTPException(status_code=404, detail=f"unknown operation: {operation_id}")
+        return OperationPayload.from_record(operation)
+
+    @app.post("/api/v1/operations/{operation_id}/cancel")
+    async def cancel_operation(operation_id: str) -> OperationPayload:
+        try:
+            operation = require_manager().request_cancellation(operation_id)
+        except OperationStateError as exc:
+            status = 404 if "unknown operation" in str(exc) else 409
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        return OperationPayload.from_record(operation)
+
+    @app.get("/api/v1/operations/{operation_id}/events")
+    async def operation_events(request: Request, operation_id: str) -> StreamingResponse:
+        with session_scope(_ready_factory(get_session_factory)) as session:
+            if OperationRepository(session).get(operation_id) is None:
+                raise HTTPException(status_code=404, detail=f"unknown operation: {operation_id}")
+        after_sequence = _last_event_sequence(request)
+        return StreamingResponse(
+            _event_stream(
+                request=request,
+                factory=get_session_factory(),
+                operation_id=operation_id,
+                after_sequence=after_sequence,
+            ),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    static_root = frontend_dir or Path(__file__).resolve().parents[3] / "web" / "dist"
+    assets = static_root / "assets"
+    if assets.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    async def frontend(path: str) -> FileResponse:
+        if path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="unknown API route")
+        index = static_root / "index.html"
+        if not index.is_file():
+            raise HTTPException(
+                status_code=503,
+                detail="Oracle's browser assets are not built. Run `npm run build` in web/.",
+            )
+        return FileResponse(index)
+
     return app
 
 
@@ -134,14 +346,12 @@ def _ready_factory(
     factory_provider: Callable[[], sessionmaker[Session]],
 ) -> sessionmaker[Session]:
     try:
-        factory = factory_provider()
+        return factory_provider()
     except (DatabaseNotReadyError, SQLAlchemyError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return factory
 
 
-def _default_session_factory() -> sessionmaker[Session]:
-    settings = load_settings()
+def _default_session_factory(settings: Settings) -> sessionmaker[Session]:
     database_url = settings.database.url
     parsed = make_url(database_url)
     if parsed.drivername.startswith("sqlite"):
@@ -171,6 +381,133 @@ def _default_session_factory() -> sessionmaker[Session]:
             "run `uv run oracle init-db`"
         )
     return create_session_factory(engine)
+
+
+def _readiness_check_payload(check: ReadinessCheck) -> ReadinessCheckPayload:
+    if check.status == "ok":
+        mapped_status: Literal["ready", "warning", "blocked"] = "ready"
+    elif check.status == "warn":
+        mapped_status = "warning"
+    else:
+        mapped_status = "blocked"
+    action = _readiness_action(check.name) if mapped_status == "blocked" else None
+    return ReadinessCheckPayload(
+        id=check.name.replace(" ", "_"),
+        label=_readiness_label(check.name),
+        status=mapped_status,
+        detail=check.detail,
+        action=action,
+    )
+
+
+def _readiness_label(name: str) -> str:
+    labels = {
+        "llm": "Gemini model",
+        "credentials": "Google credentials",
+        "research tools": "Research tools",
+        "web search": "Web search",
+        "database": "Database",
+        "prompts": "Prompts",
+        "agent roster": "Agent roster",
+    }
+    return labels.get(name, name.capitalize())
+
+
+def _readiness_action(name: str) -> str | None:
+    actions = {
+        "llm": "Set GOOGLE_VERTEX_PROJECT, then reload this page.",
+        "credentials": "Run gcloud auth application-default login.",
+        "web search": "Configure a general web-search endpoint or MCP search profile.",
+        "database": "Run uv run oracle init-db.",
+        "operation worker": "Close the other Oracle process or use its browser window.",
+    }
+    return actions.get(name)
+
+
+def _operation_worker_check(
+    app: FastAPI,
+    startup_error: str | None,
+) -> ReadinessCheckPayload:
+    manager = getattr(app.state, "operation_manager", None)
+    if isinstance(manager, ForecastOperationManager):
+        return ReadinessCheckPayload(
+            id="operation_worker",
+            label="Operation worker",
+            status="ready",
+            detail="This process owns the local forecasting execution lease.",
+        )
+    return ReadinessCheckPayload(
+        id="operation_worker",
+        label="Operation worker",
+        status="blocked",
+        detail=startup_error or "The local forecasting worker is unavailable.",
+        action=_readiness_action("operation worker"),
+    )
+
+
+def _normalize_run_detail(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    claims = payload.get("evidence_claims")
+    if not isinstance(claims, list):
+        return payload
+    normalized = dict(payload)
+    normalized["evidence_claims"] = [
+        _normalize_evidence_claim(claim) if isinstance(claim, dict) else claim
+        for claim in claims
+    ]
+    return normalized
+
+
+def _normalize_evidence_claim(claim: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    normalized = dict(claim)
+    source = claim.get("source")
+    fetch = claim.get("fetch")
+    source_payload = source if isinstance(source, dict) else {}
+    fetch_payload = fetch if isinstance(fetch, dict) else {}
+    normalized.update(
+        {
+            "publisher": source_payload.get("publisher"),
+            "title": source_payload.get("title"),
+            "canonical_uri": source_payload.get("canonical_uri"),
+            "published_at": fetch_payload.get("published_at"),
+        }
+    )
+    return normalized
+
+
+def _last_event_sequence(request: Request) -> int:
+    value = request.headers.get("last-event-id", "0")
+    try:
+        sequence = int(value)
+    except ValueError:
+        return 0
+    return max(0, sequence)
+
+
+async def _event_stream(
+    *,
+    request: Request,
+    factory: sessionmaker[Session],
+    operation_id: str,
+    after_sequence: int,
+) -> AsyncIterator[str]:
+    sequence = after_sequence
+    heartbeat_ticks = 0
+    while not await request.is_disconnected():
+        with session_scope(factory) as session:
+            repository = OperationRepository(session)
+            events = repository.list_events(operation_id, after_sequence=sequence)
+            operation = repository.get(operation_id)
+        for event in events:
+            sequence = event.sequence
+            payload = OperationEventPayload.from_record(event)
+            yield f"id: {event.sequence}\ndata: {payload.model_dump_json()}\n\n"
+        if operation is None or (operation.status.is_terminal and not events):
+            return
+        heartbeat_ticks += 1
+        if heartbeat_ticks >= 30:
+            heartbeat_ticks = 0
+            yield ": keepalive\n\n"
+        await asyncio.sleep(0.5)
 
 
 app = create_app()

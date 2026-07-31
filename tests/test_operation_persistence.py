@@ -6,15 +6,25 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from oracle.core.types import JsonValue, RunStatus, StageStatus
+from oracle.core.types import (
+    ForecastPhase,
+    JsonValue,
+    RecommendationAction,
+    RunStatus,
+    StageStatus,
+)
 from oracle.evaluation.schemas import MarketOutcome
+from oracle.evidence.schemas import ResearchTaskStatus
 from oracle.persistence.models import (
+    AggregationRow,
     ForecastRunRow,
     MarketRow,
     OperationEventKind,
     OperationKind,
     OperationStatus,
     OutcomeRow,
+    RecommendationRow,
+    ResearchTaskRow,
 )
 from oracle.persistence.repositories import (
     EvaluationRepository,
@@ -201,6 +211,42 @@ def test_restart_reconciliation_interrupts_active_work_and_linked_run() -> None:
     assert events[-1].operation_status is OperationStatus.INTERRUPTED
 
 
+def test_terminal_operation_failure_also_terminalizes_its_linked_run() -> None:
+    factory = _session_factory()
+    failed_at = datetime(2026, 1, 2, tzinfo=UTC)
+
+    with session_scope(factory) as session:
+        ForecastRunRepository(session).start_run(
+            run_id="linked-running-run",
+            requested_market="KXTEST",
+            config_hash="c" * 64,
+            started_at=failed_at - timedelta(minutes=1),
+        )
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="linked-failing-operation",
+            kind=OperationKind.FORECAST,
+            idempotency_key="forecast:linked-failure",
+            request={"market": "KXTEST"},
+            run_id="linked-running-run",
+        )
+        repository.claim_next()
+        repository.mark_failed(
+            "linked-failing-operation",
+            error_type="PersistenceFailure",
+            error_message="run failure details could not be saved",
+            failed_at=failed_at,
+        )
+
+    with session_scope(factory) as session:
+        run = session.get(ForecastRunRow, "linked-running-run")
+
+    assert run is not None
+    assert run.status == RunStatus.FAILED.value
+    assert run.completed_at == failed_at.replace(tzinfo=None)
+    assert run.error_type == "PersistenceFailure"
+
+
 def test_outcomes_are_idempotent_but_conflicts_are_rejected() -> None:
     factory = _session_factory()
     resolved_at = datetime(2026, 1, 2, tzinfo=UTC)
@@ -281,11 +327,63 @@ def test_inspection_filters_before_paginating() -> None:
         failed = repository.list_runs(statuses=(RunStatus.FAILED,))
         resolved = repository.list_runs(outcome_available=True)
         second_page = repository.list_runs(limit=1, offset=1)
+        matching_total = repository.count_runs(query="Target question")
+        resolved_total = repository.count_runs(outcome_available=True)
+        attention = repository.list_runs(attention_only=True)
 
     assert [run["id"] for run in matching] == ["target-run"]
     assert [run["id"] for run in failed] == ["decoy-run-2"]
     assert [run["id"] for run in resolved] == ["target-run"]
     assert [run["id"] for run in second_page] == ["decoy-run-1"]
+    assert matching_total == 1
+    assert resolved_total == 1
+    assert {run["id"] for run in attention} == {
+        "target-run",
+        "decoy-run-1",
+        "decoy-run-2",
+    }
+
+
+def test_attention_filter_preserves_data_confidence_flags() -> None:
+    factory = _session_factory()
+    created_at = datetime(2026, 1, 2, tzinfo=UTC)
+    run_ids = ("healthy-run", "evidence-gap", "unexplained-no-edge")
+
+    with session_scope(factory) as session:
+        session.add(_market("KXTEST", "Confidence question"))
+        session.add_all(
+            _run(run_id, "KXTEST", RunStatus.COMPLETED, created_at)
+            for run_id in run_ids
+        )
+        session.flush()
+        session.add_all(_final_aggregation(run_id) for run_id in run_ids)
+        session.add(_recommendation("healthy-run", RecommendationAction.BUY_YES))
+        session.add(_recommendation("evidence-gap", RecommendationAction.BUY_YES))
+        session.add(
+            _recommendation("unexplained-no-edge", RecommendationAction.NO_EDGE)
+        )
+        session.add(
+            ResearchTaskRow(
+                run_id="evidence-gap",
+                id="task-without-evidence",
+                question="What evidence is available?",
+                tool_policy={},
+                status=ResearchTaskStatus.COMPLETED.value,
+                coverage_json={"status": "complete"},
+                result_artifact_hash=None,
+            )
+        )
+
+    with session_scope(factory) as session:
+        repository = InspectionRepository(session)
+        attention = repository.list_runs(attention_only=True)
+        total = repository.count_runs(attention_only=True)
+
+    assert {run["id"] for run in attention} == {
+        "evidence-gap",
+        "unexplained-no-edge",
+    }
+    assert total == 2
 
 
 def _session_factory() -> sessionmaker[Session]:
@@ -323,4 +421,31 @@ def _run(
         completed_at=created_at if status is not RunStatus.RUNNING else None,
         error_type="TestFailure" if status is RunStatus.FAILED else None,
         error_message="failed for test" if status is RunStatus.FAILED else None,
+    )
+
+
+def _final_aggregation(run_id: str) -> AggregationRow:
+    return AggregationRow(
+        run_id=run_id,
+        phase=ForecastPhase.MARKET_AWARE.value,
+        method="weighted_log_odds",
+        probability=0.55,
+        interval_lower=0.45,
+        interval_upper=0.65,
+        weights={},
+        diagnostics={},
+    )
+
+
+def _recommendation(
+    run_id: str,
+    action: RecommendationAction,
+) -> RecommendationRow:
+    return RecommendationRow(
+        run_id=run_id,
+        action=action.value,
+        executable_price=0.5 if action is not RecommendationAction.NO_EDGE else None,
+        expected_edge=0.05,
+        conservative_edge=0.03,
+        diagnostics={},
     )
