@@ -5,6 +5,11 @@
 .ruff_cache/
 __pycache__/
 *.py[cod]
+web/node_modules/
+web/dist/
+web/coverage/
+web/playwright-report/
+web/test-results/
 data/
 .env
 .env.*
