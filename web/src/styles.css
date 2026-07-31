@@ -816,7 +816,7 @@ h3 {
 }
 
 .belief-value { color: var(--color-belief); }
-.reveal-value { color: var(--color-reveal); }
+.reveal-value { color: #8a4a0d; }
 
 .gate-label,
 .gate-result {

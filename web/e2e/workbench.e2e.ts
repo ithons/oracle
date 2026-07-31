@@ -1,6 +1,14 @@
+import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
 
 const SEEDED_RUN_ID = "run-e2e-seeded";
+const WCAG_2_2_AA_TAGS = [
+  "wcag2a",
+  "wcag2aa",
+  "wcag21a",
+  "wcag21aa",
+  "wcag22aa",
+] as const;
 
 function captureExternalRequests(page: Page): string[] {
   const externalRequests: string[] = [];
@@ -11,6 +19,11 @@ function captureExternalRequests(page: Page): string[] {
     }
   });
   return externalRequests;
+}
+
+async function expectNoWcagViolations(page: Page): Promise<void> {
+  const scan = await new AxeBuilder({ page }).withTags([...WCAG_2_2_AA_TAGS]).analyze();
+  expect(scan.violations).toEqual([]);
 }
 
 test("serves a seeded run at a direct browser route", async ({ page }) => {
@@ -27,6 +40,7 @@ test("serves a seeded run at a direct browser route", async ({ page }) => {
     page.getByRole("img", { name: "Belief trace across the price seal" }),
   ).toBeVisible();
   await expect(page.getByRole("table", { name: "Belief trace values" })).toBeVisible();
+  await expectNoWcagViolations(page);
   expect(externalRequests).toEqual([]);
 });
 
@@ -49,5 +63,6 @@ test("keeps live work disabled when readiness is blocked", async ({ page }) => {
       "Live forecasts are blocked until the System page reports every required check ready.",
     ),
   ).toBeVisible();
+  await expectNoWcagViolations(page);
   expect(externalRequests).toEqual([]);
 });
