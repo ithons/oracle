@@ -719,6 +719,7 @@ async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metada
                         "statusCode": 200,
                         "contentType": "text/html",
                         "numPages": 25,
+                        "creditsUsed": 1,
                         "product": {"price": {"amount": 99}},
                     },
                     "warning": None,
@@ -761,28 +762,37 @@ async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metada
     assert document.metadata["retrieval_kind"] == "page_content"
     assert document.metadata["provider_num_pages"] == 25
     assert "product" not in document.metadata
-    assert result.raw_output["credits_used"] is None
+    assert result.raw_output["credits_used"] == 1
     assert result.raw_output["estimated_credits"] == 1
-    assert result.raw_output["credit_cost_kind"] == "estimate"
+    assert result.raw_output["credit_cost_kind"] == "reported"
     assert result.provider_attempt_id == journal.starts[0].identity.attempt_id
     receipt = journal.receipts[0]
-    assert receipt.usage_status is ProviderUsageStatus.ESTIMATED
-    assert receipt.observed_usage.firecrawl_estimated_credits == 1
-    assert receipt.observed_usage.firecrawl_unresolved_credits_min == 1
-    assert receipt.observed_usage.firecrawl_unresolved_credits_max == 1
+    assert receipt.usage_status is ProviderUsageStatus.EXACT
+    assert receipt.observed_usage.firecrawl_reported_credits == 1
+    assert receipt.observed_usage.firecrawl_unresolved_credits_min == 0
+    assert receipt.observed_usage.firecrawl_unresolved_credits_max == 0
 
 
 @pytest.mark.parametrize(
-    ("response_credits", "data_credits", "error_type", "message"),
     (
-        (2, None, ToolCostCeilingError, "2 > 1"),
-        (1, 0, WebToolError, "conflicting creditsUsed"),
-        ("1", None, WebToolError, "nonnegative integer"),
+        "response_credits",
+        "data_credits",
+        "metadata_credits",
+        "error_type",
+        "message",
+    ),
+    (
+        (2, None, None, ToolCostCeilingError, "2 > 1"),
+        (1, 0, None, WebToolError, "conflicting creditsUsed"),
+        (None, None, 2, ToolCostCeilingError, "2 > 1"),
+        (1, None, 0, WebToolError, "conflicting creditsUsed"),
+        (None, None, "1", WebToolError, "nonnegative integer"),
     ),
 )
 async def test_firecrawl_scrape_fails_closed_on_invalid_reported_cost(
     response_credits: object,
     data_credits: object,
+    metadata_credits: object,
     error_type: type[Exception],
     message: str,
 ) -> None:
@@ -794,9 +804,12 @@ async def test_firecrawl_scrape_fails_closed_on_invalid_reported_cost(
         market_visible_allowed=True,
         cache_ttl_seconds=0,
     )
+    metadata: dict[str, object] = {"url": "https://example.test/report"}
+    if metadata_credits is not None:
+        metadata["creditsUsed"] = metadata_credits
     data: dict[str, object] = {
         "markdown": "Evidence text.",
-        "metadata": {"url": "https://example.test/report"},
+        "metadata": metadata,
     }
     if data_credits is not None:
         data["creditsUsed"] = data_credits
@@ -828,7 +841,7 @@ async def test_firecrawl_scrape_fails_closed_on_invalid_reported_cost(
             )
 
     receipt = journal.receipts[0]
-    if response_credits == 2 and data_credits is None:
+    if 2 in {response_credits, data_credits, metadata_credits}:
         assert receipt.usage_status is ProviderUsageStatus.EXACT
         assert receipt.observed_usage.firecrawl_reported_credits == 2
     else:

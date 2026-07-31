@@ -15,6 +15,7 @@ from oracle.research.source_cache import SourceDocument
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.registry import ToolRegistry, ToolSpec
 from oracle.tools.schemas import ToolRequest, ToolResultPayload
+from oracle.tools.web import FIRECRAWL_SEARCH_QUERY_MAX_CHARACTERS
 
 
 async def test_gatherer_fetches_ranked_urls_without_exposing_search_excerpts() -> None:
@@ -137,6 +138,55 @@ async def test_gatherer_keeps_direct_documents_when_fetch_is_unavailable() -> No
     assert coverage.errors == (
         "web_search returned discovery candidates but web_fetch is unavailable",
     )
+
+
+async def test_gatherer_compiles_bounded_search_query_from_full_market_context() -> None:
+    search_spec = _search_spec()
+    direct_spec = ToolSpec(
+        tool_id="official_record",
+        domain="official",
+        aliases=("record",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=0,
+    )
+    discovery_tool = _DiscoveryTool(search_spec, {"task": ()})
+    gatherer = ResearchDocumentGatherer(
+        ToolExecutor(
+            registry=ToolRegistry((search_spec, direct_spec)),
+            tools=(discovery_tool, _DirectTool(direct_spec)),
+        ),
+        allow_bootstrap_fallback=False,
+    )
+    task_intent = "Find the current progress of federal appropriations legislation."
+    market_title = "Will the US government be shut down on October 1, 2026?"
+    full_question = (
+        f"{task_intent} Market title: {market_title}. "
+        "Proposition: The government is shut down. Resolution criteria: "
+        + "A detailed settlement condition. " * 60
+    )
+    plan = ResearchPlan(
+        market_ticker="KXGOVTSHUTDOWN-26OCT01",
+        tasks=(
+            ResearchTask(
+                task_id="task",
+                question=full_question,
+                priority=SourcePriority.PRIMARY,
+                tool_domains=("web", "official"),
+                dedup_key="KXGOVTSHUTDOWN-26OCT01:task",
+            ),
+        ),
+    )
+
+    await gatherer.gather_documents(plan)
+
+    request = discovery_tool.requests[0]
+    assert len(request.query) <= FIRECRAWL_SEARCH_QUERY_MAX_CHARACTERS
+    assert task_intent in request.query
+    assert market_title in request.query
+    assert plan.market_ticker in request.query
+    assert "Resolution criteria" not in request.query
+    assert plan.tasks[0].question == full_question.strip()
 
 
 async def test_gatherer_caps_scrapes_at_six_and_preserves_search_results() -> None:
@@ -307,8 +357,10 @@ class _DiscoveryTool:
     ) -> None:
         self.spec = spec
         self._documents_by_task = documents_by_task
+        self.requests: list[ToolRequest] = []
 
     async def run(self, request: ToolRequest) -> ToolResultPayload:
+        self.requests.append(request)
         task_id = request.task_id or ""
         return ToolResultPayload(
             documents=self._documents_by_task[task_id],

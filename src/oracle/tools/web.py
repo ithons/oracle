@@ -37,6 +37,7 @@ from oracle.tools.schemas import (
 
 FIRECRAWL_SEARCH_ENDPOINT = "https://api.firecrawl.dev/v2/search"
 FIRECRAWL_SCRAPE_ENDPOINT = "https://api.firecrawl.dev/v2/scrape"
+FIRECRAWL_SEARCH_QUERY_MAX_CHARACTERS = 500
 FIRECRAWL_DEFAULT_SEARCH_RESULTS = 5
 FIRECRAWL_MAX_SEARCH_RESULTS = 10
 FIRECRAWL_SEARCH_CREDIT_ESTIMATE = 2
@@ -154,10 +155,7 @@ class FirecrawlScrapeTool:
             client=self._client,
             timeout_seconds=self._timeout_seconds,
             estimated_credits=FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
-            credit_hint=lambda payload: _reported_credit_hint(
-                payload,
-                _optional_object(payload.get("data")),
-            ),
+            credit_hint=_reported_scrape_credit_hint,
             transform=lambda response, payload: _scrape_result_from_payload(
                 response=response,
                 payload=payload,
@@ -407,10 +405,9 @@ def _credit_signal_is_incomplete(
 ) -> bool:
     if operation is ProviderOperation.SEARCH:
         return _optional_nonnegative_int(payload.get("creditsUsed")) is None
-    data = _optional_object(payload.get("data"))
     observed = [
         source.get("creditsUsed")
-        for source in (payload, data)
+        for source, _ in _scrape_credit_sources(payload)
         if "creditsUsed" in source
     ]
     if not observed:
@@ -683,8 +680,11 @@ def _search_query(value: str) -> str:
     query = value.strip()
     if not query:
         raise WebToolError("Firecrawl search query must not be empty")
-    if len(query) > 500:
-        raise WebToolError("Firecrawl search query must not exceed 500 characters")
+    if len(query) > FIRECRAWL_SEARCH_QUERY_MAX_CHARACTERS:
+        raise WebToolError(
+            "Firecrawl search query must not exceed "
+            f"{FIRECRAWL_SEARCH_QUERY_MAX_CHARACTERS} characters"
+        )
     return query
 
 
@@ -966,6 +966,25 @@ def _reported_credit_hint(*sources: dict[object, object]) -> int | None:
     return max(reported) if reported else None
 
 
+def _reported_scrape_credit_hint(payload: dict[object, object]) -> int | None:
+    return _reported_credit_hint(
+        *(source for source, _ in _scrape_credit_sources(payload))
+    )
+
+
+def _scrape_credit_sources(
+    payload: dict[object, object],
+    data: dict[object, object] | None = None,
+) -> tuple[tuple[dict[object, object], str], ...]:
+    scrape_data = data if data is not None else _optional_object(payload.get("data"))
+    metadata = _optional_object(scrape_data.get("metadata"))
+    return (
+        (payload, "Firecrawl scrape creditsUsed"),
+        (scrape_data, "Firecrawl scrape data.creditsUsed"),
+        (metadata, "Firecrawl scrape data.metadata.creditsUsed"),
+    )
+
+
 def _raise_if_credit_ceiling_exceeded(
     *,
     operation: str,
@@ -990,10 +1009,7 @@ def _reported_scrape_credits(
 ) -> int | None:
     reported: list[int] = []
     invalid_label: str | None = None
-    for source, label in (
-        (payload, "Firecrawl scrape creditsUsed"),
-        (data, "Firecrawl scrape data.creditsUsed"),
-    ):
+    for source, label in _scrape_credit_sources(payload, data):
         if "creditsUsed" not in source:
             continue
         parsed = _optional_nonnegative_int(source.get("creditsUsed"))

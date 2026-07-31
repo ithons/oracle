@@ -17,9 +17,12 @@ from oracle.research.source_cache import SourceDocument
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.registry import ToolSpec
 from oracle.tools.schemas import ToolCostCeilingError, ToolExecutionResult, ToolRequest
+from oracle.tools.web import FIRECRAWL_SEARCH_QUERY_MAX_CHARACTERS
 
 _WEB_FETCH_TOOL_ID = "web_fetch"
 _SEARCH_EXCERPT_KIND = "search_excerpt"
+_MARKET_TITLE_CONTEXT_MARKER = " Market title: "
+_PROPOSITION_CONTEXT_MARKER = ". Proposition: "
 MAX_SEARCH_REQUESTS_PER_RUN = 4
 MAX_SCRAPE_REQUESTS_PER_RUN = 6
 MAX_SCRAPED_CHARACTERS_PER_RUN = 80_000
@@ -383,11 +386,16 @@ def _task_tool_request(
     task: ResearchTask,
     spec: ToolSpec,
 ) -> ToolRequest:
+    query = (
+        _compiled_web_search_query(task.question, plan.market_ticker)
+        if spec.tool_id == "web_search"
+        else task.question
+    )
     return ToolRequest(
         request_id=_tool_request_id(task.task_id, spec.tool_id),
         tool_id=spec.tool_id,
         phase=ForecastPhase.BLIND,
-        query=task.question,
+        query=query,
         task_id=task.task_id,
         dedup_key=task.dedup_key,
         freshness_required=task.freshness_required,
@@ -396,6 +404,46 @@ def _task_tool_request(
             "priority": task.priority.value,
         },
     )
+
+
+def _compiled_web_search_query(task_question: str, market_ticker: str) -> str:
+    normalized_question = " ".join(task_question.split())
+    task_intent, marker, contextualized = normalized_question.partition(
+        _MARKET_TITLE_CONTEXT_MARKER
+    )
+    if not marker:
+        return _truncate_search_query(
+            normalized_question,
+            FIRECRAWL_SEARCH_QUERY_MAX_CHARACTERS,
+        )
+    market_title = ""
+    market_title, _, _ = contextualized.partition(_PROPOSITION_CONTEXT_MARKER)
+
+    query_base = task_intent
+    if market_title and market_title.casefold() not in query_base.casefold():
+        query_base = f"{query_base} {market_title}".strip()
+
+    normalized_ticker = " ".join(market_ticker.split())
+    ticker_is_redundant = normalized_ticker.casefold() in query_base.casefold()
+    suffix = "" if ticker_is_redundant else normalized_ticker
+    if not suffix:
+        return _truncate_search_query(query_base, FIRECRAWL_SEARCH_QUERY_MAX_CHARACTERS)
+
+    prefix_limit = FIRECRAWL_SEARCH_QUERY_MAX_CHARACTERS - len(suffix) - 1
+    if prefix_limit <= 0:
+        return _truncate_search_query(suffix, FIRECRAWL_SEARCH_QUERY_MAX_CHARACTERS)
+    prefix = _truncate_search_query(query_base, prefix_limit)
+    return f"{prefix} {suffix}".strip()
+
+
+def _truncate_search_query(value: str, limit: int) -> str:
+    if len(value) <= limit:
+        return value
+    candidate = value[:limit]
+    word_boundary = candidate.rfind(" ")
+    if word_boundary > 0:
+        return candidate[:word_boundary]
+    return candidate
 
 
 def _fetch_tool_request(
