@@ -56,9 +56,30 @@ def _add_market_reveal_purpose(connection: Connection) -> None:
     )
 
 
+def _add_durable_operations_and_research_coverage(connection: Connection) -> None:
+    inspector = inspect(connection)
+    table_names = set(inspector.get_table_names())
+    if "research_tasks" not in table_names:
+        raise SchemaMigrationError("research_tasks is missing from a version 2 database")
+
+    research_columns = {
+        str(column["name"]) for column in inspector.get_columns("research_tasks")
+    }
+    if "coverage_json" not in research_columns:
+        connection.exec_driver_sql("ALTER TABLE research_tasks ADD COLUMN coverage_json JSON")
+
+    Base.metadata.tables["operations"].create(connection, checkfirst=True)
+    Base.metadata.tables["operation_events"].create(connection, checkfirst=True)
+
+
 MIGRATIONS = (
     Migration(1, "initial_runtime_schema", _create_initial_schema),
     Migration(2, "market_reveal_purpose", _add_market_reveal_purpose),
+    Migration(
+        3,
+        "durable_operations_and_research_coverage",
+        _add_durable_operations_and_research_coverage,
+    ),
 )
 
 

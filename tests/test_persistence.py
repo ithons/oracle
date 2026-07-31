@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from sqlalchemy import create_engine, func, select, text
+from sqlalchemy import create_engine, func, inspect, select, text
 
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
@@ -91,6 +91,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
     assert [(row.version, row.name) for row in first] == [
         (1, "initial_runtime_schema"),
         (2, "market_reveal_purpose"),
+        (3, "durable_operations_and_research_coverage"),
     ]
     assert [row.version for row in first] == list(range(1, len(first) + 1))
 
@@ -111,6 +112,12 @@ def test_create_schema_migrates_existing_market_reveals_to_forecast_purpose() ->
             "CREATE TABLE market_reveals (id INTEGER PRIMARY KEY AUTOINCREMENT)"
         )
         connection.exec_driver_sql("INSERT INTO market_reveals DEFAULT VALUES")
+        connection.exec_driver_sql(
+            "CREATE TABLE research_tasks ("
+            "run_id VARCHAR(64) NOT NULL, id VARCHAR(64) NOT NULL, question TEXT NOT NULL, "
+            "tool_policy JSON NOT NULL, status VARCHAR(32) NOT NULL, "
+            "result_artifact_hash VARCHAR(64), PRIMARY KEY (run_id, id))"
+        )
 
     create_schema(engine)
 
@@ -121,9 +128,19 @@ def test_create_schema_migrates_existing_market_reveals_to_forecast_purpose() ->
         migration = connection.exec_driver_sql(
             "SELECT name FROM schema_migrations WHERE version = 2"
         ).scalar_one()
+        operation_migration = connection.exec_driver_sql(
+            "SELECT name FROM schema_migrations WHERE version = 3"
+        ).scalar_one()
+        table_names = set(inspect(connection).get_table_names())
+        research_columns = {
+            column["name"] for column in inspect(connection).get_columns("research_tasks")
+        }
 
     assert purpose == "forecast"
     assert migration == "market_reveal_purpose"
+    assert operation_migration == "durable_operations_and_research_coverage"
+    assert {"operations", "operation_events"} <= table_names
+    assert "coverage_json" in research_columns
 
 
 def test_create_schema_rejects_unversioned_nonempty_database() -> None:
@@ -177,6 +194,9 @@ async def test_repository_persists_workflow_result() -> None:
         aggregations = session.scalars(select(AggregationRow)).all()
         recommendations = session.scalars(select(RecommendationRow)).all()
         policy_decisions = session.scalars(select(PolicyDecisionRow)).all()
+        research_tasks = session.scalars(
+            select(ResearchTaskRow).order_by(ResearchTaskRow.id)
+        ).all()
 
     assert run is not None
     assert run.market_ticker == "KXABC-26DEC31-T1"
@@ -187,6 +207,15 @@ async def test_repository_persists_workflow_result() -> None:
     assert {decision.source for decision in policy_decisions} >= {"production", "shadow"}
     assert "production_conservative" in {decision.policy_id for decision in policy_decisions}
     assert "current_conservative" in {decision.policy_id for decision in policy_decisions}
+    coverage = result.evidence.research_coverage
+    assert coverage is not None
+    expected_coverage = {
+        task.task_id: task.model_dump(mode="json") for task in coverage.tasks
+    }
+    assert {task.id: task.status for task in research_tasks} == {
+        task.task_id: task.status.value for task in coverage.tasks
+    }
+    assert {task.id: task.coverage_json for task in research_tasks} == expected_coverage
 
 
 async def test_repository_persists_decision_reveal_timestamp_and_selected_fee() -> None:
@@ -670,7 +699,7 @@ def test_config_snapshot_repository_persists_payload() -> None:
     factory = create_session_factory(engine)
     payload: dict[str, JsonValue] = {
         "database": {"url": "<redacted>"},
-        "llm": {"provider": "gemini", "model": "gemini-3.1-pro-preview"},
+        "llm": {"provider": "gemini", "model": "gemini-3.6-flash"},
     }
 
     with session_scope(factory) as session:

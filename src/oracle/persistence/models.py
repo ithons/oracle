@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from enum import StrEnum
 
 from sqlalchemy import (
     JSON,
@@ -19,6 +20,37 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 class Base(DeclarativeBase):
     pass
+
+
+class OperationKind(StrEnum):
+    FORECAST = "forecast"
+    OUTCOME_SYNC = "outcome_sync"
+    REPLAY = "replay"
+    EXPERIMENT = "experiment"
+
+
+class OperationStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    CANCEL_REQUESTED = "cancel_requested"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self in {
+            OperationStatus.SUCCEEDED,
+            OperationStatus.FAILED,
+            OperationStatus.CANCELLED,
+            OperationStatus.INTERRUPTED,
+        }
+
+
+class OperationEventKind(StrEnum):
+    STATUS = "status"
+    STAGE = "stage"
 
 
 class MarketRow(Base):
@@ -58,6 +90,71 @@ class ForecastRunRow(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_type: Mapped[str | None] = mapped_column(String(256))
     error_message: Mapped[str | None] = mapped_column(Text)
+
+
+class OperationRow(Base):
+    __tablename__ = "operations"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('forecast', 'outcome_sync', 'replay', 'experiment')",
+            name="ck_operation_kind",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'cancel_requested', 'succeeded', "
+            "'failed', 'cancelled', 'interrupted')",
+            name="ck_operation_status",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), index=True)
+    status: Mapped[str] = mapped_column(String(32), index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True)
+    request_hash: Mapped[str] = mapped_column(String(64))
+    request_payload: Mapped[dict[str, object]] = mapped_column(JSON)
+    result_payload: Mapped[dict[str, object] | None] = mapped_column(JSON)
+    run_id: Mapped[str | None] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
+    current_stage: Mapped[str | None] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error_type: Mapped[str | None] = mapped_column(String(256))
+    error_message: Mapped[str | None] = mapped_column(Text)
+
+
+class OperationEventRow(Base):
+    __tablename__ = "operation_events"
+    __table_args__ = (
+        CheckConstraint("sequence > 0", name="ck_operation_event_sequence_positive"),
+        CheckConstraint(
+            "event_kind IN ('status', 'stage')",
+            name="ck_operation_event_kind",
+        ),
+        CheckConstraint(
+            "operation_status IS NULL OR operation_status IN "
+            "('queued', 'running', 'cancel_requested', 'succeeded', 'failed', "
+            "'cancelled', 'interrupted')",
+            name="ck_operation_event_status",
+        ),
+        CheckConstraint(
+            "stage_status IS NULL OR stage_status IN "
+            "('pending', 'running', 'completed', 'failed', 'skipped')",
+            name="ck_operation_event_stage_status",
+        ),
+    )
+
+    operation_id: Mapped[str] = mapped_column(
+        ForeignKey("operations.id"),
+        primary_key=True,
+    )
+    sequence: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_kind: Mapped[str] = mapped_column(String(32))
+    operation_status: Mapped[str | None] = mapped_column(String(32))
+    stage_name: Mapped[str | None] = mapped_column(String(128))
+    stage_status: Mapped[str | None] = mapped_column(String(32))
+    payload: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class RunStageRow(Base):
@@ -122,6 +219,7 @@ class ResearchTaskRow(Base):
     question: Mapped[str] = mapped_column(Text)
     tool_policy: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(32), index=True)
+    coverage_json: Mapped[dict[str, object] | None] = mapped_column(JSON)
     result_artifact_hash: Mapped[str | None] = mapped_column(String(64))
 
 

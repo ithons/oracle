@@ -6,7 +6,7 @@ from datetime import datetime
 from math import isfinite
 from typing import cast
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, exists, func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -26,7 +26,7 @@ from oracle.evaluation.policy import (
 )
 from oracle.evaluation.schemas import ForecastEvaluation, MarketOutcome
 from oracle.evaluation.service import evaluate_probability
-from oracle.evidence.schemas import EvidenceGraph
+from oracle.evidence.schemas import EvidenceGraph, ResearchCoverage, ResearchTaskStatus
 from oracle.forecasting.schemas import Critique, ForecastEstimate
 from oracle.llm.provider import LLMCallRecord
 from oracle.market.ingestion import MarketIngestionResult
@@ -51,6 +51,11 @@ from oracle.persistence.models import (
     MarketRevealRow,
     MarketRow,
     MarketSnapshotRow,
+    OperationEventKind,
+    OperationEventRow,
+    OperationKind,
+    OperationRow,
+    OperationStatus,
     OutcomeRow,
     PolicyDecisionRow,
     PolicyEvaluationRow,
@@ -79,6 +84,44 @@ class RunOutcomeCandidate:
     market_ticker: str
 
 
+@dataclass(frozen=True, slots=True)
+class OperationRecord:
+    operation_id: str
+    kind: OperationKind
+    status: OperationStatus
+    idempotency_key: str
+    request: dict[str, JsonValue]
+    result: dict[str, JsonValue] | None
+    run_id: str | None
+    current_stage: str | None
+    created_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+    cancel_requested_at: datetime | None
+    error_type: str | None
+    error_message: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class OperationEventRecord:
+    operation_id: str
+    sequence: int
+    event_kind: OperationEventKind
+    operation_status: OperationStatus | None
+    stage_name: str | None
+    stage_status: StageStatus | None
+    payload: dict[str, JsonValue]
+    created_at: datetime
+
+
+class OperationStateError(ValueError):
+    pass
+
+
+class OutcomeConflictError(ValueError):
+    pass
+
+
 class ConfigSnapshotRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
@@ -94,6 +137,465 @@ class ConfigSnapshotRepository:
                 )
             )
         return digest
+
+
+class OperationRepository:
+    """Durable state for one local worker.
+
+    Request, result, event, and error payloads are persisted verbatim. Callers must remove
+    credentials and other sensitive values before passing them to this repository.
+    """
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def submit(
+        self,
+        *,
+        operation_id: str,
+        kind: OperationKind,
+        idempotency_key: str,
+        request: Mapping[str, JsonValue],
+        run_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> OperationRecord:
+        _require_nonempty("operation ID", operation_id)
+        _require_nonempty("idempotency key", idempotency_key)
+        request_payload = dict(request)
+        request_hash = sha256_json(request_payload)
+        existing = self._operation_for_idempotency_key(idempotency_key)
+        if existing is not None:
+            if (
+                existing.kind != kind.value
+                or existing.request_hash != request_hash
+                or (run_id is not None and existing.run_id != run_id)
+            ):
+                raise OperationStateError(
+                    f"idempotency key {idempotency_key!r} was already used for "
+                    "a different operation"
+                )
+            return _operation_record(existing)
+        if self._operation_for_id(operation_id) is not None:
+            raise OperationStateError(f"operation {operation_id!r} already exists")
+        if run_id is not None and self._session.get(ForecastRunRow, run_id) is None:
+            raise OperationStateError(f"unknown forecast run: {run_id}")
+
+        timestamp = created_at or utc_now()
+        row = OperationRow(
+            id=operation_id,
+            kind=kind.value,
+            status=OperationStatus.QUEUED.value,
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+            request_payload=_json_object(request_payload),
+            result_payload=None,
+            run_id=run_id,
+            current_stage=None,
+            created_at=timestamp,
+            started_at=None,
+            completed_at=None,
+            cancel_requested_at=None,
+            error_type=None,
+            error_message=None,
+        )
+        self._session.add(row)
+        self._session.flush()
+        self._append_event(
+            row,
+            event_kind=OperationEventKind.STATUS,
+            operation_status=OperationStatus.QUEUED,
+            created_at=timestamp,
+        )
+        return _operation_record(row)
+
+    def get(self, operation_id: str) -> OperationRecord | None:
+        row = self._operation_for_id(operation_id)
+        return _operation_record(row) if row is not None else None
+
+    def get_by_idempotency_key(self, idempotency_key: str) -> OperationRecord | None:
+        row = self._operation_for_idempotency_key(idempotency_key)
+        return _operation_record(row) if row is not None else None
+
+    def list_operations(
+        self,
+        *,
+        statuses: tuple[OperationStatus, ...] | None = None,
+        kinds: tuple[OperationKind, ...] | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[OperationRecord, ...]:
+        _validate_page(limit=limit, offset=offset)
+        statement = select(OperationRow)
+        if statuses is not None:
+            if not statuses:
+                return ()
+            statement = statement.where(
+                OperationRow.status.in_(status.value for status in statuses)
+            )
+        if kinds is not None:
+            if not kinds:
+                return ()
+            statement = statement.where(OperationRow.kind.in_(kind.value for kind in kinds))
+        rows = self._session.scalars(
+            statement.order_by(OperationRow.created_at.desc(), OperationRow.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return tuple(_operation_record(row) for row in rows)
+
+    def list_active_operations(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[OperationRecord, ...]:
+        return self.list_operations(
+            statuses=(
+                OperationStatus.QUEUED,
+                OperationStatus.RUNNING,
+                OperationStatus.CANCEL_REQUESTED,
+            ),
+            limit=limit,
+            offset=offset,
+        )
+
+    def claim_next(self, *, started_at: datetime | None = None) -> OperationRecord | None:
+        executing = self._session.scalar(
+            select(OperationRow.id)
+            .where(
+                OperationRow.status.in_(
+                    (
+                        OperationStatus.RUNNING.value,
+                        OperationStatus.CANCEL_REQUESTED.value,
+                    )
+                )
+            )
+            .limit(1)
+        )
+        if executing is not None:
+            return None
+        row = self._session.scalar(
+            select(OperationRow)
+            .where(OperationRow.status == OperationStatus.QUEUED.value)
+            .order_by(OperationRow.created_at, OperationRow.id)
+            .limit(1)
+        )
+        if row is None:
+            return None
+        timestamp = started_at or utc_now()
+        row.status = OperationStatus.RUNNING.value
+        row.started_at = timestamp
+        self._append_event(
+            row,
+            event_kind=OperationEventKind.STATUS,
+            operation_status=OperationStatus.RUNNING,
+            created_at=timestamp,
+        )
+        return _operation_record(row)
+
+    def link_run(self, operation_id: str, run_id: str) -> OperationRecord:
+        row = self._require_operation(operation_id)
+        if self._session.get(ForecastRunRow, run_id) is None:
+            raise OperationStateError(f"unknown forecast run: {run_id}")
+        if row.run_id is not None and row.run_id != run_id:
+            raise OperationStateError(
+                f"operation {operation_id!r} is already linked to run {row.run_id!r}"
+            )
+        row.run_id = run_id
+        self._session.flush()
+        return _operation_record(row)
+
+    def record_stage(
+        self,
+        operation_id: str,
+        *,
+        stage_name: str,
+        status: StageStatus,
+        payload: Mapping[str, JsonValue] | None = None,
+        created_at: datetime | None = None,
+    ) -> OperationEventRecord:
+        _require_nonempty("stage name", stage_name)
+        row = self._require_operation(operation_id)
+        operation_status = OperationStatus(row.status)
+        if operation_status not in {
+            OperationStatus.RUNNING,
+            OperationStatus.CANCEL_REQUESTED,
+        }:
+            raise OperationStateError(
+                f"operation {operation_id!r} cannot record a stage while {row.status}"
+            )
+        row.current_stage = stage_name
+        return self._append_event(
+            row,
+            event_kind=OperationEventKind.STAGE,
+            operation_status=operation_status,
+            stage_name=stage_name,
+            stage_status=status,
+            payload=payload,
+            created_at=created_at or utc_now(),
+        )
+
+    def request_cancellation(
+        self,
+        operation_id: str,
+        *,
+        requested_at: datetime | None = None,
+    ) -> OperationRecord:
+        row = self._require_operation(operation_id)
+        status = OperationStatus(row.status)
+        if status.is_terminal or status is OperationStatus.CANCEL_REQUESTED:
+            return _operation_record(row)
+
+        timestamp = requested_at or utc_now()
+        row.cancel_requested_at = timestamp
+        if status is OperationStatus.QUEUED:
+            row.status = OperationStatus.CANCELLED.value
+            row.completed_at = timestamp
+            next_status = OperationStatus.CANCELLED
+        elif status is OperationStatus.RUNNING:
+            row.status = OperationStatus.CANCEL_REQUESTED.value
+            next_status = OperationStatus.CANCEL_REQUESTED
+        else:
+            raise OperationStateError(
+                f"operation {operation_id!r} cannot request cancellation while {row.status}"
+            )
+        self._append_event(
+            row,
+            event_kind=OperationEventKind.STATUS,
+            operation_status=next_status,
+            created_at=timestamp,
+        )
+        return _operation_record(row)
+
+    def mark_succeeded(
+        self,
+        operation_id: str,
+        *,
+        result: Mapping[str, JsonValue] | None = None,
+        completed_at: datetime | None = None,
+    ) -> OperationRecord:
+        row = self._require_status(operation_id, {OperationStatus.RUNNING})
+        timestamp = completed_at or utc_now()
+        row.status = OperationStatus.SUCCEEDED.value
+        row.result_payload = _json_object(dict(result)) if result is not None else None
+        row.completed_at = timestamp
+        row.error_type = None
+        row.error_message = None
+        self._append_event(
+            row,
+            event_kind=OperationEventKind.STATUS,
+            operation_status=OperationStatus.SUCCEEDED,
+            created_at=timestamp,
+        )
+        return _operation_record(row)
+
+    def mark_failed(
+        self,
+        operation_id: str,
+        *,
+        error_type: str,
+        error_message: str,
+        failed_at: datetime | None = None,
+    ) -> OperationRecord:
+        _require_nonempty("error type", error_type)
+        _require_nonempty("error message", error_message)
+        row = self._require_status(
+            operation_id,
+            {OperationStatus.RUNNING, OperationStatus.CANCEL_REQUESTED},
+        )
+        timestamp = failed_at or utc_now()
+        row.status = OperationStatus.FAILED.value
+        row.completed_at = timestamp
+        row.error_type = error_type
+        row.error_message = error_message
+        self._append_event(
+            row,
+            event_kind=OperationEventKind.STATUS,
+            operation_status=OperationStatus.FAILED,
+            payload={"error_type": error_type, "error_message": error_message},
+            created_at=timestamp,
+        )
+        return _operation_record(row)
+
+    def mark_cancelled(
+        self,
+        operation_id: str,
+        *,
+        cancelled_at: datetime | None = None,
+    ) -> OperationRecord:
+        row = self._require_operation(operation_id)
+        if OperationStatus(row.status) is OperationStatus.CANCELLED:
+            return _operation_record(row)
+        row = self._require_status(
+            operation_id,
+            {OperationStatus.RUNNING, OperationStatus.CANCEL_REQUESTED},
+        )
+        timestamp = cancelled_at or utc_now()
+        row.status = OperationStatus.CANCELLED.value
+        row.completed_at = timestamp
+        self._append_event(
+            row,
+            event_kind=OperationEventKind.STATUS,
+            operation_status=OperationStatus.CANCELLED,
+            created_at=timestamp,
+        )
+        return _operation_record(row)
+
+    def reconcile_interrupted(
+        self,
+        *,
+        interrupted_at: datetime | None = None,
+    ) -> tuple[OperationRecord, ...]:
+        timestamp = interrupted_at or utc_now()
+        rows = self._session.scalars(
+            select(OperationRow)
+            .where(
+                OperationRow.status.in_(
+                    (
+                        OperationStatus.QUEUED.value,
+                        OperationStatus.RUNNING.value,
+                        OperationStatus.CANCEL_REQUESTED.value,
+                    )
+                )
+            )
+            .order_by(OperationRow.created_at, OperationRow.id)
+        ).all()
+        reconciled: list[OperationRecord] = []
+        for row in rows:
+            row.status = OperationStatus.INTERRUPTED.value
+            row.completed_at = timestamp
+            row.error_type = "ProcessInterrupted"
+            row.error_message = "The local Oracle process stopped before this work completed."
+            self._append_event(
+                row,
+                event_kind=OperationEventKind.STATUS,
+                operation_status=OperationStatus.INTERRUPTED,
+                payload={
+                    "error_type": row.error_type,
+                    "error_message": row.error_message,
+                },
+                created_at=timestamp,
+            )
+            self._interrupt_linked_run(row, interrupted_at=timestamp)
+            reconciled.append(_operation_record(row))
+        return tuple(reconciled)
+
+    def list_events(
+        self,
+        operation_id: str,
+        *,
+        after_sequence: int = 0,
+        limit: int = 500,
+    ) -> tuple[OperationEventRecord, ...]:
+        if after_sequence < 0:
+            raise ValueError("after_sequence must be nonnegative")
+        if limit <= 0:
+            raise ValueError("limit must be positive")
+        if self._operation_for_id(operation_id) is None:
+            raise OperationStateError(f"unknown operation: {operation_id}")
+        rows = self._session.scalars(
+            select(OperationEventRow)
+            .where(
+                OperationEventRow.operation_id == operation_id,
+                OperationEventRow.sequence > after_sequence,
+            )
+            .order_by(OperationEventRow.sequence)
+            .limit(limit)
+        )
+        return tuple(_operation_event_record(row) for row in rows)
+
+    def _operation_for_id(self, operation_id: str) -> OperationRow | None:
+        pending = next(
+            (
+                row
+                for row in self._session.new
+                if isinstance(row, OperationRow) and row.id == operation_id
+            ),
+            None,
+        )
+        return pending or self._session.get(OperationRow, operation_id)
+
+    def _operation_for_idempotency_key(self, key: str) -> OperationRow | None:
+        pending = next(
+            (
+                row
+                for row in self._session.new
+                if isinstance(row, OperationRow) and row.idempotency_key == key
+            ),
+            None,
+        )
+        if pending is not None:
+            return pending
+        return self._session.scalar(
+            select(OperationRow).where(OperationRow.idempotency_key == key)
+        )
+
+    def _require_operation(self, operation_id: str) -> OperationRow:
+        row = self._operation_for_id(operation_id)
+        if row is None:
+            raise OperationStateError(f"unknown operation: {operation_id}")
+        return row
+
+    def _require_status(
+        self,
+        operation_id: str,
+        expected: set[OperationStatus],
+    ) -> OperationRow:
+        row = self._require_operation(operation_id)
+        if OperationStatus(row.status) not in expected:
+            allowed = ", ".join(sorted(status.value for status in expected))
+            raise OperationStateError(
+                f"operation {operation_id!r} is {row.status}; expected {allowed}"
+            )
+        return row
+
+    def _append_event(
+        self,
+        operation: OperationRow,
+        *,
+        event_kind: OperationEventKind,
+        operation_status: OperationStatus | None,
+        created_at: datetime,
+        stage_name: str | None = None,
+        stage_status: StageStatus | None = None,
+        payload: Mapping[str, JsonValue] | None = None,
+    ) -> OperationEventRecord:
+        latest = self._session.scalar(
+            select(func.max(OperationEventRow.sequence)).where(
+                OperationEventRow.operation_id == operation.id
+            )
+        )
+        row = OperationEventRow(
+            operation_id=operation.id,
+            sequence=int(latest or 0) + 1,
+            event_kind=event_kind.value,
+            operation_status=(
+                operation_status.value if operation_status is not None else None
+            ),
+            stage_name=stage_name,
+            stage_status=stage_status.value if stage_status is not None else None,
+            payload=_json_object(dict(payload or {})),
+            created_at=created_at,
+        )
+        self._session.add(row)
+        self._session.flush()
+        return _operation_event_record(row)
+
+    def _interrupt_linked_run(
+        self,
+        operation: OperationRow,
+        *,
+        interrupted_at: datetime,
+    ) -> None:
+        if operation.run_id is None:
+            return
+        run = self._session.get(ForecastRunRow, operation.run_id)
+        if run is None or run.status != RunStatus.RUNNING.value:
+            return
+        run.status = RunStatus.FAILED.value
+        run.completed_at = interrupted_at
+        run.error_type = "ProcessInterrupted"
+        run.error_message = operation.error_message
 
 
 class ForecastRunRepository:
@@ -151,7 +653,11 @@ class ForecastRunRepository:
             events=result.stage_events,
             output_hashes=_stage_output_hashes(result),
         )
-        self._save_research_plan(run_id, result.research_plan)
+        self._save_research_plan(
+            run_id,
+            result.research_plan,
+            result.evidence.research_coverage,
+        )
         self._save_evidence(run_id, result.evidence)
         self._save_tool_results(run_id, result.tool_results)
         self._save_forecasts(run_id, result.blind_forecasts)
@@ -333,8 +839,20 @@ class ForecastRunRepository:
         )
         return pending or self._session.get(LLMCallRow, (run_id, sequence)) is not None
 
-    def _save_research_plan(self, run_id: str, plan: ResearchPlan) -> None:
+    def _save_research_plan(
+        self,
+        run_id: str,
+        plan: ResearchPlan,
+        coverage: ResearchCoverage | None,
+    ) -> None:
+        coverage_by_task = (
+            {task.task_id: task for task in coverage.tasks} if coverage is not None else {}
+        )
+        plan_task_ids = {task.task_id for task in plan.tasks}
+        if coverage is not None and set(coverage_by_task) != plan_task_ids:
+            raise ValueError("research coverage task IDs must match the research plan")
         for task in plan.tasks:
+            observed = coverage_by_task.get(task.task_id)
             self._session.add(
                 ResearchTaskRow(
                     run_id=run_id,
@@ -346,7 +864,12 @@ class ForecastRunRepository:
                         "freshness_required": task.freshness_required,
                         "dedup_key": task.dedup_key,
                     },
-                    status=task.status.value,
+                    status=observed.status.value if observed is not None else task.status.value,
+                    coverage_json=(
+                        _json_object(observed.model_dump(mode="json"))
+                        if observed is not None
+                        else None
+                    ),
                     result_artifact_hash=None,
                 )
             )
@@ -677,7 +1200,22 @@ class EvaluationRepository:
         self._session = session
 
     def save_outcome(self, outcome: MarketOutcome) -> None:
-        self._session.merge(
+        existing = next(
+            (
+                row
+                for row in self._session.new
+                if isinstance(row, OutcomeRow) and row.market_ticker == outcome.market_ticker
+            ),
+            None,
+        ) or self._session.get(OutcomeRow, outcome.market_ticker)
+        if existing is not None:
+            if bool(existing.outcome) != outcome.outcome:
+                raise OutcomeConflictError(
+                    f"market {outcome.market_ticker!r} already has outcome "
+                    f"{bool(existing.outcome)}; refusing conflicting outcome {outcome.outcome}"
+                )
+            return
+        self._session.add(
             OutcomeRow(
                 market_ticker=outcome.market_ticker,
                 resolved_at=outcome.resolved_at,
@@ -847,13 +1385,51 @@ class InspectionRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
 
-    def list_runs(self, *, limit: int = 50) -> tuple[dict[str, JsonValue], ...]:
-        if limit <= 0:
-            raise ValueError("limit must be positive")
+    def list_runs(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        query: str | None = None,
+        statuses: tuple[RunStatus, ...] | None = None,
+        outcome_available: bool | None = None,
+    ) -> tuple[dict[str, JsonValue], ...]:
+        _validate_page(limit=limit, offset=offset)
+        statement = select(ForecastRunRow).outerjoin(
+            MarketRow,
+            MarketRow.ticker == ForecastRunRow.market_ticker,
+        )
+        normalized_query = query.strip() if query is not None else ""
+        if normalized_query:
+            pattern = f"%{_escape_like(normalized_query)}%"
+            statement = statement.where(
+                or_(
+                    ForecastRunRow.id.ilike(pattern, escape="\\"),
+                    ForecastRunRow.requested_market.ilike(pattern, escape="\\"),
+                    ForecastRunRow.market_ticker.ilike(pattern, escape="\\"),
+                    MarketRow.title.ilike(pattern, escape="\\"),
+                )
+            )
+        if statuses is not None:
+            if not statuses:
+                return ()
+            statement = statement.where(
+                ForecastRunRow.status.in_(status.value for status in statuses)
+            )
+        if outcome_available is not None:
+            outcome_exists = exists().where(
+                OutcomeRow.market_ticker == ForecastRunRow.market_ticker
+            )
+            statement = statement.where(
+                outcome_exists if outcome_available else ~outcome_exists
+            )
         rows = self._session.scalars(
-            select(ForecastRunRow)
-            .order_by(ForecastRunRow.created_at.desc(), ForecastRunRow.id.desc())
+            statement.order_by(
+                ForecastRunRow.created_at.desc(),
+                ForecastRunRow.id.desc(),
+            )
             .limit(limit)
+            .offset(offset)
         )
         return tuple(self._run_summary_payload(run) for run in rows)
 
@@ -862,9 +1438,9 @@ class InspectionRepository:
         market_ticker: str,
         *,
         limit: int = 50,
+        offset: int = 0,
     ) -> tuple[dict[str, JsonValue], ...]:
-        if limit <= 0:
-            raise ValueError("limit must be positive")
+        _validate_page(limit=limit, offset=offset)
         rows = self._session.scalars(
             select(ForecastRunRow)
             .where(
@@ -875,6 +1451,7 @@ class InspectionRepository:
             )
             .order_by(ForecastRunRow.created_at.desc(), ForecastRunRow.id.desc())
             .limit(limit)
+            .offset(offset)
         )
         return tuple(self._run_summary_payload(run) for run in rows)
 
@@ -941,9 +1518,19 @@ class InspectionRepository:
             if run.market_ticker is not None
             else None
         )
-        research_task_count = self._count(ResearchTaskRow.run_id == run_id)
+        research_tasks = self._session.scalars(
+            select(ResearchTaskRow)
+            .where(ResearchTaskRow.run_id == run_id)
+            .order_by(ResearchTaskRow.id)
+        ).all()
+        research_task_count = len(research_tasks)
         research_failure_count = self._count(
-            (ResearchTaskRow.run_id == run_id) & (ResearchTaskRow.status == "failed")
+            (ResearchTaskRow.run_id == run_id)
+            & (ResearchTaskRow.status == ResearchTaskStatus.FAILED.value)
+        )
+        research_degraded_count = self._count(
+            (ResearchTaskRow.run_id == run_id)
+            & (ResearchTaskRow.status == ResearchTaskStatus.DEGRADED.value)
         )
         evaluation_count = self._count(EvaluationRow.run_id == run_id)
         return {
@@ -987,6 +1574,9 @@ class InspectionRepository:
                 _evidence_claim_row_payload(claim, source, fetch)
                 for claim, source, fetch in evidence
             ],
+            "research_tasks": [
+                _research_task_row_payload(task) for task in research_tasks
+            ],
             "tool_calls": [_tool_call_row_payload(row) for row in tool_calls],
             "llm_calls": [_llm_call_row_payload(row) for row in llm_calls],
             "policy_decisions": [_policy_decision_row_payload(row) for row in policy_decisions],
@@ -994,6 +1584,11 @@ class InspectionRepository:
             "counts": {
                 "research_tasks": research_task_count,
                 "research_failures": research_failure_count,
+                "research_degraded": research_degraded_count,
+                "research_incomplete": self._count(
+                    (ResearchTaskRow.run_id == run_id)
+                    & (ResearchTaskRow.status != ResearchTaskStatus.COMPLETED.value)
+                ),
                 "forecasts": len(forecasts),
                 "evidence_claims": len(evidence),
                 "tool_calls": len(tool_calls),
@@ -1083,7 +1678,16 @@ class InspectionRepository:
                 else None
             ),
             "research_failure_count": self._count(
-                (ResearchTaskRow.run_id == run.id) & (ResearchTaskRow.status == "failed")
+                (ResearchTaskRow.run_id == run.id)
+                & (ResearchTaskRow.status == ResearchTaskStatus.FAILED.value)
+            ),
+            "research_degraded_count": self._count(
+                (ResearchTaskRow.run_id == run.id)
+                & (ResearchTaskRow.status == ResearchTaskStatus.DEGRADED.value)
+            ),
+            "research_incomplete_count": self._count(
+                (ResearchTaskRow.run_id == run.id)
+                & (ResearchTaskRow.status != ResearchTaskStatus.COMPLETED.value)
             ),
             "research_task_count": research_task_count,
             "evidence_claim_count": evidence_claim_count,
@@ -1509,6 +2113,46 @@ def _policy_evaluation_from_row(row: PolicyEvaluationRow) -> PolicyDecisionEvalu
     )
 
 
+def _operation_record(row: OperationRow) -> OperationRecord:
+    return OperationRecord(
+        operation_id=row.id,
+        kind=OperationKind(row.kind),
+        status=OperationStatus(row.status),
+        idempotency_key=row.idempotency_key,
+        request=_json_diagnostics(row.request_payload),
+        result=(
+            _json_diagnostics(row.result_payload)
+            if row.result_payload is not None
+            else None
+        ),
+        run_id=row.run_id,
+        current_stage=row.current_stage,
+        created_at=row.created_at,
+        started_at=row.started_at,
+        completed_at=row.completed_at,
+        cancel_requested_at=row.cancel_requested_at,
+        error_type=row.error_type,
+        error_message=row.error_message,
+    )
+
+
+def _operation_event_record(row: OperationEventRow) -> OperationEventRecord:
+    return OperationEventRecord(
+        operation_id=row.operation_id,
+        sequence=row.sequence,
+        event_kind=OperationEventKind(row.event_kind),
+        operation_status=(
+            OperationStatus(row.operation_status)
+            if row.operation_status is not None
+            else None
+        ),
+        stage_name=row.stage_name,
+        stage_status=StageStatus(row.stage_status) if row.stage_status is not None else None,
+        payload=_json_diagnostics(row.payload),
+        created_at=row.created_at,
+    )
+
+
 def _market_row_payload(market: MarketRow | None) -> dict[str, JsonValue] | None:
     if market is None:
         return None
@@ -1536,6 +2180,17 @@ def _stage_row_payload(row: RunStageRow) -> dict[str, JsonValue]:
         "duration_ms": row.duration_ms,
         "error_type": row.error_type,
         "error_message": row.error_message,
+    }
+
+
+def _research_task_row_payload(row: ResearchTaskRow) -> dict[str, JsonValue]:
+    return {
+        "id": row.id,
+        "question": row.question,
+        "tool_policy": _json_value(row.tool_policy),
+        "status": row.status,
+        "coverage": _json_value(row.coverage_json),
+        "result_artifact_hash": row.result_artifact_hash,
     }
 
 
@@ -1733,3 +2388,19 @@ def _json_object(value: object) -> dict[str, object]:
 
 def _json_diagnostics(value: object) -> dict[str, JsonValue]:
     return cast(dict[str, JsonValue], value)
+
+
+def _require_nonempty(label: str, value: str) -> None:
+    if not value.strip():
+        raise ValueError(f"{label} must not be empty")
+
+
+def _validate_page(*, limit: int, offset: int) -> None:
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    if offset < 0:
+        raise ValueError("offset must be nonnegative")
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")

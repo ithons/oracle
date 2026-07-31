@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from oracle.core.types import JsonValue, RunStatus, StageStatus
+from oracle.evaluation.schemas import MarketOutcome
+from oracle.persistence.models import (
+    ForecastRunRow,
+    MarketRow,
+    OperationEventKind,
+    OperationKind,
+    OperationStatus,
+    OutcomeRow,
+)
+from oracle.persistence.repositories import (
+    EvaluationRepository,
+    ForecastRunRepository,
+    InspectionRepository,
+    OperationRepository,
+    OperationStateError,
+    OutcomeConflictError,
+)
+from oracle.persistence.session import create_schema, create_session_factory, session_scope
+
+
+def test_operation_submission_is_idempotent_and_events_are_sequenced() -> None:
+    factory = _session_factory()
+    started_at = datetime(2026, 1, 2, tzinfo=UTC)
+    request: dict[str, JsonValue] = {"market": "KXTEST"}
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        submitted = repository.submit(
+            operation_id="operation-1",
+            kind=OperationKind.FORECAST,
+            idempotency_key="start:KXTEST:1",
+            request=request,
+            created_at=started_at,
+        )
+        repeated = repository.submit(
+            operation_id="ignored-operation-id",
+            kind=OperationKind.FORECAST,
+            idempotency_key="start:KXTEST:1",
+            request=request,
+            created_at=started_at,
+        )
+        with pytest.raises(OperationStateError, match="different operation"):
+            repository.submit(
+                operation_id="operation-2",
+                kind=OperationKind.FORECAST,
+                idempotency_key="start:KXTEST:1",
+                request={"market": "KXOTHER"},
+            )
+
+        claimed = repository.claim_next(started_at=started_at + timedelta(seconds=1))
+        assert claimed is not None
+        repository.record_stage(
+            "operation-1",
+            stage_name="market_ingestion",
+            status=StageStatus.RUNNING,
+            created_at=started_at + timedelta(seconds=2),
+        )
+        repository.record_stage(
+            "operation-1",
+            stage_name="market_ingestion",
+            status=StageStatus.COMPLETED,
+            payload={"ticker": "KXTEST"},
+            created_at=started_at + timedelta(seconds=3),
+        )
+        succeeded = repository.mark_succeeded(
+            "operation-1",
+            result={"run_id": "run-1"},
+            completed_at=started_at + timedelta(seconds=4),
+        )
+        events = repository.list_events("operation-1")
+        resumed_events = repository.list_events("operation-1", after_sequence=2)
+
+        assert submitted.operation_id == repeated.operation_id == "operation-1"
+        assert claimed.status is OperationStatus.RUNNING
+        assert succeeded.status is OperationStatus.SUCCEEDED
+        assert succeeded.result == {"run_id": "run-1"}
+        assert [event.sequence for event in events] == [1, 2, 3, 4, 5]
+        assert [event.event_kind for event in events] == [
+            OperationEventKind.STATUS,
+            OperationEventKind.STATUS,
+            OperationEventKind.STAGE,
+            OperationEventKind.STAGE,
+            OperationEventKind.STATUS,
+        ]
+        assert [event.sequence for event in resumed_events] == [3, 4, 5]
+        succeeded_rows = repository.list_operations(
+            statuses=(OperationStatus.SUCCEEDED,)
+        )
+        assert [operation.operation_id for operation in succeeded_rows] == ["operation-1"]
+        with pytest.raises(OperationStateError, match="expected cancel_requested, running"):
+            repository.mark_failed(
+                "operation-1",
+                error_type="LateFailure",
+                error_message="terminal operations are immutable",
+            )
+
+
+def test_operation_cancellation_is_truthful_for_queued_and_running_work() -> None:
+    factory = _session_factory()
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="queued-operation",
+            kind=OperationKind.REPLAY,
+            idempotency_key="replay:queued",
+            request={"dataset": "sample"},
+        )
+        queued_cancelled = repository.request_cancellation("queued-operation")
+        assert queued_cancelled.status is OperationStatus.CANCELLED
+        assert queued_cancelled.started_at is None
+
+        repository.submit(
+            operation_id="running-operation",
+            kind=OperationKind.EXPERIMENT,
+            idempotency_key="experiment:running",
+            request={"experiment": "edge-audit"},
+        )
+        claimed = repository.claim_next()
+        assert claimed is not None
+        assert claimed.operation_id == "running-operation"
+        repository.submit(
+            operation_id="waiting-operation",
+            kind=OperationKind.OUTCOME_SYNC,
+            idempotency_key="outcomes:waiting",
+            request={},
+        )
+        assert repository.claim_next() is None
+        cancellation_requested = repository.request_cancellation("running-operation")
+        assert cancellation_requested.status is OperationStatus.CANCEL_REQUESTED
+        cancelled = repository.mark_cancelled("running-operation")
+        assert cancelled.status is OperationStatus.CANCELLED
+        repeated = repository.mark_cancelled("running-operation")
+        assert repeated.status is OperationStatus.CANCELLED
+        assert repeated.operation_id == cancelled.operation_id
+        next_claim = repository.claim_next()
+        assert next_claim is not None
+        assert next_claim.operation_id == "waiting-operation"
+
+
+def test_restart_reconciliation_interrupts_active_work_and_linked_run() -> None:
+    factory = _session_factory()
+    interrupted_at = datetime(2026, 1, 2, tzinfo=UTC)
+
+    with session_scope(factory) as session:
+        ForecastRunRepository(session).start_run(
+            run_id="run-1",
+            requested_market="KXTEST",
+            config_hash="c" * 64,
+            started_at=interrupted_at - timedelta(minutes=1),
+        )
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="active-operation",
+            kind=OperationKind.FORECAST,
+            idempotency_key="forecast:active",
+            request={"market": "KXTEST"},
+            run_id="run-1",
+        )
+        repository.claim_next()
+        repository.submit(
+            operation_id="queued-operation",
+            kind=OperationKind.OUTCOME_SYNC,
+            idempotency_key="outcomes:queued",
+            request={},
+        )
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        reconciled = repository.reconcile_interrupted(interrupted_at=interrupted_at)
+        queued = repository.get("queued-operation")
+        active = repository.list_active_operations()
+
+    with session_scope(factory) as session:
+        run = session.get(ForecastRunRow, "run-1")
+        events = OperationRepository(session).list_events("active-operation")
+
+    assert [operation.operation_id for operation in reconciled] == [
+        "active-operation",
+        "queued-operation",
+    ]
+    assert all(
+        operation.status is OperationStatus.INTERRUPTED for operation in reconciled
+    )
+    assert all(operation.error_type == "ProcessInterrupted" for operation in reconciled)
+    assert queued is not None
+    assert queued.status is OperationStatus.INTERRUPTED
+    assert active == ()
+    assert run is not None
+    assert run.status == RunStatus.FAILED.value
+    assert run.error_type == "ProcessInterrupted"
+    assert events[-1].operation_status is OperationStatus.INTERRUPTED
+
+
+def test_outcomes_are_idempotent_but_conflicts_are_rejected() -> None:
+    factory = _session_factory()
+    resolved_at = datetime(2026, 1, 2, tzinfo=UTC)
+
+    with session_scope(factory) as session:
+        session.add(_market("KXTEST", "Target market"))
+        EvaluationRepository(session).save_outcome(
+            MarketOutcome(
+                market_ticker="KXTEST",
+                resolved_at=resolved_at,
+                outcome=True,
+                settlement_payload={"source": "first"},
+            )
+        )
+
+    with session_scope(factory) as session:
+        repository = EvaluationRepository(session)
+        repository.save_outcome(
+            MarketOutcome(
+                market_ticker="KXTEST",
+                resolved_at=resolved_at + timedelta(hours=1),
+                outcome=True,
+                settlement_payload={"source": "duplicate"},
+            )
+        )
+        with pytest.raises(OutcomeConflictError, match="refusing conflicting outcome"):
+            repository.save_outcome(
+                MarketOutcome(
+                    market_ticker="KXTEST",
+                    resolved_at=resolved_at,
+                    outcome=False,
+                )
+            )
+
+    with session_scope(factory) as session:
+        stored = session.get(OutcomeRow, "KXTEST")
+
+    assert stored is not None
+    assert bool(stored.outcome) is True
+    assert stored.settlement_payload == {"source": "first"}
+
+
+def test_inspection_filters_before_paginating() -> None:
+    factory = _session_factory()
+    base_time = datetime(2026, 1, 2, tzinfo=UTC)
+
+    with session_scope(factory) as session:
+        session.add_all(
+            (
+                _market("KXTARGET", "Target question"),
+                _market("KXDECOY", "Different question"),
+                _run("target-run", "KXTARGET", RunStatus.COMPLETED, base_time),
+                _run(
+                    "decoy-run-1",
+                    "KXDECOY",
+                    RunStatus.COMPLETED,
+                    base_time + timedelta(minutes=1),
+                ),
+                _run(
+                    "decoy-run-2",
+                    "KXDECOY",
+                    RunStatus.FAILED,
+                    base_time + timedelta(minutes=2),
+                ),
+            )
+        )
+        EvaluationRepository(session).save_outcome(
+            MarketOutcome(
+                market_ticker="KXTARGET",
+                resolved_at=base_time,
+                outcome=False,
+            )
+        )
+
+    with session_scope(factory) as session:
+        repository = InspectionRepository(session)
+        matching = repository.list_runs(limit=1, query="Target question")
+        failed = repository.list_runs(statuses=(RunStatus.FAILED,))
+        resolved = repository.list_runs(outcome_available=True)
+        second_page = repository.list_runs(limit=1, offset=1)
+
+    assert [run["id"] for run in matching] == ["target-run"]
+    assert [run["id"] for run in failed] == ["decoy-run-2"]
+    assert [run["id"] for run in resolved] == ["target-run"]
+    assert [run["id"] for run in second_page] == ["decoy-run-1"]
+
+
+def _session_factory() -> sessionmaker[Session]:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    return create_session_factory(engine)
+
+
+def _market(ticker: str, title: str) -> MarketRow:
+    return MarketRow(
+        ticker=ticker,
+        event_ticker=None,
+        title=title,
+        rules="Resolves from the official source.",
+        settlement_sources=["Official source"],
+        category="test",
+        close_time=None,
+        expected_expiration_time=None,
+    )
+
+
+def _run(
+    run_id: str,
+    ticker: str,
+    status: RunStatus,
+    created_at: datetime,
+) -> ForecastRunRow:
+    return ForecastRunRow(
+        id=run_id,
+        requested_market=ticker,
+        market_ticker=ticker,
+        status=status.value,
+        config_hash="c" * 64,
+        created_at=created_at,
+        completed_at=created_at if status is not RunStatus.RUNNING else None,
+        error_type="TestFailure" if status is RunStatus.FAILED else None,
+        error_message="failed for test" if status is RunStatus.FAILED else None,
+    )
