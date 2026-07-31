@@ -151,6 +151,7 @@ class FirecrawlScrapeTool:
             "removeBase64Images": True,
             "blockAds": True,
             "proxy": "basic",
+            "parsers": [],
             "storeInCache": True,
         }
         async with _client_context(self._client, timeout_seconds=self._timeout_seconds) as client:
@@ -193,7 +194,6 @@ class FirecrawlScrapeTool:
                 "Firecrawl scrape content was rejected by the blind price quarantine"
             ) from exc
 
-        estimated_credits = _scrape_credit_estimate(metadata)
         return ToolResultPayload(
             documents=(document,),
             raw_output={
@@ -203,7 +203,7 @@ class FirecrawlScrapeTool:
                 "status_code": response.status_code,
                 "source_url": source_url,
                 "final_url": final_url,
-                "estimated_credits": estimated_credits,
+                "estimated_credits": FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
                 "credit_cost_kind": "estimate",
                 "warning": warning,
                 "warning_redacted": warning_redacted,
@@ -439,13 +439,6 @@ def _scrape_metadata(
     _copy_int(metadata, "provider_num_pages", provider_metadata.get("numPages"))
     _copy_int(metadata, "provider_total_pages", provider_metadata.get("totalPages"))
     return metadata
-
-
-def _scrape_credit_estimate(metadata: dict[object, object]) -> int:
-    pages = _optional_nonnegative_int(metadata.get("numPages"))
-    if pages is None or pages < 1:
-        return FIRECRAWL_SCRAPE_CREDIT_ESTIMATE
-    return pages
 
 
 def _validate_public_http_url(value: str) -> str:

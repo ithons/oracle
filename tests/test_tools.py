@@ -389,6 +389,7 @@ async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metada
             "removeBase64Images": True,
             "blockAds": True,
             "proxy": "basic",
+            "parsers": [],
             "storeInCache": True,
         }
         return httpx.Response(
@@ -402,6 +403,7 @@ async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metada
                         "url": "https://example.test/report",
                         "statusCode": 200,
                         "contentType": "text/html",
+                        "numPages": 25,
                         "product": {"price": {"amount": 99}},
                     },
                     "warning": None,
@@ -441,6 +443,7 @@ async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metada
     assert document.publisher == "example.test"
     assert "Result" in document.content
     assert document.metadata["retrieval_kind"] == "page_content"
+    assert document.metadata["provider_num_pages"] == 25
     assert "product" not in document.metadata
     assert result.raw_output["estimated_credits"] == 1
 
