@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Protocol
@@ -14,6 +16,7 @@ from oracle.core.hashing import sha256_bytes, sha256_json
 from oracle.core.types import JsonValue, OracleModel
 from oracle.evaluation.schemas import AgentForecastEvaluation, ForecastEvaluation, MarketOutcome
 from oracle.evaluation.service import evaluate_agent_forecast, evaluate_probability
+from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.schemas import ForecastEstimate
 from oracle.market.ingestion import MarketIngestionService
 from oracle.orchestration.local import (
@@ -28,6 +31,8 @@ from oracle.orchestration.workflow import (
 )
 from oracle.persistence.blob_store import BlobStore
 from oracle.recommendation.schemas import Recommendation
+from oracle.research.quality import ResearchQualityReport, evaluate_research_quality
+from oracle.research.schemas import ResearchPlan
 from oracle.research.source_cache import SourceCache
 
 MAX_REPLAY_SHARD_BYTES = 64 * 1024 * 1024
@@ -145,6 +150,18 @@ class BacktestSummary(OracleModel):
     cases: tuple[BacktestCaseResult, ...]
 
 
+class BacktestProgress(OracleModel):
+    completed_records: int = Field(ge=0)
+    total_records: int = Field(ge=0)
+    case_id: str | None = None
+
+    @model_validator(mode="after")
+    def completed_records_cannot_exceed_total(self) -> BacktestProgress:
+        if self.completed_records > self.total_records:
+            raise ValueError("completed replay records cannot exceed the total")
+        return self
+
+
 class ReplayRunner(Protocol):
     async def run(
         self,
@@ -162,16 +179,42 @@ class DeterministicPipelineReplayRunner:
         *,
         blob_store: BlobStore,
     ) -> ForecastRunResult:
+        replay_time = _replay_time(record)
         ingestion = MarketIngestionService(blob_store=blob_store).ingest_payload(
             raw_market=record.raw_market,
             raw_orderbook=record.raw_orderbook,
+            fetched_at=replay_time,
         )
         return await OracleWorkflow(
             market_client=StaticMarketClient(ingestion.market),
             research_engine=DeterministicResearchEngine(source_cache=SourceCache(blob_store)),
             forecasting_engine=DeterministicForecastingEngine(),
             execution_mode=RunExecutionMode.REPLAY,
+            research_quality_evaluator=_ReplayResearchQualityEvaluator(replay_time),
         ).run(ingestion.market.ticker)
+
+
+class _ReplayResearchQualityEvaluator:
+    def __init__(self, generated_at: datetime) -> None:
+        self._generated_at = generated_at
+
+    def evaluate(
+        self,
+        *,
+        plan: ResearchPlan,
+        evidence: EvidenceGraph,
+    ) -> ResearchQualityReport:
+        return evaluate_research_quality(
+            plan=plan,
+            evidence=evidence,
+            generated_at=self._generated_at,
+        )
+
+
+def _replay_time(record: BacktestInputRecord) -> datetime:
+    if record.as_of is None:
+        return datetime(1970, 1, 1, tzinfo=UTC)
+    return _parse_iso_datetime(record.as_of)
 
 
 @dataclass(frozen=True, slots=True)
@@ -369,6 +412,8 @@ async def run_backtest(
     blob_store: BlobStore,
     dataset: BacktestDatasetMetadata | None = None,
     runner: ReplayRunner | None = None,
+    on_progress: Callable[[BacktestProgress], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> BacktestSummary:
     validation_dataset = BacktestDataset(
         metadata=dataset or _in_memory_dataset_metadata(records),
@@ -381,7 +426,14 @@ async def run_backtest(
 
     replay_runner = runner or DeterministicPipelineReplayRunner()
     cases: list[BacktestCaseResult] = []
+    _report_backtest_progress(
+        on_progress,
+        completed_records=0,
+        total_records=len(records),
+    )
+    _raise_if_replay_cancelled(is_cancelled)
     for index, record in enumerate(records):
+        _raise_if_replay_cancelled(is_cancelled)
         cases.append(
             await _run_case(
                 record,
@@ -390,6 +442,13 @@ async def run_backtest(
                 runner=replay_runner,
             )
         )
+        _report_backtest_progress(
+            on_progress,
+            completed_records=index + 1,
+            total_records=len(records),
+            case_id=record.case_id or f"case-{index + 1}",
+        )
+        _raise_if_replay_cancelled(is_cancelled)
     agent_scores = _agent_scores(cases)
     return BacktestSummary(
         dataset=dataset,
@@ -406,6 +465,29 @@ async def run_backtest(
         agent_scores=agent_scores,
         cases=tuple(cases),
     )
+
+
+def _report_backtest_progress(
+    callback: Callable[[BacktestProgress], None] | None,
+    *,
+    completed_records: int,
+    total_records: int,
+    case_id: str | None = None,
+) -> None:
+    if callback is None:
+        return
+    callback(
+        BacktestProgress(
+            completed_records=completed_records,
+            total_records=total_records,
+            case_id=case_id,
+        )
+    )
+
+
+def _raise_if_replay_cancelled(callback: Callable[[], bool] | None) -> None:
+    if callback is not None and callback():
+        raise asyncio.CancelledError
 
 
 def _load_manifest_dataset(path: Path) -> BacktestDataset:
