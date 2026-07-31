@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import tomllib
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Literal, Protocol, cast
 
-from pydantic import Field
+from pydantic import Field, field_validator, model_validator
 
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, OracleModel, RecommendationAction
+from oracle.market.urls import parse_market_identifier
 from oracle.orchestration.workflow import ForecastRunResult
 from oracle.recommendation.schemas import (
     EdgeAuditRejectionReason,
@@ -19,19 +21,48 @@ from oracle.recommendation.schemas import (
     TradeCandidate,
 )
 
+_MAX_MARKET_LISTING_PAGES = 100
+
 
 class EdgeAuditMarketSpec(OracleModel):
-    ticker: str
-    label: str | None = None
-    domain: str | None = None
-    series_ticker: str | None = None
+    ticker: str = Field(min_length=1, max_length=128)
+    label: str | None = Field(default=None, max_length=200)
+    domain: str | None = Field(default=None, max_length=80)
+    series_ticker: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("ticker")
+    @classmethod
+    def ticker_is_canonical(cls, value: str) -> str:
+        identifier = parse_market_identifier(value)
+        if identifier.source != "ticker" or identifier.ticker != value:
+            raise ValueError("experiment markets require canonical uppercase Kalshi tickers")
+        return value
+
+    @field_validator("series_ticker")
+    @classmethod
+    def series_ticker_is_canonical(cls, value: str | None) -> str | None:
+        if value is not None and (value != value.upper() or not value.isalnum()):
+            raise ValueError("experiment series tickers must be uppercase alphanumeric values")
+        return value
 
 
 class EdgeAuditExperimentConfig(OracleModel):
-    experiment_id: str = "edge_audit_v1"
+    experiment_id: str = Field(default="edge_audit_v1", min_length=1, max_length=100)
     output_dir: Path = Path("data/experiments/edge_audit_v1")
     min_valid_markets: int = Field(default=12, ge=1)
-    markets: tuple[EdgeAuditMarketSpec, ...]
+    markets: tuple[EdgeAuditMarketSpec, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_basket(self) -> EdgeAuditExperimentConfig:
+        tickers = [market.ticker for market in self.markets]
+        duplicates = sorted(
+            ticker for ticker in set(tickers) if tickers.count(ticker) > 1
+        )
+        if duplicates:
+            raise ValueError(
+                f"experiment basket contains duplicate tickers: {', '.join(duplicates)}"
+            )
+        return self
 
 
 class EdgeAuditExperimentRecord(OracleModel):
@@ -60,7 +91,7 @@ class EdgeAuditFailure(OracleModel):
 
 class EdgeAuditExperimentSummary(OracleModel):
     experiment_id: str
-    output_path: Path
+    output_path: Path | None
     valid_records: int
     failures: tuple[EdgeAuditFailure, ...]
     rejection_reason_counts: dict[str, int]
@@ -83,6 +114,54 @@ class MarketListingClient(Protocol):
         raise NotImplementedError
 
 
+class EdgeAuditForecastExecution(OracleModel):
+    run_id: str = Field(min_length=1, max_length=64)
+    created_at: datetime
+    result: ForecastRunResult
+
+    @field_validator("created_at")
+    @classmethod
+    def created_at_is_timezone_aware(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("experiment run timestamps must include a UTC offset")
+        return value
+
+
+class EdgeAuditCompletedMarket(OracleModel):
+    requested: EdgeAuditMarketSpec
+    resolved_ticker: str
+    execution: EdgeAuditForecastExecution
+    record: EdgeAuditExperimentRecord
+
+
+class EdgeAuditProgress(OracleModel):
+    stage: Literal["started", "resolved", "completed", "failed"]
+    market_index: int = Field(ge=1)
+    market_count: int = Field(ge=1)
+    requested_ticker: str
+    resolved_ticker: str | None = None
+    completed_markets: int = Field(ge=0)
+    failed_markets: int = Field(ge=0)
+
+
+class EdgeAuditBasketExecution(OracleModel):
+    completed: tuple[EdgeAuditCompletedMarket, ...]
+    failures: tuple[EdgeAuditFailure, ...]
+
+    @property
+    def records(self) -> tuple[EdgeAuditExperimentRecord, ...]:
+        return tuple(market.record for market in self.completed)
+
+
+class EdgeAuditMarketRunner(Protocol):
+    async def run_market(
+        self,
+        spec: EdgeAuditMarketSpec,
+        resolved_ticker: str,
+    ) -> EdgeAuditForecastExecution:
+        raise NotImplementedError
+
+
 def load_edge_audit_config(path: Path) -> EdgeAuditExperimentConfig:
     with path.open("rb") as file:
         raw = tomllib.load(file)
@@ -93,17 +172,162 @@ async def resolve_edge_audit_ticker(
     spec: EdgeAuditMarketSpec,
     client: MarketListingClient,
 ) -> str:
-    payload = await client.get_markets_payload(
-        status="open",
-        series_ticker=spec.series_ticker,
-        limit=200,
-    )
-    open_tickers = _open_market_tickers(payload)
-    if spec.ticker in open_tickers:
-        return spec.ticker
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    for _ in range(_MAX_MARKET_LISTING_PAGES):
+        payload = await client.get_markets_payload(
+            status="open",
+            series_ticker=spec.series_ticker,
+            limit=200,
+            cursor=cursor,
+        )
+        if spec.ticker in _open_market_tickers(payload):
+            return spec.ticker
+        cursor_value = payload.get("cursor")
+        if cursor_value is None or cursor_value == "":
+            break
+        if not isinstance(cursor_value, str):
+            raise ValueError("market listing returned a malformed pagination cursor")
+        if cursor_value in seen_cursors:
+            raise ValueError("market listing repeated its pagination cursor")
+        seen_cursors.add(cursor_value)
+        cursor = cursor_value
+    else:
+        raise ValueError("market listing exceeded its bounded pagination limit")
     raise ValueError(
         f"configured market is not open: {spec.ticker}; update the experiment basket explicitly"
     )
+
+
+async def run_edge_audit_basket(
+    config: EdgeAuditExperimentConfig,
+    *,
+    listing_client: MarketListingClient,
+    market_runner: EdgeAuditMarketRunner,
+    on_progress: Callable[[EdgeAuditProgress], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+    is_fatal: Callable[[Exception], bool] | None = None,
+    failure_message: Callable[[Exception], str] | None = None,
+    verified_tickers: tuple[str, ...] | None = None,
+) -> EdgeAuditBasketExecution:
+    configured_tickers = tuple(spec.ticker for spec in config.markets)
+    if verified_tickers is not None and verified_tickers != configured_tickers:
+        raise ValueError("verified experiment basket does not match the configured basket")
+    completed: list[EdgeAuditCompletedMarket] = []
+    failures: list[EdgeAuditFailure] = []
+    market_count = len(config.markets)
+    for index, spec in enumerate(config.markets, start=1):
+        _raise_if_cancelled(is_cancelled)
+        _emit_progress(
+            on_progress,
+            stage="started",
+            market_index=index,
+            market_count=market_count,
+            spec=spec,
+            resolved_ticker=None,
+            completed=len(completed),
+            failed=len(failures),
+        )
+        resolved_ticker: str | None = None
+        try:
+            resolved_ticker = (
+                spec.ticker
+                if verified_tickers is not None
+                else await resolve_edge_audit_ticker(spec, listing_client)
+            )
+        except Exception as exc:
+            if is_fatal is not None and is_fatal(exc):
+                raise
+            failures.append(
+                _market_failure(
+                    spec,
+                    resolved_ticker=None,
+                    exc=exc,
+                    failure_message=failure_message,
+                )
+            )
+            _emit_progress(
+                on_progress,
+                stage="failed",
+                market_index=index,
+                market_count=market_count,
+                spec=spec,
+                resolved_ticker=None,
+                completed=len(completed),
+                failed=len(failures),
+            )
+            continue
+
+        _emit_progress(
+            on_progress,
+            stage="resolved",
+            market_index=index,
+            market_count=market_count,
+            spec=spec,
+            resolved_ticker=resolved_ticker,
+            completed=len(completed),
+            failed=len(failures),
+        )
+        _raise_if_cancelled(is_cancelled)
+        try:
+            execution = await market_runner.run_market(spec, resolved_ticker)
+            _raise_if_cancelled(is_cancelled)
+            if execution.result.question.market_ticker != resolved_ticker:
+                raise ValueError(
+                    "experiment runner returned a forecast for "
+                    f"{execution.result.question.market_ticker}, expected {resolved_ticker}"
+                )
+            record = record_from_result(
+                experiment_id=config.experiment_id,
+                requested_ticker=spec.ticker,
+                run_id=execution.run_id,
+                result=execution.result,
+                label=spec.label,
+                domain=spec.domain,
+                created_at=execution.created_at,
+            )
+        except Exception as exc:
+            if is_fatal is not None and is_fatal(exc):
+                raise
+            failures.append(
+                _market_failure(
+                    spec,
+                    resolved_ticker=resolved_ticker,
+                    exc=exc,
+                    failure_message=failure_message,
+                )
+            )
+            _emit_progress(
+                on_progress,
+                stage="failed",
+                market_index=index,
+                market_count=market_count,
+                spec=spec,
+                resolved_ticker=resolved_ticker,
+                completed=len(completed),
+                failed=len(failures),
+            )
+            continue
+
+        completed.append(
+            EdgeAuditCompletedMarket(
+                requested=spec,
+                resolved_ticker=resolved_ticker,
+                execution=execution,
+                record=record,
+            )
+        )
+        _emit_progress(
+            on_progress,
+            stage="completed",
+            market_index=index,
+            market_count=market_count,
+            spec=spec,
+            resolved_ticker=resolved_ticker,
+            completed=len(completed),
+            failed=len(failures),
+        )
+    return EdgeAuditBasketExecution(completed=tuple(completed), failures=tuple(failures))
 
 
 def record_from_result(
@@ -145,7 +369,7 @@ def write_jsonl_record(path: Path, record: EdgeAuditExperimentRecord) -> None:
 def build_experiment_summary(
     *,
     experiment_id: str,
-    output_path: Path,
+    output_path: Path | None,
     records: Sequence[EdgeAuditExperimentRecord],
     failures: Sequence[EdgeAuditFailure],
     min_valid_markets: int,
@@ -188,7 +412,7 @@ def render_edge_audit_table(
         "=" * 21,
         f"Experiment: {summary.experiment_id}",
         f"Records: {summary.valid_records} valid, {len(summary.failures)} failed",
-        f"JSONL: {summary.output_path}",
+        f"JSONL: {summary.output_path}" if summary.output_path is not None else "JSONL: n/a",
         "",
         _table_row([name for name, _ in columns], [width for _, width in columns]),
         _table_row(["-" * width for _, width in columns], [width for _, width in columns]),
@@ -463,3 +687,49 @@ def _shadow_count_lines(counts: dict[str, dict[str, int]]) -> list[str]:
 
 def json_payload(value: object) -> dict[str, JsonValue]:
     return cast(dict[str, JsonValue], json.loads(json.dumps(value, default=str)))
+
+
+def _raise_if_cancelled(is_cancelled: Callable[[], bool] | None) -> None:
+    if is_cancelled is not None and is_cancelled():
+        raise asyncio.CancelledError
+
+
+def _emit_progress(
+    callback: Callable[[EdgeAuditProgress], None] | None,
+    *,
+    stage: Literal["started", "resolved", "completed", "failed"],
+    market_index: int,
+    market_count: int,
+    spec: EdgeAuditMarketSpec,
+    resolved_ticker: str | None,
+    completed: int,
+    failed: int,
+) -> None:
+    if callback is None:
+        return
+    callback(
+        EdgeAuditProgress(
+            stage=stage,
+            market_index=market_index,
+            market_count=market_count,
+            requested_ticker=spec.ticker,
+            resolved_ticker=resolved_ticker,
+            completed_markets=completed,
+            failed_markets=failed,
+        )
+    )
+
+
+def _market_failure(
+    spec: EdgeAuditMarketSpec,
+    *,
+    resolved_ticker: str | None,
+    exc: Exception,
+    failure_message: Callable[[Exception], str] | None,
+) -> EdgeAuditFailure:
+    return EdgeAuditFailure(
+        requested_ticker=spec.ticker,
+        resolved_ticker=resolved_ticker,
+        error_type=type(exc).__name__,
+        message=failure_message(exc) if failure_message is not None else str(exc),
+    )

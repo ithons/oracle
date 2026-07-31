@@ -72,6 +72,27 @@ class FakeListingClient:
         }
 
 
+class PaginatedListingClient:
+    def __init__(self) -> None:
+        self.cursors: list[str | None] = []
+
+    async def get_markets_payload(
+        self,
+        *,
+        status: str | None = None,
+        series_ticker: str | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, JsonValue]:
+        self.cursors.append(cursor)
+        if cursor is None:
+            return {
+                "markets": [{"ticker": "KXSERIES-OTHER"}],
+                "cursor": "next-page",
+            }
+        return {"markets": [{"ticker": "KXSERIES-TARGET"}]}
+
+
 async def test_resolve_edge_audit_ticker_refuses_implicit_replacement() -> None:
     spec = EdgeAuditMarketSpec(
         ticker="KXSERIES-CLOSED",
@@ -91,6 +112,19 @@ async def test_resolve_edge_audit_ticker_keeps_exact_open_market() -> None:
     resolved = await resolve_edge_audit_ticker(spec, FakeListingClient())
 
     assert resolved == "KXSERIES-ALT"
+
+
+async def test_resolve_edge_audit_ticker_checks_bounded_pagination() -> None:
+    client = PaginatedListingClient()
+    spec = EdgeAuditMarketSpec(
+        ticker="KXSERIES-TARGET",
+        series_ticker="KXSERIES",
+    )
+
+    resolved = await resolve_edge_audit_ticker(spec, client)
+
+    assert resolved == spec.ticker
+    assert client.cursors == [None, "next-page"]
 
 
 async def test_edge_audit_record_jsonl_and_table(tmp_path: Path) -> None:

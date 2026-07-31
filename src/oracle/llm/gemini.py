@@ -187,6 +187,7 @@ class VertexGeminiStructuredClient:
         started_monotonic = monotonic()
         payload = self._build_payload(messages=messages, response_model=response_model)
         call_metadata = dict(metadata)
+        call_metadata["provider_thinking_level"] = GEMINI_THINKING_LEVEL
         input_hash = sha256_json(
             {
                 "prompt_name": prompt_name,
