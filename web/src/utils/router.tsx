@@ -136,6 +136,8 @@ export type RouteMatch =
   | { readonly page: "run"; readonly runId: string }
   | { readonly page: "operation"; readonly operationId: string }
   | { readonly page: "system" }
+  | { readonly page: "providers" }
+  | { readonly page: "custody" }
   | { readonly page: "not-found" };
 
 export function matchRoute(pathname: string): RouteMatch {
@@ -162,6 +164,12 @@ export function matchRoute(pathname: string): RouteMatch {
   }
   if (pathname === "/system") {
     return { page: "system" };
+  }
+  if (pathname === "/system/providers") {
+    return { page: "providers" };
+  }
+  if (pathname === "/system/custody") {
+    return { page: "custody" };
   }
   const market = pathname.match(/^\/markets\/([^/]+)$/);
   if (market?.[1] !== undefined) {
@@ -207,6 +215,10 @@ export function routeLabel(route: RouteMatch): string {
       return `Operation ${route.operationId}`;
     case "system":
       return "System readiness";
+    case "providers":
+      return "Provider truth";
+    case "custody":
+      return "Data custody";
     case "not-found":
       return "Page not found";
   }

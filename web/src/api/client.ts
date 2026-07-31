@@ -1,4 +1,7 @@
 import type {
+  BackupCreateResponse,
+  BackupsResponse,
+  CustodyResponse,
   EvaluationCohortListResponse,
   EvaluationTargetKind,
   ExperimentCatalogResponse,
@@ -22,6 +25,12 @@ import type {
   OutcomeStatusListResponse,
   OutcomeSyncRequest,
   OutcomeSyncResponse,
+  ProviderAttemptsResponse,
+  ProviderBreachStatus,
+  ProviderName,
+  ProviderSummaryResponse,
+  ProviderTerminalStatus,
+  ProviderUsageStatus,
   ReadinessResponse,
   ReplayCatalogResponse,
   ReplayPreflightRequest,
@@ -112,6 +121,56 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function getReadiness(signal?: AbortSignal): Promise<ReadinessResponse> {
   return requestJson("/system/readiness", {}, { signal });
+}
+
+export function getProviderSummary(signal?: AbortSignal): Promise<ProviderSummaryResponse> {
+  return requestJson("/providers/summary", {}, { signal });
+}
+
+export interface ProviderAttemptsQuery {
+  readonly provider?: ProviderName | undefined;
+  readonly terminalStatus?: "open" | ProviderTerminalStatus | undefined;
+  readonly usageStatus?: ProviderUsageStatus | undefined;
+  readonly breachStatus?: ProviderBreachStatus | undefined;
+  readonly limit: number;
+  readonly offset: number;
+  readonly snapshotAt?: string | undefined;
+}
+
+export function getProviderAttempts(
+  query: ProviderAttemptsQuery,
+  signal?: AbortSignal,
+): Promise<ProviderAttemptsResponse> {
+  const params = new URLSearchParams({
+    limit: String(query.limit),
+    offset: String(query.offset),
+  });
+  if (query.provider !== undefined) params.set("provider", query.provider);
+  if (query.terminalStatus !== undefined) {
+    params.set("terminal_status", query.terminalStatus);
+  }
+  if (query.usageStatus !== undefined) params.set("usage_status", query.usageStatus);
+  if (query.breachStatus !== undefined) params.set("breach_status", query.breachStatus);
+  if (query.snapshotAt !== undefined) params.set("snapshot_at", query.snapshotAt);
+  return requestJson(`/providers/attempts?${params.toString()}`, {}, { signal });
+}
+
+export function getCustody(signal?: AbortSignal): Promise<CustodyResponse> {
+  return requestJson("/system/custody", {}, { signal });
+}
+
+export function getBackups(signal?: AbortSignal): Promise<BackupsResponse> {
+  return requestJson("/system/backups", {}, { signal });
+}
+
+export function createVerifiedBackup(
+  csrfToken: string,
+): Promise<BackupCreateResponse> {
+  return requestJson(
+    "/system/backups",
+    { method: "POST", body: JSON.stringify({}) },
+    { csrfToken },
+  );
 }
 
 export function preflightForecast(

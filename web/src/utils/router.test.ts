@@ -12,6 +12,8 @@ describe("matchRoute", () => {
     expect(matchRoute("/outcomes/evaluation")).toEqual({ page: "evaluation" });
     expect(matchRoute("/lab/campaigns")).toEqual({ page: "experiments" });
     expect(matchRoute("/system")).toEqual({ page: "system" });
+    expect(matchRoute("/system/providers")).toEqual({ page: "providers" });
+    expect(matchRoute("/system/custody")).toEqual({ page: "custody" });
     expect(matchRoute("/runs/run%2Fone")).toEqual({ page: "run", runId: "run/one" });
     expect(matchRoute("/operations/operation%2Fone")).toEqual({
       page: "operation",
@@ -45,6 +47,8 @@ describe("matchRoute", () => {
 
   it("provides a specific accessible label for static and record routes", () => {
     expect(routeLabel({ page: "operations" })).toBe("Activity");
+    expect(routeLabel({ page: "providers" })).toBe("Provider truth");
+    expect(routeLabel({ page: "custody" })).toBe("Data custody");
     expect(routeLabel({ page: "operation", operationId: "operation-one" })).toBe(
       "Operation operation-one",
     );

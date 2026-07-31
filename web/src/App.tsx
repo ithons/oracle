@@ -1,5 +1,6 @@
 import { AppShell } from "./components/AppShell";
 import { ControlRoomPage } from "./pages/ControlRoomPage";
+import { CustodyPage } from "./pages/CustodyPage";
 import { EvaluationPage } from "./pages/EvaluationPage";
 import { ExperimentsPage } from "./pages/ExperimentsPage";
 import { LedgerPage } from "./pages/LedgerPage";
@@ -9,6 +10,7 @@ import { OperationPage } from "./pages/OperationPage";
 import { OperationsPage } from "./pages/OperationsPage";
 import { OutcomesPage } from "./pages/OutcomesPage";
 import { ReplayLabPage } from "./pages/ReplayLabPage";
+import { ProvidersPage } from "./pages/ProvidersPage";
 import { RunPage } from "./pages/RunPage";
 import { SystemPage } from "./pages/SystemPage";
 import { matchRoute, useRouter } from "./utils/router";
@@ -51,6 +53,12 @@ export default function App() {
       break;
     case "system":
       page = <SystemPage />;
+      break;
+    case "providers":
+      page = <ProvidersPage />;
+      break;
+    case "custody":
+      page = <CustodyPage />;
       break;
     case "not-found":
       page = <NotFoundPage />;

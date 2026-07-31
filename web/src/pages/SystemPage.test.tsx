@@ -3,8 +3,10 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SystemPage } from "./SystemPage";
+import { RouterProvider } from "../utils/router";
 
 afterEach(() => {
+  window.history.replaceState(null, "", "/");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -52,9 +54,15 @@ describe("SystemPage", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    render(<SystemPage />);
+    window.history.replaceState(null, "", "/system");
+    render(
+      <RouterProvider>
+        <SystemPage />
+      </RouterProvider>,
+    );
 
     expect(await screen.findByRole("heading", { name: "System readiness", level: 1 })).toBeVisible();
+    expect(screen.getByRole("navigation", { name: "System sections" })).toBeVisible();
     expect(await screen.findByText("Google credentials")).toBeVisible();
     expect(screen.getByRole("heading", { name: "Effective workspace" })).toBeVisible();
     expect(screen.getByText("/tmp/oracle-workspace")).toBeVisible();

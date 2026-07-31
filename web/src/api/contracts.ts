@@ -54,6 +54,131 @@ export interface ReadinessResponse {
   readonly runtime: SystemContext | null;
 }
 
+export type ProviderName = "vertex" | "firecrawl";
+export type ProviderOperation = "generate_content" | "search" | "scrape";
+export type ProviderTerminalStatus = "succeeded" | "error" | "cancelled" | "crashed";
+export type ProviderUsageStatus = "exact" | "estimated" | "incomplete";
+export type ProviderBreachStatus = "none" | "possible" | "confirmed";
+
+export interface ProviderUsageCounts {
+  readonly exact: number;
+  readonly estimated: number;
+  readonly incomplete: number;
+}
+
+export interface ProviderBreachCounts {
+  readonly possible: number;
+  readonly confirmed: number;
+}
+
+export interface ProviderRequestRange {
+  readonly minimum: number;
+  readonly maximum: number | null;
+}
+
+export interface FirecrawlUsageSummary {
+  readonly reported_credits: number;
+  readonly estimated_credits: number;
+  readonly unresolved_credits_min: number;
+  readonly unresolved_credits_max: number | null;
+}
+
+export interface ProviderSummaryResponse {
+  readonly generated_at: string;
+  readonly total_attempts: number;
+  readonly open_attempts: number;
+  readonly terminal_attempts: number;
+  readonly usage: ProviderUsageCounts;
+  readonly breaches: ProviderBreachCounts;
+  readonly requests: ProviderRequestRange;
+  readonly gemini_total_tokens: number;
+  readonly firecrawl: FirecrawlUsageSummary;
+}
+
+export interface ProviderAttemptSummary {
+  readonly id: string;
+  readonly operation_id: string;
+  readonly run_id: string;
+  readonly provider: ProviderName;
+  readonly model: string | null;
+  readonly provider_operation: ProviderOperation;
+  readonly started_at: string;
+  readonly terminal_status: ProviderTerminalStatus | null;
+  readonly finished_at: string | null;
+  readonly usage_status: ProviderUsageStatus | null;
+  readonly breach_status: ProviderBreachStatus;
+  readonly request_count_min: number;
+  readonly request_count_max: number | null;
+  readonly gemini_total_tokens: number | null;
+  readonly firecrawl_reported_credits: number | null;
+  readonly firecrawl_estimated_credits: number | null;
+  readonly firecrawl_unresolved_credits_min: number | null;
+  readonly firecrawl_unresolved_credits_max: number | null;
+  readonly terminal_error_code: string | null;
+}
+
+export interface ProviderAttemptsResponse {
+  readonly attempts: readonly ProviderAttemptSummary[];
+  readonly total: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly snapshot_at: string;
+}
+
+export type CustodyFindingSeverity = "error" | "warning";
+
+export interface CustodyDatabaseSummary {
+  readonly schema_version: number | null;
+  readonly byte_count: number;
+  readonly table_count: number;
+  readonly row_count: number;
+}
+
+export interface CustodyBlobSummary {
+  readonly artifact_records: number;
+  readonly referenced: number;
+  readonly verified: number;
+  readonly physical: number;
+}
+
+export interface CustodyFinding {
+  readonly code: string;
+  readonly severity: CustodyFindingSeverity;
+  readonly subject: string;
+  readonly detail: string;
+}
+
+export interface CustodyResponse {
+  readonly audited_at: string;
+  readonly database: CustodyDatabaseSummary;
+  readonly blobs: CustodyBlobSummary;
+  readonly integrity_checks: readonly string[];
+  readonly ok: boolean;
+  readonly error_count: number;
+  readonly warning_count: number;
+  readonly findings: readonly CustodyFinding[];
+}
+
+export interface BackupSummary {
+  readonly name: string;
+  readonly created_at: string;
+  readonly archive_byte_count: number;
+  readonly database_sha256: string;
+  readonly database_byte_count: number;
+  readonly artifact_count: number;
+  readonly verified_at: string;
+  readonly audit_ok: boolean;
+}
+
+export interface BackupsResponse {
+  readonly backups: readonly BackupSummary[];
+  readonly total: number;
+}
+
+export interface BackupCreateResponse {
+  readonly backup: BackupSummary;
+}
+
 export interface OperationSummary {
   readonly id: string;
   readonly kind: OperationKind;

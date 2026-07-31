@@ -2,6 +2,7 @@ import { getReadiness } from "../api/client";
 import type { SystemPath } from "../api/contracts";
 import { ErrorState, LoadingState } from "../components/AsyncState";
 import { StatusPill } from "../components/StatusPill";
+import { SystemNavigation } from "../components/SystemNavigation";
 import { useApi, useRevalidationKey } from "../hooks/useApi";
 import { formatDate } from "../utils/format";
 
@@ -11,6 +12,7 @@ export function SystemPage() {
 
   return (
     <>
+      <SystemNavigation />
       <header className="route-header">
         <div>
           <h1>System readiness</h1>

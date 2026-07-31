@@ -59,6 +59,26 @@ describe("AppShell", () => {
     expect(await within(navigation).findByRole("link", { name: /System ready/i })).toBeVisible();
   });
 
+  it("exposes readiness, provider truth, and custody within the System station", async () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(readinessResponse())));
+    window.history.replaceState(null, "", "/system/providers");
+    render(
+      <RouterProvider>
+        <AppShell>
+          <h1>Provider route</h1>
+        </AppShell>
+      </RouterProvider>,
+    );
+
+    const navigation = screen.getByRole("navigation", { name: "Primary navigation" });
+    expect(within(navigation).getByRole("link", { name: "Readiness" })).toBeVisible();
+    expect(within(navigation).getByRole("link", { name: "Provider truth" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(within(navigation).getByRole("link", { name: "Data custody" })).toBeVisible();
+  });
+
   it("replaces legacy locations while preserving query and fragment", () => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(readinessResponse())));
     window.history.replaceState(null, "", "/ledger?offset=25#history");

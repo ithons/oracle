@@ -4,10 +4,12 @@ import {
   acknowledgeOperation,
   ApiError,
   cancelOperation,
+  createVerifiedBackup,
   getEvaluationCohorts,
   getExperimentCatalog,
   getExperimentSummary,
   getMarketRuns,
+  getProviderAttempts,
   getOperations,
   getOutcomeHistory,
   getOutcomeStatuses,
@@ -176,6 +178,43 @@ describe("API client", () => {
     const [, request] = fetchMock.mock.calls[0] ?? [];
     expect(request?.method).toBe("POST");
     expect(new Headers(request?.headers).get("X-CSRF-Token")).toBe("token-123");
+  });
+
+  it("encodes provider receipt filters and protects backup creation", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () =>
+      new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await getProviderAttempts({
+      provider: "firecrawl",
+      terminalStatus: "open",
+      usageStatus: "incomplete",
+      breachStatus: "possible",
+      limit: 25,
+      offset: 50,
+      snapshotAt: "2026-07-31T05:00:00Z",
+    });
+    await createVerifiedBackup("custody-token");
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "/api/v1/providers/attempts?limit=25&offset=50&provider=firecrawl" +
+        "&terminal_status=open&usage_status=incomplete&breach_status=possible" +
+        "&snapshot_at=2026-07-31T05%3A00%3A00Z",
+    );
+    const [backupUrl, backupRequest] = fetchMock.mock.calls[1] ?? [];
+    expect(backupUrl).toBe("/api/v1/system/backups");
+    expect(backupRequest?.method).toBe("POST");
+    expect(JSON.parse(String(backupRequest?.body))).toEqual({});
+    expect(new Headers(backupRequest?.headers).get("Content-Type")).toBe(
+      "application/json",
+    );
+    expect(new Headers(backupRequest?.headers).get("X-CSRF-Token")).toBe(
+      "custody-token",
+    );
   });
 
   it("uses protected operation acknowledgement and retry endpoints", async () => {

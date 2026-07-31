@@ -12,6 +12,9 @@ const OK = new Set([
   "valid",
   "checked",
   "complete",
+  "exact",
+  "sealed",
+  "verified",
 ]);
 const ACTIVE = new Set(["queued", "running", "cancel_requested", "in_progress"]);
 const WARNING = new Set([
@@ -22,6 +25,9 @@ const WARNING = new Set([
   "not_found",
   "stale",
   "incomplete",
+  "estimated",
+  "possible",
+  "open",
 ]);
 const FAULT = new Set([
   "blocked",
@@ -31,6 +37,7 @@ const FAULT = new Set([
   "rejected",
   "fetch_failed",
   "error",
+  "confirmed",
 ]);
 
 export function statusTone(status: string): StatusTone {

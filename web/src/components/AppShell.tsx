@@ -64,7 +64,11 @@ const DESTINATIONS = [
     label: "System",
     href: "/system",
     description: "Verify providers, custody, and readiness.",
-    routes: [{ href: "/system", label: "Readiness" }],
+    routes: [
+      { href: "/system", label: "Readiness" },
+      { href: "/system/providers", label: "Provider truth" },
+      { href: "/system/custody", label: "Data custody" },
+    ],
   },
 ] as const;
 
@@ -236,6 +240,8 @@ function destinationForRoute(route: RouteMatch): DestinationId | null {
     case "experiments":
       return "lab";
     case "system":
+    case "providers":
+    case "custody":
       return "system";
     case "not-found":
       return null;
