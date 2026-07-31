@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -29,15 +30,17 @@ def recommend(
     config: RecommendationConfig | None = None,
     *,
     raw_aggregation: AggregationResult | None = None,
+    data_quality_blocked: bool = False,
+    research_quality: Mapping[str, JsonValue] | None = None,
 ) -> Recommendation:
     config = config or RecommendationConfig()
     decision_time = utc_now()
     edge_set = _edge_set(aggregation, reveal, config, decision_time=decision_time)
     yes = edge_set.yes
     no = edge_set.no
-    action, selected = _production_action(edge_set, config)
+    counterfactual_action, selected = _production_action(edge_set, config)
     shadow_policies = _shadow_policies(
-        production_action=action,
+        production_action=counterfactual_action,
         selected=selected,
         aggregation=aggregation,
         raw_aggregation=raw_aggregation,
@@ -45,12 +48,21 @@ def recommend(
         config=config,
         decision_time=decision_time,
     )
+    action = (
+        RecommendationAction.NO_EDGE if data_quality_blocked else counterfactual_action
+    )
     audit = _edge_audit(
         edge_set,
         action=action,
         config=config,
         reveal=reveal,
         shadow_policies=shadow_policies,
+        forced_rejection_reason=(
+            EdgeAuditRejectionReason.DATA_QUALITY_BLOCKED
+            if data_quality_blocked
+            else None
+        ),
+        forced_blocked_side=selected.side if selected is not None else None,
     )
     diagnostics: dict[str, JsonValue] = {
         "yes_expected_edge": _json_float(yes.expected),
@@ -83,7 +95,17 @@ def recommend(
             if audit.trade_candidate is not None
             else None
         ),
+        "data_quality_blocked": data_quality_blocked,
+        "counterfactual_production": {
+            "action": counterfactual_action.value,
+            "side": selected.side.value if selected is not None else None,
+            "executable_price": selected.executable_price if selected is not None else None,
+            "expected_edge": selected.expected if selected is not None else None,
+            "conservative_edge": selected.conservative if selected is not None else None,
+        },
     }
+    if research_quality is not None:
+        diagnostics["research_quality"] = dict(research_quality)
     if action is RecommendationAction.BUY_YES:
         return Recommendation(
             action=RecommendationAction.BUY_YES,
@@ -519,17 +541,16 @@ def _edge_audit(
     config: RecommendationConfig,
     reveal: MarketReveal,
     shadow_policies: tuple[ShadowPolicyResult, ...],
+    forced_rejection_reason: EdgeAuditRejectionReason | None = None,
+    forced_blocked_side: RecommendationSide | None = None,
 ) -> EdgeAudit:
-    primary_reason = _primary_rejection_reason(
-        edge_set,
-        action=action,
-        config=config,
-        reveal=reveal,
+    primary_reason = forced_rejection_reason or _primary_rejection_reason(
+        edge_set, action=action, config=config, reveal=reveal
     )
     primary_side = (
         None
         if action is not RecommendationAction.NO_EDGE
-        else edge_set.best_by_expected().side
+        else forced_blocked_side or edge_set.best_by_expected().side
     )
     return EdgeAudit(
         primary_rejection_reason=primary_reason,

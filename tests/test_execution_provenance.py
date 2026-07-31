@@ -112,7 +112,7 @@ def test_provenance_migration_removes_legacy_guesses() -> None:
     assert "metadata_json" in columns
 
 
-async def test_live_forecasts_and_critiques_link_exact_llm_calls() -> None:
+async def test_llm_forecasts_and_critiques_link_exact_calls_in_smoke_mode() -> None:
     client = TracingForecastClient()
     result = await OracleWorkflow(
         market_client=_market_client(),
@@ -129,7 +129,7 @@ async def test_live_forecasts_and_critiques_link_exact_llm_calls() -> None:
             ),
         ),
         llm_trace_provider=client,
-        execution_mode=RunExecutionMode.LIVE,
+        execution_mode=RunExecutionMode.SMOKE,
     ).run("KXABC-26DEC31-T1")
 
     engine = create_engine("sqlite+pysqlite:///:memory:")
@@ -151,7 +151,7 @@ async def test_live_forecasts_and_critiques_link_exact_llm_calls() -> None:
         calls = session.scalars(select(LLMCallRow).order_by(LLMCallRow.sequence)).all()
 
     assert run is not None
-    assert run.execution_mode == RunExecutionMode.LIVE.value
+    assert run.execution_mode == RunExecutionMode.SMOKE.value
     assert [row.llm_call_sequence for row in agent_runs] == [1, 3, 4]
     assert all(row.generation_mode == GenerationMode.LLM.value for row in agent_runs)
     assert all(row.model == "gemini-test" for row in agent_runs)

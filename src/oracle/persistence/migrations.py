@@ -128,6 +128,43 @@ def _add_truthful_execution_provenance(connection: Connection) -> None:
     )
 
 
+def _add_research_quality_truth_gate(connection: Connection) -> None:
+    inspector = inspect(connection)
+    table_names = set(inspector.get_table_names())
+    if "forecast_runs" not in table_names:
+        raise SchemaMigrationError("forecast_runs is missing from a version 4 database")
+
+    Base.metadata.tables["research_quality_reports"].create(connection, checkfirst=True)
+
+    if "evidence_claims" in table_names:
+        claim_columns = {
+            str(column["name"]) for column in inspector.get_columns("evidence_claims")
+        }
+        additions = {
+            "supporting_excerpt": "TEXT NOT NULL DEFAULT ''",
+            "excerpt_verified": "INTEGER NOT NULL DEFAULT 0",
+            "provenance_issue": "VARCHAR(32)",
+        }
+        for column_name, definition in additions.items():
+            if column_name not in claim_columns:
+                connection.exec_driver_sql(
+                    f"ALTER TABLE evidence_claims ADD COLUMN {column_name} {definition}"
+                )
+        connection.exec_driver_sql(
+            "CREATE INDEX IF NOT EXISTS ix_evidence_claims_provenance_issue "
+            "ON evidence_claims (provenance_issue)"
+        )
+
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_research_quality_reports_status "
+        "ON research_quality_reports (status)"
+    )
+    connection.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_research_quality_reports_generated_at "
+        "ON research_quality_reports (generated_at)"
+    )
+
+
 MIGRATIONS = (
     Migration(1, "initial_runtime_schema", _create_initial_schema),
     Migration(2, "market_reveal_purpose", _add_market_reveal_purpose),
@@ -137,6 +174,7 @@ MIGRATIONS = (
         _add_durable_operations_and_research_coverage,
     ),
     Migration(4, "truthful_execution_provenance", _add_truthful_execution_provenance),
+    Migration(5, "research_quality_truth_gate", _add_research_quality_truth_gate),
 )
 
 

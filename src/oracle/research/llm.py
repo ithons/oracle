@@ -9,11 +9,17 @@ from oracle.llm.prompts import PromptRegistry
 from oracle.llm.provider import StructuredLLMClient
 from oracle.market.quarantine import assert_price_blind
 from oracle.market.schemas import ForecastQuestion
-from oracle.research.drafts import EvidenceGraphDraft, ResearchPlanDraft, ResearchTaskDraft
+from oracle.research.drafts import (
+    EvidenceClaimDraft,
+    EvidenceGraphDraft,
+    ResearchPlanDraft,
+    ResearchTaskDraft,
+)
 from oracle.research.gathering import ResearchDocumentGatherer
 from oracle.research.planner import contextualized_research_question, expand_tool_domains_for_text
 from oracle.research.schemas import ResearchPlan, ResearchTask
 from oracle.research.source_cache import CachedSourceDocument, SourceCache
+from oracle.research.verification import verify_supporting_excerpt
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.schemas import ToolExecutionResult
 
@@ -135,24 +141,21 @@ class StructuredLLMEvidenceExtractor:
                 "input_hash": rendered.input_hash,
             },
         )
-        graph = EvidenceGraph(
-            claims=tuple(
-                EvidenceClaim(
-                    claim_id=_claim_id(claim.source_id, claim.fetch_id, claim.text),
-                    text=claim.text,
-                    source_id=claim.source_id,
-                    fetch_id=claim.fetch_id,
-                    stance=claim.stance,
-                    confidence=claim.confidence,
-                    credibility=claim.credibility,
-                    recency=claim.recency,
-                    importance=claim.importance,
-                    supports=claim.supports,
-                    contradicts=claim.contradicts,
-                    extracted_at=utc_now(),
+        known_source_ids = {document.source.source_id for document in documents}
+        claims = tuple(
+            claim
+            for claim_draft in draft.claims
+            if (
+                claim := _verified_claim_from_draft(
+                    claim_draft,
+                    documents=documents,
+                    known_source_ids=known_source_ids,
                 )
-                for claim in draft.claims
-            ),
+            )
+            is not None
+        )
+        graph = EvidenceGraph(
+            claims=claims,
             sources=tuple(
                 {document.source.source_id: document.source for document in documents}.values()
             ),
@@ -182,6 +185,39 @@ def _task_from_draft(question: ForecastQuestion, draft: ResearchTaskDraft) -> Re
 def _claim_id(source_id: str, fetch_id: str | None, text: str) -> str:
     fetch_part = fetch_id or ""
     return f"claim_{sha256_text(f'{source_id}:{fetch_part}:{text}')[:24]}"
+
+
+def _verified_claim_from_draft(
+    draft: EvidenceClaimDraft,
+    *,
+    documents: tuple[CachedSourceDocument, ...],
+    known_source_ids: set[str],
+) -> EvidenceClaim | None:
+    verification = verify_supporting_excerpt(
+        source_id=draft.source_id,
+        fetch_id=draft.fetch_id,
+        supporting_excerpt=draft.supporting_excerpt,
+        documents=documents,
+    )
+    if verification.source_id not in known_source_ids:
+        return None
+    return EvidenceClaim(
+        claim_id=_claim_id(verification.source_id, verification.fetch_id, draft.text),
+        text=draft.text,
+        source_id=verification.source_id,
+        fetch_id=verification.fetch_id,
+        supporting_excerpt=draft.supporting_excerpt,
+        excerpt_verified=verification.verified,
+        provenance_issue=verification.provenance_issue,
+        stance=draft.stance,
+        confidence=draft.confidence,
+        credibility=draft.credibility,
+        recency=draft.recency,
+        importance=draft.importance,
+        supports=draft.supports,
+        contradicts=draft.contradicts,
+        extracted_at=utc_now(),
+    )
 
 
 def _json(model: BaseModel) -> str:

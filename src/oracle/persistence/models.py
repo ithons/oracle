@@ -241,12 +241,33 @@ class EvidenceClaimRow(Base):
     source_id: Mapped[str] = mapped_column(ForeignKey("sources.id"), index=True)
     fetch_id: Mapped[str | None] = mapped_column(String(64))
     text: Mapped[str] = mapped_column(Text)
+    supporting_excerpt: Mapped[str] = mapped_column(Text, default="", server_default="")
+    excerpt_verified: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    provenance_issue: Mapped[str | None] = mapped_column(String(32), index=True)
     stance: Mapped[str] = mapped_column(String(32), index=True)
     confidence: Mapped[float] = mapped_column(Float)
     credibility: Mapped[float] = mapped_column(Float)
     recency: Mapped[float] = mapped_column(Float)
     importance: Mapped[float] = mapped_column(Float)
     extracted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class ResearchQualityReportRow(Base):
+    __tablename__ = "research_quality_reports"
+    __table_args__ = (
+        CheckConstraint("version > 0", name="ck_research_quality_version_positive"),
+        CheckConstraint(
+            "status IN ('PASS', 'DEGRADED', 'FAIL')",
+            name="ck_research_quality_status",
+        ),
+    )
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    issues_json: Mapped[list[dict[str, object]]] = mapped_column(JSON, default=list)
+    metrics_json: Mapped[dict[str, object]] = mapped_column(JSON)
+    generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class EvidenceEdgeRow(Base):

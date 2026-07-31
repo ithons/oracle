@@ -22,6 +22,12 @@ class EvidenceEdgeType(StrEnum):
     DUPLICATES = "duplicates"
 
 
+class ClaimProvenanceIssue(StrEnum):
+    MISSING_FETCH = "missing_fetch"
+    UNKNOWN_FETCH = "unknown_fetch"
+    SOURCE_FETCH_MISMATCH = "source_fetch_mismatch"
+
+
 class ResearchTaskStatus(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
@@ -98,6 +104,9 @@ class EvidenceClaim(OracleModel):
     text: str
     source_id: str
     fetch_id: str | None = None
+    supporting_excerpt: str = Field(default="", max_length=500)
+    excerpt_verified: bool = False
+    provenance_issue: ClaimProvenanceIssue | None = None
     stance: EvidenceStance
     confidence: Probability
     credibility: Probability
@@ -106,6 +115,16 @@ class EvidenceClaim(OracleModel):
     supports: tuple[str, ...] = ()
     contradicts: tuple[str, ...] = ()
     extracted_at: datetime
+
+    @model_validator(mode="after")
+    def verified_excerpt_requires_exact_provenance(self) -> EvidenceClaim:
+        if self.excerpt_verified and not self.supporting_excerpt:
+            raise ValueError("verified evidence claims require a supporting excerpt")
+        if self.excerpt_verified and self.fetch_id is None:
+            raise ValueError("verified evidence claims require a fetch ID")
+        if self.excerpt_verified and self.provenance_issue is not None:
+            raise ValueError("verified evidence claims cannot have a provenance issue")
+        return self
 
 
 class EvidenceEdge(OracleModel):

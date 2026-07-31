@@ -9,7 +9,7 @@ from typing import Protocol, TypeVar, cast, runtime_checkable
 from oracle.aggregation.aggregator import AggregatorConfig, aggregate_forecasts
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.time import utc_now
-from oracle.core.types import ForecastPhase, OracleModel
+from oracle.core.types import ForecastPhase, JsonValue, OracleModel
 from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.schemas import Critique, ForecastEstimate
 from oracle.llm.provider import LLMCallRecord, LLMTraceProvider
@@ -20,6 +20,12 @@ from oracle.market.urls import parse_market_identifier
 from oracle.observability.telemetry import StageTelemetryEvent, TelemetrySink
 from oracle.recommendation.engine import recommend
 from oracle.recommendation.schemas import MarketReveal, Recommendation, RecommendationConfig
+from oracle.research.quality import (
+    DeterministicResearchQualityEvaluator,
+    ResearchQualityReport,
+    ResearchQualityStatus,
+    missing_research_quality_report,
+)
 from oracle.research.schemas import ResearchPlan
 from oracle.tools.schemas import ToolExecutionResult
 
@@ -39,6 +45,16 @@ class ResearchEngine(Protocol):
         raise NotImplementedError
 
     async def gather(self, plan: ResearchPlan) -> EvidenceGraph:
+        raise NotImplementedError
+
+
+class ResearchQualityEvaluator(Protocol):
+    def evaluate(
+        self,
+        *,
+        plan: ResearchPlan,
+        evidence: EvidenceGraph,
+    ) -> ResearchQualityReport | None:
         raise NotImplementedError
 
 
@@ -90,11 +106,19 @@ class RunExecutionMode(StrEnum):
     EXPERIMENT = "experiment"
 
 
+class ResearchQualityGateError(RuntimeError):
+    def __init__(self, report: ResearchQualityReport) -> None:
+        self.report = report
+        codes = ", ".join(issue.code.value for issue in report.issues)
+        super().__init__(f"live research quality gate failed: {codes}")
+
+
 class ForecastRunCheckpoint(OracleModel):
     execution_mode: RunExecutionMode = RunExecutionMode.UNSPECIFIED
     question: ForecastQuestion | None = None
     research_plan: ResearchPlan | None = None
     evidence: EvidenceGraph | None = None
+    research_quality: ResearchQualityReport | None = None
     tool_results: tuple[ToolExecutionResult, ...] = ()
     blind_forecasts: tuple[ForecastEstimate, ...] | None = None
     critiques: tuple[Critique, ...] | None = None
@@ -112,6 +136,7 @@ class ForecastRunResult(OracleModel):
     question: ForecastQuestion
     research_plan: ResearchPlan
     evidence: EvidenceGraph
+    research_quality: ResearchQualityReport
     tool_results: tuple[ToolExecutionResult, ...] = ()
     blind_forecasts: tuple[ForecastEstimate, ...]
     critiques: tuple[Critique, ...]
@@ -143,6 +168,7 @@ class OracleWorkflow:
         telemetry_sink: TelemetrySink | None = None,
         llm_trace_provider: LLMTraceProvider | None = None,
         execution_mode: RunExecutionMode = RunExecutionMode.UNSPECIFIED,
+        research_quality_evaluator: ResearchQualityEvaluator | None = None,
     ) -> None:
         self._market_client = market_client
         self._research_engine = research_engine
@@ -153,6 +179,9 @@ class OracleWorkflow:
         self._telemetry_sink = telemetry_sink
         self._llm_trace_provider = llm_trace_provider
         self._execution_mode = execution_mode
+        self._research_quality_evaluator = (
+            research_quality_evaluator or DeterministicResearchQualityEvaluator()
+        )
         self._stage_events: list[StageTelemetryEvent] = []
         self._checkpoint = ForecastRunCheckpoint(execution_mode=execution_mode)
         self._llm_call_offset = 0
@@ -209,6 +238,11 @@ class OracleWorkflow:
             raise
         tool_results = _tool_results_for(self._research_engine)
         self._update_checkpoint(evidence=evidence, tool_results=tool_results)
+        research_quality = self._run_sync_stage(
+            "research_quality_gate",
+            ticker,
+            lambda: self._evaluate_research_quality(research_plan, evidence),
+        )
         blind_forecasts = await self._run_async_stage(
             "blind_forecasting",
             ticker,
@@ -281,6 +315,13 @@ class OracleWorkflow:
                 recommendation_reveal,
                 self._recommendation_config,
                 raw_aggregation=raw_aggregation,
+                data_quality_blocked=(
+                    self._execution_mode is RunExecutionMode.LIVE
+                    and research_quality.status is ResearchQualityStatus.DEGRADED
+                ),
+                research_quality=cast(
+                    dict[str, JsonValue], research_quality.model_dump(mode="json")
+                ),
             ),
         )
         self._update_checkpoint(recommendation=final_recommendation)
@@ -289,6 +330,7 @@ class OracleWorkflow:
             question=question,
             research_plan=research_plan,
             evidence=evidence,
+            research_quality=research_quality,
             tool_results=tool_results,
             blind_forecasts=blind_forecasts,
             critiques=critiques,
@@ -302,6 +344,22 @@ class OracleWorkflow:
             stage_events=tuple(self._stage_events),
             llm_calls=self.llm_calls,
         )
+
+    def _evaluate_research_quality(
+        self,
+        plan: ResearchPlan,
+        evidence: EvidenceGraph,
+    ) -> ResearchQualityReport:
+        report = self._research_quality_evaluator.evaluate(plan=plan, evidence=evidence)
+        if report is None:
+            report = missing_research_quality_report(plan=plan, evidence=evidence)
+        self._update_checkpoint(research_quality=report)
+        if (
+            self._execution_mode is RunExecutionMode.LIVE
+            and report.status is ResearchQualityStatus.FAIL
+        ):
+            raise ResearchQualityGateError(report)
+        return report
 
     def _update_checkpoint(self, **updates: object) -> None:
         self._checkpoint = self._checkpoint.model_copy(update=updates)

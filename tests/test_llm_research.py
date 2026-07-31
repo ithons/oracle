@@ -70,6 +70,7 @@ async def test_structured_llm_research_engine_plans_extracts_and_tracks_tools(
     assert plan.tasks[0].tool_domains == ("web", "news")
     assert graph.claims[0].text == "The cached source contains direct current evidence."
     assert graph.claims[0].stance is EvidenceStance.SUPPORTS
+    assert graph.claims[0].excerpt_verified
     assert graph.sources
     assert graph.research_coverage is not None
     assert graph.research_coverage.degraded
@@ -128,6 +129,9 @@ class FakeResearchLLMClient:
                             text="The cached source contains direct current evidence.",
                             source_id=source_id,
                             fetch_id=fetch_id,
+                            supporting_excerpt=(
+                                "Research task pending live tool integration:"
+                            ),
                             stance=EvidenceStance.SUPPORTS,
                             confidence=0.74,
                             credibility=0.66,

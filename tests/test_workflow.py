@@ -84,6 +84,7 @@ async def test_workflow_emits_stage_telemetry() -> None:
         "question_compilation",
         "research_planning",
         "evidence_gathering",
+        "research_quality_gate",
         "blind_forecasting",
         "peer_critique",
         "blind_revision",

@@ -64,6 +64,7 @@ from oracle.persistence.models import (
     PolicyDecisionRow,
     PolicyEvaluationRow,
     RecommendationRow,
+    ResearchQualityReportRow,
     ResearchTaskRow,
     RunStageRow,
     SourceFetchRow,
@@ -78,6 +79,7 @@ from oracle.recommendation.schemas import (
     ShadowPolicyResult,
     TradeCandidate,
 )
+from oracle.research.quality import ResearchQualityReport
 from oracle.research.schemas import ResearchPlan
 from oracle.tools.schemas import ToolExecutionResult
 
@@ -888,6 +890,8 @@ class ForecastRunRepository:
             self._save_research_plan(run_id, checkpoint.research_plan, coverage)
         if checkpoint.evidence is not None:
             self._save_evidence(run_id, checkpoint.evidence)
+        if checkpoint.research_quality is not None:
+            self._save_research_quality_report(run_id, checkpoint.research_quality)
         self._save_tool_results(run_id, checkpoint.tool_results)
         if checkpoint.blind_forecasts is not None:
             self._save_forecasts(run_id, checkpoint.blind_forecasts)
@@ -995,6 +999,13 @@ class ForecastRunRepository:
                     source_id=claim.source_id,
                     fetch_id=claim.fetch_id,
                     text=claim.text,
+                    supporting_excerpt=claim.supporting_excerpt,
+                    excerpt_verified=int(claim.excerpt_verified),
+                    provenance_issue=(
+                        claim.provenance_issue.value
+                        if claim.provenance_issue is not None
+                        else None
+                    ),
                     stance=claim.stance.value,
                     confidence=claim.confidence,
                     credibility=claim.credibility,
@@ -1014,6 +1025,30 @@ class ForecastRunRepository:
                     confidence=edge.confidence,
                 )
             )
+
+    def _save_research_quality_report(
+        self,
+        run_id: str,
+        report: ResearchQualityReport,
+    ) -> None:
+        pending = any(
+            isinstance(row, ResearchQualityReportRow) and row.run_id == run_id
+            for row in self._session.new
+        )
+        if pending or self._session.get(ResearchQualityReportRow, run_id) is not None:
+            raise ValueError(f"research quality report already exists for run {run_id!r}")
+        self._session.add(
+            ResearchQualityReportRow(
+                run_id=run_id,
+                version=report.version,
+                status=report.status.value,
+                issues_json=[
+                    _json_object(issue.model_dump(mode="json")) for issue in report.issues
+                ],
+                metrics_json=_json_object(report.metrics.model_dump(mode="json")),
+                generated_at=report.generated_at,
+            )
+        )
 
     def _save_tool_results(
         self,
@@ -1675,6 +1710,7 @@ class InspectionRepository:
             .where(RecommendationRow.run_id == run_id)
             .order_by(RecommendationRow.id.desc())
         )
+        research_quality = self._session.get(ResearchQualityReportRow, run_id)
         market_reveals = self._session.scalars(
             select(MarketRevealRow)
             .where(MarketRevealRow.run_id == run_id)
@@ -1778,6 +1814,11 @@ class InspectionRepository:
             "recommendation": (
                 _recommendation_row_payload(recommendation) if recommendation is not None else None
             ),
+            "research_quality": (
+                _research_quality_row_payload(research_quality)
+                if research_quality is not None
+                else None
+            ),
             "market_reveals": [_market_reveal_row_payload(row) for row in market_reveals],
             "forecasts": [_forecast_row_payload(row) for row in forecasts],
             "evidence_claims": [
@@ -1858,6 +1899,7 @@ class InspectionRepository:
             .where(RecommendationRow.run_id == run.id)
             .order_by(RecommendationRow.id.desc())
         )
+        research_quality = self._session.get(ResearchQualityReportRow, run.id)
         outcome = (
             self._session.get(OutcomeRow, run.market_ticker)
             if run.market_ticker is not None
@@ -1889,6 +1931,9 @@ class InspectionRepository:
                 _recommendation_rejection_reason(recommendation)
                 if recommendation is not None
                 else None
+            ),
+            "research_quality_status": (
+                research_quality.status if research_quality is not None else None
             ),
             "research_failure_count": self._count(
                 (ResearchTaskRow.run_id == run.id)
@@ -1951,6 +1996,7 @@ def _checkpoint_from_result(result: ForecastRunResult) -> ForecastRunCheckpoint:
         question=result.question,
         research_plan=result.research_plan,
         evidence=result.evidence,
+        research_quality=result.research_quality,
         tool_results=result.tool_results,
         blind_forecasts=result.blind_forecasts,
         critiques=result.critiques,
@@ -1978,6 +2024,8 @@ def _checkpoint_output_hashes(
         outputs["research_planning"] = checkpoint.research_plan.model_dump(mode="json")
     if checkpoint.evidence is not None:
         outputs["evidence_gathering"] = checkpoint.evidence.model_dump(mode="json")
+    if checkpoint.research_quality is not None:
+        outputs["research_quality_gate"] = checkpoint.research_quality.model_dump(mode="json")
     if checkpoint.blind_forecasts is not None:
         outputs["blind_forecasting"] = [
             forecast.model_dump(mode="json") for forecast in checkpoint.blind_forecasts
@@ -2498,6 +2546,9 @@ def _evidence_claim_row_payload(
         "source_id": claim.source_id,
         "fetch_id": claim.fetch_id,
         "text": claim.text,
+        "supporting_excerpt": claim.supporting_excerpt,
+        "excerpt_verified": bool(claim.excerpt_verified),
+        "provenance_issue": claim.provenance_issue,
         "stance": claim.stance,
         "confidence": claim.confidence,
         "credibility": claim.credibility,
@@ -2506,6 +2557,18 @@ def _evidence_claim_row_payload(
         "extracted_at": _iso_or_none(claim.extracted_at),
         "source": _source_row_payload(source),
         "fetch": _source_fetch_row_payload(fetch) if fetch is not None else None,
+    }
+
+
+def _research_quality_row_payload(
+    row: ResearchQualityReportRow,
+) -> dict[str, JsonValue]:
+    return {
+        "version": row.version,
+        "status": row.status,
+        "issues": _json_value(row.issues_json),
+        "metrics": _json_value(row.metrics_json),
+        "generated_at": _iso_or_none(row.generated_at),
     }
 
 

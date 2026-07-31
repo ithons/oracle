@@ -23,6 +23,29 @@ def test_deterministic_research_planner_includes_question_domain_tags() -> None:
     assert all("weather" in task.tool_domains for task in plan.tasks)
 
 
+def test_deterministic_base_rate_research_does_not_require_freshness() -> None:
+    plan = DeterministicResearchPlanner().plan(
+        ForecastQuestion(
+            market_ticker="KXABC-26DEC31-T1",
+            title="Will the event happen?",
+            proposition="Will the event happen?",
+            resolution_criteria="Resolves from the official event record.",
+            settlement_sources=("Official record",),
+        )
+    )
+
+    freshness_by_key = {
+        task.dedup_key.rsplit(":", maxsplit=1)[-1]: task.freshness_required
+        for task in plan.tasks
+    }
+    assert freshness_by_key["base_rates"] is False
+    assert all(
+        required
+        for key, required in freshness_by_key.items()
+        if key != "base_rates"
+    )
+
+
 def test_deterministic_research_planner_infers_specialized_domains() -> None:
     plan = DeterministicResearchPlanner().plan(
         ForecastQuestion(

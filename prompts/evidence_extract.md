@@ -1,13 +1,15 @@
 ---
 name: evidence_extract
-version: 2
+version: 3
 ---
 You are extracting structured evidence claims from cached source documents.
 
 Current date: {current_date}
 
 Use only the source documents, source metadata, fetch metadata, and research plan below.
-Every important claim must reference source_id and fetch_id when available.
+Every claim must include the exact source_id and fetch_id shown in the inputs.
+Every claim must include a non-empty supporting_excerpt of at most 500 characters copied
+verbatim from that fetch's document content. Do not paraphrase, repair, or invent excerpts.
 Prefer concise factual claims over broad summaries.
 Extract distinct decision-relevant claims, not just one summary per source. When sources support it, include claims about current status, base rates, eligibility, competitors, schedule, and counterevidence.
 Assess recency relative to the current date.

@@ -11,6 +11,7 @@ from oracle.evidence.schemas import (
 from oracle.market.quarantine import assert_price_blind
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 from oracle.research.source_cache import CachedSourceDocument
+from oracle.research.verification import verify_supporting_excerpt
 
 
 class DeterministicEvidenceExtractor:
@@ -26,12 +27,22 @@ class DeterministicEvidenceExtractor:
         for task in plan.tasks:
             for cached in _documents_for_task(task, documents):
                 claim_text = _claim_text(task, cached)
+                supporting_excerpt = _first_content_line(cached.document.content)
+                verification = verify_supporting_excerpt(
+                    source_id=cached.source.source_id,
+                    fetch_id=cached.fetch.fetch_id,
+                    supporting_excerpt=supporting_excerpt,
+                    documents=documents,
+                )
                 claims.append(
                     EvidenceClaim(
                         claim_id=_claim_id(task.task_id, cached.fetch.fetch_id, claim_text),
                         text=claim_text,
-                        source_id=cached.source.source_id,
-                        fetch_id=cached.fetch.fetch_id,
+                        source_id=verification.source_id,
+                        fetch_id=verification.fetch_id,
+                        supporting_excerpt=supporting_excerpt,
+                        excerpt_verified=verification.verified,
+                        provenance_issue=verification.provenance_issue,
                         stance=_stance_for_task(task),
                         confidence=min(0.85, max(0.2, cached.source.credibility * 0.8)),
                         credibility=cached.source.credibility,

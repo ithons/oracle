@@ -23,7 +23,8 @@ class ResearchPlanDraft(OracleModel):
 class EvidenceClaimDraft(OracleModel):
     text: str
     source_id: str
-    fetch_id: str | None = None
+    fetch_id: str
+    supporting_excerpt: str = Field(min_length=1, max_length=500)
     stance: EvidenceStance
     confidence: Probability
     credibility: Probability

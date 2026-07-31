@@ -19,7 +19,11 @@ from oracle.orchestration.local import (
     DeterministicResearchEngine,
     StaticMarketClient,
 )
-from oracle.orchestration.workflow import OracleWorkflow
+from oracle.orchestration.workflow import (
+    ForecastRunCheckpoint,
+    OracleWorkflow,
+    RunExecutionMode,
+)
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.migrations import SchemaMigrationError
 from oracle.persistence.models import (
@@ -36,6 +40,7 @@ from oracle.persistence.models import (
     MarketSnapshotRow,
     PolicyDecisionRow,
     RecommendationRow,
+    ResearchQualityReportRow,
     ResearchTaskRow,
     RunStageRow,
     SourceFetchRow,
@@ -56,6 +61,13 @@ from oracle.persistence.session import (
     session_scope,
 )
 from oracle.recommendation.schemas import MarketReveal
+from oracle.research.quality import (
+    ResearchQualityIssue,
+    ResearchQualityIssueCode,
+    ResearchQualityMetrics,
+    ResearchQualityReport,
+    ResearchQualityStatus,
+)
 from oracle.research.source_cache import SourceCache
 from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
@@ -93,6 +105,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (2, "market_reveal_purpose"),
         (3, "durable_operations_and_research_coverage"),
         (4, "truthful_execution_provenance"),
+        (5, "research_quality_truth_gate"),
     ]
     assert [row.version for row in first] == list(range(1, len(first) + 1))
 
@@ -160,6 +173,59 @@ def test_create_schema_migrates_existing_market_reveals_to_forecast_purpose() ->
     assert "coverage_json" in research_columns
 
 
+def test_create_schema_adds_research_quality_truth_columns_to_version_four() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, name VARCHAR(128) NOT NULL UNIQUE, "
+            "applied_at DATETIME NOT NULL)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO schema_migrations VALUES "
+            "(1, 'initial_runtime_schema', '2026-01-01'), "
+            "(2, 'market_reveal_purpose', '2026-01-01'), "
+            "(3, 'durable_operations_and_research_coverage', '2026-01-01'), "
+            "(4, 'truthful_execution_provenance', '2026-01-01')"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE forecast_runs (id VARCHAR(64) PRIMARY KEY)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE evidence_claims ("
+            "run_id VARCHAR(64) NOT NULL, id VARCHAR(64) NOT NULL, text TEXT NOT NULL, "
+            "PRIMARY KEY (run_id, id))"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO evidence_claims VALUES ('run-1', 'claim-1', 'legacy claim')"
+        )
+
+    create_schema(engine)
+    create_schema(engine)
+
+    with engine.connect() as connection:
+        claim_columns = {
+            column["name"] for column in inspect(connection).get_columns("evidence_claims")
+        }
+        migrated_claim = connection.exec_driver_sql(
+            "SELECT supporting_excerpt, excerpt_verified, provenance_issue "
+            "FROM evidence_claims WHERE id = 'claim-1'"
+        ).one()
+        migration_name = connection.exec_driver_sql(
+            "SELECT name FROM schema_migrations WHERE version = 5"
+        ).scalar_one()
+        table_names = set(inspect(connection).get_table_names())
+
+    assert {
+        "supporting_excerpt",
+        "excerpt_verified",
+        "provenance_issue",
+    } <= claim_columns
+    assert tuple(migrated_claim) == ("", 0, None)
+    assert "research_quality_reports" in table_names
+    assert migration_name == "research_quality_truth_gate"
+
+
 def test_create_schema_rejects_unversioned_nonempty_database() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     with engine.begin() as connection:
@@ -178,6 +244,73 @@ def test_sqlite_foreign_keys_are_enabled_on_each_connection(tmp_path: Path) -> N
     engine.dispose()
     with engine.connect() as second:
         assert second.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+
+
+def test_repository_persists_research_quality_from_failed_checkpoint() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    generated_at = utc_now()
+    report = ResearchQualityReport(
+        status=ResearchQualityStatus.DEGRADED,
+        issues=(
+            ResearchQualityIssue(
+                code=ResearchQualityIssueCode.INSUFFICIENT_PUBLISHER_DIVERSITY,
+                severity=ResearchQualityStatus.DEGRADED,
+                detail="Only one independent publisher was available.",
+            ),
+        ),
+        metrics=ResearchQualityMetrics(
+            task_count=2,
+            covered_task_count=2,
+            claim_count=2,
+            verified_claim_count=2,
+            eligible_claim_count=2,
+            independent_publisher_count=1,
+        ),
+        generated_at=generated_at,
+    )
+
+    with session_scope(factory) as session:
+        repository = ForecastRunRepository(session)
+        repository.start_run(
+            run_id="quality-checkpoint",
+            requested_market="KXABC-26DEC31-T1",
+            config_hash=sha256_json({"test": True}),
+            started_at=generated_at,
+            execution_mode=RunExecutionMode.SMOKE,
+        )
+        repository.mark_failed(
+            run_id="quality-checkpoint",
+            failed_at=generated_at,
+            error_type="ExpectedFailure",
+            error_message="test failure after quality evaluation",
+            checkpoint=ForecastRunCheckpoint(
+                execution_mode=RunExecutionMode.SMOKE,
+                research_quality=report,
+            ),
+        )
+
+    with session_scope(factory) as session:
+        row = session.get(ResearchQualityReportRow, "quality-checkpoint")
+        inspection = InspectionRepository(session)
+        detail = inspection.get_run_detail("quality-checkpoint")
+        summary = inspection.list_runs()[0]
+
+    assert row is not None
+    assert row.version == 1
+    assert row.status == ResearchQualityStatus.DEGRADED.value
+    assert row.issues_json[0]["code"] == "INSUFFICIENT_PUBLISHER_DIVERSITY"
+    assert row.metrics_json == report.metrics.model_dump(mode="json")
+    assert detail is not None
+    assert detail["research_quality"] == {
+        "version": 1,
+        "status": "DEGRADED",
+        "issues": report.model_dump(mode="json")["issues"],
+        "metrics": report.metrics.model_dump(mode="json"),
+        "generated_at": row.generated_at.isoformat(),
+    }
+    assert summary["research_quality_status"] == "DEGRADED"
 
 
 async def test_repository_persists_workflow_result() -> None:
@@ -214,6 +347,11 @@ async def test_repository_persists_workflow_result() -> None:
         research_tasks = session.scalars(
             select(ResearchTaskRow).order_by(ResearchTaskRow.id)
         ).all()
+        quality = session.get(ResearchQualityReportRow, run_id)
+        evidence_claims = session.scalars(
+            select(EvidenceClaimRow).where(EvidenceClaimRow.run_id == run_id)
+        ).all()
+        detail = InspectionRepository(session).get_run_detail(run_id)
 
     assert run is not None
     assert run.market_ticker == "KXABC-26DEC31-T1"
@@ -233,6 +371,30 @@ async def test_repository_persists_workflow_result() -> None:
         task.task_id: task.status.value for task in coverage.tasks
     }
     assert {task.id: task.coverage_json for task in research_tasks} == expected_coverage
+    assert quality is not None
+    assert quality.status == result.research_quality.status.value
+    assert quality.metrics_json == result.research_quality.metrics.model_dump(mode="json")
+    claims_by_id = {claim.claim_id: claim for claim in result.evidence.claims}
+    assert {
+        claim.id: (
+            claim.supporting_excerpt,
+            bool(claim.excerpt_verified),
+            claim.provenance_issue,
+        )
+        for claim in evidence_claims
+    } == {
+        claim_id: (
+            claim.supporting_excerpt,
+            claim.excerpt_verified,
+            claim.provenance_issue.value if claim.provenance_issue is not None else None,
+        )
+        for claim_id, claim in claims_by_id.items()
+    }
+    assert detail is not None
+    detail_claims = cast(list[dict[str, JsonValue]], detail["evidence_claims"])
+    assert all("supporting_excerpt" in claim for claim in detail_claims)
+    assert all("excerpt_verified" in claim for claim in detail_claims)
+    assert all("provenance_issue" in claim for claim in detail_claims)
 
 
 async def test_repository_persists_decision_reveal_timestamp_and_selected_fee() -> None:

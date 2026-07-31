@@ -122,6 +122,7 @@ class DeterministicResearchPlanner:
                 question=_task_question(text, question),
                 priority=priority,
                 tool_domains=tool_domains,
+                freshness_required=key != "base_rates",
                 dedup_key=f"{question.market_ticker}:{key}",
             )
             for key, priority, text in task_texts
