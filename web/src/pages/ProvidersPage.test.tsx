@@ -1,7 +1,8 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { ProviderAttemptSummary, ProviderAttemptsResponse } from "../api/contracts";
 import { RouterProvider } from "../utils/router";
 import { ProvidersPage } from "./ProvidersPage";
 
@@ -104,6 +105,47 @@ describe("ProvidersPage", () => {
     expect(screen.getByRole("button", { name: "Clear all filters" })).toBeVisible();
   });
 
+  it("distinguishes requested, served, pending, and unavailable Vertex models", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockImplementation(async (input) => {
+        if (String(input) === "/api/v1/providers/summary") {
+          return jsonResponse(providerSummary());
+        }
+        return jsonResponse(vertexAttempts());
+      }),
+    );
+    window.history.replaceState(null, "", "/system/providers");
+
+    render(
+      <RouterProvider>
+        <ProvidersPage />
+      </RouterProvider>,
+    );
+
+    const served = (await screen.findByText("attempt-served")).closest("li");
+    expect(served).not.toBeNull();
+    const servedRecord = within(served as HTMLElement);
+    expect(servedRecord.getByText("Requested model").parentElement).toHaveTextContent(
+      "gemini-3.6-flash",
+    );
+    expect(servedRecord.getByText("Served model").parentElement).toHaveTextContent(
+      "unexpected-model",
+    );
+
+    const open = screen.getByText("attempt-open").closest("li");
+    expect(open).not.toBeNull();
+    expect(within(open as HTMLElement).getByText("Served model").parentElement).toHaveTextContent(
+      "Pending",
+    );
+
+    const failed = screen.getByText("attempt-failed").closest("li");
+    expect(failed).not.toBeNull();
+    expect(
+      within(failed as HTMLElement).getByText("Served model").parentElement,
+    ).toHaveTextContent("Unavailable");
+  });
+
   it("announces both loading regions while provider evidence is pending", () => {
     vi.stubGlobal(
       "fetch",
@@ -141,7 +183,7 @@ function providerSummary() {
   };
 }
 
-function providerAttempts() {
+function providerAttempts(): ProviderAttemptsResponse {
   return {
     attempts: [
       {
@@ -150,6 +192,7 @@ function providerAttempts() {
         run_id: "run_firecrawl",
         provider: "firecrawl",
         model: null,
+        served_model: null,
         provider_operation: "search",
         started_at: "2026-07-31T19:59:00Z",
         terminal_status: null,
@@ -170,6 +213,64 @@ function providerAttempts() {
     limit: 25,
     offset: 0,
     snapshot_at: "2026-07-31T20:00:00Z",
+  };
+}
+
+function vertexAttempts(): ProviderAttemptsResponse {
+  return {
+    attempts: [
+      vertexAttempt({
+        id: "attempt-served",
+        terminal_status: "error",
+        served_model: "unexpected-model",
+        terminal_error_code: "invalid_response",
+      }),
+      vertexAttempt({
+        id: "attempt-open",
+        terminal_status: null,
+        finished_at: null,
+        usage_status: null,
+        served_model: null,
+      }),
+      vertexAttempt({
+        id: "attempt-failed",
+        terminal_status: "error",
+        served_model: null,
+        terminal_error_code: "provider_http_error",
+      }),
+    ],
+    total: 3,
+    limit: 25,
+    offset: 0,
+    snapshot_at: "2026-07-31T20:00:00Z",
+  };
+}
+
+function vertexAttempt(
+  overrides: Partial<ProviderAttemptSummary> = {},
+): ProviderAttemptSummary {
+  return {
+    id: "attempt-vertex",
+    operation_id: "operation-vertex",
+    run_id: "run-vertex",
+    provider: "vertex",
+    model: "gemini-3.6-flash",
+    served_model: "gemini-3.6-flash",
+    provider_operation: "generate_content",
+    started_at: "2026-07-31T19:59:00Z",
+    terminal_status: "succeeded",
+    finished_at: "2026-07-31T19:59:01Z",
+    usage_status: "exact",
+    breach_status: "none",
+    request_count_min: 1,
+    request_count_max: 1,
+    gemini_total_tokens: 120,
+    firecrawl_reported_credits: null,
+    firecrawl_estimated_credits: null,
+    firecrawl_unresolved_credits_min: null,
+    firecrawl_unresolved_credits_max: null,
+    terminal_error_code: null,
+    ...overrides,
   };
 }
 

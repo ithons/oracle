@@ -43,6 +43,7 @@ const DESTINATIONS = [
     routes: [
       { href: "/outcomes", label: "Outcome register" },
       { href: "/outcomes/evaluation", label: "Evaluation" },
+      { href: "/outcomes/debt", label: "Evaluation debt" },
     ],
   },
   {
@@ -235,6 +236,7 @@ function destinationForRoute(route: RouteMatch): DestinationId | null {
       return "activity";
     case "outcomes":
     case "evaluation":
+    case "evaluation-debt":
       return "outcomes";
     case "lab":
     case "experiments":

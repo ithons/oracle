@@ -372,6 +372,62 @@ test("presents evaluation evidence as an accessible chart and table on mobile", 
   expect(externalRequests).toEqual([]);
 });
 
+test("keeps evaluation debt truthful and reachable at 320 pixels", async ({ page }) => {
+  const externalRequests = captureExternalRequests(page);
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.route("**/api/v1/evaluations/debt**", async (route) => {
+    const url = new URL(route.request().url());
+    expect(url.searchParams.get("limit")).toBe("500");
+    expect(url.searchParams.get("offset")).toBe("0");
+    expect(url.searchParams.get("status")).toBe("blocked");
+    await route.fulfill({
+      json: {
+        observed_at: "2026-07-31T20:00:00Z",
+        summary: {
+          completed_run_count: 2,
+          market_count: 2,
+          debt_run_count: 1,
+          debt_market_count: 1,
+          retryable_debt_run_count: 1,
+          blocked_run_count: 0,
+          no_accepted_outcome_run_count: 1,
+          complete_run_count: 0,
+          complete_with_exclusions_run_count: 0,
+          scored_target_count: 2,
+          excluded_target_count: 0,
+          missing_target_count: 1,
+          missing_policy_evaluation_count: 0,
+          failed_scoring_run_count: 0,
+          interrupted_scoring_run_count: 0,
+        },
+        markets: [],
+        runs: [],
+        total_run_count: 2,
+        filtered_run_count: 0,
+        limit: 25,
+        offset: 0,
+      },
+    });
+  });
+
+  await page.goto("/outcomes/debt?status=blocked", { waitUntil: "networkidle" });
+
+  await expect(page.getByRole("heading", { name: "Evaluation debt", level: 1 })).toBeVisible();
+  const outcomeSections = page.getByRole("navigation", { name: "Outcome sections" });
+  await expect(outcomeSections).toBeVisible();
+  await expect(outcomeSections.getByRole("link", { name: "Outcome register" })).toBeVisible();
+  await expect(outcomeSections.getByRole("link", { name: "Evaluation evidence" })).toBeVisible();
+  await expect(outcomeSections.getByRole("link", { name: "Evaluation debt" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await expect(page.getByRole("heading", { name: "No runs match these filters" })).toBeVisible();
+  await expect(page.getByText("Waiting is not debt.")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  await expectNoWcagViolations(page);
+  expect(externalRequests).toEqual([]);
+});
+
 test("uses keyboard confirmation for an exact hash-bound experiment campaign on mobile", async ({
   page,
 }) => {

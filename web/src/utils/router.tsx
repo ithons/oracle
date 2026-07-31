@@ -131,6 +131,7 @@ export type RouteMatch =
   | { readonly page: "outcomes" }
   | { readonly page: "lab" }
   | { readonly page: "evaluation" }
+  | { readonly page: "evaluation-debt" }
   | { readonly page: "experiments" }
   | { readonly page: "market"; readonly ticker: string }
   | { readonly page: "run"; readonly runId: string }
@@ -158,6 +159,9 @@ export function matchRoute(pathname: string): RouteMatch {
   }
   if (pathname === "/outcomes/evaluation") {
     return { page: "evaluation" };
+  }
+  if (pathname === "/outcomes/debt") {
+    return { page: "evaluation-debt" };
   }
   if (pathname === "/lab/campaigns") {
     return { page: "experiments" };
@@ -205,6 +209,8 @@ export function routeLabel(route: RouteMatch): string {
       return "Replay lab";
     case "evaluation":
       return "Evaluation";
+    case "evaluation-debt":
+      return "Evaluation debt";
     case "experiments":
       return "Campaigns";
     case "market":

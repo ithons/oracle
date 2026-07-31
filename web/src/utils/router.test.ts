@@ -10,6 +10,7 @@ describe("matchRoute", () => {
     expect(matchRoute("/outcomes")).toEqual({ page: "outcomes" });
     expect(matchRoute("/lab")).toEqual({ page: "lab" });
     expect(matchRoute("/outcomes/evaluation")).toEqual({ page: "evaluation" });
+    expect(matchRoute("/outcomes/debt")).toEqual({ page: "evaluation-debt" });
     expect(matchRoute("/lab/campaigns")).toEqual({ page: "experiments" });
     expect(matchRoute("/system")).toEqual({ page: "system" });
     expect(matchRoute("/system/providers")).toEqual({ page: "providers" });
@@ -49,6 +50,7 @@ describe("matchRoute", () => {
     expect(routeLabel({ page: "operations" })).toBe("Activity");
     expect(routeLabel({ page: "providers" })).toBe("Provider truth");
     expect(routeLabel({ page: "custody" })).toBe("Data custody");
+    expect(routeLabel({ page: "evaluation-debt" })).toBe("Evaluation debt");
     expect(routeLabel({ page: "operation", operationId: "operation-one" })).toBe(
       "Operation operation-one",
     );

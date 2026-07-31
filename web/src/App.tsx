@@ -1,6 +1,7 @@
 import { AppShell } from "./components/AppShell";
 import { ControlRoomPage } from "./pages/ControlRoomPage";
 import { CustodyPage } from "./pages/CustodyPage";
+import { EvaluationDebtPage } from "./pages/EvaluationDebtPage";
 import { EvaluationPage } from "./pages/EvaluationPage";
 import { ExperimentsPage } from "./pages/ExperimentsPage";
 import { LedgerPage } from "./pages/LedgerPage";
@@ -38,6 +39,9 @@ export default function App() {
       break;
     case "evaluation":
       page = <EvaluationPage />;
+      break;
+    case "evaluation-debt":
+      page = <EvaluationDebtPage />;
       break;
     case "experiments":
       page = <ExperimentsPage />;

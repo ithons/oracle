@@ -30,6 +30,13 @@ describe("EvaluationPage", () => {
 
     renderEvaluation();
 
+    const outcomeSections = screen.getByRole("navigation", { name: "Outcome sections" });
+    expect(within(outcomeSections).getByRole("link", { name: "Evaluation evidence" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(within(outcomeSections).getByRole("link", { name: "Evaluation debt" })).toBeVisible();
+
     const card = (await screen.findByRole("heading", { name: summary.target_id })).closest(
       "article",
     );

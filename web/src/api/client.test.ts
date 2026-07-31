@@ -6,6 +6,7 @@ import {
   cancelOperation,
   createVerifiedBackup,
   getEvaluationCohorts,
+  getEvaluationDebt,
   getExperimentCatalog,
   getExperimentSummary,
   getMarketRuns,
@@ -153,6 +154,8 @@ describe("API client", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     await getOperations({
+      kind: "outcome_sync",
+      status: "interrupted",
       limit: 25,
       offset: 50,
       snapshotAt: "2026-07-31T05:00:00Z",
@@ -160,7 +163,8 @@ describe("API client", () => {
 
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      "/api/v1/operations?limit=25&offset=50&snapshot_at=2026-07-31T05%3A00%3A00Z",
+      "/api/v1/operations?limit=25&offset=50&kind=outcome_sync&status=interrupted" +
+        "&snapshot_at=2026-07-31T05%3A00%3A00Z",
     );
   });
 
@@ -349,6 +353,27 @@ describe("API client", () => {
       "/api/v1/evaluations/cohorts?limit=25&offset=50" +
         `&cohort_id=${"a".repeat(64)}&target_kind=agent&agent_id=rates%2Fresearcher` +
         "&phase=blind_revision&domain=macro+policy",
+    );
+  });
+
+  it("encodes repeated evaluation debt states and exact repair filters", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ runs: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await getEvaluationDebt({
+      statuses: ["debt", "blocked"],
+      market: "KX RATE/YES",
+      retryable: false,
+    });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "/api/v1/evaluations/debt?limit=500&offset=0&status=debt&status=blocked" +
+        "&market=KX+RATE%2FYES&retryable=false",
     );
   });
 

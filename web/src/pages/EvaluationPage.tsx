@@ -8,6 +8,7 @@ import type {
   ForecastPhase,
 } from "../api/contracts";
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
+import { OutcomesNavigation } from "../components/OutcomesNavigation";
 import { StatusPill } from "../components/StatusPill";
 import { useApi } from "../hooks/useApi";
 import { sentenceCase, shortId } from "../utils/format";
@@ -94,6 +95,7 @@ export function EvaluationPage() {
 
   return (
     <>
+      <OutcomesNavigation />
       <header className="route-header evaluation-route-header">
         <div>
           <h1>Evaluation evidence</h1>

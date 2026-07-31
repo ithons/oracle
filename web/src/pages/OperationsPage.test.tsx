@@ -33,22 +33,26 @@ describe("OperationsPage", () => {
       return jsonResponse({ detail: "unknown request" }, 404);
     });
     vi.stubGlobal("fetch", fetchMock);
-    window.history.replaceState(null, "", "/operations?offset=25");
+    window.history.replaceState(
+      null,
+      "",
+      "/operations?status=failed&kind=replay&offset=25",
+    );
     render(
       <RouterProvider>
         <OperationsPage />
       </RouterProvider>,
     );
 
-    expect(await screen.findByText("Showing 26 to 27 of 51 operations.")).toBeVisible();
-    expect(screen.getByText("Failed")).toBeVisible();
-    expect(screen.getByText("Cancelled")).toBeVisible();
+    expect(await screen.findByText("Showing 26 to 27 of 51 matching operations.")).toBeVisible();
+    expect(screen.getByText("Failed", { selector: ".status-pill" })).toBeVisible();
+    expect(screen.getByText("Cancelled", { selector: ".status-pill" })).toBeVisible();
     expect(screen.getAllByRole("link", { name: "Open operation" })).toHaveLength(2);
     expect(screen.getByRole("button", { name: "Previous" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Next" })).toBeEnabled();
     await waitFor(() =>
       expect(window.location.search).toBe(
-        "?offset=25&snapshot_at=2026-07-31T05%3A00%3A00Z",
+        "?kind=replay&status=failed&offset=25&snapshot_at=2026-07-31T05%3A00%3A00Z",
       ),
     );
 
@@ -56,19 +60,103 @@ describe("OperationsPage", () => {
 
     await waitFor(() =>
       expect(window.location.search).toBe(
-        "?offset=50&snapshot_at=2026-07-31T05%3A00%3A00Z",
+        "?kind=replay&status=failed&offset=50&snapshot_at=2026-07-31T05%3A00%3A00Z",
       ),
     );
-    expect(await screen.findByText("Showing 51 to 51 of 51 operations.")).toBeVisible();
-    expect(screen.getByText("Succeeded")).toBeVisible();
+    expect(await screen.findByText("Showing 51 to 51 of 51 matching operations.")).toBeVisible();
+    expect(screen.getByText("Succeeded", { selector: ".status-pill" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
     expect(
       fetchMock.mock.calls.some(([input]) =>
         String(input).includes(
-          "offset=50&snapshot_at=2026-07-31T05%3A00%3A00Z",
+          "offset=50&kind=replay&status=failed" +
+            "&snapshot_at=2026-07-31T05%3A00%3A00Z",
         ),
       ),
     ).toBe(true);
+
+    await userEvent.setup().click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([input]) =>
+          String(input).endsWith(
+            "/operations?limit=25&offset=0&kind=replay&status=failed",
+          ),
+        ),
+      ).toBe(true),
+    );
+    const refreshedQuery = new URLSearchParams(window.location.search);
+    expect(refreshedQuery.get("kind")).toBe("replay");
+    expect(refreshedQuery.get("status")).toBe("failed");
+    expect(refreshedQuery.get("offset")).toBeNull();
+  });
+
+  it("canonicalizes filters and clears a filtered empty ledger", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith("/system/readiness")) return jsonResponse(readinessResponse());
+      if (url.includes("/operations?")) {
+        const query = new URL(url, "http://oracle.local").searchParams;
+        return jsonResponse({
+          operations: [],
+          total: 0,
+          limit: 25,
+          offset: 0,
+          snapshot_at: "2026-07-31T05:00:00Z",
+          kind: query.get("kind"),
+          status: query.get("status"),
+        });
+      }
+      return jsonResponse({ detail: "unknown request" }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
+    window.history.replaceState(
+      null,
+      "",
+      "/operations?kind=unknown&status=finished&offset=bad&ignored=value",
+    );
+    render(
+      <RouterProvider>
+        <OperationsPage />
+      </RouterProvider>,
+    );
+    const user = userEvent.setup();
+
+    expect(await screen.findByRole("heading", { name: "No operations yet" })).toBeVisible();
+    await waitFor(() => {
+      const query = new URLSearchParams(window.location.search);
+      expect(query.get("kind")).toBeNull();
+      expect(query.get("status")).toBeNull();
+      expect(query.get("offset")).toBeNull();
+      expect(query.get("ignored")).toBeNull();
+    });
+
+    await user.selectOptions(screen.getByRole("combobox", { name: "Operation kind" }), "forecast");
+    await user.selectOptions(screen.getByRole("combobox", { name: "Status" }), "failed");
+    await user.click(screen.getByRole("button", { name: "Apply filters" }));
+
+    expect(await screen.findByRole("heading", { name: "No matching operations" })).toBeVisible();
+    expect(
+      fetchMock.mock.calls.some(([input]) =>
+        String(input).endsWith(
+          "/operations?limit=25&offset=0&kind=forecast&status=failed",
+        ),
+      ),
+    ).toBe(true);
+    const filteredQuery = new URLSearchParams(window.location.search);
+    expect(filteredQuery.get("kind")).toBe("forecast");
+    expect(filteredQuery.get("status")).toBe("failed");
+
+    await user.click(screen.getByRole("button", { name: "Clear all filters" }));
+
+    expect(await screen.findByRole("heading", { name: "No operations yet" })).toBeVisible();
+    await waitFor(() => {
+      const query = new URLSearchParams(window.location.search);
+      expect(query.get("kind")).toBeNull();
+      expect(query.get("status")).toBeNull();
+      expect(query.get("offset")).toBeNull();
+    });
   });
 });
 

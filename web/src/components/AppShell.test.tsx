@@ -55,6 +55,7 @@ describe("AppShell", () => {
       "aria-current",
       "location",
     );
+    expect(within(navigation).getByRole("link", { name: "Evaluation debt" })).toBeVisible();
     expect(within(navigation).getByRole("link", { name: "Lab" })).toBeVisible();
     expect(await within(navigation).findByRole("link", { name: /System ready/i })).toBeVisible();
   });

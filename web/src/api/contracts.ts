@@ -101,6 +101,7 @@ export interface ProviderAttemptSummary {
   readonly run_id: string;
   readonly provider: ProviderName;
   readonly model: string | null;
+  readonly served_model: string | null;
   readonly provider_operation: ProviderOperation;
   readonly started_at: string;
   readonly terminal_status: ProviderTerminalStatus | null;
@@ -570,6 +571,90 @@ export interface EvaluationCohortListResponse {
   readonly limit: number;
   readonly offset: number;
   readonly bucket_count: 10;
+}
+
+export type EvaluationCoverageStatus =
+  | "no_accepted_outcome"
+  | "complete"
+  | "complete_with_exclusions"
+  | "debt"
+  | "blocked";
+
+export type EvaluationDebtReason =
+  | "missing_evaluation"
+  | "partial_target_coverage"
+  | "missing_policy_evaluation"
+  | "failed_scoring"
+  | "interrupted_scoring"
+  | "scoring_in_progress"
+  | "invalid_source_graph";
+
+export interface EvaluationRunCoverage {
+  readonly run_id: string;
+  readonly market_ticker: string;
+  readonly status: EvaluationCoverageStatus;
+  readonly is_debt: boolean;
+  readonly reasons: readonly EvaluationDebtReason[];
+  readonly retryable: boolean;
+  readonly accepted_outcome_at: string | null;
+  readonly eligible_at: string | null;
+  readonly first_attempted_at: string | null;
+  readonly last_attempted_at: string | null;
+  readonly expected_target_count: number | null;
+  readonly stored_target_count: number;
+  readonly scored_target_count: number;
+  readonly excluded_target_count: number;
+  readonly missing_target_ids: readonly string[];
+  readonly expected_policy_count: number | null;
+  readonly stored_policy_count: number;
+  readonly missing_policy_decision_ids: readonly string[];
+  readonly scoring_attempt_count: number;
+  readonly last_operation_id: string | null;
+  readonly last_operation_status: OperationStatus | null;
+  readonly blocking_error_type: string | null;
+}
+
+export interface EvaluationMarketDebt {
+  readonly market_ticker: string;
+  readonly completed_run_count: number;
+  readonly debt_run_count: number;
+  readonly retryable_debt_run_count: number;
+  readonly blocked_run_count: number;
+  readonly no_accepted_outcome_run_count: number;
+  readonly excluded_target_count: number;
+  readonly reasons: readonly EvaluationDebtReason[];
+  readonly earliest_eligible_at: string | null;
+  readonly first_attempted_at: string | null;
+  readonly last_attempted_at: string | null;
+}
+
+export interface EvaluationDebtSummary {
+  readonly completed_run_count: number;
+  readonly market_count: number;
+  readonly debt_run_count: number;
+  readonly debt_market_count: number;
+  readonly retryable_debt_run_count: number;
+  readonly blocked_run_count: number;
+  readonly no_accepted_outcome_run_count: number;
+  readonly complete_run_count: number;
+  readonly complete_with_exclusions_run_count: number;
+  readonly scored_target_count: number;
+  readonly excluded_target_count: number;
+  readonly missing_target_count: number;
+  readonly missing_policy_evaluation_count: number;
+  readonly failed_scoring_run_count: number;
+  readonly interrupted_scoring_run_count: number;
+}
+
+export interface EvaluationDebtReport {
+  readonly observed_at: string;
+  readonly summary: EvaluationDebtSummary;
+  readonly markets: readonly EvaluationMarketDebt[];
+  readonly runs: readonly EvaluationRunCoverage[];
+  readonly total_run_count: number;
+  readonly filtered_run_count: number;
+  readonly limit: number;
+  readonly offset: number;
 }
 
 export interface ExperimentCatalogEntry {

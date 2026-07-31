@@ -66,12 +66,20 @@ describe("OutcomesPage", () => {
       return jsonResponse({ detail: "unknown test request" }, 404);
     });
     vi.stubGlobal("fetch", fetchMock);
+    window.history.replaceState(null, "", "/outcomes");
     render(
       <RouterProvider>
         <OutcomesPage />
       </RouterProvider>,
     );
     const user = userEvent.setup();
+
+    const outcomeSections = screen.getByRole("navigation", { name: "Outcome sections" });
+    expect(within(outcomeSections).getByRole("link", { name: "Outcome register" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(within(outcomeSections).getByRole("link", { name: "Evaluation debt" })).toBeVisible();
 
     expect(await screen.findByRole("link", { name: "KXTRUTH-YES" })).toHaveAttribute(
       "href",

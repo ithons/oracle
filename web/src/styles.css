@@ -1420,6 +1420,22 @@ h3 {
   border-top: 1px solid var(--line);
 }
 
+.activity-filter-bench {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(10rem, 1fr)) auto;
+  gap: 1rem;
+  align-items: end;
+  margin-bottom: 1.5rem;
+  padding: 1rem;
+  background: var(--color-paper);
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--color-ink);
+}
+
+.activity-filter-actions {
+  justify-content: flex-end;
+}
+
 .attention-list li,
 .check-list li {
   display: grid;
@@ -1627,7 +1643,8 @@ h3 {
   color: var(--color-belief);
 }
 
-.system-section-nav a[aria-current="page"] {
+.system-section-nav a[aria-current="page"],
+.outcomes-section-nav a[aria-current="page"] {
   color: var(--color-ink);
   text-decoration: underline;
   text-decoration-color: var(--color-reveal);
@@ -3024,6 +3041,444 @@ h3 {
   color: var(--muted);
   font-family: var(--font-data);
   font-size: 0.64rem;
+}
+
+.debt-truth-rules {
+  display: grid;
+  grid-template-columns: minmax(13rem, 0.55fr) minmax(24rem, 1.45fr);
+  gap: clamp(1.5rem, 4vw, 3rem);
+  margin-bottom: clamp(2rem, 5vw, 4rem);
+  padding: clamp(1.25rem, 3vw, 2rem);
+  color: white;
+  background: var(--color-ink);
+  border-left: 5px solid var(--color-reveal);
+}
+
+.debt-truth-rules h2 {
+  max-width: 14ch;
+  color: white;
+}
+
+.debt-truth-rules .eyebrow {
+  color: #e6ad7b;
+}
+
+.debt-truth-rules ol {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  counter-reset: debt-rules;
+}
+
+.debt-truth-rules li {
+  position: relative;
+  min-width: 0;
+  padding: 0.2rem 1rem 1rem 2.4rem;
+  color: #cbd6d1;
+  font-size: 0.78rem;
+  line-height: 1.55;
+  counter-increment: debt-rules;
+}
+
+.debt-truth-rules li::before {
+  position: absolute;
+  top: 0;
+  left: 0;
+  color: #e6ad7b;
+  font-family: var(--font-data);
+  font-size: 0.64rem;
+  content: "0" counter(debt-rules);
+}
+
+.debt-truth-rules strong {
+  display: block;
+  color: white;
+}
+
+.debt-summary {
+  margin-bottom: 2.25rem;
+}
+
+.debt-state-ledger,
+.debt-coverage-ledger {
+  display: grid;
+  margin: 0;
+  background: var(--color-paper);
+  border: 1px solid var(--line-dark);
+}
+
+.debt-state-ledger {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.debt-coverage-ledger {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
+.debt-coverage-ledger {
+  margin-top: -1px;
+  border-color: var(--line);
+}
+
+.debt-metric {
+  min-width: 0;
+  padding: 0.9rem;
+  border-top: 4px solid var(--line-dark);
+  border-left: 1px solid var(--line);
+}
+
+.debt-metric:first-child {
+  border-left: 0;
+}
+
+.debt-metric dt,
+.debt-count-grid dt,
+.debt-time-list dt {
+  color: var(--muted);
+  font-family: var(--font-data);
+  font-size: 0.57rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.debt-metric dd {
+  margin: 0.35rem 0 0;
+  font-family: var(--font-data);
+  font-size: 1.15rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 750;
+}
+
+.debt-metric-ok { border-top-color: var(--color-evidence); }
+.debt-metric-warning { border-top-color: var(--color-reveal); }
+.debt-metric-fault { border-top-color: var(--color-fault); }
+.debt-metric-ok dd { color: var(--color-evidence); }
+.debt-metric-warning dd { color: var(--color-reveal); }
+.debt-metric-fault dd { color: var(--color-fault); }
+
+.debt-market-rollup {
+  margin-bottom: clamp(2.5rem, 5vw, 4rem);
+  background: var(--color-paper);
+  border-top: 1px solid var(--line-dark);
+  border-bottom: 1px solid var(--line-dark);
+}
+
+.debt-market-rollup > summary {
+  padding: 0.9rem 0;
+  cursor: pointer;
+  color: var(--color-belief);
+  font-family: var(--font-data);
+  font-size: 0.65rem;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.debt-market-rollup table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-data);
+  font-size: 0.64rem;
+  text-align: left;
+}
+
+.debt-market-rollup th,
+.debt-market-rollup td {
+  padding: 0.7rem;
+  border-top: 1px solid var(--line);
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+.debt-market-rollup thead th {
+  color: var(--muted);
+  background: #edf2f4;
+  font-size: 0.55rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.debt-market-rollup tbody th {
+  min-width: 13rem;
+}
+
+.debt-market-rollup tbody th small {
+  display: block;
+  max-width: 30rem;
+  margin-top: 0.25rem;
+  color: var(--muted);
+  font-family: var(--font-body);
+  font-weight: 400;
+  white-space: normal;
+}
+
+.debt-ledger-heading {
+  padding-top: 1.1rem;
+  border-top: 1px solid var(--line-dark);
+}
+
+.debt-filter-bench {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(10rem, 1fr)) auto;
+  gap: 1rem;
+  align-items: end;
+  margin-bottom: 1.5rem;
+  padding: 1rem;
+  background: var(--color-paper);
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--color-ink);
+}
+
+.debt-filter-actions {
+  justify-content: flex-end;
+}
+
+.debt-run-list {
+  display: grid;
+  gap: 1rem;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.debt-run-record {
+  min-width: 0;
+  background: var(--color-paper);
+  border: 1px solid var(--line-dark);
+  border-left: 5px solid var(--color-fault);
+}
+
+.debt-run-complete,
+.debt-run-complete_with_exclusions {
+  border-left-color: var(--color-evidence);
+}
+
+.debt-run-no_accepted_outcome {
+  border-left-color: var(--color-reveal);
+}
+
+.debt-run-record > header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1rem 1.15rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.debt-run-record > header > div:first-child {
+  display: grid;
+  min-width: 0;
+  gap: 0.25rem;
+}
+
+.debt-run-record > header .record-kicker {
+  margin: 0;
+  color: var(--color-evidence);
+}
+
+.debt-run-record > header code {
+  color: var(--muted);
+  font-size: 0.65rem;
+  overflow-wrap: anywhere;
+}
+
+.debt-run-statuses {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.45rem;
+}
+
+.retryability-badge {
+  display: inline-flex;
+  width: fit-content;
+  align-items: center;
+  padding: 0.28rem 0.5rem;
+  color: #1747b3;
+  background: var(--soft-belief);
+  border: 1px solid #a9bce9;
+  font-family: var(--font-data);
+  font-size: 0.62rem;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.retryability-badge.not-retryable {
+  color: #8a4a0d;
+  background: var(--soft-reveal);
+  border-color: #dfbd98;
+}
+
+.debt-run-reasons {
+  display: grid;
+  grid-template-columns: 8rem minmax(0, 1fr) auto;
+  gap: 1rem;
+  align-items: start;
+  padding: 0.8rem 1.15rem;
+  background: #f1f5f4;
+  border-bottom: 1px solid var(--line);
+}
+
+.debt-run-reasons > strong {
+  font-family: var(--font-data);
+  font-size: 0.61rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.debt-run-reasons ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.debt-run-reasons li {
+  padding: 0.22rem 0.4rem;
+  color: #8a313d;
+  background: var(--soft-fault);
+  border: 1px solid #dfb4ba;
+  font-size: 0.68rem;
+}
+
+.debt-run-reasons p,
+.debt-run-reasons code {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.7rem;
+  line-height: 1.45;
+}
+
+.debt-run-reasons code {
+  color: var(--color-fault);
+  overflow-wrap: anywhere;
+}
+
+.debt-run-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(15rem, 0.6fr);
+}
+
+.debt-run-body > section {
+  min-width: 0;
+  padding: 1.1rem 1.15rem;
+}
+
+.debt-run-body > section + section {
+  border-left: 1px solid var(--line);
+}
+
+.debt-run-body h3,
+.debt-missing-identities h3 {
+  margin-bottom: 0.8rem;
+  font-size: 0.8rem;
+  letter-spacing: 0.02em;
+}
+
+.debt-count-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0;
+  margin: 0;
+  border-top: 1px solid var(--line);
+  border-left: 1px solid var(--line);
+}
+
+.debt-count-grid > div {
+  min-width: 0;
+  padding: 0.65rem;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.debt-count-grid dd,
+.debt-time-list dd {
+  margin: 0.3rem 0 0;
+  font-family: var(--font-data);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.debt-count-grid .count-alert dd {
+  color: var(--color-fault);
+}
+
+.debt-time-list {
+  display: grid;
+  gap: 0.6rem;
+  margin: 0;
+}
+
+.debt-time-list > div {
+  padding-bottom: 0.55rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.debt-last-attempt {
+  margin: 0.8rem 0 0;
+  color: var(--muted);
+  font-size: 0.7rem;
+  text-transform: capitalize;
+}
+
+.debt-missing-identities {
+  border-top: 1px solid var(--line);
+}
+
+.debt-missing-identities > summary {
+  padding: 0.8rem 1.15rem;
+  cursor: pointer;
+  color: var(--color-belief);
+  font-family: var(--font-data);
+  font-size: 0.63rem;
+  font-weight: 750;
+  text-transform: uppercase;
+}
+
+.debt-missing-identities > section {
+  padding: 0 1.15rem 0.9rem;
+}
+
+.debt-missing-identities ul {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.debt-missing-identities code {
+  color: var(--muted);
+  font-size: 0.62rem;
+  overflow-wrap: anywhere;
+}
+
+.debt-record-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.7rem 1.2rem;
+  padding: 0.8rem 1.15rem;
+  background: #f1f5f4;
+  border-top: 1px solid var(--line);
+}
+
+.debt-record-links a {
+  font-family: var(--font-data);
+  font-size: 0.63rem;
+  font-weight: 750;
+  overflow-wrap: anywhere;
+  text-transform: uppercase;
 }
 
 .experiment-workbench {
@@ -4528,6 +4983,7 @@ h3 {
   .validation-control,
   .launch-actions,
   .filter-bench,
+  .activity-filter-bench,
   .preflight-detail-grid,
   .outcome-sync-form,
   .history-filter-bench,
@@ -4557,6 +5013,15 @@ h3 {
   .evaluation-method,
   .cohort-analysis-grid { grid-template-columns: 1fr; }
   .evaluation-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .debt-truth-rules,
+  .debt-run-body { grid-template-columns: 1fr; }
+  .debt-truth-rules ol { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .debt-state-ledger,
+  .debt-coverage-ledger { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .debt-metric:nth-child(4) { border-left: 0; }
+  .debt-filter-bench { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .debt-filter-actions { grid-column: 1 / -1; }
+  .debt-run-body > section + section { border-top: 1px solid var(--line); border-left: 0; }
   .cohort-denominators { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cohort-denominators > div:nth-child(odd) { border-left: 0; }
   .cohort-denominators > div { border-top: 1px solid var(--line); }
@@ -4633,6 +5098,23 @@ h3 {
   .evaluation-filters,
   .score-list,
   .cohort-provenance dl { grid-template-columns: 1fr; }
+  .activity-filter-actions,
+  .debt-filter-actions,
+  .debt-run-statuses { justify-content: flex-start; }
+  .activity-filter-actions,
+  .debt-filter-actions { flex-direction: column; }
+  .activity-filter-actions .button,
+  .debt-filter-actions .button { width: 100%; }
+  .debt-truth-rules ol,
+  .debt-state-ledger,
+  .debt-coverage-ledger,
+  .debt-filter-bench,
+  .debt-count-grid { grid-template-columns: 1fr; }
+  .debt-metric,
+  .debt-metric:nth-child(4) { border-left: 0; }
+  .debt-run-record > header,
+  .debt-run-reasons { grid-template-columns: 1fr; }
+  .debt-run-record > header { display: grid; }
   .evaluation-filter-wide { grid-column: auto; }
   .evaluation-filter-actions { align-items: stretch; flex-direction: column; }
   .evaluation-filter-actions .button { width: 100%; }

@@ -3,6 +3,8 @@ import type {
   BackupsResponse,
   CustodyResponse,
   EvaluationCohortListResponse,
+  EvaluationCoverageStatus,
+  EvaluationDebtReport,
   EvaluationTargetKind,
   ExperimentCatalogResponse,
   ExperimentPreflightRequest,
@@ -17,10 +19,12 @@ import type {
   ForecastStartResponse,
   MarketRunsResponse,
   OperationDetail,
+  OperationKind,
   OperationListResponse,
   OperationRetryRequest,
   OperationRetryResponse,
   OperationSummary,
+  OperationStatus,
   OutcomeHistoryResponse,
   OutcomeStatusListResponse,
   OutcomeSyncRequest,
@@ -223,9 +227,11 @@ export function getMarketRuns(
 }
 
 export interface OperationQuery {
+  readonly kind?: OperationKind | undefined;
+  readonly status?: OperationStatus | undefined;
   readonly limit: number;
   readonly offset: number;
-  readonly snapshotAt?: string;
+  readonly snapshotAt?: string | undefined;
 }
 
 export function getOperations(
@@ -236,6 +242,12 @@ export function getOperations(
     limit: String(query.limit),
     offset: String(query.offset),
   });
+  if (query.kind !== undefined) {
+    params.set("kind", query.kind);
+  }
+  if (query.status !== undefined) {
+    params.set("status", query.status);
+  }
   if (query.snapshotAt !== undefined) {
     params.set("snapshot_at", query.snapshotAt);
   }
@@ -392,6 +404,26 @@ export function getEvaluationCohorts(
   if (query.phase !== undefined) params.set("phase", query.phase);
   if (query.domain !== undefined) params.set("domain", query.domain);
   return requestJson(`/evaluations/cohorts?${params.toString()}`, {}, { signal });
+}
+
+export interface EvaluationDebtQuery {
+  readonly statuses?: readonly EvaluationCoverageStatus[] | undefined;
+  readonly market?: string | undefined;
+  readonly retryable?: boolean | undefined;
+}
+
+export function getEvaluationDebt(
+  query: EvaluationDebtQuery,
+  signal?: AbortSignal,
+): Promise<EvaluationDebtReport> {
+  const params = new URLSearchParams({
+    limit: "500",
+    offset: "0",
+  });
+  query.statuses?.forEach((status) => params.append("status", status));
+  if (query.market !== undefined) params.set("market", query.market);
+  if (query.retryable !== undefined) params.set("retryable", String(query.retryable));
+  return requestJson(`/evaluations/debt?${params.toString()}`, {}, { signal });
 }
 
 export function getExperimentCatalog(signal?: AbortSignal): Promise<ExperimentCatalogResponse> {

@@ -12,6 +12,7 @@ import type {
   OperationSummary,
 } from "../api/contracts";
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
+import { OutcomesNavigation } from "../components/OutcomesNavigation";
 import { StatusPill } from "../components/StatusPill";
 import { useApi } from "../hooks/useApi";
 import { formatDate, sentenceCase, shortId } from "../utils/format";
@@ -130,6 +131,7 @@ export function OutcomesPage() {
 
   return (
     <>
+      <OutcomesNavigation />
       <header className="route-header outcome-route-header">
         <div>
           <h1>Outcome register</h1>

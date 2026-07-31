@@ -435,10 +435,23 @@ function ProviderAttemptRecord({ attempt }: { readonly attempt: ProviderAttemptS
               )}
             </dd>
           </div>
-          <div>
-            <dt>Model</dt>
-            <dd>{attempt.model ?? "Not applicable"}</dd>
-          </div>
+          {attempt.provider === "vertex" ? (
+            <>
+              <div>
+                <dt>Requested model</dt>
+                <dd>{attempt.model ?? "Unavailable"}</dd>
+              </div>
+              <div>
+                <dt>Served model</dt>
+                <dd>{servedModelTruth(attempt)}</dd>
+              </div>
+            </>
+          ) : (
+            <div>
+              <dt>Model</dt>
+              <dd>Not applicable</dd>
+            </div>
+          )}
           <div>
             <dt>Terminal error</dt>
             <dd>{attempt.terminal_error_code === null ? "None recorded" : sentenceCase(attempt.terminal_error_code)}</dd>
@@ -488,6 +501,11 @@ function providerUsage(attempt: ProviderAttemptSummary): string {
     );
   }
   return parts.length === 0 ? "Credit use unresolved" : parts.join(" · ");
+}
+
+function servedModelTruth(attempt: ProviderAttemptSummary): string {
+  if (attempt.served_model !== null) return attempt.served_model;
+  return attempt.terminal_status === null ? "Pending" : "Unavailable";
 }
 
 function readFilters(params: URLSearchParams): ProviderFilters {
