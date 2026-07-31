@@ -308,6 +308,21 @@ class MarketEvaluationResult:
 
 
 @dataclass(frozen=True, slots=True)
+class RunEvaluationResult:
+    run_id: str
+    evaluations: tuple[EvaluationRecordV2, ...]
+    policy_evaluations: tuple[PolicyDecisionEvaluation, ...]
+
+    @property
+    def forecast_evaluation_count(self) -> int:
+        return len(self.evaluations)
+
+    @property
+    def policy_evaluation_count(self) -> int:
+        return len(self.policy_evaluations)
+
+
+@dataclass(frozen=True, slots=True)
 class _EvaluationSource:
     source_type: str
     source_id: str | None
@@ -1356,11 +1371,6 @@ class ForecastRunRepository:
         elif run.execution_mode != result.execution_mode.value:
             raise ValueError(f"forecast run {run_id!r} cannot change execution mode")
 
-        run.status = RunStatus.COMPLETED.value
-        run.completed_at = completed_at
-        run.error_type = None
-        run.error_message = None
-        self._session.flush()
         self.save_llm_calls(run_id=run_id, calls=result.llm_calls)
         self.save_stage_events(
             run_id=run_id,
@@ -1368,6 +1378,12 @@ class ForecastRunRepository:
             output_hashes=_stage_output_hashes(result),
         )
         self._save_checkpoint(run_id, _checkpoint_from_result(result))
+        self._session.flush()
+        run.status = RunStatus.COMPLETED.value
+        run.completed_at = completed_at
+        run.error_type = None
+        run.error_message = None
+        self._session.flush()
 
     def start_run(
         self,
@@ -1407,10 +1423,8 @@ class ForecastRunRepository:
         checkpoint: ForecastRunCheckpoint | None = None,
     ) -> None:
         run = self._require_running_run(run_id)
-        run.status = RunStatus.FAILED.value
-        run.completed_at = failed_at
-        run.error_type = error_type
-        run.error_message = error_message
+        if checkpoint is not None and run.execution_mode != checkpoint.execution_mode.value:
+            raise ValueError(f"forecast run {run_id!r} cannot change execution mode")
         self.save_llm_calls(run_id=run_id, calls=llm_calls)
         self.save_stage_events(
             run_id=run_id,
@@ -1420,9 +1434,13 @@ class ForecastRunRepository:
             ),
         )
         if checkpoint is not None:
-            if run.execution_mode != checkpoint.execution_mode.value:
-                raise ValueError(f"forecast run {run_id!r} cannot change execution mode")
             self._save_checkpoint(run_id, checkpoint)
+        self._session.flush()
+        run.status = RunStatus.FAILED.value
+        run.completed_at = failed_at
+        run.error_type = error_type
+        run.error_message = error_message
+        self._session.flush()
 
     def save_stage_events(
         self,
@@ -1431,8 +1449,7 @@ class ForecastRunRepository:
         events: tuple[StageTelemetryEvent, ...],
         output_hashes: Mapping[str, str] | None = None,
     ) -> None:
-        if self._run_for_id(run_id) is None:
-            raise ValueError(f"unknown forecast run: {run_id}")
+        self._require_running_run(run_id)
         hashes = output_hashes or {}
         saved_names: set[str] = set()
         for event in events:
@@ -1462,8 +1479,7 @@ class ForecastRunRepository:
             )
 
     def save_llm_calls(self, *, run_id: str, calls: tuple[LLMCallRecord, ...]) -> None:
-        if self._run_for_id(run_id) is None:
-            raise ValueError(f"unknown forecast run: {run_id}")
+        self._require_running_run(run_id)
         sequences: set[int] = set()
         for call in calls:
             if call.sequence in sequences or self._llm_call_exists(run_id, call.sequence):
@@ -2561,6 +2577,47 @@ class OutcomeRepository:
             if stored_ticker is not None
         )
 
+    def list_evaluation_debt_runs(
+        self,
+        market_ticker: str,
+        *,
+        limit: int = 100,
+    ) -> tuple[RunOutcomeCandidate, ...]:
+        _require_nonempty("market ticker", market_ticker)
+        _validate_outcome_query_limit(limit)
+        self._session.flush()
+        outcome = self._outcome_for_market(market_ticker)
+        if outcome is None:
+            return ()
+        runs = self._session.scalars(
+            select(ForecastRunRow)
+            .where(
+                ForecastRunRow.status == RunStatus.COMPLETED.value,
+                ForecastRunRow.market_ticker == market_ticker,
+            )
+            .order_by(
+                func.coalesce(
+                    ForecastRunRow.completed_at,
+                    ForecastRunRow.created_at,
+                ),
+                ForecastRunRow.created_at,
+                ForecastRunRow.id,
+            )
+        )
+        debt: list[RunOutcomeCandidate] = []
+        for run in runs:
+            if not self._run_has_evaluation_debt(run, outcome):
+                continue
+            debt.append(
+                RunOutcomeCandidate(
+                    run_id=run.id,
+                    market_ticker=market_ticker,
+                )
+            )
+            if len(debt) == limit:
+                break
+        return tuple(debt)
+
     def list_evaluation_debt_markets(
         self,
         *,
@@ -2804,6 +2861,18 @@ class EvaluationRepository:
         *,
         evaluated_at: datetime | None = None,
     ) -> tuple[EvaluationRecordV2, ...]:
+        return self.evaluate_accepted_run(
+            run_id,
+            evaluated_at=evaluated_at,
+        ).evaluations
+
+    def evaluate_accepted_run(
+        self,
+        run_id: str,
+        *,
+        evaluated_at: datetime | None = None,
+        expected_market_ticker: str | None = None,
+    ) -> RunEvaluationResult:
         self._session.flush()
         run = self._session.get(ForecastRunRow, run_id)
         if run is None:
@@ -2812,16 +2881,28 @@ class EvaluationRepository:
             raise ValueError(f"forecast run {run_id!r} is not completed")
         if run.market_ticker is None:
             raise ValueError(f"forecast run {run_id} has no resolved market")
+        if (
+            expected_market_ticker is not None
+            and run.market_ticker != expected_market_ticker
+        ):
+            raise EvaluationProvenanceError(
+                f"forecast run {run_id!r} no longer belongs to market "
+                f"{expected_market_ticker!r}"
+            )
         outcome_row = self._session.get(OutcomeRow, run.market_ticker)
         if outcome_row is None:
             raise ValueError(f"no outcome recorded for market: {run.market_ticker}")
-        records, _ = self._evaluate_run_rows(
+        records, policy_evaluations = self._evaluate_run_rows(
             run,
             outcome_row,
             evaluated_at=_evaluation_timestamp(outcome_row, evaluated_at),
         )
         self._session.flush()
-        return records
+        return RunEvaluationResult(
+            run_id=run_id,
+            evaluations=records,
+            policy_evaluations=policy_evaluations,
+        )
 
     def append_evaluation(
         self,

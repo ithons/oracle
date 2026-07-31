@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -28,7 +28,7 @@ from oracle.orchestration.local import (
 )
 from oracle.orchestration.workflow import ForecastRunResult, OracleWorkflow
 from oracle.persistence.blob_store import BlobStore
-from oracle.persistence.models import ForecastRow, OperationKind
+from oracle.persistence.models import OperationKind
 from oracle.persistence.repositories import (
     ArtifactRepository,
     ConfigSnapshotRepository,
@@ -219,20 +219,19 @@ def _persist_evaluations(
                 }
             }
         )
-        for run_id in ("cohort-run-a", "cohort-run-b"):
-            ForecastRunRepository(session).save_result(
-                run_id=run_id,
-                config_hash=config_hash,
-                result=result,
-            )
-        missing = session.scalar(
-            select(ForecastRow).where(
-                ForecastRow.run_id == "cohort-run-b",
-                ForecastRow.id == result.blind_revisions[0].forecast_id,
-            )
+        ForecastRunRepository(session).save_result(
+            run_id="cohort-run-a",
+            config_hash=config_hash,
+            result=result,
         )
-        assert missing is not None
-        session.delete(missing)
+        incomplete_result = result.model_copy(
+            update={"blind_revisions": result.blind_revisions[1:]},
+        )
+        ForecastRunRepository(session).save_result(
+            run_id="cohort-run-b",
+            config_hash=config_hash,
+            result=incomplete_result,
+        )
         observation_id = _append_observation(
             session,
             blob_store,

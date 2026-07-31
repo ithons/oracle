@@ -1159,10 +1159,11 @@ def test_attention_filter_preserves_data_confidence_flags() -> None:
 
     with session_scope(factory) as session:
         session.add(_market("KXTEST", "Confidence question"))
-        session.add_all(
-            _run(run_id, "KXTEST", RunStatus.COMPLETED, created_at)
+        runs = tuple(
+            _run(run_id, "KXTEST", RunStatus.RUNNING, created_at)
             for run_id in run_ids
         )
+        session.add_all(runs)
         session.flush()
         session.add_all(_final_aggregation(run_id) for run_id in run_ids)
         session.add(_recommendation("healthy-run", RecommendationAction.BUY_YES))
@@ -1181,6 +1182,10 @@ def test_attention_filter_preserves_data_confidence_flags() -> None:
                 result_artifact_hash=None,
             )
         )
+        session.flush()
+        for run in runs:
+            run.status = RunStatus.COMPLETED.value
+            run.completed_at = created_at
 
     with session_scope(factory) as session:
         repository = InspectionRepository(session)

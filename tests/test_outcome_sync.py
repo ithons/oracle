@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, func, select
+from sqlalchemy.exc import DatabaseError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -52,13 +53,20 @@ from oracle.persistence.models import (
 )
 from oracle.persistence.repositories import (
     ArtifactRepository,
+    EvaluationRepository,
     OperationRepository,
     OutcomeObservationInput,
     OutcomeObservationRecord,
     OutcomeRepository,
+    RunEvaluationResult,
     build_config_hash,
 )
-from oracle.persistence.session import create_schema, create_session_factory, session_scope
+from oracle.persistence.session import (
+    create_db_engine,
+    create_schema,
+    create_session_factory,
+    session_scope,
+)
 from oracle.recommendation.schemas import MarketReveal
 
 _TICKER = "KXABC-26DEC31-T1"
@@ -211,7 +219,7 @@ async def test_pending_acceptance_rejects_unverifiable_raw_evidence(
     assert summary.provider_requests == 0
     assert summary.outcomes_accepted == 0
     assert summary.evaluated_runs == 0
-    assert summary.failures[0].step == "accept_and_evaluate"
+    assert summary.failures[0].step == "accept"
     assert summary.failures[0].error_type == "OutcomeEvidenceIntegrityError"
     assert provider.calls == []
     with session_scope(factory) as session:
@@ -307,69 +315,81 @@ async def test_evaluation_debt_rejects_accepted_truth_mismatch(
         assert session.scalar(select(func.count()).select_from(EvaluationRecordRow)) == 0
 
 
-async def test_two_run_evaluation_rolls_back_without_discarding_observation(
+async def test_run_evaluation_failure_keeps_truth_and_healthy_run_scores(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     factory = _factory()
     _seed_completed_runs(factory, _TICKER, ("run-one", "run-two"))
     _seed_operation(factory, "sync-atomic")
-    with session_scope(factory) as session:
-        run_two = session.get(ForecastRunRow, "run-two")
-        assert run_two is not None
-        run_two.config_hash = "f" * 64
+    _fail_evaluation_once(monkeypatch, run_id="run-two")
     provider = _SequenceProvider((_accepted_result(_TICKER, OutcomeEndpointTier.LIVE),))
 
     with pytest.raises(OutcomeSyncPartialError) as raised:
         await _service(factory, provider, tmp_path).synchronize(operation_id="sync-atomic")
 
-    assert raised.value.summary.observations_persisted == 1
-    assert len(raised.value.summary.failures) == 1
+    summary = raised.value.summary
+    assert summary.observations_persisted == 1
+    assert summary.outcomes_accepted == 1
+    assert summary.evaluated_runs == 1
+    assert summary.forecast_evaluations == 6
+    assert len(summary.failures) == 1
+    assert summary.failures[0].step == "evaluate"
+    assert summary.failures[0].run_id == "run-two"
+    assert summary.failures[0].error_type == "RuntimeError"
     with session_scope(factory) as session:
         observation_count = session.scalar(select(func.count()).select_from(OutcomeObservationRow))
         artifact_count = session.scalar(select(func.count()).select_from(ArtifactRow))
         outcome_count = session.scalar(select(func.count()).select_from(OutcomeRow))
         evaluation_count = session.scalar(select(func.count()).select_from(EvaluationRecordRow))
+        debt = OutcomeRepository(session).list_evaluation_debt_runs(_TICKER)
     assert observation_count == 1
     assert artifact_count == 1
-    assert outcome_count == 0
-    assert evaluation_count == 0
+    assert outcome_count == 1
+    assert evaluation_count == 6
+    assert tuple(item.run_id for item in debt) == ("run-two",)
+
+    _seed_operation(factory, "sync-retry")
+    retry_provider = _NeverProvider()
+
+    retry = await OutcomeSyncService(
+        session_factory=factory,
+        provider=retry_provider,
+        blob_store=BlobStore(tmp_path / "blobs"),
+        clock=lambda: _NOW + timedelta(minutes=4),
+    ).synchronize(operation_id="sync-retry")
+
+    assert retry.outcomes_accepted == 0
+    assert retry.evaluated_runs == 1
+    assert retry.forecast_evaluations == 6
+    assert retry_provider.calls == []
+    with session_scope(factory) as session:
+        assert OutcomeRepository(session).list_evaluation_debt_runs(_TICKER) == ()
+        assert session.scalar(select(func.count()).select_from(EvaluationRecordRow)) == 12
 
 
-async def test_policy_evaluation_failure_rolls_back_outcome_and_market_scores(
+async def test_policy_evaluation_failure_keeps_accepted_truth(
     tmp_path: Path,
 ) -> None:
     factory = _factory()
-    _seed_completed_runs(factory, _TICKER, ("policy-failure-run",))
+    _seed_completed_runs(
+        factory,
+        _TICKER,
+        ("policy-failure-run",),
+        include_post_resolution_policy_decision=True,
+    )
     _seed_operation(factory, "sync-policy-failure")
-    with session_scope(factory) as session:
-        session.add(
-            PolicyDecisionRow(
-                id="post-resolution-decision",
-                run_id="policy-failure-run",
-                market_ticker=_TICKER,
-                policy_id="test-policy",
-                source="production",
-                action="NO EDGE",
-                side=None,
-                executable_price=None,
-                fee_per_contract=0.0,
-                point_edge=None,
-                conservative_edge=None,
-                primary_rejection_reason="below_threshold",
-                domain=None,
-                decided_at=_NOW - timedelta(days=1),
-                diagnostics={},
-            )
-        )
 
     provider = _SequenceProvider((_accepted_result(_TICKER, OutcomeEndpointTier.LIVE),))
     with pytest.raises(OutcomeSyncPartialError) as raised:
         await _service(factory, provider, tmp_path).synchronize(operation_id="sync-policy-failure")
 
     assert raised.value.summary.observations_persisted == 1
-    assert raised.value.summary.failures[0].step == "accept_and_evaluate"
+    assert raised.value.summary.outcomes_accepted == 1
+    assert raised.value.summary.failures[0].step == "evaluate"
+    assert raised.value.summary.failures[0].run_id == "policy-failure-run"
     with session_scope(factory) as session:
-        assert session.scalar(select(func.count()).select_from(OutcomeRow)) == 0
+        assert session.scalar(select(func.count()).select_from(OutcomeRow)) == 1
         assert session.scalar(select(func.count()).select_from(EvaluationRecordRow)) == 0
         assert session.scalar(select(func.count()).select_from(PolicyEvaluationRow)) == 0
 
@@ -434,6 +454,7 @@ async def test_invalid_naive_settlement_time_is_retained_as_a_rejection(
 
 async def test_failing_local_debt_cannot_starve_provider_work_at_limit_one(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     factory = _factory()
     blob_store = BlobStore(tmp_path / "blobs")
@@ -453,10 +474,7 @@ async def test_failing_local_debt_cannot_starve_provider_work_at_limit_one(
             accepted_at=_NOW + timedelta(minutes=3),
         )
     _seed_operation(factory, "sync-starvation")
-    with session_scope(factory) as session:
-        debt_run = session.get(ForecastRunRow, "debt-run")
-        assert debt_run is not None
-        debt_run.config_hash = "f" * 64
+    _fail_evaluation_once(monkeypatch, run_id="debt-run")
     provider = _SequenceProvider((_unresolved_result(_OTHER_TICKER),))
     service = OutcomeSyncService(
         session_factory=factory,
@@ -479,6 +497,64 @@ async def test_failing_local_debt_cannot_starve_provider_work_at_limit_one(
             market_ticker=_OTHER_TICKER
         )
     assert len(provider_observations) == 1
+
+
+def test_terminal_run_market_cannot_race_accepted_evaluation(tmp_path: Path) -> None:
+    engine = create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'race.sqlite3'}")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    _seed_completed_runs(factory, _TICKER, ("race-run",))
+    _seed_completed_runs(factory, _OTHER_TICKER, ("other-run",))
+    _seed_operation(factory, "race-outcome")
+    blob_store = BlobStore(tmp_path / "blobs")
+    observation = _append_accepted_observation(
+        factory,
+        blob_store,
+        operation_id="race-outcome",
+        observation_id="race-observation",
+    )
+    with session_scope(factory) as session:
+        OutcomeRepository(session, blob_store).accept_outcome(
+            observation.observation_id,
+            market_ticker=_TICKER,
+            accepted_at=_NOW + timedelta(minutes=3),
+        )
+
+    scoring_session = factory()
+    try:
+        cached = scoring_session.get(ForecastRunRow, "race-run")
+        assert cached is not None
+        assert cached.market_ticker == _TICKER
+        with (
+            pytest.raises(DatabaseError, match="terminal forecast runs are immutable"),
+            session_scope(factory) as competing_session,
+        ):
+            competing = competing_session.get(ForecastRunRow, "race-run")
+            assert competing is not None
+            competing.market_ticker = _OTHER_TICKER
+
+        result = EvaluationRepository(scoring_session).evaluate_accepted_run(
+            "race-run",
+            evaluated_at=_NOW + timedelta(minutes=4),
+            expected_market_ticker=_TICKER,
+        )
+        scoring_session.commit()
+    finally:
+        scoring_session.close()
+
+    assert result.forecast_evaluation_count == 6
+    with session_scope(factory) as session:
+        stored_run = session.get(ForecastRunRow, "race-run")
+        evaluation_markets = set(
+            session.scalars(
+                select(EvaluationRecordRow.market_ticker).where(
+                    EvaluationRecordRow.run_id == "race-run"
+                )
+            )
+        )
+    assert stored_run is not None
+    assert stored_run.market_ticker == _TICKER
+    assert evaluation_markets == {_TICKER}
 
 
 @pytest.mark.parametrize(
@@ -628,6 +704,39 @@ class _BuggyProvider:
         return self._result
 
 
+def _fail_evaluation_once(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    run_id: str,
+) -> None:
+    original = EvaluationRepository.evaluate_accepted_run
+    failure_pending = True
+
+    def evaluate_with_transient_failure(
+        repository: EvaluationRepository,
+        candidate_run_id: str,
+        *,
+        evaluated_at: datetime | None = None,
+        expected_market_ticker: str | None = None,
+    ) -> RunEvaluationResult:
+        nonlocal failure_pending
+        if candidate_run_id == run_id and failure_pending:
+            failure_pending = False
+            raise RuntimeError("simulated transient run evaluation failure")
+        return original(
+            repository,
+            candidate_run_id,
+            evaluated_at=evaluated_at,
+            expected_market_ticker=expected_market_ticker,
+        )
+
+    monkeypatch.setattr(
+        EvaluationRepository,
+        "evaluate_accepted_run",
+        evaluate_with_transient_failure,
+    )
+
+
 def _factory() -> sessionmaker[Session]:
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
@@ -657,6 +766,7 @@ def _seed_completed_runs(
     run_ids: tuple[str, ...],
     *,
     offset: int = 0,
+    include_post_resolution_policy_decision: bool = False,
 ) -> None:
     with session_scope(factory) as session:
         if session.get(MarketRow, market_ticker) is None:
@@ -760,20 +870,19 @@ def _seed_completed_runs(
             raw_payload = raw_aggregation.model_dump(mode="json")
             final_payload = final_aggregation.model_dump(mode="json")
             reveal_payload = reveal.model_dump(mode="json")
-            session.add(
-                ForecastRunRow(
-                    id=run_id,
-                    requested_market=market_ticker,
-                    market_ticker=market_ticker,
-                    status=RunStatus.COMPLETED.value,
-                    execution_mode="live",
-                    config_hash=config_hash,
-                    created_at=timestamp,
-                    completed_at=timestamp + timedelta(seconds=1),
-                    error_type=None,
-                    error_message=None,
-                )
+            run = ForecastRunRow(
+                id=run_id,
+                requested_market=market_ticker,
+                market_ticker=market_ticker,
+                status=RunStatus.RUNNING.value,
+                execution_mode="live",
+                config_hash=config_hash,
+                created_at=timestamp,
+                completed_at=None,
+                error_type=None,
+                error_message=None,
             )
+            session.add(run)
             session.flush()
             session.add(
                 ResearchQualityReportRow(
@@ -891,6 +1000,29 @@ def _seed_completed_runs(
                         error_message=None,
                     )
                 )
+            if include_post_resolution_policy_decision:
+                session.add(
+                    PolicyDecisionRow(
+                        id=f"post-resolution-decision:{run_id}",
+                        run_id=run_id,
+                        market_ticker=market_ticker,
+                        policy_id="test-policy",
+                        source="production",
+                        action="NO EDGE",
+                        side=None,
+                        executable_price=None,
+                        fee_per_contract=0.0,
+                        point_edge=None,
+                        conservative_edge=None,
+                        primary_rejection_reason="below_threshold",
+                        domain=None,
+                        decided_at=_NOW - timedelta(days=1),
+                        diagnostics={},
+                    )
+                )
+            session.flush()
+            run.status = RunStatus.COMPLETED.value
+            run.completed_at = timestamp + timedelta(seconds=1)
 
 
 def _seed_operation(factory: sessionmaker[Session], operation_id: str) -> None:

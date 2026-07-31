@@ -46,6 +46,7 @@ class OutcomeSyncFailure(OracleModel):
     market_ticker: str
     step: str
     error_type: str
+    run_id: str | None = None
 
 
 class OutcomeSyncSummary(OracleModel):
@@ -67,7 +68,9 @@ class OutcomeSyncSummary(OracleModel):
 class OutcomeSyncPartialError(RuntimeError):
     def __init__(self, summary: OutcomeSyncSummary) -> None:
         self.summary = summary
-        super().__init__(f"Outcome synchronization failed for {len(summary.failures)} market(s).")
+        super().__init__(
+            f"Outcome synchronization failed for {len(summary.failures)} work item(s)."
+        )
 
 
 @dataclass(slots=True)
@@ -110,6 +113,20 @@ class _SelectedWork:
     kind: str
     observation: OutcomeObservationRecord | None = None
     endpoint_tier: OutcomeEndpointTier | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _RunEvaluationFailure:
+    run_id: str
+    error: Exception
+
+
+@dataclass(frozen=True, slots=True)
+class _MarketEvaluationAttempt:
+    evaluated_runs: int
+    forecast_evaluations: int
+    policy_evaluations: int
+    failures: tuple[_RunEvaluationFailure, ...]
 
 
 class OutcomeSyncService:
@@ -261,11 +278,9 @@ class OutcomeSyncService:
             {"market_ticker": market_ticker, "source": "persisted_observation"},
         )
         try:
-            evaluated_runs, forecast_evaluations, policy_evaluations = self._accept_and_evaluate(
-                observation
-            )
+            self._accept_observation(observation)
         except Exception as exc:
-            accumulator.failures.append(_failure(market_ticker, "accept_and_evaluate", exc))
+            accumulator.failures.append(_failure(market_ticker, "accept", exc))
             _emit(
                 progress,
                 "outcome_acceptance",
@@ -274,15 +289,17 @@ class OutcomeSyncService:
             )
             return
         accumulator.outcomes_accepted += 1
-        accumulator.evaluated_runs += evaluated_runs
-        accumulator.forecast_evaluations += forecast_evaluations
-        accumulator.policy_evaluations += policy_evaluations
         accumulator.resolved_markets.add(market_ticker)
         _emit(
             progress,
             "outcome_acceptance",
             StageStatus.COMPLETED,
-            {"market_ticker": market_ticker, "evaluated_runs": evaluated_runs},
+            {"market_ticker": market_ticker},
+        )
+        self._process_evaluation_debt(
+            market_ticker,
+            accumulator=accumulator,
+            progress=progress,
         )
 
     def _process_evaluation_debt(
@@ -299,9 +316,7 @@ class OutcomeSyncService:
             {"market_ticker": market_ticker},
         )
         try:
-            evaluated_runs, forecast_evaluations, policy_evaluations = (
-                self._evaluate_accepted_market(market_ticker)
-            )
+            attempt = self._evaluate_accepted_market(market_ticker)
         except Exception as exc:
             accumulator.failures.append(_failure(market_ticker, "evaluate", exc))
             _emit(
@@ -311,15 +326,42 @@ class OutcomeSyncService:
                 {"market_ticker": market_ticker, "error_type": type(exc).__name__},
             )
             return
-        accumulator.evaluated_runs += evaluated_runs
-        accumulator.forecast_evaluations += forecast_evaluations
-        accumulator.policy_evaluations += policy_evaluations
+        accumulator.evaluated_runs += attempt.evaluated_runs
+        accumulator.forecast_evaluations += attempt.forecast_evaluations
+        accumulator.policy_evaluations += attempt.policy_evaluations
         accumulator.resolved_markets.add(market_ticker)
+        if attempt.failures:
+            for failure in attempt.failures:
+                accumulator.failures.append(
+                    _failure(
+                        market_ticker,
+                        "evaluate",
+                        failure.error,
+                        run_id=failure.run_id,
+                    )
+                )
+            first = attempt.failures[0]
+            _emit(
+                progress,
+                "outcome_evaluation",
+                StageStatus.FAILED,
+                {
+                    "market_ticker": market_ticker,
+                    "evaluated_runs": attempt.evaluated_runs,
+                    "failed_runs": len(attempt.failures),
+                    "run_id": first.run_id,
+                    "error_type": type(first.error).__name__,
+                },
+            )
+            return
         _emit(
             progress,
             "outcome_evaluation",
             StageStatus.COMPLETED,
-            {"market_ticker": market_ticker, "evaluated_runs": evaluated_runs},
+            {
+                "market_ticker": market_ticker,
+                "evaluated_runs": attempt.evaluated_runs,
+            },
         )
 
     async def _observe_market(
@@ -424,12 +466,11 @@ class OutcomeSyncService:
                 )
             return OutcomeRepository(session).append_observation(observation_input)
 
-    def _accept_and_evaluate(
+    def _accept_observation(
         self,
         observation: OutcomeObservationRecord,
-    ) -> tuple[int, int, int]:
+    ) -> None:
         with session_scope(self._session_factory) as session:
-            evaluated_at = self._clock()
             repository = OutcomeRepository(session, self._blob_store)
             current = repository.get_observation(observation.observation_id)
             if current is None:
@@ -444,55 +485,70 @@ class OutcomeSyncService:
             repository.accept_outcome(
                 current.observation_id,
                 market_ticker=current.market_ticker,
-                accepted_at=evaluated_at,
-            )
-            return _evaluate_market(
-                session,
-                current.market_ticker,
-                evaluated_at=evaluated_at,
+                accepted_at=self._clock(),
             )
 
-    def _evaluate_accepted_market(self, market_ticker: str) -> tuple[int, int, int]:
+    def _evaluate_accepted_market(self, market_ticker: str) -> _MarketEvaluationAttempt:
         with session_scope(self._session_factory) as session:
             repository = OutcomeRepository(session, self._blob_store)
-            accepted = repository.get_accepted_outcome(market_ticker)
-            if accepted is None:
-                raise ValueError(f"market {market_ticker!r} has no accepted outcome")
-            observation = repository.get_observation(accepted.accepted_observation_id)
-            if observation is None:
-                raise OutcomeEvidenceIntegrityError(
-                    "accepted outcome refers to a missing observation"
-                )
-            repository.verify_observation_evidence(observation.observation_id)
-            if (
-                observation.market_ticker != accepted.market_ticker
-                or observation.observed_outcome != accepted.outcome
-                or observation.provider_resolved_at != accepted.resolved_at
-            ):
-                raise OutcomeEvidenceIntegrityError(
-                    "accepted outcome disagrees with its verified observation"
-                )
-            return _evaluate_market(
-                session,
-                market_ticker,
-                evaluated_at=self._clock(),
+            self._verify_accepted_outcome(repository, market_ticker)
+            run_ids = tuple(
+                candidate.run_id
+                for candidate in repository.list_evaluation_debt_runs(market_ticker)
             )
 
-def _evaluate_market(
-    session: Session,
-    market_ticker: str,
-    *,
-    evaluated_at: datetime,
-) -> tuple[int, int, int]:
-    result = EvaluationRepository(session).evaluate_accepted_market(
-        market_ticker,
-        evaluated_at=evaluated_at,
-    )
-    return (
-        result.run_count,
-        result.forecast_evaluation_count,
-        result.policy_evaluation_count,
-    )
+        evaluated_at = self._clock()
+        evaluated_runs = 0
+        forecast_evaluations = 0
+        policy_evaluations = 0
+        failures: list[_RunEvaluationFailure] = []
+        for run_id in run_ids:
+            try:
+                with session_scope(self._session_factory) as session:
+                    self._verify_accepted_outcome(
+                        OutcomeRepository(session, self._blob_store),
+                        market_ticker,
+                    )
+                    result = EvaluationRepository(session).evaluate_accepted_run(
+                        run_id,
+                        evaluated_at=evaluated_at,
+                        expected_market_ticker=market_ticker,
+                    )
+            except Exception as exc:
+                failures.append(_RunEvaluationFailure(run_id=run_id, error=exc))
+                continue
+            evaluated_runs += 1
+            forecast_evaluations += result.forecast_evaluation_count
+            policy_evaluations += result.policy_evaluation_count
+        return _MarketEvaluationAttempt(
+            evaluated_runs=evaluated_runs,
+            forecast_evaluations=forecast_evaluations,
+            policy_evaluations=policy_evaluations,
+            failures=tuple(failures),
+        )
+
+    @staticmethod
+    def _verify_accepted_outcome(
+        repository: OutcomeRepository,
+        market_ticker: str,
+    ) -> None:
+        accepted = repository.get_accepted_outcome(market_ticker)
+        if accepted is None:
+            raise ValueError(f"market {market_ticker!r} has no accepted outcome")
+        observation = repository.get_observation(accepted.accepted_observation_id)
+        if observation is None:
+            raise OutcomeEvidenceIntegrityError(
+                "accepted outcome refers to a missing observation"
+            )
+        repository.verify_observation_evidence(observation.observation_id)
+        if (
+            observation.market_ticker != accepted.market_ticker
+            or observation.observed_outcome != accepted.outcome
+            or observation.provider_resolved_at != accepted.resolved_at
+        ):
+            raise OutcomeEvidenceIntegrityError(
+                "accepted outcome disagrees with its verified observation"
+            )
 
 
 def _observation_id(operation_id: str, market_ticker: str) -> str:
@@ -515,11 +571,18 @@ def _emit(
         sink.emit(stage=stage, status=status, payload=payload)
 
 
-def _failure(market_ticker: str, step: str, exc: Exception) -> OutcomeSyncFailure:
+def _failure(
+    market_ticker: str,
+    step: str,
+    exc: Exception,
+    *,
+    run_id: str | None = None,
+) -> OutcomeSyncFailure:
     return OutcomeSyncFailure(
         market_ticker=market_ticker,
         step=step,
         error_type=type(exc).__name__,
+        run_id=run_id,
     )
 
 

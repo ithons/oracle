@@ -1126,6 +1126,7 @@ def _legacy_v6_engine(*, outcome: object) -> Engine:
             "outcome INTEGER NOT NULL, settlement_payload JSON NOT NULL)"
         )
         connection.exec_driver_sql("CREATE TABLE markets (ticker VARCHAR(128) PRIMARY KEY)")
+        Base.metadata.tables["forecast_runs"].create(connection)
         connection.exec_driver_sql(
             "INSERT INTO markets VALUES (?)",
             (_TICKER,),

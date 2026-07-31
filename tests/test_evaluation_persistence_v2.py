@@ -1,16 +1,17 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
 
 import pytest
-from sqlalchemy import create_engine, func, select, text
+from sqlalchemy import create_engine, delete, event, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from oracle.core.hashing import sha256_json
-from oracle.core.types import JsonValue
+from oracle.core.types import JsonValue, RunStatus
 from oracle.evaluation.outcome_observations import (
     OutcomeDisposition,
     OutcomeEndpointTier,
@@ -30,6 +31,7 @@ from oracle.persistence.models import (
     AggregationRow,
     EvaluationRecordRow,
     ForecastRow,
+    ForecastRunRow,
     MarketRevealRow,
     OperationKind,
     PolicyDecisionRow,
@@ -85,6 +87,62 @@ def _evaluation_time(result: ForecastRunResult) -> datetime:
         event.completed_at for event in result.stage_events if event.completed_at is not None
     )
     return last_stage_at + timedelta(days=2)
+
+
+def _save_result_with_pre_terminal_mutation(
+    session: Session,
+    *,
+    run_id: str,
+    config_hash: str,
+    result: ForecastRunResult,
+    mutation: Callable[[Session], object],
+) -> None:
+    mutated = False
+
+    def mutate_before_terminal(
+        active_session: Session,
+        _flush_context: object,
+        _instances: object,
+    ) -> None:
+        nonlocal mutated
+        run = active_session.get(ForecastRunRow, run_id)
+        if mutated or run is None or run.status != RunStatus.COMPLETED.value:
+            return
+        # The final save_result flush seals the parent, so stage legacy damage first.
+        mutation(active_session)
+        mutated = True
+
+    event.listen(session, "before_flush", mutate_before_terminal)
+    try:
+        ForecastRunRepository(session).save_result(
+            run_id=run_id,
+            config_hash=config_hash,
+            result=result,
+        )
+    finally:
+        event.remove(session, "before_flush", mutate_before_terminal)
+    assert mutated
+
+
+def _move_first_policy_decision(
+    session: Session,
+    *,
+    run_id: str,
+    decided_at: datetime,
+) -> None:
+    decision_id = session.scalar(
+        select(PolicyDecisionRow.id)
+        .where(PolicyDecisionRow.run_id == run_id)
+        .order_by(PolicyDecisionRow.id)
+        .limit(1)
+    )
+    assert decision_id is not None
+    session.execute(
+        update(PolicyDecisionRow)
+        .where(PolicyDecisionRow.id == decision_id)
+        .values(decided_at=decided_at)
+        .execution_options(synchronize_session=False)
+    )
 
 
 def _append_accepted_observation(
@@ -265,19 +323,20 @@ async def test_missing_manifested_forecast_becomes_a_durable_exclusion(
 
     with session_scope(factory) as session:
         config_hash = ConfigSnapshotRepository(session).save(_config_payload(result))
-        ForecastRunRepository(session).save_result(
+        _save_result_with_pre_terminal_mutation(
+            session,
             run_id="missing-forecast-run",
             config_hash=config_hash,
             result=result,
+            mutation=lambda active_session: active_session.execute(
+                delete(ForecastRow)
+                .where(
+                    ForecastRow.run_id == "missing-forecast-run",
+                    ForecastRow.id == result.blind_revisions[0].forecast_id,
+                )
+                .execution_options(synchronize_session=False)
+            ),
         )
-        missing = session.scalar(
-            select(ForecastRow).where(
-                ForecastRow.run_id == "missing-forecast-run",
-                ForecastRow.id == result.blind_revisions[0].forecast_id,
-            )
-        )
-        assert missing is not None
-        session.delete(missing)
         _append_accepted_observation(
             session,
             blob_store,
@@ -307,19 +366,20 @@ async def test_missing_reveal_excludes_every_price_exposed_target(
 
     with session_scope(factory) as session:
         config_hash = ConfigSnapshotRepository(session).save(_config_payload(result))
-        ForecastRunRepository(session).save_result(
+        _save_result_with_pre_terminal_mutation(
+            session,
             run_id="missing-reveal-run",
             config_hash=config_hash,
             result=result,
+            mutation=lambda active_session: active_session.execute(
+                delete(MarketRevealRow)
+                .where(
+                    MarketRevealRow.run_id == "missing-reveal-run",
+                    MarketRevealRow.purpose == "forecast",
+                )
+                .execution_options(synchronize_session=False)
+            ),
         )
-        reveal = session.scalar(
-            select(MarketRevealRow).where(
-                MarketRevealRow.run_id == "missing-reveal-run",
-                MarketRevealRow.purpose == "forecast",
-            )
-        )
-        assert reveal is not None
-        session.delete(reveal)
         _append_accepted_observation(
             session,
             blob_store,
@@ -360,19 +420,26 @@ async def test_corrupt_reveal_excludes_every_price_exposed_target(
 
     with session_scope(factory) as session:
         config_hash = ConfigSnapshotRepository(session).save(_config_payload(result))
-        ForecastRunRepository(session).save_result(
+        _save_result_with_pre_terminal_mutation(
+            session,
             run_id="corrupt-reveal-run",
             config_hash=config_hash,
             result=result,
+            mutation=lambda active_session: active_session.execute(
+                update(MarketRevealRow)
+                .where(
+                    MarketRevealRow.run_id == "corrupt-reveal-run",
+                    MarketRevealRow.purpose == "forecast",
+                )
+                .values(
+                    payload={
+                        **result.market_reveal.model_dump(mode="json"),
+                        "yes_ask": 0.99,
+                    }
+                )
+                .execution_options(synchronize_session=False)
+            ),
         )
-        reveal = session.scalar(
-            select(MarketRevealRow).where(
-                MarketRevealRow.run_id == "corrupt-reveal-run",
-                MarketRevealRow.purpose == "forecast",
-            )
-        )
-        assert reveal is not None
-        reveal.payload = {**reveal.payload, "yes_ask": 0.99}
         _append_accepted_observation(
             session,
             blob_store,
@@ -411,19 +478,21 @@ async def test_aggregate_without_exact_payload_is_never_scored(tmp_path: Path) -
 
     with session_scope(factory) as session:
         config_hash = ConfigSnapshotRepository(session).save(_config_payload(result))
-        ForecastRunRepository(session).save_result(
+        _save_result_with_pre_terminal_mutation(
+            session,
             run_id="legacy-aggregate-run",
             config_hash=config_hash,
             result=result,
+            mutation=lambda active_session: active_session.execute(
+                update(AggregationRow)
+                .where(
+                    AggregationRow.run_id == "legacy-aggregate-run",
+                    AggregationRow.phase == "blind_revision",
+                )
+                .values(payload=None)
+                .execution_options(synchronize_session=False)
+            ),
         )
-        aggregation = session.scalar(
-            select(AggregationRow).where(
-                AggregationRow.run_id == "legacy-aggregate-run",
-                AggregationRow.phase == "blind_revision",
-            )
-        )
-        assert aggregation is not None
-        aggregation.payload = None
         _append_accepted_observation(
             session,
             blob_store,
@@ -454,10 +523,16 @@ async def test_post_resolution_policy_decision_rolls_back_evaluation_and_stays_d
 
     with session_scope(factory) as session:
         config_hash = ConfigSnapshotRepository(session).save(_config_payload(result))
-        ForecastRunRepository(session).save_result(
+        _save_result_with_pre_terminal_mutation(
+            session,
             run_id="leaked-policy-run",
             config_hash=config_hash,
             result=result,
+            mutation=lambda active_session: _move_first_policy_decision(
+                active_session,
+                run_id="leaked-policy-run",
+                decided_at=resolved_at,
+            ),
         )
         _append_accepted_observation(
             session,
@@ -465,13 +540,6 @@ async def test_post_resolution_policy_decision_rolls_back_evaluation_and_stays_d
             fetched_at=evaluated_at,
             accept=True,
         )
-        decision = session.scalar(
-            select(PolicyDecisionRow)
-            .where(PolicyDecisionRow.run_id == "leaked-policy-run")
-            .limit(1)
-        )
-        assert decision is not None
-        decision.decided_at = resolved_at
 
     with (
         pytest.raises(ValueError, match="at or after resolution"),

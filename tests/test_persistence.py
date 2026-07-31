@@ -5,7 +5,8 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from sqlalchemy import create_engine, func, inspect, select, text
+from sqlalchemy import Table, create_engine, func, inspect, select, text
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DatabaseError
 
@@ -15,6 +16,7 @@ from oracle.core.types import (
     ForecastPhase,
     JsonValue,
     RecommendationAction,
+    RunStatus,
     VisibilityPhase,
 )
 from oracle.evaluation.outcome_observations import (
@@ -161,6 +163,8 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (11, "durable_tool_call_payloads"),
         (12, "revalidate_legacy_outcomes"),
         (13, "canonical_operation_projections"),
+        (14, "append_only_provider_attempt_journal"),
+        (15, "immutable_terminal_forecast_run_graphs"),
     ]
     assert [row.version for row in first] == list(range(1, len(first) + 1))
 
@@ -187,7 +191,7 @@ def test_create_schema_migrates_existing_market_reveals_to_forecast_purpose() ->
             "tool_policy JSON NOT NULL, status VARCHAR(32) NOT NULL, "
             "result_artifact_hash VARCHAR(64), PRIMARY KEY (run_id, id))"
         )
-        connection.exec_driver_sql("CREATE TABLE forecast_runs (id VARCHAR(64) PRIMARY KEY)")
+        Base.metadata.tables["forecast_runs"].create(connection)
         connection.exec_driver_sql(
             "CREATE TABLE agents (id VARCHAR(64) PRIMARY KEY, version VARCHAR(64) NOT NULL)"
         )
@@ -245,7 +249,7 @@ def test_create_schema_adds_research_quality_truth_columns_to_version_four() -> 
             "(3, 'durable_operations_and_research_coverage', '2026-01-01'), "
             "(4, 'truthful_execution_provenance', '2026-01-01')"
         )
-        connection.exec_driver_sql("CREATE TABLE forecast_runs (id VARCHAR(64) PRIMARY KEY)")
+        Base.metadata.tables["forecast_runs"].create(connection)
         connection.exec_driver_sql(
             "CREATE TABLE evidence_claims ("
             "run_id VARCHAR(64) NOT NULL, id VARCHAR(64) NOT NULL, text TEXT NOT NULL, "
@@ -359,6 +363,7 @@ def test_create_schema_adds_operation_lifecycle_to_version_five() -> None:
             "'legacy-operation', 1, 'status', 'queued', NULL, NULL, '{}', '2026-01-01')"
         )
         connection.exec_driver_sql("CREATE TABLE markets (ticker VARCHAR(128) PRIMARY KEY)")
+        Base.metadata.tables["forecast_runs"].create(connection)
         connection.exec_driver_sql(
             "CREATE TABLE outcomes (market_ticker VARCHAR(128) PRIMARY KEY, "
             "resolved_at DATETIME NOT NULL, outcome INTEGER NOT NULL, "
@@ -439,6 +444,7 @@ def test_schema_ten_hash_chains_existing_operation_events() -> None:
         )
         for table_name in ("markets", "artifacts", "outcome_observations", "outcomes"):
             Base.metadata.tables[table_name].create(connection)
+        Base.metadata.tables["forecast_runs"].create(connection)
         request: dict[str, JsonValue] = {"catalog_id": "legacy"}
         connection.execute(
             operations.insert().values(
@@ -487,7 +493,7 @@ def test_schema_ten_hash_chains_existing_operation_events() -> None:
         ).scalar_one()
 
     assert {"previous_hash", "event_hash"} <= columns
-    assert version == 13
+    assert version == 15
     assert "provider_request_count" in {
         column["name"] for column in inspect(engine).get_columns("llm_calls")
     }
@@ -545,7 +551,7 @@ def test_schema_thirteen_appends_canonical_operation_projection_snapshots() -> N
         for operation_id, operation_events in grouped.items()
     }
 
-    assert version == 13
+    assert version == 15
     assert {operation_id: len(rows) for operation_id, rows in snapshots.items()} == {
         "retry-operation": 1,
         "retry-source": 1,
@@ -1196,6 +1202,199 @@ async def test_repository_keeps_identical_results_complete_across_runs() -> None
     )
 
 
+@pytest.mark.parametrize(
+    "status",
+    (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.INVALIDATED),
+)
+def test_terminal_forecast_run_rows_are_database_immutable(status: RunStatus) -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    timestamp = utc_now()
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        session.add(
+            ForecastRunRow(
+                id=f"immutable-{status.value}",
+                requested_market="KXIMMUTABLE",
+                market_ticker=None,
+                status=status.value,
+                execution_mode=RunExecutionMode.SMOKE.value,
+                config_hash="a" * 64,
+                created_at=timestamp,
+                completed_at=timestamp,
+                error_type=("ExpectedFailure" if status is RunStatus.FAILED else None),
+                error_message=("terminal test run" if status is RunStatus.FAILED else None),
+            )
+        )
+
+    with (
+        pytest.raises(DatabaseError, match="terminal forecast runs are immutable"),
+        engine.begin() as connection,
+    ):
+        connection.execute(
+            text("UPDATE forecast_runs SET config_hash = :digest WHERE id = :run_id"),
+            {"digest": "b" * 64, "run_id": f"immutable-{status.value}"},
+        )
+    with (
+        pytest.raises(DatabaseError, match="terminal forecast runs are immutable"),
+        engine.begin() as connection,
+    ):
+        connection.execute(
+            text("DELETE FROM forecast_runs WHERE id = :run_id"),
+            {"run_id": f"immutable-{status.value}"},
+        )
+
+    table = cast(Table, ForecastRunRow.__table__)
+    with engine.begin() as connection:
+        stored = dict(
+            connection.execute(
+                select(table).where(table.c.id == f"immutable-{status.value}")
+            ).mappings().one()
+        )
+        connection.execute(
+            sqlite_insert(table).values(**stored).prefix_with("OR REPLACE")
+        )
+    changed = {**stored, "config_hash": "c" * 64}
+    with (
+        pytest.raises(DatabaseError, match="terminal forecast runs are immutable"),
+        engine.begin() as connection,
+    ):
+        connection.execute(
+            sqlite_insert(table).values(**changed).prefix_with("OR REPLACE")
+        )
+
+    with engine.connect() as connection:
+        digest = connection.scalar(
+            select(table.c.config_hash).where(
+                table.c.id == f"immutable-{status.value}"
+            )
+        )
+    assert digest == "a" * 64
+
+
+def test_terminal_forecast_run_trigger_definition_is_revalidated() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "DELETE FROM schema_migrations WHERE version = 15"
+        )
+        connection.exec_driver_sql(
+            "DROP TRIGGER trg_forecast_runs_terminal_no_update"
+        )
+        connection.exec_driver_sql(
+            "CREATE TRIGGER trg_forecast_runs_terminal_no_update "
+            "BEFORE UPDATE ON forecast_runs BEGIN SELECT 1; END"
+        )
+
+    with pytest.raises(SchemaMigrationError, match="unexpected definition"):
+        create_schema(engine)
+
+
+def test_stale_session_cannot_append_to_a_terminal_run_graph(tmp_path: Path) -> None:
+    engine = create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'terminal-race.sqlite3'}")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    timestamp = utc_now()
+    with session_scope(factory) as session:
+        ForecastRunRepository(session).start_run(
+            run_id="terminal-race-run",
+            requested_market="KXTERMINALRACE",
+            config_hash="a" * 64,
+            started_at=timestamp,
+            execution_mode=RunExecutionMode.SMOKE,
+        )
+
+    stale_session = factory()
+    try:
+        cached = stale_session.get(ForecastRunRow, "terminal-race-run")
+        assert cached is not None
+        assert cached.status == RunStatus.RUNNING.value
+        with session_scope(factory) as terminal_session:
+            ForecastRunRepository(terminal_session).mark_failed(
+                run_id="terminal-race-run",
+                failed_at=timestamp + timedelta(seconds=1),
+                error_type="ExpectedFailure",
+                error_message="terminalized by a competing session",
+            )
+
+        call = LLMCallRecord(
+            sequence=1,
+            prompt_name="race",
+            prompt_version="1",
+            provider="vertex-gemini",
+            model="gemini-3.6-flash",
+            input_hash="b" * 64,
+            output_hash="c" * 64,
+            latency_ms=1,
+            retry_count=0,
+            provider_request_count=1,
+            status="completed",
+        )
+        with pytest.raises(DatabaseError, match="terminal forecast runs are immutable"):
+            ForecastRunRepository(stale_session).save_llm_calls(
+                run_id="terminal-race-run",
+                calls=(call,),
+            )
+        stale_session.rollback()
+    finally:
+        stale_session.close()
+
+    with session_scope(factory) as session:
+        assert session.scalar(select(func.count()).select_from(LLMCallRow)) == 0
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "statement",
+    (
+        "UPDATE llm_calls SET latency_ms = latency_ms WHERE run_id = 'sealed-child-run'",
+        "DELETE FROM llm_calls WHERE run_id = 'sealed-child-run'",
+    ),
+)
+def test_terminal_run_graph_rejects_child_mutation(statement: str) -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    timestamp = utc_now()
+    factory = create_session_factory(engine)
+    call = LLMCallRecord(
+        sequence=1,
+        prompt_name="sealed",
+        prompt_version="1",
+        provider="vertex-gemini",
+        model="gemini-3.6-flash",
+        input_hash="d" * 64,
+        output_hash="e" * 64,
+        latency_ms=1,
+        retry_count=0,
+        provider_request_count=1,
+        status="completed",
+    )
+    with session_scope(factory) as session:
+        repository = ForecastRunRepository(session)
+        repository.start_run(
+            run_id="sealed-child-run",
+            requested_market="KXSEALED",
+            config_hash="a" * 64,
+            started_at=timestamp,
+            execution_mode=RunExecutionMode.SMOKE,
+        )
+        repository.save_llm_calls(run_id="sealed-child-run", calls=(call,))
+    with session_scope(factory) as session:
+        ForecastRunRepository(session).mark_failed(
+            run_id="sealed-child-run",
+            failed_at=timestamp + timedelta(seconds=1),
+            error_type="ExpectedFailure",
+            error_message="seal child graph",
+        )
+
+    with (
+        engine.begin() as connection,
+        pytest.raises(DatabaseError, match="terminal forecast runs are immutable"),
+    ):
+        connection.exec_driver_sql(statement)
+
+
 async def test_repository_persists_real_stage_and_llm_provenance() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(engine)
@@ -1333,10 +1532,13 @@ async def test_inspection_repository_returns_ordered_truth_ledger(tmp_path: Path
                 }
             }
         )
-        ForecastRunRepository(session, blob_store).save_result(
+        run_repository = ForecastRunRepository(session, blob_store)
+        run_repository.start_run(
             run_id=run_id,
+            requested_market=result.question.market_ticker,
             config_hash=config_hash,
-            result=result,
+            started_at=min(event.started_at for event in result.stage_events),
+            execution_mode=result.execution_mode,
         )
         session.add(
             ResearchTaskRow(
@@ -1359,6 +1561,12 @@ async def test_inspection_repository_returns_ordered_truth_ledger(tmp_path: Path
                 error="timeout",
                 latency_ms=100,
             )
+        )
+        session.flush()
+        run_repository.save_result(
+            run_id=run_id,
+            config_hash=config_hash,
+            result=result,
         )
         last_stage_at = max(
             event.completed_at for event in result.stage_events if event.completed_at is not None

@@ -80,7 +80,7 @@ def test_provenance_migration_removes_legacy_guesses() -> None:
             "(2, 'market_reveal_purpose', '2026-01-01'), "
             "(3, 'durable_operations_and_research_coverage', '2026-01-01')"
         )
-        connection.exec_driver_sql("CREATE TABLE forecast_runs (id VARCHAR(64) PRIMARY KEY)")
+        Base.metadata.tables["forecast_runs"].create(connection)
         connection.exec_driver_sql(
             "CREATE TABLE agents (id VARCHAR(64) PRIMARY KEY, version VARCHAR(64) NOT NULL)"
         )

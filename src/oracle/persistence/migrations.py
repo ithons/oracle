@@ -1735,10 +1735,145 @@ def provider_journal_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefiniti
     return tuple(_sqlite_trigger_definition(statement) for statement in sql)
 
 
+_TERMINAL_RUN_GRAPH_TABLES = (
+    "run_stages",
+    "source_fetches",
+    "research_tasks",
+    "evidence_claims",
+    "research_quality_reports",
+    "evidence_edges",
+    "agent_runs",
+    "forecasts",
+    "critiques",
+    "llm_calls",
+    "provider_attempts",
+    "aggregations",
+    "market_reveals",
+    "recommendations",
+    "policy_decisions",
+    "tool_calls",
+)
+
+
+def _add_immutable_terminal_forecast_run_graphs(connection: Connection) -> None:
+    _require_migration_columns(
+        connection,
+        table_name="forecast_runs",
+        required_columns={
+            "id",
+            "requested_market",
+            "market_ticker",
+            "status",
+            "execution_mode",
+            "config_hash",
+            "created_at",
+            "completed_at",
+            "error_type",
+            "error_message",
+        },
+    )
+    if connection.dialect.name != "sqlite":
+        return
+    for definition in terminal_forecast_run_graph_sqlite_trigger_definitions(
+        connection
+    ):
+        _install_validated_sqlite_trigger(connection, definition)
+
+
+def terminal_forecast_run_graph_sqlite_trigger_definitions(
+    connection: Connection | None = None,
+) -> tuple[SQLiteTriggerDefinition, ...]:
+    table = Base.metadata.tables["forecast_runs"]
+    terminal_statuses = "'completed', 'failed', 'invalidated'"
+    terminal_row = f"stored.status IN ({terminal_statuses})"
+    identical = " AND ".join(
+        f"stored.{column.name} IS NEW.{column.name}" for column in table.columns
+    )
+    message = "terminal forecast runs are immutable"
+    statements: list[str] = [
+        "CREATE TRIGGER trg_forecast_runs_terminal_no_update "
+        "BEFORE UPDATE ON forecast_runs "
+        f"WHEN OLD.status IN ({terminal_statuses}) "
+        f"BEGIN SELECT RAISE(ABORT, '{message}'); END",
+        "CREATE TRIGGER trg_forecast_runs_terminal_no_delete "
+        "BEFORE DELETE ON forecast_runs "
+        f"WHEN OLD.status IN ({terminal_statuses}) "
+        f"BEGIN SELECT RAISE(ABORT, '{message}'); END",
+        "CREATE TRIGGER trg_forecast_runs_terminal_duplicate_conflict "
+        "BEFORE INSERT ON forecast_runs WHEN "
+        "EXISTS (SELECT 1 FROM forecast_runs AS stored "
+        f"WHERE stored.id IS NEW.id AND {terminal_row}) "
+        "AND NOT EXISTS (SELECT 1 FROM forecast_runs AS stored "
+        f"WHERE {identical}) "
+        f"BEGIN SELECT RAISE(ABORT, '{message}'); END",
+        "CREATE TRIGGER trg_forecast_runs_terminal_duplicate_identical "
+        "BEFORE INSERT ON forecast_runs WHEN "
+        "EXISTS (SELECT 1 FROM forecast_runs AS stored "
+        f"WHERE stored.id IS NEW.id AND {terminal_row} AND {identical}) "
+        "BEGIN SELECT RAISE(IGNORE); END",
+    ]
+    child_tables = _terminal_run_graph_tables_for_connection(connection)
+    for table_name in child_tables:
+        statements.extend(
+            _terminal_run_graph_child_trigger_sql(
+                table_name,
+                terminal_statuses=terminal_statuses,
+                message=message,
+            )
+        )
+    return tuple(_sqlite_trigger_definition(statement) for statement in statements)
+
+
+def _terminal_run_graph_tables_for_connection(
+    connection: Connection | None,
+) -> tuple[str, ...]:
+    if connection is None:
+        return _TERMINAL_RUN_GRAPH_TABLES
+    inspector = inspect(connection)
+    existing_tables = set(inspector.get_table_names())
+    guarded: list[str] = []
+    for table_name in _TERMINAL_RUN_GRAPH_TABLES:
+        if table_name not in existing_tables:
+            continue
+        columns = {
+            str(column["name"])
+            for column in inspector.get_columns(table_name)
+        }
+        if "run_id" in columns:
+            guarded.append(table_name)
+    return tuple(guarded)
+
+
+def _terminal_run_graph_child_trigger_sql(
+    table_name: str,
+    *,
+    terminal_statuses: str,
+    message: str,
+) -> tuple[str, str, str]:
+    prefix = f"trg_{table_name}_terminal_parent_no"
+    terminal_new = (
+        "EXISTS (SELECT 1 FROM forecast_runs AS parent "
+        f"WHERE parent.id IS NEW.run_id AND parent.status IN ({terminal_statuses}))"
+    )
+    terminal_old = (
+        "EXISTS (SELECT 1 FROM forecast_runs AS parent "
+        f"WHERE parent.id IS OLD.run_id AND parent.status IN ({terminal_statuses}))"
+    )
+    return (
+        f"CREATE TRIGGER {prefix}_insert BEFORE INSERT ON {table_name} "
+        f"WHEN {terminal_new} BEGIN SELECT RAISE(ABORT, '{message}'); END",
+        f"CREATE TRIGGER {prefix}_update BEFORE UPDATE ON {table_name} "
+        f"WHEN {terminal_old} OR {terminal_new} "
+        f"BEGIN SELECT RAISE(ABORT, '{message}'); END",
+        f"CREATE TRIGGER {prefix}_delete BEFORE DELETE ON {table_name} "
+        f"WHEN {terminal_old} BEGIN SELECT RAISE(ABORT, '{message}'); END",
+    )
+
+
 def _sqlite_trigger_definition(sql: str) -> SQLiteTriggerDefinition:
     words = sql.split()
     if len(words) < 3 or words[0:2] != ["CREATE", "TRIGGER"]:
-        raise SchemaMigrationError("provider journal trigger definition is invalid")
+        raise SchemaMigrationError("SQLite trigger definition is invalid")
     return SQLiteTriggerDefinition(name=words[2], sql=sql)
 
 
@@ -1791,6 +1926,11 @@ MIGRATIONS = (
         14,
         "append_only_provider_attempt_journal",
         _add_append_only_provider_attempt_journal,
+    ),
+    Migration(
+        15,
+        "immutable_terminal_forecast_run_graphs",
+        _add_immutable_terminal_forecast_run_graphs,
     ),
 )
 

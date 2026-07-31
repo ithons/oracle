@@ -688,6 +688,9 @@ def test_version_thirteen_database_migrates_to_provider_journal() -> None:
 
     create_schema(engine)
 
+    provider_trigger_names = {
+        definition.name for definition in provider_journal_sqlite_trigger_definitions()
+    }
     with engine.connect() as connection:
         tables = set(inspect(connection).get_table_names())
         migration = connection.execute(
@@ -696,9 +699,9 @@ def test_version_thirteen_database_migrates_to_provider_journal() -> None:
         triggers = {
             row[0]: row[1]
             for row in connection.exec_driver_sql(
-                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
-                "AND name LIKE 'trg_provider_%'"
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
             )
+            if row[0] in provider_trigger_names
         }
     assert {"provider_attempts", "provider_attempt_receipts"} <= tables
     assert migration == "append_only_provider_attempt_journal"
@@ -710,6 +713,7 @@ def test_migration_accepts_only_exact_interrupted_provider_schema() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(engine)
     with engine.begin() as connection:
+        _remove_terminal_forecast_run_migration(connection)
         _drop_provider_triggers(connection)
         connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version = 14")
 
@@ -738,6 +742,7 @@ def test_migration_rejects_missing_provider_index() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(engine)
     with engine.begin() as connection:
+        _remove_terminal_forecast_run_migration(connection)
         _drop_provider_triggers(connection)
         connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version = 14")
         connection.exec_driver_sql("DROP INDEX ix_provider_attempts_owner_started")
@@ -757,9 +762,9 @@ def test_exported_provider_trigger_definitions_match_installed_sql() -> None:
         installed = {
             str(name): _normalized_sql(str(sql))
             for name, sql in connection.exec_driver_sql(
-                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
-                "AND name LIKE 'trg_provider_%'"
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
             )
+            if str(name) in expected
         }
 
     assert len(expected) == 8
@@ -770,6 +775,7 @@ def test_migration_rejects_same_name_trigger_with_different_sql() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(engine)
     with engine.begin() as connection:
+        _remove_terminal_forecast_run_migration(connection)
         connection.exec_driver_sql(
             "DELETE FROM schema_migrations WHERE version = 14"
         )
@@ -998,10 +1004,21 @@ def _string_mapping(row: RowMapping) -> dict[str, object]:
 
 
 def _remove_provider_journal(connection: Connection) -> None:
+    _remove_terminal_forecast_run_migration(connection)
     _drop_provider_triggers(connection)
     connection.exec_driver_sql("DROP TABLE provider_attempt_receipts")
     connection.exec_driver_sql("DROP TABLE provider_attempts")
     connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version = 14")
+
+
+def _remove_terminal_forecast_run_migration(connection: Connection) -> None:
+    trigger_names = connection.exec_driver_sql(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' "
+        "AND name LIKE 'trg_forecast_runs_terminal_%'"
+    ).scalars()
+    for trigger_name in tuple(trigger_names):
+        connection.exec_driver_sql(f'DROP TRIGGER "{trigger_name}"')
+    connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version = 15")
 
 
 def _drop_provider_triggers(connection: Connection) -> None:
