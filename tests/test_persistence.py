@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 from typing import cast
 
@@ -9,7 +10,12 @@ from sqlalchemy import create_engine, func, inspect, select, text
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, RecommendationAction
-from oracle.evaluation.schemas import MarketOutcome
+from oracle.evaluation.outcome_observations import (
+    OutcomeDisposition,
+    OutcomeEndpointTier,
+    OutcomeFetchStatus,
+    OutcomeProvider,
+)
 from oracle.llm.provider import LLMCallRecord
 from oracle.market.ingestion import MarketIngestionService
 from oracle.market.schemas import KalshiMarket, MarketStatus, PriceSnapshot
@@ -38,6 +44,7 @@ from oracle.persistence.models import (
     MarketRevealRow,
     MarketRow,
     MarketSnapshotRow,
+    OperationKind,
     PolicyDecisionRow,
     RecommendationRow,
     ResearchQualityReportRow,
@@ -47,11 +54,15 @@ from oracle.persistence.models import (
     ToolCallRow,
 )
 from oracle.persistence.repositories import (
+    ArtifactRepository,
     ConfigSnapshotRepository,
     EvaluationRepository,
     ForecastRunRepository,
     InspectionRepository,
     MarketSnapshotRepository,
+    OperationRepository,
+    OutcomeObservationInput,
+    OutcomeRepository,
     build_config_hash,
 )
 from oracle.persistence.session import (
@@ -108,6 +119,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (5, "research_quality_truth_gate"),
         (6, "durable_operation_lifecycle"),
         (7, "immutable_outcome_observations"),
+        (8, "append_only_evaluation_records"),
     ]
     assert [row.version for row in first] == list(range(1, len(first) + 1))
 
@@ -134,9 +146,7 @@ def test_create_schema_migrates_existing_market_reveals_to_forecast_purpose() ->
             "tool_policy JSON NOT NULL, status VARCHAR(32) NOT NULL, "
             "result_artifact_hash VARCHAR(64), PRIMARY KEY (run_id, id))"
         )
-        connection.exec_driver_sql(
-            "CREATE TABLE forecast_runs (id VARCHAR(64) PRIMARY KEY)"
-        )
+        connection.exec_driver_sql("CREATE TABLE forecast_runs (id VARCHAR(64) PRIMARY KEY)")
         connection.exec_driver_sql(
             "CREATE TABLE agents (id VARCHAR(64) PRIMARY KEY, version VARCHAR(64) NOT NULL)"
         )
@@ -144,12 +154,8 @@ def test_create_schema_migrates_existing_market_reveals_to_forecast_purpose() ->
             "CREATE TABLE agent_runs (run_id VARCHAR(64), id VARCHAR(64), "
             "model VARCHAR(128), latency_ms INTEGER)"
         )
-        connection.exec_driver_sql(
-            "CREATE TABLE critiques (id VARCHAR(64) PRIMARY KEY)"
-        )
-        connection.exec_driver_sql(
-            "CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)"
-        )
+        connection.exec_driver_sql("CREATE TABLE critiques (id VARCHAR(64) PRIMARY KEY)")
+        connection.exec_driver_sql("CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)")
         connection.exec_driver_sql(
             "CREATE TABLE outcomes (market_ticker VARCHAR(128) PRIMARY KEY, "
             "resolved_at DATETIME NOT NULL, outcome INTEGER NOT NULL, "
@@ -159,9 +165,7 @@ def test_create_schema_migrates_existing_market_reveals_to_forecast_purpose() ->
     create_schema(engine)
 
     with engine.connect() as connection:
-        purpose = connection.exec_driver_sql(
-            "SELECT purpose FROM market_reveals"
-        ).scalar_one()
+        purpose = connection.exec_driver_sql("SELECT purpose FROM market_reveals").scalar_one()
         migration = connection.exec_driver_sql(
             "SELECT name FROM schema_migrations WHERE version = 2"
         ).scalar_one()
@@ -195,9 +199,7 @@ def test_create_schema_adds_research_quality_truth_columns_to_version_four() -> 
             "(3, 'durable_operations_and_research_coverage', '2026-01-01'), "
             "(4, 'truthful_execution_provenance', '2026-01-01')"
         )
-        connection.exec_driver_sql(
-            "CREATE TABLE forecast_runs (id VARCHAR(64) PRIMARY KEY)"
-        )
+        connection.exec_driver_sql("CREATE TABLE forecast_runs (id VARCHAR(64) PRIMARY KEY)")
         connection.exec_driver_sql(
             "CREATE TABLE evidence_claims ("
             "run_id VARCHAR(64) NOT NULL, id VARCHAR(64) NOT NULL, text TEXT NOT NULL, "
@@ -206,9 +208,7 @@ def test_create_schema_adds_research_quality_truth_columns_to_version_four() -> 
         connection.exec_driver_sql(
             "INSERT INTO evidence_claims VALUES ('run-1', 'claim-1', 'legacy claim')"
         )
-        connection.exec_driver_sql(
-            "CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)"
-        )
+        connection.exec_driver_sql("CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)")
         connection.exec_driver_sql(
             "CREATE TABLE outcomes (market_ticker VARCHAR(128) PRIMARY KEY, "
             "resolved_at DATETIME NOT NULL, outcome INTEGER NOT NULL, "
@@ -420,9 +420,7 @@ async def test_repository_persists_workflow_result() -> None:
         aggregations = session.scalars(select(AggregationRow)).all()
         recommendations = session.scalars(select(RecommendationRow)).all()
         policy_decisions = session.scalars(select(PolicyDecisionRow)).all()
-        research_tasks = session.scalars(
-            select(ResearchTaskRow).order_by(ResearchTaskRow.id)
-        ).all()
+        research_tasks = session.scalars(select(ResearchTaskRow).order_by(ResearchTaskRow.id)).all()
         quality = session.get(ResearchQualityReportRow, run_id)
         evidence_claims = session.scalars(
             select(EvidenceClaimRow).where(EvidenceClaimRow.run_id == run_id)
@@ -440,9 +438,7 @@ async def test_repository_persists_workflow_result() -> None:
     assert "current_conservative" in {decision.policy_id for decision in policy_decisions}
     coverage = result.evidence.research_coverage
     assert coverage is not None
-    expected_coverage = {
-        task.task_id: task.model_dump(mode="json") for task in coverage.tasks
-    }
+    expected_coverage = {task.task_id: task.model_dump(mode="json") for task in coverage.tasks}
     assert {task.id: task.status for task in research_tasks} == {
         task.task_id: task.status.value for task in coverage.tasks
     }
@@ -739,9 +735,22 @@ async def test_inspection_repository_returns_ordered_truth_ledger(tmp_path: Path
     run_id = "inspection-run"
 
     with session_scope(factory) as session:
+        config_hash = ConfigSnapshotRepository(session).save(
+            {
+                "run_manifest": {
+                    "version": 1,
+                    "execution_mode": result.execution_mode.value,
+                    "agent_roster": {
+                        "agents": [
+                            {"agent_id": forecast.agent_id} for forecast in result.blind_forecasts
+                        ]
+                    },
+                }
+            }
+        )
         ForecastRunRepository(session, blob_store).save_result(
             run_id=run_id,
-            config_hash=sha256_json({"test": True}),
+            config_hash=config_hash,
             result=result,
         )
         session.add(
@@ -766,15 +775,59 @@ async def test_inspection_repository_returns_ordered_truth_ledger(tmp_path: Path
                 latency_ms=100,
             )
         )
-        evaluation_repository = EvaluationRepository(session)
-        evaluation_repository.save_outcome(
-            MarketOutcome(
+        last_stage_at = max(
+            event.completed_at for event in result.stage_events if event.completed_at is not None
+        )
+        fetched_at = last_stage_at + timedelta(days=2)
+        outcome_payload: dict[str, JsonValue] = {
+            "market": {
+                "ticker": "KXABC-26DEC31-T1",
+                "status": "finalized",
+                "result": "no",
+            }
+        }
+        artifact_hash = blob_store.put_json(outcome_payload)
+        OperationRepository(session).submit(
+            operation_id="inspection-outcome-sync",
+            kind=OperationKind.OUTCOME_SYNC,
+            idempotency_key="inspection-outcome-sync",
+            request={"limit": 1},
+        )
+        ArtifactRepository(session, blob_store).register_blob(
+            artifact_hash,
+            content_type="application/json",
+            created_at=fetched_at,
+        )
+        outcomes = OutcomeRepository(session)
+        observation = outcomes.append_observation(
+            OutcomeObservationInput(
+                observation_id="inspection-outcome-observation",
+                operation_id="inspection-outcome-sync",
                 market_ticker="KXABC-26DEC31-T1",
-                resolved_at=utc_now(),
-                outcome=False,
+                payload_ticker="KXABC-26DEC31-T1",
+                provider=OutcomeProvider.KALSHI,
+                endpoint_tier=OutcomeEndpointTier.LIVE,
+                attempted_at=fetched_at,
+                fetched_at=fetched_at,
+                http_status=200,
+                fetch_status=OutcomeFetchStatus.FETCHED,
+                provider_status="finalized",
+                observed_outcome=False,
+                provider_resolved_at=fetched_at - timedelta(days=1),
+                payload_artifact_hash=artifact_hash,
+                disposition=OutcomeDisposition.ACCEPTED,
+                issue=None,
             )
         )
-        evaluation_repository.evaluate_run(run_id)
+        outcomes.accept_outcome(
+            observation.observation_id,
+            market_ticker="KXABC-26DEC31-T1",
+            accepted_at=fetched_at,
+        )
+        EvaluationRepository(session).evaluate_run(
+            run_id,
+            evaluated_at=fetched_at,
+        )
 
     with session_scope(factory) as session:
         repository = InspectionRepository(session)
@@ -827,7 +880,7 @@ async def test_inspection_repository_returns_ordered_truth_ledger(tmp_path: Path
     assert summary["outcome_available"] is True
     assert summary["outcome"] is False
     assert summary["evaluation_available"] is True
-    assert summary["evaluation_count"] == 2
+    assert summary["evaluation_count"] == 21
     edge_audit = cast(dict[str, JsonValue], result.recommendation.diagnostics["edge_audit"])
     assert summary["recommendation_rejection_reason"] == edge_audit.get("primary_rejection_reason")
     assert [row["id"] for row in market_summaries] == [run_id]

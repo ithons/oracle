@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from math import isfinite
 from typing import cast
 
-from sqlalchemy import and_, case, delete, exists, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -31,8 +31,23 @@ from oracle.evaluation.policy import (
     evaluate_policy_decision,
     summarize_all_policies,
 )
-from oracle.evaluation.schemas import ForecastEvaluation, MarketOutcome
-from oracle.evaluation.service import evaluate_probability
+from oracle.evaluation.schemas import (
+    EVALUATOR_VERSION,
+    ActualModelIdentity,
+    EvaluationCohortIdentity,
+    EvaluationExclusionReason,
+    EvaluationExclusionV2,
+    EvaluationRecordV2,
+    EvaluationTargetKind,
+    ForecastEvaluationV2,
+    MarketOutcome,
+    evaluation_target_id,
+)
+from oracle.evaluation.service import (
+    actual_model_fingerprint,
+    evaluate_target_v2,
+    evaluation_cohort_id,
+)
 from oracle.evidence.schemas import EvidenceGraph, ResearchCoverage, ResearchTaskStatus
 from oracle.forecasting.schemas import Critique, ForecastEstimate, GenerationMode
 from oracle.llm.provider import LLMCallRecord
@@ -53,7 +68,7 @@ from oracle.persistence.models import (
     CacheEntryRow,
     ConfigSnapshotRow,
     CritiqueRow,
-    EvaluationRow,
+    EvaluationRecordRow,
     EvidenceClaimRow,
     EvidenceEdgeRow,
     ForecastRow,
@@ -87,7 +102,7 @@ from oracle.recommendation.schemas import (
     ShadowPolicyResult,
     TradeCandidate,
 )
-from oracle.research.quality import ResearchQualityReport
+from oracle.research.quality import ResearchQualityReport, ResearchQualityStatus
 from oracle.research.schemas import ResearchPlan
 from oracle.tools.schemas import ToolExecutionResult
 
@@ -222,6 +237,50 @@ class OutcomeObservationRequiredError(RuntimeError):
     pass
 
 
+class EvaluationProvenanceError(RuntimeError):
+    pass
+
+
+class EvaluationConflictError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class MarketEvaluationResult:
+    market_ticker: str
+    run_ids: tuple[str, ...]
+    evaluations: tuple[EvaluationRecordV2, ...]
+    policy_evaluations: tuple[PolicyDecisionEvaluation, ...]
+
+    @property
+    def run_count(self) -> int:
+        return len(self.run_ids)
+
+    @property
+    def forecast_evaluation_count(self) -> int:
+        return len(self.evaluations)
+
+    @property
+    def policy_evaluation_count(self) -> int:
+        return len(self.policy_evaluations)
+
+
+@dataclass(frozen=True, slots=True)
+class _EvaluationSource:
+    source_type: str
+    source_id: str | None
+    source_stage_id: int | None
+    derivation: dict[str, JsonValue]
+
+
+@dataclass(frozen=True, slots=True)
+class _EvaluationDerivation:
+    source_payload: dict[str, JsonValue]
+    source_hash: str
+    derivation_payload: dict[str, JsonValue]
+    derivation_hash: str
+
+
 class ArtifactRepository:
     def __init__(self, session: Session, blob_store: BlobStore) -> None:
         self._session = session
@@ -249,10 +308,7 @@ class ArtifactRepository:
             None,
         ) or self._session.get(ArtifactRow, digest)
         if existing is not None:
-            if (
-                existing.content_type != content_type
-                or existing.byte_count != byte_count
-            ):
+            if existing.content_type != content_type or existing.byte_count != byte_count:
                 raise ValueError(
                     f"artifact {digest!r} is already registered with different metadata"
                 )
@@ -804,26 +860,21 @@ class OperationRepository:
         )
         if pending is not None:
             return pending
-        return self._session.scalar(
-            select(OperationRow).where(OperationRow.idempotency_key == key)
-        )
+        return self._session.scalar(select(OperationRow).where(OperationRow.idempotency_key == key))
 
     def _retry_for_operation_id(self, operation_id: str) -> OperationRow | None:
         pending = next(
             (
                 row
                 for row in self._session.new
-                if isinstance(row, OperationRow)
-                and row.retry_of_operation_id == operation_id
+                if isinstance(row, OperationRow) and row.retry_of_operation_id == operation_id
             ),
             None,
         )
         if pending is not None:
             return pending
         return self._session.scalar(
-            select(OperationRow).where(
-                OperationRow.retry_of_operation_id == operation_id
-            )
+            select(OperationRow).where(OperationRow.retry_of_operation_id == operation_id)
         )
 
     def _lineage_record(self, operation: OperationRow) -> OperationLineageRecord:
@@ -834,8 +885,7 @@ class OperationRepository:
             parent = self._operation_for_id(root.retry_of_operation_id)
             if parent is None:
                 raise OperationStateError(
-                    f"operation {root.id!r} has missing retry parent "
-                    f"{root.retry_of_operation_id!r}"
+                    f"operation {root.id!r} has missing retry parent {root.retry_of_operation_id!r}"
                 )
             if parent.id in visited:
                 raise OperationStateError("operation retry lineage contains a cycle")
@@ -889,9 +939,7 @@ class OperationRepository:
             operation_id=operation.id,
             sequence=int(latest or 0) + 1,
             event_kind=event_kind.value,
-            operation_status=(
-                operation_status.value if operation_status is not None else None
-            ),
+            operation_status=(operation_status.value if operation_status is not None else None),
             stage_name=stage_name,
             stage_status=stage_status.value if stage_status is not None else None,
             payload=_json_object(dict(payload or {})),
@@ -1179,9 +1227,7 @@ class ForecastRunRepository:
 
         if checkpoint.research_plan is not None:
             coverage = (
-                checkpoint.evidence.research_coverage
-                if checkpoint.evidence is not None
-                else None
+                checkpoint.evidence.research_coverage if checkpoint.evidence is not None else None
             )
             self._save_research_plan(run_id, checkpoint.research_plan, coverage)
         if checkpoint.evidence is not None:
@@ -1298,9 +1344,7 @@ class ForecastRunRepository:
                     supporting_excerpt=claim.supporting_excerpt,
                     excerpt_verified=int(claim.excerpt_verified),
                     provenance_issue=(
-                        claim.provenance_issue.value
-                        if claim.provenance_issue is not None
-                        else None
+                        claim.provenance_issue.value if claim.provenance_issue is not None else None
                     ),
                     stance=claim.stance.value,
                     confidence=claim.confidence,
@@ -1386,8 +1430,7 @@ class ForecastRunRepository:
         for forecast in forecasts:
             self._save_agent(
                 agent_id=forecast.agent_id,
-                name=forecast.agent_name
-                or forecast.agent_id.replace("_", " ").title(),
+                name=forecast.agent_name or forecast.agent_id.replace("_", " ").title(),
                 role=forecast.role.value,
                 version=forecast.agent_spec_hash or "unknown",
             )
@@ -1418,9 +1461,7 @@ class ForecastRunRepository:
                         if forecast.generation_mode is GenerationMode.DETERMINISTIC
                         else None
                     ),
-                    latency_ms=(
-                        linked_call.latency_ms if linked_call is not None else None
-                    ),
+                    latency_ms=(linked_call.latency_ms if linked_call is not None else None),
                 )
             )
         self._session.flush()
@@ -1509,9 +1550,7 @@ class ForecastRunRepository:
             raise ValueError("only LLM forecasts may reference an LLM call")
         call = self._session.get(LLMCallRow, (run_id, forecast.llm_call_sequence))
         if call is None:
-            raise ValueError(
-                f"forecast {forecast.forecast_id!r} references an unknown LLM call"
-            )
+            raise ValueError(f"forecast {forecast.forecast_id!r} references an unknown LLM call")
         metadata = call.metadata_json
         if (
             call.status != "completed"
@@ -1534,9 +1573,7 @@ class ForecastRunRepository:
             raise ValueError("only LLM or fallback critiques may reference an LLM call")
         call = self._session.get(LLMCallRow, (run_id, critique.llm_call_sequence))
         if call is None:
-            raise ValueError(
-                f"critique {critique.critique_id!r} references an unknown LLM call"
-            )
+            raise ValueError(f"critique {critique.critique_id!r} references an unknown LLM call")
         expected_status = (
             "failed" if critique.generation_mode is GenerationMode.FALLBACK else "completed"
         )
@@ -1596,6 +1633,7 @@ class ForecastRunRepository:
         )
 
     def _save_aggregation(self, run_id: str, aggregation: AggregationResult) -> None:
+        payload = aggregation.model_dump(mode="json")
         self._session.add(
             AggregationRow(
                 run_id=run_id,
@@ -1606,6 +1644,7 @@ class ForecastRunRepository:
                 interval_upper=aggregation.interval_upper,
                 weights=aggregation.weights,
                 diagnostics=_json_object(aggregation.diagnostics),
+                payload=_json_object(payload),
             )
         )
 
@@ -1728,9 +1767,7 @@ class OutcomeRepository:
             candidate.payload_artifact_hash is not None
             and self._session.get(ArtifactRow, candidate.payload_artifact_hash) is None
         ):
-            raise ValueError(
-                f"unknown payload artifact: {candidate.payload_artifact_hash}"
-            )
+            raise ValueError(f"unknown payload artifact: {candidate.payload_artifact_hash}")
 
         existing = self._observation_for_id(candidate.observation_id)
         if existing is not None:
@@ -1761,9 +1798,7 @@ class OutcomeRepository:
             payload_ticker=candidate.payload_ticker,
             provider=candidate.provider.value if candidate.provider is not None else None,
             endpoint_tier=(
-                candidate.endpoint_tier.value
-                if candidate.endpoint_tier is not None
-                else None
+                candidate.endpoint_tier.value if candidate.endpoint_tier is not None else None
             ),
             attempted_at=candidate.attempted_at,
             fetched_at=candidate.fetched_at,
@@ -1773,9 +1808,7 @@ class OutcomeRepository:
             ),
             provider_status=candidate.provider_status,
             observed_outcome=(
-                int(candidate.observed_outcome)
-                if candidate.observed_outcome is not None
-                else None
+                int(candidate.observed_outcome) if candidate.observed_outcome is not None else None
             ),
             provider_resolved_at=candidate.provider_resolved_at,
             payload_artifact_hash=candidate.payload_artifact_hash,
@@ -1885,9 +1918,7 @@ class OutcomeRepository:
         _validate_page(limit=limit, offset=offset)
         statement = select(OutcomeObservationRow)
         if market_ticker is not None:
-            statement = statement.where(
-                OutcomeObservationRow.market_ticker == market_ticker
-            )
+            statement = statement.where(OutcomeObservationRow.market_ticker == market_ticker)
         if operation_id is not None:
             statement = statement.where(OutcomeObservationRow.operation_id == operation_id)
         rows = self._session.scalars(
@@ -1973,9 +2004,7 @@ class OutcomeRepository:
         observation_history = (
             select(
                 OutcomeObservationRow.market_ticker.label("market_ticker"),
-                func.max(OutcomeObservationRow.attempted_at).label(
-                    "last_attempted_at"
-                ),
+                func.max(OutcomeObservationRow.attempted_at).label("last_attempted_at"),
                 func.max(
                     case(
                         (
@@ -2005,9 +2034,7 @@ class OutcomeRepository:
         )
         market_ticker = completed_markets.c.market_ticker
         has_accepted_outcome = exists(
-            select(OutcomeRow.market_ticker).where(
-                OutcomeRow.market_ticker == market_ticker
-            )
+            select(OutcomeRow.market_ticker).where(OutcomeRow.market_ticker == market_ticker)
         )
         has_accepted_observation = exists(
             select(OutcomeObservationRow.id).where(
@@ -2073,8 +2100,7 @@ class OutcomeRepository:
                 OutcomeObservationRow.provider.is_not(None),
                 OutcomeObservationRow.endpoint_tier.is_not(None),
                 OutcomeObservationRow.fetch_status == OutcomeFetchStatus.FETCHED.value,
-                OutcomeObservationRow.payload_ticker
-                == OutcomeObservationRow.market_ticker,
+                OutcomeObservationRow.payload_ticker == OutcomeObservationRow.market_ticker,
                 OutcomeObservationRow.fetched_at.is_not(None),
                 OutcomeObservationRow.observed_outcome.is_not(None),
                 OutcomeObservationRow.provider_resolved_at.is_not(None),
@@ -2122,46 +2148,112 @@ class OutcomeRepository:
         limit: int = 100,
     ) -> tuple[str, ...]:
         _validate_outcome_query_limit(limit)
-        has_accepted_outcome = exists(
-            select(OutcomeRow.market_ticker).where(
-                OutcomeRow.market_ticker == ForecastRunRow.market_ticker
-            )
-        )
-        missing_forecast_evaluation = ~exists(
-            select(EvaluationRow.id).where(
-                EvaluationRow.run_id == ForecastRunRow.id
-            )
-        )
-        unevaluated_policy_decision = exists(
-            select(PolicyDecisionRow.id).where(
-                PolicyDecisionRow.run_id == ForecastRunRow.id,
-                ~exists(
-                    select(PolicyEvaluationRow.decision_id).where(
-                        PolicyEvaluationRow.decision_id == PolicyDecisionRow.id
-                    )
-                ),
-            )
-        )
-        effective_completed_at = func.coalesce(
-            ForecastRunRow.completed_at,
-            ForecastRunRow.created_at,
-        )
+        self._session.flush()
         rows = self._session.execute(
-            select(
-                ForecastRunRow.market_ticker,
-                func.min(effective_completed_at).label("oldest_debt_at"),
+            select(ForecastRunRow, OutcomeRow)
+            .join(
+                OutcomeRow,
+                OutcomeRow.market_ticker == ForecastRunRow.market_ticker,
             )
             .where(
                 ForecastRunRow.status == RunStatus.COMPLETED.value,
                 ForecastRunRow.market_ticker.is_not(None),
-                has_accepted_outcome,
-                or_(missing_forecast_evaluation, unevaluated_policy_decision),
             )
-            .group_by(ForecastRunRow.market_ticker)
-            .order_by("oldest_debt_at", ForecastRunRow.market_ticker)
-            .limit(limit)
+            .order_by(
+                func.coalesce(
+                    ForecastRunRow.completed_at,
+                    ForecastRunRow.created_at,
+                ),
+                ForecastRunRow.market_ticker,
+                ForecastRunRow.id,
+            )
         ).tuples()
-        return tuple(ticker for ticker, _ in rows if ticker is not None)
+        debt: list[str] = []
+        seen: set[str] = set()
+        for run, outcome in rows:
+            ticker = run.market_ticker
+            if ticker is None or ticker in seen:
+                continue
+            if self._run_has_evaluation_debt(run, outcome):
+                debt.append(ticker)
+                seen.add(ticker)
+                if len(debt) == limit:
+                    break
+        return tuple(debt)
+
+    def _run_has_evaluation_debt(
+        self,
+        run: ForecastRunRow,
+        outcome: OutcomeRow,
+    ) -> bool:
+        try:
+            expected_records = _derive_run_evaluations(
+                self._session,
+                run,
+                outcome,
+                evaluated_at=_evaluation_timestamp(
+                    outcome,
+                    _stored_utc(outcome.accepted_at),
+                ),
+            )
+        except (EvaluationProvenanceError, ValueError):
+            return True
+        expected_derivations = {
+            record.evaluation_id: _evaluation_derivation(record, source)
+            for record, source in expected_records
+        }
+        stored_rows = tuple(
+            self._session.scalars(
+                select(EvaluationRecordRow).where(
+                    EvaluationRecordRow.run_id == run.id,
+                    EvaluationRecordRow.evaluator_version == EVALUATOR_VERSION,
+                    EvaluationRecordRow.outcome_observation_id == outcome.accepted_observation_id,
+                )
+            )
+        )
+        if {row.id for row in stored_rows} != set(expected_derivations):
+            return True
+        for row in stored_rows:
+            expected = expected_derivations[row.id]
+            try:
+                _evaluation_record_from_row(row)
+            except EvaluationConflictError:
+                return True
+            if (
+                row.source_hash != expected.source_hash
+                or row.derivation_hash != expected.derivation_hash
+                or _json_value(row.derivation_json) != expected.derivation_payload
+            ):
+                return True
+
+        decisions = tuple(
+            _policy_decision_from_row(row)
+            for row in self._session.scalars(
+                select(PolicyDecisionRow).where(PolicyDecisionRow.run_id == run.id)
+            )
+        )
+        policy_rows = tuple(
+            self._session.scalars(
+                select(PolicyEvaluationRow).where(PolicyEvaluationRow.run_id == run.id)
+            )
+        )
+        if {decision.decision_id for decision in decisions} != {
+            row.decision_id for row in policy_rows
+        }:
+            return True
+        stored_policy = {row.decision_id: _policy_evaluation_from_row(row) for row in policy_rows}
+        try:
+            expected_policy = {
+                decision.decision_id: evaluate_policy_decision(
+                    decision,
+                    outcome=_binary(outcome.outcome, label="accepted outcome"),
+                    resolved_at=_stored_utc(outcome.resolved_at),
+                )
+                for decision in decisions
+            }
+        except ValueError:
+            return True
+        return stored_policy != expected_policy
 
     def _observation_for_id(self, observation_id: str) -> OutcomeObservationRow | None:
         pending = next(
@@ -2238,49 +2330,137 @@ class EvaluationRepository:
             if market_ticker is not None
         )
 
-    def evaluate_run(self, run_id: str) -> tuple[ForecastEvaluation, ...]:
+    def evaluate_accepted_market(
+        self,
+        market_ticker: str,
+        *,
+        evaluated_at: datetime | None = None,
+    ) -> MarketEvaluationResult:
+        """Evaluate every completed run without committing the surrounding transaction."""
+
+        _require_nonempty("market ticker", market_ticker)
+        self._session.flush()
+        outcome_row = self._session.get(OutcomeRow, market_ticker)
+        if outcome_row is None:
+            raise ValueError(f"no outcome recorded for market: {market_ticker}")
+        timestamp = _evaluation_timestamp(outcome_row, evaluated_at)
+        runs = tuple(
+            self._session.scalars(
+                select(ForecastRunRow)
+                .where(
+                    ForecastRunRow.status == RunStatus.COMPLETED.value,
+                    ForecastRunRow.market_ticker == market_ticker,
+                )
+                .order_by(
+                    func.coalesce(
+                        ForecastRunRow.completed_at,
+                        ForecastRunRow.created_at,
+                    ),
+                    ForecastRunRow.created_at,
+                    ForecastRunRow.id,
+                )
+            )
+        )
+        all_records: list[EvaluationRecordV2] = []
+        all_policy_evaluations: list[PolicyDecisionEvaluation] = []
+        for run in runs:
+            records, policy_evaluations = self._evaluate_run_rows(
+                run,
+                outcome_row,
+                evaluated_at=timestamp,
+            )
+            all_records.extend(records)
+            all_policy_evaluations.extend(policy_evaluations)
+        self._session.flush()
+        return MarketEvaluationResult(
+            market_ticker=market_ticker,
+            run_ids=tuple(run.id for run in runs),
+            evaluations=tuple(all_records),
+            policy_evaluations=tuple(all_policy_evaluations),
+        )
+
+    def evaluate_run(
+        self,
+        run_id: str,
+        *,
+        evaluated_at: datetime | None = None,
+    ) -> tuple[EvaluationRecordV2, ...]:
         self._session.flush()
         run = self._session.get(ForecastRunRow, run_id)
         if run is None:
             raise ValueError(f"unknown forecast run: {run_id}")
-        market_ticker = run.market_ticker
-        if market_ticker is None:
+        if run.status != RunStatus.COMPLETED.value:
+            raise ValueError(f"forecast run {run_id!r} is not completed")
+        if run.market_ticker is None:
             raise ValueError(f"forecast run {run_id} has no resolved market")
-        outcome_row = self._session.get(OutcomeRow, market_ticker)
+        outcome_row = self._session.get(OutcomeRow, run.market_ticker)
         if outcome_row is None:
-            raise ValueError(f"no outcome recorded for market: {market_ticker}")
-        outcome = MarketOutcome(
-            market_ticker=outcome_row.market_ticker,
-            resolved_at=outcome_row.resolved_at,
-            outcome=bool(outcome_row.outcome),
-            settlement_payload=_json_value(outcome_row.settlement_payload),
+            raise ValueError(f"no outcome recorded for market: {run.market_ticker}")
+        records, _ = self._evaluate_run_rows(
+            run,
+            outcome_row,
+            evaluated_at=_evaluation_timestamp(outcome_row, evaluated_at),
         )
-        aggregation_rows = tuple(
-            self._session.scalars(select(AggregationRow).where(AggregationRow.run_id == run_id))
-        )
-        evaluations = tuple(
-            evaluate_probability(
-                run_id=run_id,
-                market_ticker=market_ticker,
-                phase=aggregation.phase,
-                probability=aggregation.probability,
-                outcome=outcome,
+        self._session.flush()
+        return records
+
+    def append_evaluation(
+        self,
+        record: EvaluationRecordV2,
+        *,
+        source: _EvaluationSource,
+    ) -> EvaluationRecordV2:
+        derivation = _evaluation_derivation(record, source)
+
+        existing = self._evaluation_record_for_id(record.evaluation_id)
+        if existing is not None:
+            return _verify_existing_evaluation_record(
+                existing,
+                record,
+                source=source,
+                source_hash=derivation.source_hash,
+                derivation_hash=derivation.derivation_hash,
+                derivation_payload=derivation.derivation_payload,
             )
-            for aggregation in aggregation_rows
-        )
-        self._replace_evaluations(run_id, evaluations)
-        self._replace_policy_evaluations(
-            run_id,
-            tuple(
-                evaluate_policy_decision(
-                    decision,
-                    outcome=outcome.outcome,
-                    resolved_at=outcome.resolved_at,
+
+        if source.source_stage_id is not None:
+            stage = self._session.get(RunStageRow, source.source_stage_id)
+            if stage is None or stage.run_id != record.run_id:
+                raise EvaluationProvenanceError(
+                    f"evaluation source stage {source.source_stage_id} does not belong "
+                    f"to run {record.run_id!r}"
                 )
-                for decision in self.list_policy_decisions(run_id=run_id)
-            ),
+        row = _evaluation_record_row(
+            record,
+            source=source,
+            source_hash=derivation.source_hash,
+            derivation_hash=derivation.derivation_hash,
+            derivation_payload=derivation.derivation_payload,
         )
-        return evaluations
+        self._session.add(row)
+        return record
+
+    def list_evaluation_records(
+        self,
+        *,
+        run_id: str | None = None,
+        market_ticker: str | None = None,
+        limit: int | None = None,
+    ) -> tuple[EvaluationRecordV2, ...]:
+        self._session.flush()
+        statement = select(EvaluationRecordRow).order_by(
+            EvaluationRecordRow.evaluated_at,
+            EvaluationRecordRow.id,
+        )
+        if run_id is not None:
+            statement = statement.where(EvaluationRecordRow.run_id == run_id)
+        if market_ticker is not None:
+            statement = statement.where(EvaluationRecordRow.market_ticker == market_ticker)
+        if limit is not None:
+            if limit <= 0:
+                raise ValueError("limit must be positive")
+            statement = statement.limit(limit)
+        return tuple(_evaluation_record_from_row(row) for row in self._session.scalars(statement))
 
     def evaluate_policy_decisions(self, run_id: str) -> tuple[PolicyDecisionEvaluation, ...]:
         self._session.flush()
@@ -2295,8 +2475,8 @@ class EvaluationRepository:
             raise ValueError(f"no outcome recorded for market: {market_ticker}")
         outcome = MarketOutcome(
             market_ticker=outcome_row.market_ticker,
-            resolved_at=outcome_row.resolved_at,
-            outcome=bool(outcome_row.outcome),
+            resolved_at=_stored_utc(outcome_row.resolved_at),
+            outcome=_binary(outcome_row.outcome, label="accepted outcome"),
             settlement_payload=_json_value(outcome_row.settlement_payload),
         )
         evaluations = tuple(
@@ -2307,8 +2487,7 @@ class EvaluationRepository:
             )
             for decision in self.list_policy_decisions(run_id=run_id)
         )
-        self._replace_policy_evaluations(run_id, evaluations)
-        return evaluations
+        return tuple(self._append_policy_evaluation(item) for item in evaluations)
 
     def list_policy_decisions(
         self,
@@ -2348,36 +2527,914 @@ class EvaluationRepository:
             self.list_policy_evaluations(),
         )
 
-    def _replace_evaluations(
+    def _evaluate_run_rows(
         self,
-        run_id: str,
-        evaluations: tuple[ForecastEvaluation, ...],
-    ) -> None:
-        self._session.flush()
-        self._session.execute(delete(EvaluationRow).where(EvaluationRow.run_id == run_id))
-        for evaluation in evaluations:
-            self._session.add(
-                EvaluationRow(
-                    run_id=evaluation.run_id,
-                    phase=evaluation.phase,
-                    brier_score=evaluation.brier_score,
-                    log_loss=evaluation.log_loss,
-                    calibration_bucket=evaluation.calibration_bucket,
-                    payload=_json_object(evaluation.model_dump(mode="json")),
+        run: ForecastRunRow,
+        outcome_row: OutcomeRow,
+        *,
+        evaluated_at: datetime,
+    ) -> tuple[
+        tuple[EvaluationRecordV2, ...],
+        tuple[PolicyDecisionEvaluation, ...],
+    ]:
+        if run.market_ticker != outcome_row.market_ticker:
+            raise EvaluationProvenanceError(
+                f"run {run.id!r} and accepted outcome belong to different markets"
+            )
+        records_with_sources = _derive_run_evaluations(
+            self._session,
+            run,
+            outcome_row,
+            evaluated_at=evaluated_at,
+        )
+        records = tuple(
+            self.append_evaluation(record, source=source) for record, source in records_with_sources
+        )
+        outcome = MarketOutcome(
+            market_ticker=outcome_row.market_ticker,
+            resolved_at=_stored_utc(outcome_row.resolved_at),
+            outcome=_binary(outcome_row.outcome, label="accepted outcome"),
+            settlement_payload=_json_value(outcome_row.settlement_payload),
+        )
+        policy_evaluations = tuple(
+            self._append_policy_evaluation(
+                evaluate_policy_decision(
+                    decision,
+                    outcome=outcome.outcome,
+                    resolved_at=outcome.resolved_at,
                 )
             )
-
-    def _replace_policy_evaluations(
-        self,
-        run_id: str,
-        evaluations: tuple[PolicyDecisionEvaluation, ...],
-    ) -> None:
-        self._session.flush()
-        self._session.execute(
-            delete(PolicyEvaluationRow).where(PolicyEvaluationRow.run_id == run_id)
+            for decision in self.list_policy_decisions(run_id=run.id)
         )
-        for evaluation in evaluations:
-            self._session.add(_policy_evaluation_row(evaluation))
+        return records, policy_evaluations
+
+    def _evaluation_record_for_id(
+        self,
+        evaluation_id: str,
+    ) -> EvaluationRecordRow | None:
+        pending = next(
+            (
+                row
+                for row in self._session.new
+                if isinstance(row, EvaluationRecordRow) and row.id == evaluation_id
+            ),
+            None,
+        )
+        return pending or self._session.get(EvaluationRecordRow, evaluation_id)
+
+    def _append_policy_evaluation(
+        self,
+        evaluation: PolicyDecisionEvaluation,
+    ) -> PolicyDecisionEvaluation:
+        pending = next(
+            (
+                row
+                for row in self._session.new
+                if isinstance(row, PolicyEvaluationRow)
+                and row.decision_id == evaluation.decision_id
+            ),
+            None,
+        )
+        existing = pending or self._session.get(
+            PolicyEvaluationRow,
+            evaluation.decision_id,
+        )
+        if existing is not None:
+            stored = _policy_evaluation_from_row(existing)
+            if stored != evaluation:
+                raise EvaluationConflictError(
+                    f"policy decision {evaluation.decision_id!r} already has a "
+                    "different immutable evaluation"
+                )
+            return stored
+        self._session.add(_policy_evaluation_row(evaluation))
+        return evaluation
+
+
+_EVALUATED_AGENT_PHASES = (
+    ForecastPhase.BLIND,
+    ForecastPhase.BLIND_REVISION,
+    ForecastPhase.MARKET_AWARE,
+)
+_FORECAST_STAGE_BY_PHASE = {
+    ForecastPhase.BLIND: "blind_forecasting",
+    ForecastPhase.BLIND_REVISION: "blind_revision",
+    ForecastPhase.MARKET_AWARE: "market_aware_revision",
+}
+
+
+def _evaluation_timestamp(
+    outcome: OutcomeRow,
+    evaluated_at: datetime | None,
+) -> datetime:
+    timestamp = _require_aware_utc(
+        "evaluated_at",
+        evaluated_at if evaluated_at is not None else utc_now(),
+    )
+    resolved_at = _stored_utc(outcome.resolved_at)
+    accepted_at = _stored_utc(outcome.accepted_at)
+    if timestamp < resolved_at:
+        raise ValueError("evaluated_at must not precede market resolution")
+    if timestamp < accepted_at:
+        raise ValueError("evaluated_at must not precede outcome acceptance")
+    return timestamp
+
+
+def _validated_run_manifest(
+    run: ForecastRunRow,
+    snapshot: ConfigSnapshotRow | None,
+) -> dict[str, JsonValue]:
+    if snapshot is None:
+        raise EvaluationProvenanceError(
+            f"run {run.id!r} has no config snapshot for {run.config_hash!r}"
+        )
+    if snapshot.hash != run.config_hash:
+        raise EvaluationProvenanceError(f"run {run.id!r} config snapshot identity does not match")
+    payload = _json_value(snapshot.payload)
+    if build_config_hash(payload) != run.config_hash:
+        raise EvaluationProvenanceError(
+            f"run {run.id!r} config snapshot content does not match its hash"
+        )
+    if not isinstance(payload, dict):
+        raise EvaluationProvenanceError(f"run {run.id!r} config snapshot is not a JSON object")
+    manifest = payload.get("run_manifest")
+    if not isinstance(manifest, dict):
+        raise EvaluationProvenanceError(f"run {run.id!r} config snapshot has no run manifest")
+    manifest_mode = manifest.get("execution_mode")
+    if manifest_mode != run.execution_mode:
+        raise EvaluationProvenanceError(
+            f"run {run.id!r} execution mode disagrees with its manifest"
+        )
+    try:
+        RunExecutionMode(run.execution_mode)
+    except ValueError as exc:
+        raise EvaluationProvenanceError(
+            f"run {run.id!r} has an invalid execution mode {run.execution_mode!r}"
+        ) from exc
+    return manifest
+
+
+def _manifest_agent_ids(
+    run: ForecastRunRow,
+    snapshot: ConfigSnapshotRow | None,
+) -> tuple[str, ...]:
+    manifest = _validated_run_manifest(run, snapshot)
+    roster = manifest.get("agent_roster")
+    if not isinstance(roster, dict):
+        raise EvaluationProvenanceError(f"run {run.id!r} manifest has no agent roster")
+    agents = roster.get("agents")
+    if not isinstance(agents, list) or not agents:
+        raise EvaluationProvenanceError(f"run {run.id!r} manifest has no rostered agents")
+    agent_ids: list[str] = []
+    for index, entry in enumerate(agents):
+        if not isinstance(entry, dict):
+            raise EvaluationProvenanceError(f"run {run.id!r} roster entry {index} is not an object")
+        raw_agent_id = entry.get("agent_id")
+        if not isinstance(raw_agent_id, str) or not raw_agent_id.strip():
+            raise EvaluationProvenanceError(f"run {run.id!r} roster entry {index} has no agent ID")
+        agent_ids.append(raw_agent_id.strip())
+    if len(agent_ids) != len(set(agent_ids)):
+        raise EvaluationProvenanceError(f"run {run.id!r} manifest contains duplicate agent IDs")
+    return tuple(agent_ids)
+
+
+def _manifested_target_ids(agent_ids: tuple[str, ...]) -> tuple[str, ...]:
+    targets = [
+        evaluation_target_id(
+            EvaluationTargetKind.AGENT,
+            agent_id=agent_id,
+            phase=phase,
+        )
+        for agent_id in agent_ids
+        for phase in _EVALUATED_AGENT_PHASES
+    ]
+    targets.extend(
+        (
+            evaluation_target_id(EvaluationTargetKind.BLIND_AGGREGATE),
+            evaluation_target_id(EvaluationTargetKind.FINAL_PRICE_EXPOSED_AGGREGATE),
+            evaluation_target_id(EvaluationTargetKind.MARKET_BASELINE),
+        )
+    )
+    return tuple(targets)
+
+
+def _config_snapshot_for_run(
+    session: Session,
+    run: ForecastRunRow,
+) -> ConfigSnapshotRow | None:
+    pending = next(
+        (
+            row
+            for row in session.new
+            if isinstance(row, ConfigSnapshotRow) and row.hash == run.config_hash
+        ),
+        None,
+    )
+    return pending or session.get(ConfigSnapshotRow, run.config_hash)
+
+
+def _derive_evaluation_cohort(
+    session: Session,
+    run: ForecastRunRow,
+    *,
+    manifest: dict[str, JsonValue],
+) -> EvaluationCohortIdentity:
+    quality = session.get(ResearchQualityReportRow, run.id)
+    if quality is None:
+        raise EvaluationProvenanceError(f"run {run.id!r} has no research quality report")
+    try:
+        quality_status = ResearchQualityStatus(quality.status)
+    except ValueError as exc:
+        raise EvaluationProvenanceError(
+            f"run {run.id!r} has an invalid research quality status"
+        ) from exc
+    if quality.version < 1:
+        raise EvaluationProvenanceError(f"run {run.id!r} has an invalid research quality version")
+
+    llm_identities = {
+        (row.provider, row.model, _observed_thinking_level(row.metadata_json))
+        for row in session.scalars(select(LLMCallRow).where(LLMCallRow.run_id == run.id))
+    }
+    agent_identities = {
+        (f"agent-run:{row.generation_mode}", row.model or "unrecorded", None)
+        for row in session.scalars(select(AgentRunRow).where(AgentRunRow.run_id == run.id))
+    }
+    observed_identities = llm_identities | agent_identities
+    if not observed_identities:
+        raise EvaluationProvenanceError(f"run {run.id!r} has no observed model execution trace")
+    model_identities = tuple(
+        ActualModelIdentity(
+            provider=provider,
+            model=model,
+            thinking_level=thinking_level,
+        )
+        for provider, model, thinking_level in sorted(
+            observed_identities,
+            key=lambda item: (item[0], item[1], item[2] or ""),
+        )
+    )
+    domain = _observed_run_domain(session, run)
+    return EvaluationCohortIdentity(
+        manifest_hash=sha256_json(manifest),
+        config_hash=run.config_hash,
+        actual_model_fingerprint=actual_model_fingerprint(model_identities),
+        research_quality_status=quality_status,
+        research_quality_version=quality.version,
+        execution_mode=RunExecutionMode(run.execution_mode),
+        domain=domain,
+    )
+
+
+def _observed_run_domain(session: Session, run: ForecastRunRow) -> str | None:
+    policy_domains = {
+        normalized
+        for value in session.scalars(
+            select(PolicyDecisionRow.domain).where(PolicyDecisionRow.run_id == run.id)
+        )
+        if (normalized := _normalized_domain(value)) is not None
+    }
+    if len(policy_domains) > 1:
+        raise EvaluationProvenanceError(f"run {run.id!r} policy decisions disagree about domain")
+    market = session.get(MarketRow, run.market_ticker) if run.market_ticker is not None else None
+    market_domain = _normalized_domain(market.category if market is not None else None)
+    policy_domain = next(iter(policy_domains), None)
+    if market_domain is not None and policy_domain is not None and market_domain != policy_domain:
+        raise EvaluationProvenanceError(f"run {run.id!r} market and policy domains disagree")
+    return policy_domain or market_domain
+
+
+def _observed_thinking_level(metadata: Mapping[str, object]) -> str | None:
+    for key in ("provider_thinking_level", "thinking_level"):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _normalized_domain(value: str | None) -> str | None:
+    if value is None or not value.strip():
+        return None
+    return value.strip().casefold()
+
+
+def _derive_run_evaluations(
+    session: Session,
+    run: ForecastRunRow,
+    outcome_row: OutcomeRow,
+    *,
+    evaluated_at: datetime,
+) -> tuple[tuple[EvaluationRecordV2, _EvaluationSource], ...]:
+    if run.status != RunStatus.COMPLETED.value:
+        raise EvaluationProvenanceError(f"run {run.id!r} must be completed before evaluation")
+    if run.market_ticker is None or run.market_ticker != outcome_row.market_ticker:
+        raise EvaluationProvenanceError(f"run {run.id!r} does not match accepted outcome market")
+    snapshot = _config_snapshot_for_run(session, run)
+    manifest = _validated_run_manifest(run, snapshot)
+    agent_ids = _manifest_agent_ids(run, snapshot)
+    cohort = _derive_evaluation_cohort(session, run, manifest=manifest)
+    outcome = MarketOutcome(
+        market_ticker=outcome_row.market_ticker,
+        resolved_at=_stored_utc(outcome_row.resolved_at),
+        outcome=_binary(outcome_row.outcome, label="accepted outcome"),
+        settlement_payload=_json_value(outcome_row.settlement_payload),
+    )
+    stages = _run_stages_by_name(session, run.id)
+    baseline, reveal_timestamp = _derive_market_baseline(
+        session,
+        run,
+        outcome,
+        outcome_observation_id=outcome_row.accepted_observation_id,
+        evaluated_at=evaluated_at,
+        cohort=cohort,
+        stages=stages,
+    )
+    records = list(
+        _derive_agent_evaluations(
+            session,
+            run,
+            agent_ids=agent_ids,
+            outcome=outcome,
+            outcome_observation_id=outcome_row.accepted_observation_id,
+            evaluated_at=evaluated_at,
+            cohort=cohort,
+            stages=stages,
+            reveal_timestamp=reveal_timestamp,
+        )
+    )
+    records.append(
+        _derive_aggregate_evaluation(
+            session,
+            run,
+            phase=ForecastPhase.BLIND_REVISION,
+            stage_name="raw_aggregation",
+            target_kind=EvaluationTargetKind.BLIND_AGGREGATE,
+            outcome=outcome,
+            outcome_observation_id=outcome_row.accepted_observation_id,
+            evaluated_at=evaluated_at,
+            cohort=cohort,
+            stages=stages,
+            reveal_timestamp=reveal_timestamp,
+        )
+    )
+    records.append(
+        _derive_aggregate_evaluation(
+            session,
+            run,
+            phase=ForecastPhase.MARKET_AWARE,
+            stage_name="final_aggregation",
+            target_kind=EvaluationTargetKind.FINAL_PRICE_EXPOSED_AGGREGATE,
+            outcome=outcome,
+            outcome_observation_id=outcome_row.accepted_observation_id,
+            evaluated_at=evaluated_at,
+            cohort=cohort,
+            stages=stages,
+            reveal_timestamp=reveal_timestamp,
+        )
+    )
+    records.append(baseline)
+    expected_target_ids = _manifested_target_ids(agent_ids)
+    actual_target_ids = tuple(record.target_id for record, _ in records)
+    if actual_target_ids != expected_target_ids:
+        raise EvaluationProvenanceError(
+            f"run {run.id!r} evaluation target derivation is incomplete"
+        )
+    return tuple(records)
+
+
+def _run_stages_by_name(session: Session, run_id: str) -> dict[str, RunStageRow]:
+    rows = tuple(session.scalars(select(RunStageRow).where(RunStageRow.run_id == run_id)))
+    stages = {row.name: row for row in rows}
+    if len(stages) != len(rows):
+        raise EvaluationProvenanceError(f"run {run_id!r} contains duplicate stage traces")
+    return stages
+
+
+def _derive_market_baseline(
+    session: Session,
+    run: ForecastRunRow,
+    outcome: MarketOutcome,
+    *,
+    outcome_observation_id: str,
+    evaluated_at: datetime,
+    cohort: EvaluationCohortIdentity,
+    stages: Mapping[str, RunStageRow],
+) -> tuple[tuple[EvaluationRecordV2, _EvaluationSource], datetime | None]:
+    reveals = tuple(
+        session.scalars(
+            select(MarketRevealRow)
+            .where(
+                MarketRevealRow.run_id == run.id,
+                MarketRevealRow.purpose == "forecast",
+            )
+            .order_by(MarketRevealRow.id)
+        )
+    )
+    stage = stages.get("market_reveal")
+    explicit_exclusion: EvaluationExclusionReason | None = None
+    detail: str | None = None
+    reveal: MarketRevealRow | None = None
+    if len(reveals) == 1:
+        reveal = reveals[0]
+    elif len(reveals) > 1:
+        explicit_exclusion = EvaluationExclusionReason.UPSTREAM_EXCLUDED
+        detail = "The run contains multiple forecast market reveals."
+
+    if reveal is not None:
+        probability = _market_baseline_probability(reveal)
+        reveal_timestamp = _stored_utc(reveal.revealed_at)
+        source_id = str(reveal.id)
+        integrity_issue = _market_reveal_integrity_issue(
+            reveal,
+            stage,
+            market_ticker=outcome.market_ticker,
+        )
+        if integrity_issue is not None:
+            explicit_exclusion = EvaluationExclusionReason.UPSTREAM_EXCLUDED
+            detail = integrity_issue
+    else:
+        probability = None
+        reveal_timestamp = None
+        source_id = None
+    stage_issue = _stage_integrity_issue(stage)
+    if explicit_exclusion is None and stage_issue is not None:
+        explicit_exclusion = EvaluationExclusionReason.UPSTREAM_EXCLUDED
+        detail = stage_issue
+    source = _EvaluationSource(
+        source_type="market_reveal",
+        source_id=source_id,
+        source_stage_id=stage.id if stage is not None else None,
+        derivation={
+            "purpose": "forecast",
+            "reveals": [_market_reveal_source(row) for row in reveals],
+            "stage": _stage_source(stage),
+        },
+    )
+    record = evaluate_target_v2(
+        run_id=run.id,
+        market_ticker=outcome.market_ticker,
+        target_kind=EvaluationTargetKind.MARKET_BASELINE,
+        probability=probability,
+        target_timestamp=reveal_timestamp,
+        outcome=outcome,
+        outcome_observation_id=outcome_observation_id,
+        evaluated_at=evaluated_at,
+        cohort=cohort,
+        explicit_exclusion=explicit_exclusion,
+        exclusion_detail=detail,
+    )
+    verified_reveal_timestamp = (
+        reveal_timestamp if explicit_exclusion is None else None
+    )
+    return (record, source), verified_reveal_timestamp
+
+
+def _market_baseline_probability(reveal: MarketRevealRow) -> float | None:
+    if reveal.yes_bid is not None and reveal.yes_ask is not None:
+        return (reveal.yes_bid + reveal.yes_ask) / 2.0
+    if reveal.yes_ask is not None and reveal.no_ask is not None:
+        denominator = reveal.yes_ask + reveal.no_ask
+        if denominator > 0:
+            return reveal.yes_ask / denominator
+    return None
+
+
+def _market_reveal_integrity_issue(
+    reveal: MarketRevealRow,
+    stage: RunStageRow | None,
+    *,
+    market_ticker: str,
+) -> str | None:
+    try:
+        payload = MarketReveal.model_validate(reveal.payload)
+    except ValueError:
+        return "The persisted market reveal payload is invalid."
+    if (
+        payload.market_ticker != market_ticker
+        or _stored_utc(payload.revealed_at) != _stored_utc(reveal.revealed_at)
+        or payload.yes_bid != reveal.yes_bid
+        or payload.yes_ask != reveal.yes_ask
+        or payload.no_bid != reveal.no_bid
+        or payload.no_ask != reveal.no_ask
+        or payload.depth != reveal.depth
+        or payload.spread != reveal.spread
+    ):
+        return "Market reveal columns disagree with the immutable payload."
+    if stage is None or stage.output_hash is None:
+        return "The market reveal has no stage output hash."
+    if sha256_json(_json_value(reveal.payload)) != stage.output_hash:
+        return "Market reveal stage output hash does not match its payload."
+    return None
+
+
+def _derive_agent_evaluations(
+    session: Session,
+    run: ForecastRunRow,
+    *,
+    agent_ids: tuple[str, ...],
+    outcome: MarketOutcome,
+    outcome_observation_id: str,
+    evaluated_at: datetime,
+    cohort: EvaluationCohortIdentity,
+    stages: Mapping[str, RunStageRow],
+    reveal_timestamp: datetime | None,
+) -> tuple[tuple[EvaluationRecordV2, _EvaluationSource], ...]:
+    agent_runs = {
+        row.id: row
+        for row in session.scalars(select(AgentRunRow).where(AgentRunRow.run_id == run.id))
+    }
+    forecasts = tuple(
+        session.scalars(
+            select(ForecastRow)
+            .where(ForecastRow.run_id == run.id)
+            .order_by(ForecastRow.phase, ForecastRow.id)
+        )
+    )
+    grouped: dict[tuple[str, ForecastPhase], list[tuple[ForecastRow, AgentRunRow]]] = {}
+    for forecast in forecasts:
+        agent_run = agent_runs.get(forecast.agent_run_id)
+        if agent_run is None:
+            raise EvaluationProvenanceError(f"forecast {forecast.id!r} has no agent-run provenance")
+        try:
+            phase = ForecastPhase(forecast.phase)
+        except ValueError as exc:
+            raise EvaluationProvenanceError(
+                f"forecast {forecast.id!r} has unsupported phase {forecast.phase!r}"
+            ) from exc
+        if phase not in _EVALUATED_AGENT_PHASES:
+            raise EvaluationProvenanceError(
+                f"forecast {forecast.id!r} has non-evaluable phase {phase.value!r}"
+            )
+        if agent_run.agent_id not in agent_ids:
+            raise EvaluationProvenanceError(
+                f"forecast {forecast.id!r} belongs to unmanifested agent {agent_run.agent_id!r}"
+            )
+        grouped.setdefault((agent_run.agent_id, phase), []).append((forecast, agent_run))
+
+    records: list[tuple[EvaluationRecordV2, _EvaluationSource]] = []
+    for agent_id in agent_ids:
+        for phase in _EVALUATED_AGENT_PHASES:
+            candidates = grouped.get((agent_id, phase), [])
+            stage = stages.get(_FORECAST_STAGE_BY_PHASE[phase])
+            timestamp = _completed_stage_timestamp(stage)
+            probability: float | None = None
+            explicit_exclusion: EvaluationExclusionReason | None = None
+            detail: str | None = None
+            source_id: str | None = None
+            if len(candidates) == 1:
+                forecast, agent_run = candidates[0]
+                probability = forecast.probability
+                source_id = forecast.id
+                detail = _forecast_integrity_issue(
+                    session,
+                    forecast,
+                    agent_run,
+                    expected_agent_id=agent_id,
+                    expected_phase=phase,
+                )
+                if detail is not None:
+                    explicit_exclusion = EvaluationExclusionReason.UPSTREAM_EXCLUDED
+            elif len(candidates) > 1:
+                explicit_exclusion = EvaluationExclusionReason.UPSTREAM_EXCLUDED
+                detail = "The run contains duplicate forecasts for this manifested target."
+
+            stage_issue = _stage_integrity_issue(stage)
+            if explicit_exclusion is None and stage_issue is not None:
+                explicit_exclusion = EvaluationExclusionReason.UPSTREAM_EXCLUDED
+                detail = stage_issue
+            seal_issue = _price_seal_issue(
+                phase=phase,
+                target_timestamp=timestamp,
+                reveal_timestamp=reveal_timestamp,
+            )
+            if explicit_exclusion is None and seal_issue is not None:
+                explicit_exclusion = EvaluationExclusionReason.UPSTREAM_EXCLUDED
+                detail = seal_issue
+            source = _EvaluationSource(
+                source_type="agent_forecast",
+                source_id=source_id,
+                source_stage_id=stage.id if stage is not None else None,
+                derivation={
+                    "agent_id": agent_id,
+                    "phase": phase.value,
+                    "candidates": [
+                        _forecast_source(forecast, agent_run) for forecast, agent_run in candidates
+                    ],
+                    "stage": _stage_source(stage),
+                    "forecast_reveal_timestamp": _utc_iso_or_none(reveal_timestamp),
+                },
+            )
+            record = evaluate_target_v2(
+                run_id=run.id,
+                market_ticker=outcome.market_ticker,
+                target_kind=EvaluationTargetKind.AGENT,
+                agent_id=agent_id,
+                phase=phase,
+                probability=probability,
+                target_timestamp=timestamp,
+                outcome=outcome,
+                outcome_observation_id=outcome_observation_id,
+                evaluated_at=evaluated_at,
+                cohort=cohort,
+                explicit_exclusion=explicit_exclusion,
+                exclusion_detail=detail,
+            )
+            records.append((record, source))
+    return tuple(records)
+
+
+def _forecast_integrity_issue(
+    session: Session,
+    forecast: ForecastRow,
+    agent_run: AgentRunRow,
+    *,
+    expected_agent_id: str,
+    expected_phase: ForecastPhase,
+) -> str | None:
+    if forecast.phase != agent_run.phase or forecast.phase != expected_phase.value:
+        return "Forecast and agent-run phase provenance disagree."
+    if agent_run.agent_id != expected_agent_id:
+        return "Forecast agent provenance does not match the manifested target."
+    if forecast.locked != 1:
+        return "The persisted forecast was not locked."
+    try:
+        payload = ForecastEstimate.model_validate(forecast.payload)
+    except ValueError:
+        return "The persisted forecast payload is invalid."
+    if (
+        payload.forecast_id != forecast.id
+        or payload.agent_id != expected_agent_id
+        or payload.phase is not expected_phase
+        or payload.probability != forecast.probability
+        or not payload.locked
+    ):
+        return "Forecast columns disagree with the immutable payload."
+    if payload.generation_mode.value != agent_run.generation_mode:
+        return "Forecast generation mode disagrees with its agent-run trace."
+    if payload.llm_call_sequence != agent_run.llm_call_sequence:
+        return "Forecast LLM call identity disagrees with its agent-run trace."
+    if sha256_json(_json_value(forecast.payload)) != agent_run.output_hash:
+        return "Forecast output hash does not match the persisted payload."
+    if payload.generation_mode is GenerationMode.LLM:
+        if payload.llm_call_sequence is None:
+            return "LLM forecast has no observed LLM call sequence."
+        call = session.get(LLMCallRow, (forecast.run_id, payload.llm_call_sequence))
+        if (
+            call is None
+            or call.status != "completed"
+            or call.model != agent_run.model
+            or call.metadata_json.get("agent_id") != expected_agent_id
+            or call.metadata_json.get("phase") != expected_phase.value
+        ):
+            return "LLM forecast does not match its observed provider call."
+    return None
+
+
+def _derive_aggregate_evaluation(
+    session: Session,
+    run: ForecastRunRow,
+    *,
+    phase: ForecastPhase,
+    stage_name: str,
+    target_kind: EvaluationTargetKind,
+    outcome: MarketOutcome,
+    outcome_observation_id: str,
+    evaluated_at: datetime,
+    cohort: EvaluationCohortIdentity,
+    stages: Mapping[str, RunStageRow],
+    reveal_timestamp: datetime | None,
+) -> tuple[EvaluationRecordV2, _EvaluationSource]:
+    candidates = tuple(
+        session.scalars(
+            select(AggregationRow)
+            .where(
+                AggregationRow.run_id == run.id,
+                AggregationRow.phase == phase.value,
+            )
+            .order_by(AggregationRow.id)
+        )
+    )
+    stage = stages.get(stage_name)
+    timestamp = _completed_stage_timestamp(stage)
+    probability: float | None = None
+    explicit_exclusion: EvaluationExclusionReason | None = None
+    detail: str | None = None
+    source_id: str | None = None
+    if len(candidates) == 1:
+        probability = candidates[0].probability
+        source_id = str(candidates[0].id)
+        integrity_issue = _aggregation_integrity_issue(
+            candidates[0],
+            stage,
+            expected_phase=phase,
+        )
+        if integrity_issue is not None:
+            explicit_exclusion = EvaluationExclusionReason.UPSTREAM_EXCLUDED
+            detail = integrity_issue
+    elif len(candidates) > 1:
+        explicit_exclusion = EvaluationExclusionReason.UPSTREAM_EXCLUDED
+        detail = "The run contains duplicate aggregations for this target."
+
+    stage_issue = _stage_integrity_issue(stage)
+    if explicit_exclusion is None and stage_issue is not None:
+        explicit_exclusion = EvaluationExclusionReason.UPSTREAM_EXCLUDED
+        detail = stage_issue
+    seal_issue = _price_seal_issue(
+        phase=phase,
+        target_timestamp=timestamp,
+        reveal_timestamp=reveal_timestamp,
+    )
+    if explicit_exclusion is None and seal_issue is not None:
+        explicit_exclusion = EvaluationExclusionReason.UPSTREAM_EXCLUDED
+        detail = seal_issue
+    source = _EvaluationSource(
+        source_type="aggregation",
+        source_id=source_id,
+        source_stage_id=stage.id if stage is not None else None,
+        derivation={
+            "phase": phase.value,
+            "aggregations": [_aggregation_source(row) for row in candidates],
+            "stage": _stage_source(stage),
+            "forecast_reveal_timestamp": _utc_iso_or_none(reveal_timestamp),
+        },
+    )
+    record = evaluate_target_v2(
+        run_id=run.id,
+        market_ticker=outcome.market_ticker,
+        target_kind=target_kind,
+        probability=probability,
+        target_timestamp=timestamp,
+        outcome=outcome,
+        outcome_observation_id=outcome_observation_id,
+        evaluated_at=evaluated_at,
+        cohort=cohort,
+        explicit_exclusion=explicit_exclusion,
+        exclusion_detail=detail,
+    )
+    return record, source
+
+
+def _completed_stage_timestamp(stage: RunStageRow | None) -> datetime | None:
+    if stage is None or stage.status != StageStatus.COMPLETED.value or stage.completed_at is None:
+        return None
+    return _stored_utc(stage.completed_at)
+
+
+def _aggregation_integrity_issue(
+    aggregation: AggregationRow,
+    stage: RunStageRow | None,
+    *,
+    expected_phase: ForecastPhase,
+) -> str | None:
+    if aggregation.payload is None:
+        return "The aggregation predates exact immutable payload persistence."
+    try:
+        payload = AggregationResult.model_validate(aggregation.payload)
+    except ValueError:
+        return "The persisted aggregation payload is invalid."
+    if (
+        payload.phase is not expected_phase
+        or aggregation.phase != expected_phase.value
+        or payload.method != aggregation.method
+        or payload.probability != aggregation.probability
+        or payload.interval_lower != aggregation.interval_lower
+        or payload.interval_upper != aggregation.interval_upper
+        or payload.weights != aggregation.weights
+        or payload.diagnostics != aggregation.diagnostics
+    ):
+        return "Aggregation columns disagree with the immutable payload."
+    if stage is None or stage.output_hash is None:
+        return "The aggregation has no stage output hash."
+    if sha256_json(_json_value(aggregation.payload)) != stage.output_hash:
+        return "Aggregation stage output hash does not match its payload."
+    return None
+
+
+def _stage_integrity_issue(stage: RunStageRow | None) -> str | None:
+    if stage is not None and stage.status != StageStatus.COMPLETED.value:
+        return f"Source stage {stage.name!r} ended with status {stage.status!r}."
+    return None
+
+
+def _price_seal_issue(
+    *,
+    phase: ForecastPhase,
+    target_timestamp: datetime | None,
+    reveal_timestamp: datetime | None,
+) -> str | None:
+    if reveal_timestamp is None and phase is ForecastPhase.MARKET_AWARE:
+        return "Price-exposed target has no forecast reveal provenance."
+    if target_timestamp is None or reveal_timestamp is None:
+        return None
+    if phase in {ForecastPhase.BLIND, ForecastPhase.BLIND_REVISION}:
+        if target_timestamp > reveal_timestamp:
+            return "Blind target was completed after the forecast price reveal."
+    elif phase is ForecastPhase.MARKET_AWARE and target_timestamp < reveal_timestamp:
+        return "Price-exposed target was completed before the forecast price reveal."
+    return None
+
+
+def _stage_source(stage: RunStageRow | None) -> JsonValue:
+    if stage is None:
+        return None
+    return {
+        "id": stage.id,
+        "name": stage.name,
+        "status": stage.status,
+        "input_hash": stage.input_hash,
+        "output_hash": stage.output_hash,
+        "retry_count": stage.retry_count,
+        "started_at": _utc_iso_or_none(stage.started_at),
+        "completed_at": _utc_iso_or_none(stage.completed_at),
+        "duration_ms": stage.duration_ms,
+        "error_type": stage.error_type,
+        "error_message": stage.error_message,
+    }
+
+
+def _forecast_source(
+    forecast: ForecastRow,
+    agent_run: AgentRunRow,
+) -> dict[str, JsonValue]:
+    return {
+        "forecast_id": forecast.id,
+        "phase": forecast.phase,
+        "probability": forecast.probability,
+        "locked": forecast.locked,
+        "payload": _json_value(forecast.payload),
+        "agent_run": {
+            "id": agent_run.id,
+            "agent_id": agent_run.agent_id,
+            "phase": agent_run.phase,
+            "generation_mode": agent_run.generation_mode,
+            "llm_call_sequence": agent_run.llm_call_sequence,
+            "agent_spec_hash": agent_run.agent_spec_hash,
+            "input_hash": agent_run.input_hash,
+            "output_hash": agent_run.output_hash,
+            "model": agent_run.model,
+            "latency_ms": agent_run.latency_ms,
+        },
+    }
+
+
+def _aggregation_source(row: AggregationRow) -> dict[str, JsonValue]:
+    return {
+        "id": row.id,
+        "phase": row.phase,
+        "method": row.method,
+        "probability": row.probability,
+        "interval_lower": row.interval_lower,
+        "interval_upper": row.interval_upper,
+        "weights": _json_value(row.weights),
+        "diagnostics": _json_value(row.diagnostics),
+        "payload": _json_value(row.payload),
+    }
+
+
+def _market_reveal_source(row: MarketRevealRow) -> dict[str, JsonValue]:
+    return {
+        "id": row.id,
+        "purpose": row.purpose,
+        "revealed_at": _utc_iso_or_none(row.revealed_at),
+        "yes_bid": row.yes_bid,
+        "yes_ask": row.yes_ask,
+        "no_bid": row.no_bid,
+        "no_ask": row.no_ask,
+        "depth": row.depth,
+        "spread": row.spread,
+        "payload": _json_value(row.payload),
+    }
+
+
+def _utc_iso_or_none(value: datetime | None) -> str | None:
+    return _stored_utc(value).isoformat() if value is not None else None
+
+
+def _evaluation_derivation(
+    record: EvaluationRecordV2,
+    source: _EvaluationSource,
+) -> _EvaluationDerivation:
+    source_payload: dict[str, JsonValue] = {
+        "source_type": source.source_type,
+        "source_id": source.source_id,
+        "source_stage_id": source.source_stage_id,
+        "source": source.derivation,
+    }
+    record_payload = cast(
+        dict[str, JsonValue],
+        record.model_dump(mode="json"),
+    )
+    immutable_record_payload = dict(record_payload)
+    immutable_record_payload.pop("evaluated_at")
+    derivation_payload: dict[str, JsonValue] = {
+        "record": immutable_record_payload,
+        "source": source_payload,
+    }
+    return _EvaluationDerivation(
+        source_payload=source_payload,
+        source_hash=sha256_json(source_payload),
+        derivation_payload=derivation_payload,
+        derivation_hash=sha256_json(derivation_payload),
+    )
 
 
 class InspectionRepository:
@@ -2558,9 +3615,9 @@ class InspectionRepository:
             & (ResearchTaskRow.status == ResearchTaskStatus.DEGRADED.value)
         )
         evaluations = self._session.scalars(
-            select(EvaluationRow)
-            .where(EvaluationRow.run_id == run_id)
-            .order_by(EvaluationRow.phase, EvaluationRow.id)
+            select(EvaluationRecordRow)
+            .where(EvaluationRecordRow.run_id == run_id)
+            .order_by(EvaluationRecordRow.target_id, EvaluationRecordRow.id)
         ).all()
         return {
             "id": run.id,
@@ -2609,14 +3666,12 @@ class InspectionRepository:
                 _evidence_claim_row_payload(claim, source, fetch)
                 for claim, source, fetch in evidence
             ],
-            "research_tasks": [
-                _research_task_row_payload(task) for task in research_tasks
-            ],
+            "research_tasks": [_research_task_row_payload(task) for task in research_tasks],
             "tool_calls": [_tool_call_row_payload(row) for row in tool_calls],
             "llm_calls": [_llm_call_row_payload(row) for row in llm_calls],
             "policy_decisions": [_policy_decision_row_payload(row) for row in policy_decisions],
             "outcome": _outcome_row_payload(outcome) if outcome is not None else None,
-            "evaluations": [_evaluation_row_payload(row) for row in evaluations],
+            "evaluations": [_evaluation_record_row_payload(row) for row in evaluations],
             "counts": {
                 "research_tasks": research_task_count,
                 "research_failures": research_failure_count,
@@ -2640,11 +3695,11 @@ class InspectionRepository:
         if self._session.get(ForecastRunRow, run_id) is None:
             return None
         rows = self._session.scalars(
-            select(EvaluationRow)
-            .where(EvaluationRow.run_id == run_id)
-            .order_by(EvaluationRow.phase, EvaluationRow.id)
+            select(EvaluationRecordRow)
+            .where(EvaluationRecordRow.run_id == run_id)
+            .order_by(EvaluationRecordRow.target_id, EvaluationRecordRow.id)
         )
-        return tuple(_evaluation_row_payload(row) for row in rows)
+        return tuple(_evaluation_record_row_payload(row) for row in rows)
 
     def get_market_outcome(self, market_ticker: str) -> dict[str, JsonValue] | None:
         outcome = self._session.get(OutcomeRow, market_ticker)
@@ -2692,7 +3747,7 @@ class InspectionRepository:
         research_task_count = self._count(ResearchTaskRow.run_id == run.id)
         evidence_claim_count = self._count(EvidenceClaimRow.run_id == run.id)
         tool_call_count = self._count(ToolCallRow.run_id == run.id)
-        evaluation_count = self._count(EvaluationRow.run_id == run.id)
+        evaluation_count = self._count(EvaluationRecordRow.run_id == run.id)
         return {
             "id": run.id,
             "requested_market": run.requested_market,
@@ -2828,16 +3883,15 @@ def _checkpoint_output_hashes(
         outputs["market_reveal"] = checkpoint.market_reveal.model_dump(mode="json")
     if checkpoint.market_aware_revisions is not None:
         outputs["market_aware_revision"] = [
-            forecast.model_dump(mode="json")
-            for forecast in checkpoint.market_aware_revisions
+            forecast.model_dump(mode="json") for forecast in checkpoint.market_aware_revisions
         ]
     if checkpoint.final_aggregation is not None:
         outputs["final_aggregation"] = checkpoint.final_aggregation.model_dump(mode="json")
     if checkpoint.recommendation is not None:
         outputs["recommendation"] = checkpoint.recommendation.model_dump(mode="json")
     if checkpoint.decision_market_reveal is not None:
-        outputs["recommendation_market_refresh"] = (
-            checkpoint.decision_market_reveal.model_dump(mode="json")
+        outputs["recommendation_market_refresh"] = checkpoint.decision_market_reveal.model_dump(
+            mode="json"
         )
     return {name: sha256_json(_json_value(output)) for name, output in outputs.items()}
 
@@ -3141,7 +4195,7 @@ def _policy_decision_from_row(row: PolicyDecisionRow) -> PolicyDecision:
             else None
         ),
         domain=row.domain,
-        decided_at=row.decided_at,
+        decided_at=_stored_utc(row.decided_at),
         diagnostics=_json_diagnostics(row.diagnostics),
     )
 
@@ -3182,8 +4236,8 @@ def _policy_evaluation_from_row(row: PolicyEvaluationRow) -> PolicyDecisionEvalu
         action=RecommendationAction(row.action),
         side=RecommendationSide(row.side) if row.side is not None else None,
         outcome=bool(row.outcome),
-        resolved_at=row.resolved_at,
-        decided_at=row.decided_at,
+        resolved_at=_stored_utc(row.resolved_at),
+        decided_at=_stored_utc(row.decided_at),
         executable_price=row.executable_price,
         fee_per_contract=row.fee_per_contract,
         point_edge=row.point_edge,
@@ -3205,11 +4259,7 @@ def _operation_record(row: OperationRow) -> OperationRecord:
         status=OperationStatus(row.status),
         idempotency_key=row.idempotency_key,
         request=_json_diagnostics(row.request_payload),
-        result=(
-            _json_diagnostics(row.result_payload)
-            if row.result_payload is not None
-            else None
-        ),
+        result=(_json_diagnostics(row.result_payload) if row.result_payload is not None else None),
         run_id=row.run_id,
         current_stage=row.current_stage,
         created_at=row.created_at,
@@ -3229,9 +4279,7 @@ def _operation_event_record(row: OperationEventRow) -> OperationEventRecord:
         sequence=row.sequence,
         event_kind=OperationEventKind(row.event_kind),
         operation_status=(
-            OperationStatus(row.operation_status)
-            if row.operation_status is not None
-            else None
+            OperationStatus(row.operation_status) if row.operation_status is not None else None
         ),
         stage_name=row.stage_name,
         stage_status=StageStatus(row.stage_status) if row.stage_status is not None else None,
@@ -3473,11 +4521,7 @@ def _validated_outcome_observation(
     endpoint_tier = OutcomeEndpointTier(observation.endpoint_tier)
     fetch_status = OutcomeFetchStatus(observation.fetch_status)
     disposition = OutcomeDisposition(observation.disposition)
-    issue = (
-        OutcomeObservationIssue(observation.issue)
-        if observation.issue is not None
-        else None
-    )
+    issue = OutcomeObservationIssue(observation.issue) if observation.issue is not None else None
     attempted_at = _require_aware_utc("attempted_at", observation.attempted_at)
     fetched_at = _optional_aware_utc("fetched_at", observation.fetched_at)
     provider_resolved_at = _optional_aware_utc(
@@ -3490,9 +4534,7 @@ def _validated_outcome_observation(
         raise ValueError("provider_resolved_at requires fetched_at")
 
     http_status = observation.http_status
-    if http_status is not None and (
-        type(http_status) is not int or not 100 <= http_status <= 599
-    ):
+    if http_status is not None and (type(http_status) is not int or not 100 <= http_status <= 599):
         raise ValueError("http_status must be an integer from 100 through 599")
     artifact_hash = observation.payload_artifact_hash
     if artifact_hash is not None:
@@ -3582,10 +4624,7 @@ def _validated_outcome_observation(
             )
     elif observed_outcome is not None:
         raise ValueError("non-accepted observations cannot carry observed truth")
-    if (
-        disposition is OutcomeDisposition.UNRESOLVED
-        and observation.provider_status == "finalized"
-    ):
+    if disposition is OutcomeDisposition.UNRESOLVED and observation.provider_status == "finalized":
         raise ValueError("unresolved observations cannot claim finalized provider status")
 
     ticker_mismatch = observation.payload_ticker not in {
@@ -3600,9 +4639,7 @@ def _validated_outcome_observation(
         and provider_resolved_at > fetched_at
     )
     if issue is OutcomeObservationIssue.SETTLEMENT_AFTER_FETCH and not settlement_after_fetch:
-        raise ValueError(
-            "settlement_after_fetch issue requires a resolution after the fetch"
-        )
+        raise ValueError("settlement_after_fetch issue requires a resolution after the fetch")
     if disposition is OutcomeDisposition.ACCEPTED and settlement_after_fetch:
         raise ValueError("accepted observations cannot resolve after their fetch")
 
@@ -3634,26 +4671,20 @@ def _outcome_observation_record(row: OutcomeObservationRow) -> OutcomeObservatio
         payload_ticker=row.payload_ticker,
         provider=OutcomeProvider(row.provider) if row.provider is not None else None,
         endpoint_tier=(
-            OutcomeEndpointTier(row.endpoint_tier)
-            if row.endpoint_tier is not None
-            else None
+            OutcomeEndpointTier(row.endpoint_tier) if row.endpoint_tier is not None else None
         ),
         attempted_at=_stored_utc(row.attempted_at),
         fetched_at=_optional_stored_utc(row.fetched_at),
         http_status=row.http_status,
         fetch_status=(
-            OutcomeFetchStatus(row.fetch_status)
-            if row.fetch_status is not None
-            else None
+            OutcomeFetchStatus(row.fetch_status) if row.fetch_status is not None else None
         ),
         provider_status=row.provider_status,
         observed_outcome=_optional_binary(row.observed_outcome),
         provider_resolved_at=_optional_stored_utc(row.provider_resolved_at),
         payload_artifact_hash=row.payload_artifact_hash,
         disposition=OutcomeDisposition(row.disposition),
-        issue=(
-            OutcomeObservationIssue(row.issue) if row.issue is not None else None
-        ),
+        issue=(OutcomeObservationIssue(row.issue) if row.issue is not None else None),
     )
 
 
@@ -3748,14 +4779,229 @@ def _outcome_row_payload(row: OutcomeRow) -> dict[str, JsonValue]:
     }
 
 
-def _evaluation_row_payload(row: EvaluationRow) -> dict[str, JsonValue]:
-    return {
-        "phase": row.phase,
-        "brier_score": row.brier_score,
-        "log_loss": row.log_loss,
-        "calibration_bucket": row.calibration_bucket,
-        "payload": _json_value(row.payload),
-    }
+def _evaluation_record_row_payload(row: EvaluationRecordRow) -> dict[str, JsonValue]:
+    return cast(
+        dict[str, JsonValue],
+        _evaluation_record_from_row(row).model_dump(mode="json"),
+    )
+
+
+def _evaluation_record_row(
+    record: EvaluationRecordV2,
+    *,
+    source: _EvaluationSource,
+    source_hash: str,
+    derivation_hash: str,
+    derivation_payload: dict[str, JsonValue],
+) -> EvaluationRecordRow:
+    _require_nonempty("evaluation source type", source.source_type)
+    if len(source.source_type) > 64:
+        raise ValueError("evaluation source type must not exceed 64 characters")
+    if source.source_id is not None and len(source.source_id) > 160:
+        raise ValueError("evaluation source ID must not exceed 160 characters")
+    if isinstance(record, ForecastEvaluationV2):
+        brier = record.brier_score
+        loss = record.log_loss
+        bucket = record.calibration_bucket
+        exclusion_reason = None
+        exclusion_detail = None
+    else:
+        brier = None
+        loss = None
+        bucket = None
+        exclusion_reason = record.reason.value
+        exclusion_detail = record.detail
+    return EvaluationRecordRow(
+        id=record.evaluation_id,
+        derivation_hash=derivation_hash,
+        source_hash=source_hash,
+        evaluator_version=record.evaluator_version,
+        run_id=record.run_id,
+        market_ticker=record.market_ticker,
+        target_kind=record.target_kind.value,
+        target_id=record.target_id,
+        agent_id=record.agent_id,
+        phase=record.phase.value if record.phase is not None else None,
+        status=record.status,
+        probability=record.probability,
+        outcome=int(record.outcome) if record.outcome is not None else None,
+        target_timestamp=record.target_timestamp,
+        resolved_at=record.resolved_at,
+        outcome_observation_id=record.outcome_observation_id,
+        evaluated_at=record.evaluated_at,
+        brier_score=brier,
+        log_loss=loss,
+        calibration_bucket=bucket,
+        exclusion_reason=exclusion_reason,
+        exclusion_detail=exclusion_detail,
+        cohort_id=evaluation_cohort_id(record.cohort),
+        manifest_hash=record.cohort.manifest_hash,
+        config_hash=record.cohort.config_hash,
+        actual_model_fingerprint=record.cohort.actual_model_fingerprint,
+        research_quality_status=record.cohort.research_quality_status.value,
+        research_quality_version=record.cohort.research_quality_version,
+        execution_mode=record.cohort.execution_mode.value,
+        domain=record.cohort.domain,
+        source_type=source.source_type,
+        source_id=source.source_id,
+        source_stage_id=source.source_stage_id,
+        derivation_json=_json_object(derivation_payload),
+        payload=_json_object(record.model_dump(mode="json")),
+    )
+
+
+def _evaluation_record_from_row(row: EvaluationRecordRow) -> EvaluationRecordV2:
+    try:
+        if row.status == "scored":
+            record: EvaluationRecordV2 = ForecastEvaluationV2.model_validate(row.payload)
+        elif row.status == "excluded":
+            record = EvaluationExclusionV2.model_validate(row.payload)
+        else:
+            raise ValueError(f"unknown evaluation status {row.status!r}")
+    except ValueError as exc:
+        raise EvaluationConflictError(
+            f"evaluation record {row.id!r} has an invalid immutable payload"
+        ) from exc
+    _assert_evaluation_record_row_matches_payload(row, record)
+    return record
+
+
+def _assert_evaluation_record_row_matches_payload(
+    row: EvaluationRecordRow,
+    record: EvaluationRecordV2,
+) -> None:
+    if isinstance(record, ForecastEvaluationV2):
+        brier = record.brier_score
+        loss = record.log_loss
+        bucket = record.calibration_bucket
+        exclusion_reason = None
+        exclusion_detail = None
+    else:
+        brier = None
+        loss = None
+        bucket = None
+        exclusion_reason = record.reason.value
+        exclusion_detail = record.detail
+    expected_values: tuple[tuple[str, object, object], ...] = (
+        ("ID", row.id, record.evaluation_id),
+        ("version", row.evaluator_version, record.evaluator_version),
+        ("run", row.run_id, record.run_id),
+        ("market", row.market_ticker, record.market_ticker),
+        ("target kind", row.target_kind, record.target_kind.value),
+        ("target ID", row.target_id, record.target_id),
+        ("agent", row.agent_id, record.agent_id),
+        ("phase", row.phase, record.phase.value if record.phase is not None else None),
+        ("status", row.status, record.status),
+        ("probability", row.probability, record.probability),
+        ("outcome", row.outcome, int(record.outcome) if record.outcome is not None else None),
+        ("observation", row.outcome_observation_id, record.outcome_observation_id),
+        ("Brier score", row.brier_score, brier),
+        ("log loss", row.log_loss, loss),
+        (
+            "calibration bucket",
+            row.calibration_bucket,
+            bucket,
+        ),
+        (
+            "exclusion reason",
+            row.exclusion_reason,
+            exclusion_reason,
+        ),
+        ("exclusion detail", row.exclusion_detail, exclusion_detail),
+        ("cohort ID", row.cohort_id, evaluation_cohort_id(record.cohort)),
+        ("manifest hash", row.manifest_hash, record.cohort.manifest_hash),
+        ("config hash", row.config_hash, record.cohort.config_hash),
+        (
+            "model fingerprint",
+            row.actual_model_fingerprint,
+            record.cohort.actual_model_fingerprint,
+        ),
+        (
+            "quality status",
+            row.research_quality_status,
+            record.cohort.research_quality_status.value,
+        ),
+        (
+            "quality version",
+            row.research_quality_version,
+            record.cohort.research_quality_version,
+        ),
+        ("execution mode", row.execution_mode, record.cohort.execution_mode.value),
+        ("domain", row.domain, record.cohort.domain),
+    )
+    for label, stored, expected in expected_values:
+        if stored != expected:
+            raise EvaluationConflictError(
+                f"evaluation record {row.id!r} {label} column disagrees with payload"
+            )
+    datetime_values = (
+        ("target timestamp", row.target_timestamp, record.target_timestamp),
+        ("resolved timestamp", row.resolved_at, record.resolved_at),
+        ("evaluation timestamp", row.evaluated_at, record.evaluated_at),
+    )
+    for label, stored, expected in datetime_values:
+        normalized = _optional_stored_utc(stored)
+        expected_normalized = _optional_stored_utc(expected)
+        if normalized != expected_normalized:
+            raise EvaluationConflictError(
+                f"evaluation record {row.id!r} {label} column disagrees with payload"
+            )
+    derivation = _json_value(row.derivation_json)
+    if not isinstance(derivation, dict):
+        raise EvaluationConflictError(f"evaluation record {row.id!r} has invalid derivation JSON")
+    source = derivation.get("source")
+    immutable_payload = cast(
+        dict[str, JsonValue],
+        record.model_dump(mode="json"),
+    )
+    immutable_payload = dict(immutable_payload)
+    immutable_payload.pop("evaluated_at")
+    if derivation.get("record") != immutable_payload:
+        raise EvaluationConflictError(
+            f"evaluation record {row.id!r} derivation disagrees with payload"
+        )
+    if sha256_json(derivation) != row.derivation_hash:
+        raise EvaluationConflictError(f"evaluation record {row.id!r} derivation hash is invalid")
+    if not isinstance(source, dict) or sha256_json(source) != row.source_hash:
+        raise EvaluationConflictError(f"evaluation record {row.id!r} source hash is invalid")
+
+
+def _verify_existing_evaluation_record(
+    row: EvaluationRecordRow,
+    candidate: EvaluationRecordV2,
+    *,
+    source: _EvaluationSource,
+    source_hash: str,
+    derivation_hash: str,
+    derivation_payload: dict[str, JsonValue],
+) -> EvaluationRecordV2:
+    stored = _evaluation_record_from_row(row)
+    candidate_payload = cast(
+        dict[str, JsonValue],
+        candidate.model_dump(mode="json"),
+    )
+    stored_payload = cast(
+        dict[str, JsonValue],
+        stored.model_dump(mode="json"),
+    )
+    candidate_payload = dict(candidate_payload)
+    stored_payload = dict(stored_payload)
+    candidate_payload.pop("evaluated_at")
+    stored_payload.pop("evaluated_at")
+    if (
+        row.derivation_hash != derivation_hash
+        or row.source_hash != source_hash
+        or _json_value(row.derivation_json) != derivation_payload
+        or row.source_type != source.source_type
+        or row.source_id != source.source_id
+        or row.source_stage_id != source.source_stage_id
+        or stored_payload != candidate_payload
+    ):
+        raise EvaluationConflictError(
+            f"evaluation {candidate.evaluation_id!r} already exists with a "
+            "different immutable derivation"
+        )
+    return stored
 
 
 def _config_snapshot_row_payload(row: ConfigSnapshotRow) -> dict[str, JsonValue]:
@@ -3836,9 +5082,7 @@ def _run_listing_conditions(
             return None
         conditions.append(ForecastRunRow.status.in_(status.value for status in statuses))
     if outcome_available is not None:
-        outcome_exists = exists().where(
-            OutcomeRow.market_ticker == ForecastRunRow.market_ticker
-        )
+        outcome_exists = exists().where(OutcomeRow.market_ticker == ForecastRunRow.market_ticker)
         conditions.append(outcome_exists if outcome_available else ~outcome_exists)
     if attention_only:
         incomplete_research = exists().where(
@@ -3857,9 +5101,7 @@ def _run_listing_conditions(
             AggregationRow.run_id == ForecastRunRow.id,
             AggregationRow.phase == ForecastPhase.MARKET_AWARE.value,
         )
-        missing_recommendation = ~exists().where(
-            RecommendationRow.run_id == ForecastRunRow.id
-        )
+        missing_recommendation = ~exists().where(RecommendationRow.run_id == ForecastRunRow.id)
         rejection_reason = RecommendationRow.diagnostics["edge_audit"][
             "primary_rejection_reason"
         ].as_string()

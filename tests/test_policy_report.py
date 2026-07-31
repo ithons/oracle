@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from pytest import MonkeyPatch
@@ -35,7 +35,11 @@ def test_policy_report_renders_policy_and_uncertainty_sections() -> None:
         ),
     )
     evaluations = tuple(
-        evaluate_policy_decision(decision, outcome=False, resolved_at=_time())
+        evaluate_policy_decision(
+            decision,
+            outcome=False,
+            resolved_at=_time() + timedelta(seconds=1),
+        )
         for decision in decisions
     )
 

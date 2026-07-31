@@ -37,6 +37,18 @@ def test_policy_realized_return_scores_buy_yes_and_buy_no() -> None:
     assert policy_realized_return(no_edge, outcome=True) is None
 
 
+def test_policy_evaluation_rejects_decisions_at_or_after_resolution() -> None:
+    decision = _decision(
+        action=RecommendationAction.NO_EDGE,
+        decided_at=_time(10),
+    )
+
+    with pytest.raises(ValueError, match="at or after resolution"):
+        evaluate_policy_decision(decision, outcome=True, resolved_at=_time(10))
+    with pytest.raises(ValueError, match="at or after resolution"):
+        evaluate_policy_decision(decision, outcome=True, resolved_at=_time(9))
+
+
 def test_policy_summary_excludes_unresolved_decisions_from_realized_metrics() -> None:
     resolved_trade = _decision(
         decision_id="d1",

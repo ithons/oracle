@@ -24,14 +24,11 @@ from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.migrations import SchemaMigrationError
 from oracle.persistence.models import (
     ArtifactRow,
-    EvaluationRow,
     ForecastRunRow,
     MarketRow,
     OperationKind,
     OutcomeObservationRow,
     OutcomeRow,
-    PolicyDecisionRow,
-    PolicyEvaluationRow,
 )
 from oracle.persistence.repositories import (
     ArtifactRepository,
@@ -60,15 +57,10 @@ def test_schema_seven_preserves_legacy_truth_with_matching_constraints() -> None
 
     with migrated.connect() as connection:
         inspector = inspect(connection)
-        outcome_columns = {
-            column["name"]: column for column in inspector.get_columns("outcomes")
-        }
-        checks = {
-            check["name"] for check in inspector.get_check_constraints("outcomes")
-        }
+        outcome_columns = {column["name"]: column for column in inspector.get_columns("outcomes")}
+        checks = {check["name"] for check in inspector.get_check_constraints("outcomes")}
         foreign_keys = {
-            tuple(key["constrained_columns"])
-            for key in inspector.get_foreign_keys("outcomes")
+            tuple(key["constrained_columns"]) for key in inspector.get_foreign_keys("outcomes")
         }
         indexes = {index["name"] for index in inspector.get_indexes("outcomes")}
         outcome = connection.exec_driver_sql(
@@ -108,12 +100,8 @@ def test_schema_seven_preserves_legacy_truth_with_matching_constraints() -> None
     fresh = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(fresh)
     fresh_inspector = inspect(fresh)
-    fresh_columns = {
-        column["name"]: column for column in fresh_inspector.get_columns("outcomes")
-    }
-    fresh_checks = {
-        check["name"] for check in fresh_inspector.get_check_constraints("outcomes")
-    }
+    fresh_columns = {column["name"]: column for column in fresh_inspector.get_columns("outcomes")}
+    fresh_checks = {check["name"] for check in fresh_inspector.get_check_constraints("outcomes")}
     assert fresh_columns["accepted_observation_id"]["nullable"] is False
     assert fresh_columns["accepted_at"]["nullable"] is False
     assert fresh_checks == checks
@@ -451,9 +439,7 @@ def test_sync_queries_are_fair_deduplicated_and_keep_acceptance_separate() -> No
     assert candidates[2].endpoint_tier is OutcomeEndpointTier.LIVE
     assert candidates[3].endpoint_tier is OutcomeEndpointTier.HISTORICAL
     assert candidates[4].endpoint_tier is OutcomeEndpointTier.HISTORICAL
-    assert [observation.market_ticker for observation in pending_observations] == [
-        pending
-    ]
+    assert [observation.market_ticker for observation in pending_observations] == [pending]
     assert [run.run_id for run in completed_runs] == [
         "run-never-old",
         "run-never-old-later",
@@ -503,38 +489,13 @@ def test_evaluation_debt_is_distinct_from_outcome_sync_debt() -> None:
                 accepted_at=base + timedelta(hours=index, minutes=2),
             )
 
-        session.add_all(
-            (
-                _evaluation("run-policy-debt"),
-                _evaluation("run-clean"),
-                _policy_decision(
-                    "decision-policy-debt",
-                    "run-policy-debt",
-                    policy_debt,
-                    base + timedelta(days=1),
-                ),
-                _policy_decision(
-                    "decision-clean",
-                    "run-clean",
-                    clean,
-                    base + timedelta(days=2),
-                ),
-                _policy_evaluation(
-                    "decision-clean",
-                    "run-clean",
-                    clean,
-                    base + timedelta(days=2),
-                ),
-            )
-        )
-
     with session_scope(factory) as session:
         repository = OutcomeRepository(session)
         debt = repository.list_evaluation_debt_markets()
         limited = repository.list_evaluation_debt_markets(limit=1)
         sync_candidates = repository.list_sync_candidates()
 
-    assert debt == (forecast_debt, policy_debt)
+    assert debt == (forecast_debt, policy_debt, clean)
     assert limited == (forecast_debt,)
     assert sync_candidates == ()
 
@@ -703,69 +664,6 @@ def _completed_run(
     )
 
 
-def _evaluation(run_id: str) -> EvaluationRow:
-    return EvaluationRow(
-        run_id=run_id,
-        phase="blind",
-        brier_score=0.25,
-        log_loss=0.69,
-        calibration_bucket=5,
-        payload={},
-    )
-
-
-def _policy_decision(
-    decision_id: str,
-    run_id: str,
-    market_ticker: str,
-    decided_at: datetime,
-) -> PolicyDecisionRow:
-    return PolicyDecisionRow(
-        id=decision_id,
-        run_id=run_id,
-        market_ticker=market_ticker,
-        policy_id="test-policy",
-        source="production",
-        action="NO EDGE",
-        side=None,
-        executable_price=None,
-        fee_per_contract=0.0,
-        point_edge=None,
-        conservative_edge=None,
-        primary_rejection_reason="below_threshold",
-        domain=None,
-        decided_at=decided_at,
-        diagnostics={},
-    )
-
-
-def _policy_evaluation(
-    decision_id: str,
-    run_id: str,
-    market_ticker: str,
-    decided_at: datetime,
-) -> PolicyEvaluationRow:
-    return PolicyEvaluationRow(
-        decision_id=decision_id,
-        run_id=run_id,
-        market_ticker=market_ticker,
-        policy_id="test-policy",
-        source="production",
-        action="NO EDGE",
-        side=None,
-        outcome=1,
-        resolved_at=_RESOLVED_AT,
-        decided_at=decided_at,
-        executable_price=None,
-        fee_per_contract=0.0,
-        point_edge=None,
-        conservative_edge=None,
-        primary_rejection_reason="below_threshold",
-        realized_return=None,
-        hit=None,
-    )
-
-
 def _factory() -> sessionmaker[Session]:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(engine)
@@ -838,22 +736,16 @@ def _legacy_v6_engine(*, outcome: object) -> Engine:
             "market_ticker VARCHAR(128) PRIMARY KEY, resolved_at DATETIME NOT NULL, "
             "outcome INTEGER NOT NULL, settlement_payload JSON NOT NULL)"
         )
-        connection.exec_driver_sql(
-            "CREATE TABLE markets (ticker VARCHAR(128) PRIMARY KEY)"
-        )
+        connection.exec_driver_sql("CREATE TABLE markets (ticker VARCHAR(128) PRIMARY KEY)")
         connection.exec_driver_sql(
             "INSERT INTO markets VALUES (?)",
             (_TICKER,),
         )
-        connection.exec_driver_sql(
-            "CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)"
-        )
-        connection.exec_driver_sql(
-            "CREATE TABLE artifacts (sha256 VARCHAR(64) PRIMARY KEY)"
-        )
+        connection.exec_driver_sql("CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)")
+        connection.exec_driver_sql("CREATE TABLE artifacts (sha256 VARCHAR(64) PRIMARY KEY)")
         connection.exec_driver_sql(
             "INSERT INTO outcomes VALUES (?, '2026-01-01 00:00:00+00:00', ?, "
-            "'{\"source\":\"legacy\"}')",
+            '\'{"source":"legacy"}\')',
             (_TICKER, outcome),
         )
     return engine

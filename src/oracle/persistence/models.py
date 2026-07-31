@@ -421,6 +421,7 @@ class AggregationRow(Base):
     interval_upper: Mapped[float] = mapped_column(Float)
     weights: Mapped[dict[str, float]] = mapped_column(JSON, default=dict)
     diagnostics: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
+    payload: Mapped[dict[str, object] | None] = mapped_column(JSON)
 
 
 class MarketRevealRow(Base):
@@ -530,8 +531,7 @@ class OutcomeObservationRow(Base):
             name="ck_outcome_observation_fetch_status",
         ),
         CheckConstraint(
-            "disposition IN ('accepted', 'unresolved', 'not_found', 'rejected', "
-            "'fetch_failed')",
+            "disposition IN ('accepted', 'unresolved', 'not_found', 'rejected', 'fetch_failed')",
             name="ck_outcome_observation_disposition",
         ),
         CheckConstraint(
@@ -562,9 +562,7 @@ class OutcomeObservationRow(Base):
         DateTime(timezone=True),
         index=True,
     )
-    payload_artifact_hash: Mapped[str | None] = mapped_column(
-        ForeignKey("artifacts.sha256")
-    )
+    payload_artifact_hash: Mapped[str | None] = mapped_column(ForeignKey("artifacts.sha256"))
     disposition: Mapped[str] = mapped_column(String(32), index=True)
     issue: Mapped[str | None] = mapped_column(String(64), index=True)
 
@@ -591,6 +589,8 @@ class OutcomeRow(Base):
 
 
 class EvaluationRow(Base):
+    """Legacy evaluation rows retained only for historical reads."""
+
     __tablename__ = "evaluations"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -600,6 +600,100 @@ class EvaluationRow(Base):
     log_loss: Mapped[float] = mapped_column(Float)
     calibration_bucket: Mapped[int] = mapped_column(Integer)
     payload: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
+
+
+class EvaluationRecordRow(Base):
+    __tablename__ = "evaluation_records"
+    __table_args__ = (
+        CheckConstraint("evaluator_version = 2", name="ck_evaluation_record_version"),
+        CheckConstraint(
+            "target_kind IN ('agent', 'blind_aggregate', "
+            "'final_price_exposed_aggregate', 'market_baseline')",
+            name="ck_evaluation_record_target_kind",
+        ),
+        CheckConstraint(
+            "phase IS NULL OR phase IN ('blind', 'blind_revision', 'market_aware')",
+            name="ck_evaluation_record_phase",
+        ),
+        CheckConstraint(
+            "(target_kind = 'agent' AND agent_id IS NOT NULL AND phase IS NOT NULL) "
+            "OR (target_kind != 'agent' AND agent_id IS NULL AND phase IS NULL)",
+            name="ck_evaluation_record_target_identity",
+        ),
+        CheckConstraint(
+            "status IN ('scored', 'excluded')",
+            name="ck_evaluation_record_status",
+        ),
+        CheckConstraint(
+            "outcome IS NULL OR outcome IN (0, 1)",
+            name="ck_evaluation_record_outcome_binary",
+        ),
+        CheckConstraint(
+            "(status = 'scored' AND probability IS NOT NULL "
+            "AND outcome IS NOT NULL AND target_timestamp IS NOT NULL "
+            "AND resolved_at IS NOT NULL AND outcome_observation_id IS NOT NULL "
+            "AND brier_score IS NOT NULL AND log_loss IS NOT NULL "
+            "AND calibration_bucket IS NOT NULL AND exclusion_reason IS NULL "
+            "AND exclusion_detail IS NULL) OR "
+            "(status = 'excluded' AND brier_score IS NULL AND log_loss IS NULL "
+            "AND calibration_bucket IS NULL AND exclusion_reason IS NOT NULL "
+            "AND exclusion_detail IS NOT NULL)",
+            name="ck_evaluation_record_status_fields",
+        ),
+        CheckConstraint(
+            "status = 'scored' OR "
+            "((outcome IS NULL AND resolved_at IS NULL "
+            "AND outcome_observation_id IS NULL) OR "
+            "(outcome IS NOT NULL AND resolved_at IS NOT NULL "
+            "AND outcome_observation_id IS NOT NULL))",
+            name="ck_evaluation_record_excluded_outcome_provenance",
+        ),
+        Index("ix_evaluation_records_run_target", "run_id", "target_id"),
+        Index("ix_evaluation_records_market_status", "market_ticker", "status"),
+        Index("ix_evaluation_records_cohort_target", "cohort_id", "target_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    derivation_hash: Mapped[str] = mapped_column(String(64), index=True)
+    source_hash: Mapped[str] = mapped_column(String(64), index=True)
+    evaluator_version: Mapped[int] = mapped_column(Integer)
+    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
+    market_ticker: Mapped[str] = mapped_column(ForeignKey("markets.ticker"), index=True)
+    target_kind: Mapped[str] = mapped_column(String(64), index=True)
+    target_id: Mapped[str] = mapped_column(String(256), index=True)
+    agent_id: Mapped[str | None] = mapped_column(ForeignKey("agents.id"), index=True)
+    phase: Mapped[str | None] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(32), index=True)
+    probability: Mapped[float | None] = mapped_column(Float)
+    outcome: Mapped[int | None] = mapped_column(Integer)
+    target_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    outcome_observation_id: Mapped[str | None] = mapped_column(
+        ForeignKey("outcome_observations.id"),
+        index=True,
+    )
+    evaluated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    brier_score: Mapped[float | None] = mapped_column(Float)
+    log_loss: Mapped[float | None] = mapped_column(Float)
+    calibration_bucket: Mapped[int | None] = mapped_column(Integer)
+    exclusion_reason: Mapped[str | None] = mapped_column(String(64), index=True)
+    exclusion_detail: Mapped[str | None] = mapped_column(Text)
+    cohort_id: Mapped[str] = mapped_column(String(64), index=True)
+    manifest_hash: Mapped[str] = mapped_column(String(64), index=True)
+    config_hash: Mapped[str] = mapped_column(
+        ForeignKey("config_snapshots.hash"),
+        index=True,
+    )
+    actual_model_fingerprint: Mapped[str] = mapped_column(String(64), index=True)
+    research_quality_status: Mapped[str] = mapped_column(String(32), index=True)
+    research_quality_version: Mapped[int] = mapped_column(Integer)
+    execution_mode: Mapped[str] = mapped_column(String(32), index=True)
+    domain: Mapped[str | None] = mapped_column(String(128), index=True)
+    source_type: Mapped[str] = mapped_column(String(64), index=True)
+    source_id: Mapped[str | None] = mapped_column(String(160))
+    source_stage_id: Mapped[int | None] = mapped_column(ForeignKey("run_stages.id"))
+    derivation_json: Mapped[dict[str, object]] = mapped_column(JSON)
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
 
 
 class ToolCallRow(Base):

@@ -104,6 +104,12 @@ def evaluate_policy_decision(
     outcome: bool,
     resolved_at: datetime,
 ) -> PolicyDecisionEvaluation:
+    if decision.decided_at.tzinfo is None or decision.decided_at.utcoffset() is None:
+        raise ValueError("policy decision timestamp must include a UTC offset")
+    if resolved_at.tzinfo is None or resolved_at.utcoffset() is None:
+        raise ValueError("policy resolution timestamp must include a UTC offset")
+    if decision.decided_at >= resolved_at:
+        raise ValueError("policy decisions at or after resolution cannot be evaluated")
     realized_return = policy_realized_return(decision, outcome=outcome)
     return PolicyDecisionEvaluation(
         decision_id=decision.decision_id,
@@ -156,9 +162,7 @@ def summarize_policy_performance(
     ]
     resolved_count = len(selected_evaluations)
     action_evaluations = [
-        evaluation
-        for evaluation in selected_evaluations
-        if evaluation.realized_return is not None
+        evaluation for evaluation in selected_evaluations if evaluation.realized_return is not None
     ]
     returns = [
         evaluation.realized_return

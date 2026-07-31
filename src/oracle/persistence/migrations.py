@@ -52,8 +52,7 @@ def _add_market_reveal_purpose(connection: Connection) -> None:
     if "purpose" in column_names:
         return
     connection.exec_driver_sql(
-        "ALTER TABLE market_reveals "
-        "ADD COLUMN purpose VARCHAR(32) NOT NULL DEFAULT 'forecast'"
+        "ALTER TABLE market_reveals ADD COLUMN purpose VARCHAR(32) NOT NULL DEFAULT 'forecast'"
     )
 
 
@@ -63,9 +62,7 @@ def _add_durable_operations_and_research_coverage(connection: Connection) -> Non
     if "research_tasks" not in table_names:
         raise SchemaMigrationError("research_tasks is missing from a version 2 database")
 
-    research_columns = {
-        str(column["name"]) for column in inspector.get_columns("research_tasks")
-    }
+    research_columns = {str(column["name"]) for column in inspector.get_columns("research_tasks")}
     if "coverage_json" not in research_columns:
         connection.exec_driver_sql("ALTER TABLE research_tasks ADD COLUMN coverage_json JSON")
 
@@ -83,9 +80,7 @@ def _add_truthful_execution_provenance(connection: Connection) -> None:
         raise SchemaMigrationError(f"version 3 database is missing provenance tables: {missing}")
 
     additions = {
-        "forecast_runs": (
-            "execution_mode VARCHAR(32) NOT NULL DEFAULT 'unspecified'",
-        ),
+        "forecast_runs": ("execution_mode VARCHAR(32) NOT NULL DEFAULT 'unspecified'",),
         "agent_runs": (
             "generation_mode VARCHAR(32) NOT NULL DEFAULT 'unknown'",
             "llm_call_sequence INTEGER",
@@ -95,18 +90,14 @@ def _add_truthful_execution_provenance(connection: Connection) -> None:
             "generation_mode VARCHAR(32) NOT NULL DEFAULT 'unknown'",
             "llm_call_sequence INTEGER",
         ),
-        "llm_calls": (
-            "metadata_json JSON NOT NULL DEFAULT '{}'",
-        ),
+        "llm_calls": ("metadata_json JSON NOT NULL DEFAULT '{}'",),
     }
     for table_name, definitions in additions.items():
         columns = {str(column["name"]) for column in inspector.get_columns(table_name)}
         for definition in definitions:
             column_name = definition.split(maxsplit=1)[0]
             if column_name not in columns:
-                connection.exec_driver_sql(
-                    f"ALTER TABLE {table_name} ADD COLUMN {definition}"
-                )
+                connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN {definition}")
 
     connection.exec_driver_sql(
         "UPDATE agent_runs SET model = NULL, latency_ms = NULL "
@@ -120,12 +111,10 @@ def _add_truthful_execution_provenance(connection: Connection) -> None:
         "ON forecast_runs (execution_mode)"
     )
     connection.exec_driver_sql(
-        "CREATE INDEX IF NOT EXISTS ix_agent_runs_generation_mode "
-        "ON agent_runs (generation_mode)"
+        "CREATE INDEX IF NOT EXISTS ix_agent_runs_generation_mode ON agent_runs (generation_mode)"
     )
     connection.exec_driver_sql(
-        "CREATE INDEX IF NOT EXISTS ix_critiques_generation_mode "
-        "ON critiques (generation_mode)"
+        "CREATE INDEX IF NOT EXISTS ix_critiques_generation_mode ON critiques (generation_mode)"
     )
 
 
@@ -138,9 +127,7 @@ def _add_research_quality_truth_gate(connection: Connection) -> None:
     Base.metadata.tables["research_quality_reports"].create(connection, checkfirst=True)
 
     if "evidence_claims" in table_names:
-        claim_columns = {
-            str(column["name"]) for column in inspector.get_columns("evidence_claims")
-        }
+        claim_columns = {str(column["name"]) for column in inspector.get_columns("evidence_claims")}
         additions = {
             "supporting_excerpt": "TEXT NOT NULL DEFAULT ''",
             "excerpt_verified": "INTEGER NOT NULL DEFAULT 0",
@@ -173,17 +160,14 @@ def _add_operation_lifecycle(connection: Connection) -> None:
 
     columns = {str(column["name"]) for column in inspector.get_columns("operations")}
     if "acknowledged_at" not in columns:
-        connection.exec_driver_sql(
-            "ALTER TABLE operations ADD COLUMN acknowledged_at DATETIME"
-        )
+        connection.exec_driver_sql("ALTER TABLE operations ADD COLUMN acknowledged_at DATETIME")
     if "retry_of_operation_id" not in columns:
         connection.exec_driver_sql(
             "ALTER TABLE operations ADD COLUMN retry_of_operation_id VARCHAR(64) "
             "REFERENCES operations(id)"
         )
     connection.exec_driver_sql(
-        "CREATE INDEX IF NOT EXISTS ix_operations_acknowledged_at "
-        "ON operations (acknowledged_at)"
+        "CREATE INDEX IF NOT EXISTS ix_operations_acknowledged_at ON operations (acknowledged_at)"
     )
     connection.exec_driver_sql(
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_operations_retry_of_operation_id "
@@ -197,9 +181,7 @@ def _add_outcome_observation_history(connection: Connection) -> None:
         raise SchemaMigrationError("outcomes is missing from a version 6 database")
 
     Base.metadata.tables["outcome_observations"].create(connection, checkfirst=True)
-    outcome_columns = {
-        str(column["name"]): column for column in inspector.get_columns("outcomes")
-    }
+    outcome_columns = {str(column["name"]): column for column in inspector.get_columns("outcomes")}
     check_names = {
         str(check["name"])
         for check in inspector.get_check_constraints("outcomes")
@@ -224,8 +206,7 @@ def _add_outcome_observation_history(connection: Connection) -> None:
         for market_ticker, raw_outcome, raw_resolved_at, settlement_payload in legacy_rows:
             if type(raw_outcome) is not int or raw_outcome not in {0, 1}:
                 raise SchemaMigrationError(
-                    f"legacy outcome for {market_ticker!r} is not exactly binary: "
-                    f"{raw_outcome!r}"
+                    f"legacy outcome for {market_ticker!r} is not exactly binary: {raw_outcome!r}"
                 )
             outcome = raw_outcome
             resolved_at = _migration_datetime(raw_resolved_at)
@@ -270,9 +251,7 @@ def _add_outcome_observation_history(connection: Connection) -> None:
             "settlement_payload JSON NOT NULL, "
             "CONSTRAINT ck_outcome_binary CHECK (outcome IN (0, 1)))"
         )
-        for ticker, outcome, resolved_at, settlement_payload, observation_id in (
-            normalized_rows
-        ):
+        for ticker, outcome, resolved_at, settlement_payload, observation_id in normalized_rows:
             connection.exec_driver_sql(
                 "INSERT INTO outcomes_v7 ("
                 "market_ticker, resolved_at, outcome, accepted_observation_id, "
@@ -332,12 +311,43 @@ def _migration_datetime(value: object) -> datetime:
                 f"legacy outcome has an invalid resolution timestamp: {value!r}"
             ) from exc
     else:
-        raise SchemaMigrationError(
-            f"legacy outcome has an invalid resolution timestamp: {value!r}"
-        )
+        raise SchemaMigrationError(f"legacy outcome has an invalid resolution timestamp: {value!r}")
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         parsed = parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
+
+
+def _add_append_only_evaluation_records(connection: Connection) -> None:
+    inspector = inspect(connection)
+    table_names = set(inspector.get_table_names())
+    if "aggregations" in table_names:
+        aggregation_columns = {
+            str(column["name"]) for column in inspector.get_columns("aggregations")
+        }
+        if "payload" not in aggregation_columns:
+            connection.exec_driver_sql("ALTER TABLE aggregations ADD COLUMN payload JSON")
+
+    Base.metadata.tables["evaluation_records"].create(connection, checkfirst=True)
+    if connection.dialect.name != "sqlite":
+        return
+
+    table_names = set(inspect(connection).get_table_names())
+    if "evaluations" in table_names:
+        for operation in ("INSERT", "UPDATE", "DELETE"):
+            suffix = operation.casefold()
+            connection.exec_driver_sql(
+                f"CREATE TRIGGER IF NOT EXISTS trg_evaluations_no_{suffix} "
+                f"BEFORE {operation} ON evaluations BEGIN "
+                "SELECT RAISE(ABORT, 'legacy evaluations are read-only'); END"
+            )
+    for table in {"evaluation_records", "policy_evaluations"} & table_names:
+        for operation in ("UPDATE", "DELETE"):
+            suffix = operation.casefold()
+            connection.exec_driver_sql(
+                f"CREATE TRIGGER IF NOT EXISTS trg_{table}_no_{suffix} "
+                f"BEFORE {operation} ON {table} BEGIN "
+                f"SELECT RAISE(ABORT, '{table} is append-only'); END"
+            )
 
 
 MIGRATIONS = (
@@ -352,6 +362,7 @@ MIGRATIONS = (
     Migration(5, "research_quality_truth_gate", _add_research_quality_truth_gate),
     Migration(6, "durable_operation_lifecycle", _add_operation_lifecycle),
     Migration(7, "immutable_outcome_observations", _add_outcome_observation_history),
+    Migration(8, "append_only_evaluation_records", _add_append_only_evaluation_records),
 )
 
 

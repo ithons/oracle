@@ -82,8 +82,7 @@ def evaluation_target_id(
             ForecastPhase.MARKET_AWARE,
         }:
             raise ValueError(
-                "agent evaluation targets require a blind, blind_revision, "
-                "or market_aware phase"
+                "agent evaluation targets require a blind, blind_revision, or market_aware phase"
             )
         return f"agent:{normalized_agent_id}:{phase.value}"
     if normalized_agent_id is not None:
@@ -126,12 +125,12 @@ class EvaluationCohortIdentity(OracleModel):
     research_quality_status: ResearchQualityStatus
     research_quality_version: int = Field(ge=1)
     execution_mode: RunExecutionMode
-    domain: str = Field(min_length=1, max_length=128)
+    domain: str | None = Field(default=None, min_length=1, max_length=128)
 
     @field_validator("domain")
     @classmethod
-    def normalize_domain(cls, value: str) -> str:
-        return value.casefold()
+    def normalize_domain(cls, value: str | None) -> str | None:
+        return value.casefold() if value is not None else None
 
 
 class EvaluationSubjectV2(OracleModel):
@@ -279,10 +278,7 @@ class EvaluationCohortSummary(OracleModel):
             raise ValueError("exclusion counts must sum to excluded_count")
         if self.paired_market_baseline_count > self.forecast_count:
             raise ValueError("paired baseline count cannot exceed forecast_count")
-        if (
-            self.paired_market_baseline_unique_market_count
-            > self.paired_market_baseline_count
-        ):
+        if self.paired_market_baseline_unique_market_count > self.paired_market_baseline_count:
             raise ValueError("paired unique market count cannot exceed paired baseline count")
         if (self.paired_market_baseline_count == 0) != (
             self.mean_paired_brier_delta_vs_market is None
