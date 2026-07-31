@@ -295,6 +295,11 @@ def forecast(
         ),
     ] = False,
 ) -> None:
+    if not smoke_test:
+        raise typer.BadParameter(
+            "Live forecasts must use the durable browser workbench. "
+            "Run `uv run oracle gui`, or pass --smoke-test for no-spend plumbing output."
+        )
     settings = load_settings()
     try:
         response = asyncio.run(

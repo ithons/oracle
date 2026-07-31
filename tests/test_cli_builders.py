@@ -169,6 +169,25 @@ def test_init_db_is_explicit_and_idempotent(
     assert database_path.is_file()
 
 
+def test_live_forecast_cli_redirects_to_the_durable_workbench(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    registry_path = tmp_path / "tools.toml"
+    registry_path.write_text("tools = []\n", encoding="utf-8")
+    settings = _settings(tmp_path=tmp_path, registry_path=registry_path)
+    monkeypatch.setattr(cli_main, "load_settings", lambda: settings)
+
+    result = CliRunner().invoke(
+        cli_main.app,
+        ["forecast", "KXABC-26DEC31-T1"],
+    )
+
+    assert result.exit_code == 2
+    assert "Live forecasts must use the durable browser workbench" in result.output
+    assert "uv run oracle gui" in result.output
+
+
 def test_real_forecast_mode_blocks_smoke_test_components(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
