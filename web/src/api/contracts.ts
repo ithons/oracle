@@ -66,6 +66,12 @@ export interface ForecastStartResponse {
   readonly operation: OperationSummary;
 }
 
+export interface MarketParseResponse {
+  readonly status: "ok";
+  readonly ticker: string;
+  readonly source: string;
+}
+
 export interface RunSummary {
   readonly id: string;
   readonly requested_market: string;

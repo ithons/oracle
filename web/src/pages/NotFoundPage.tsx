@@ -5,8 +5,8 @@ export function NotFoundPage() {
   return (
     <EmptyState
       title="This workbench route does not exist"
-      detail="Return to the Control Room. No operation or run was changed."
-      action={<AppLink to="/" className="button button-secondary">Open Control Room</AppLink>}
+      detail="Return to Forecast. No operation or run was changed."
+      action={<AppLink to="/" className="button button-secondary">Open Forecast</AppLink>}
     />
   );
 }

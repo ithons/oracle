@@ -1,28 +1,35 @@
 import type { ReactNode } from "react";
 
+import { getReadiness } from "../api/client";
+import { useApi } from "../hooks/useApi";
 import { AppLink, useRouter } from "../utils/router";
+import { statusTone } from "./StatusPill";
 
 const NAVIGATION = [
-  { href: "/", label: "Control room", code: "CR" },
-  { href: "/ledger", label: "Ledger", code: "LD" },
-  { href: "/system", label: "System", code: "SY" },
+  { href: "/", label: "Forecast" },
+  { href: "/ledger", label: "Ledger" },
 ] as const;
 
 export function AppShell({ children }: { readonly children: ReactNode }) {
   const { pathname } = useRouter();
+  const readiness = useApi(getReadiness, "shell-readiness");
+  const systemStatus =
+    readiness.status === "loading"
+      ? { label: "Checking", tone: "active" as const }
+      : readiness.status === "error"
+        ? { label: "Unavailable", tone: "fault" as const }
+        : { label: readiness.data.status, tone: statusTone(readiness.data.status) };
 
   return (
     <div className="app-frame">
       <a className="skip-link" href="#main-content">
         Skip to main content
       </a>
-      <aside className="instrument-rail">
+      <header className="instrument-bar">
         <AppLink to="/" className="wordmark">
-          <span aria-hidden="true">O</span>
           <strong>Oracle</strong>
-          <small>Local workbench</small>
         </AppLink>
-        <nav aria-label="Primary navigation">
+        <nav className="primary-navigation" aria-label="Primary navigation">
           {NAVIGATION.map((item) => {
             const isActive =
               item.href === "/"
@@ -32,27 +39,30 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
               <AppLink
                 key={item.href}
                 to={item.href}
-                className={isActive ? "rail-link rail-link-active" : "rail-link"}
+                className={isActive ? "instrument-link instrument-link-active" : "instrument-link"}
                 aria-current={isActive ? "page" : undefined}
               >
-                <span aria-hidden="true">{item.code}</span>
                 {item.label}
               </AppLink>
             );
           })}
+          <AppLink
+            to="/system"
+            className={
+              pathname === "/system"
+                ? "instrument-link system-signal instrument-link-active"
+                : "instrument-link system-signal"
+            }
+            aria-current={pathname === "/system" ? "page" : undefined}
+          >
+            <span>System</span>
+            <span className={`instrument-state signal-${systemStatus.tone}`}>
+              <span aria-hidden="true" />
+              {systemStatus.label}
+            </span>
+          </AppLink>
         </nav>
-        <div className="rail-calibration" aria-hidden="true">
-          <span>1.00</span>
-          <i />
-          <span>0.50</span>
-          <i />
-          <span>0.00</span>
-        </div>
-        <p className="local-note">
-          <span aria-hidden="true" />
-          Bound locally
-        </p>
-      </aside>
+      </header>
       <main id="main-content" className="work-surface">
         {children}
       </main>

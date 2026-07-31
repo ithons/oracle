@@ -54,14 +54,16 @@ export function RunPage({ runId }: { readonly runId: string }) {
 
   return (
     <>
-      <header className="page-header run-header">
+      <header className="page-header record-header run-header">
         <div>
-          <AppLink to={`/markets/${encodeURIComponent(ticker)}`} className="back-link">
-            {ticker} cohort
-          </AppLink>
-          <p className="eyebrow">Run / {shortId(detail.id)}</p>
-          <h1>{detail.market?.title ?? ticker}</h1>
-          <p className="lede">Started {formatDate(detail.created_at)}. Every stage below is persisted.</p>
+          <div className="record-context">
+            <AppLink to={`/markets/${encodeURIComponent(ticker)}`} className="back-link">
+              {ticker} cohort
+            </AppLink>
+            <span>Run {shortId(detail.id)}</span>
+            <span>Started {formatDate(detail.created_at)}</span>
+          </div>
+          <h1 className="record-question">{detail.market?.title ?? ticker}</h1>
         </div>
         <div className="run-status">
           <StatusPill status={detail.status} />
@@ -79,10 +81,7 @@ export function RunPage({ runId }: { readonly runId: string }) {
 
       <section id="conclusion" className="instrument-section conclusion-section" aria-labelledby="conclusion-heading">
         <div className="section-heading">
-          <div>
-            <p className="eyebrow">Belief movement</p>
-            <h2 id="conclusion-heading">Conclusion across the price seal</h2>
-          </div>
+          <h2 id="conclusion-heading">Conclusion across the price seal</h2>
           {detail.recommendation !== null && (
             <span className="gate-result">{detail.recommendation.action}</span>
           )}
@@ -158,11 +157,8 @@ export function RunPage({ runId }: { readonly runId: string }) {
         <div>
           <section id="evidence" className="instrument-section" aria-labelledby="evidence-heading">
             <div className="section-heading">
-              <div>
-                <p className="eyebrow">Blind record</p>
-                <h2 id="evidence-heading">Evidence ledger</h2>
-              </div>
-              <span className="section-count">{detail.evidence_claims.length}</span>
+              <h2 id="evidence-heading">Evidence ledger</h2>
+              <span className="section-note">{detail.evidence_claims.length} claims</span>
             </div>
             {detail.research_tasks.length > 0 && (
               <div className="coverage-block">
@@ -223,11 +219,8 @@ export function RunPage({ runId }: { readonly runId: string }) {
 
           <section id="agents" className="instrument-section" aria-labelledby="agents-heading">
             <div className="section-heading">
-              <div>
-                <p className="eyebrow">Independent estimates</p>
-                <h2 id="agents-heading">Agent forecasts</h2>
-              </div>
-              <span className="section-count">{detail.forecasts.length}</span>
+              <h2 id="agents-heading">Agent forecasts</h2>
+              <span className="section-note">{detail.forecasts.length} estimates</span>
             </div>
             {detail.forecasts.length === 0 ? (
               <p className="muted">No agent forecast reached persistence.</p>
@@ -267,20 +260,14 @@ export function RunPage({ runId }: { readonly runId: string }) {
         <aside>
           <section id="execution" className="instrument-section" aria-labelledby="execution-heading">
             <div className="section-heading">
-              <div>
-                <p className="eyebrow">Actual work</p>
-                <h2 id="execution-heading">Stage tape</h2>
-              </div>
+              <h2 id="execution-heading">Stage tape</h2>
             </div>
             <StageTape stages={detail.stages} />
           </section>
 
           <section className="instrument-section" aria-labelledby="market-rules-heading">
             <div className="section-heading">
-              <div>
-                <p className="eyebrow">Resolution contract</p>
-                <h2 id="market-rules-heading">Market rules</h2>
-              </div>
+              <h2 id="market-rules-heading">Market rules</h2>
             </div>
             <p className="rules-copy">{detail.market?.rules ?? "No resolution rules were persisted."}</p>
             {detail.market !== null && detail.market.settlement_sources.length > 0 && (
@@ -292,10 +279,7 @@ export function RunPage({ runId }: { readonly runId: string }) {
 
           <section id="provenance" className="instrument-section" aria-labelledby="provenance-heading">
             <div className="section-heading">
-              <div>
-                <p className="eyebrow">Reproducibility</p>
-                <h2 id="provenance-heading">Provenance</h2>
-              </div>
+              <h2 id="provenance-heading">Provenance</h2>
             </div>
             <dl className="provenance-list">
               <div><dt>Run ID</dt><dd>{detail.id}</dd></div>

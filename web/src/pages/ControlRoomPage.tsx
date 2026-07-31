@@ -1,10 +1,9 @@
-import { type FormEvent, useCallback, useMemo, useState } from "react";
+import { type FormEvent, useCallback, useMemo, useRef, useState } from "react";
 
-import { getOperations, getReadiness, getRuns, startForecast } from "../api/client";
+import { getOperations, getReadiness, parseMarket, startForecast } from "../api/client";
 import type { OperationSummary } from "../api/contracts";
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
 import { OperationRow } from "../components/OperationRow";
-import { RunTable } from "../components/RunTable";
 import { StatusPill } from "../components/StatusPill";
 import { useApi } from "../hooks/useApi";
 import { useRouter } from "../utils/router";
@@ -12,19 +11,29 @@ import { useRouter } from "../utils/router";
 const ACTIVE = new Set(["queued", "running", "cancel_requested"]);
 const ATTENTION = new Set(["failed", "interrupted"]);
 
+type MarketValidation =
+  | { readonly status: "idle" }
+  | { readonly status: "checking" }
+  | {
+      readonly status: "valid";
+      readonly requested: string;
+      readonly ticker: string;
+    }
+  | { readonly status: "error"; readonly message: string };
+
 export function ControlRoomPage() {
   const { navigate } = useRouter();
+  const validationAttempt = useRef(0);
   const [refresh, setRefresh] = useState(0);
   const [market, setMarket] = useState("");
+  const [marketValidation, setMarketValidation] = useState<MarketValidation>({
+    status: "idle",
+  });
   const [costConfirmed, setCostConfirmed] = useState(false);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   const readiness = useApi(getReadiness, "readiness");
   const operations = useApi(getOperations, `operations-${refresh}`);
-  const recentRuns = useApi(
-    (signal) => getRuns({ query: "", view: "all", limit: 5, offset: 0 }, signal),
-    `recent-runs-${refresh}`,
-  );
   const refreshOperations = useCallback(() => setRefresh((value) => value + 1), []);
 
   const groupedOperations = useMemo(() => {
@@ -37,11 +46,51 @@ export function ControlRoomPage() {
     };
   }, [operations]);
 
+  function updateMarket(value: string) {
+    validationAttempt.current += 1;
+    setMarket(value);
+    setMarketValidation({ status: "idle" });
+    setCostConfirmed(false);
+    setStartError(null);
+  }
+
+  async function validateMarket() {
+    const requested = market.trim();
+    if (requested.length === 0) {
+      setMarketValidation({
+        status: "error",
+        message: "Enter a Kalshi ticker or market URL.",
+      });
+      return;
+    }
+
+    const attempt = validationAttempt.current + 1;
+    validationAttempt.current = attempt;
+    setMarketValidation({ status: "checking" });
+    setStartError(null);
+    try {
+      const parsed = await parseMarket(requested);
+      if (validationAttempt.current === attempt) {
+        setMarketValidation({
+          status: "valid",
+          requested,
+          ticker: parsed.ticker,
+        });
+      }
+    } catch (error: unknown) {
+      if (validationAttempt.current === attempt) {
+        setMarketValidation({
+          status: "error",
+          message: error instanceof Error ? error.message : "Oracle could not validate this market.",
+        });
+      }
+    }
+  }
+
   async function submitForecast(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const requestedMarket = market.trim();
-    if (requestedMarket.length === 0) {
-      setStartError("Enter a Kalshi ticker or market URL.");
+    if (marketValidation.status !== "valid") {
+      setStartError("Validate the market before starting this forecast.");
       return;
     }
     if (!costConfirmed) {
@@ -53,13 +102,15 @@ export function ControlRoomPage() {
     try {
       const response = await startForecast(
         {
-          market: requestedMarket,
+          market: marketValidation.ticker,
           idempotency_key: crypto.randomUUID(),
           confirm_live_cost: true,
         },
         csrfToken,
       );
+      validationAttempt.current += 1;
       setMarket("");
+      setMarketValidation({ status: "idle" });
       setCostConfirmed(false);
       refreshOperations();
       if (response.operation.run_id !== null) {
@@ -77,59 +128,80 @@ export function ControlRoomPage() {
     readiness.status === "ready" && readiness.data.status !== "blocked"
       ? readiness.data.csrf_token
       : undefined;
+  const marketIsValid = marketValidation.status === "valid";
 
   return (
     <>
-      <header className="page-header control-header">
+      <header className="route-header">
         <div>
-          <p className="eyebrow">Oracle / control room</p>
-          <h1>Move a question across the price seal.</h1>
-          <p className="lede">
-            Launch an auditable forecast, watch its real stages, and keep failures visible.
-          </p>
+          <h1>New forecast</h1>
+          <p>Validate the market, confirm live provider cost, then start the run.</p>
         </div>
-        {readiness.status === "ready" && (
-          <div className="readiness-badge">
-            <StatusPill status={readiness.data.status} />
-            <span>
-              {readiness.data.checks.filter((check) => check.status === "ready").length} of{" "}
-              {readiness.data.checks.length} checks ready
-            </span>
-          </div>
-        )}
       </header>
 
       <section className="launch-bench" aria-labelledby="launch-heading">
-        <div className="section-label">
-          <span>Input 01</span>
-          <h2 id="launch-heading">Start a forecast</h2>
+        <div className="section-heading">
+          <h2 id="launch-heading">Market and cost</h2>
         </div>
-        <form onSubmit={(event) => void submitForecast(event)}>
-          <label className="field field-market">
-            <span>Kalshi ticker or URL</span>
-            <input
-              value={market}
-              onChange={(event) => setMarket(event.target.value)}
-              placeholder="KX... or https://kalshi.com/markets/..."
-              autoComplete="off"
-              spellCheck="false"
-            />
-          </label>
-          <label className="cost-confirmation">
-            <input
-              type="checkbox"
-              checked={costConfirmed}
-              onChange={(event) => setCostConfirmed(event.target.checked)}
-            />
-            <span>This run calls live Gemini and may incur provider cost.</span>
-          </label>
-          <button
-            type="submit"
-            className="button button-primary"
-            disabled={starting || liveBlocked || !costConfirmed}
-          >
-            {starting ? "Starting forecast" : "Start forecast"}
-          </button>
+        <form className="forecast-form" onSubmit={(event) => void submitForecast(event)}>
+          <div className="validation-control">
+            <label className="field field-market">
+              <span>Kalshi ticker or URL</span>
+              <input
+                value={market}
+                onChange={(event) => updateMarket(event.target.value)}
+                placeholder="KX... or https://kalshi.com/markets/..."
+                autoComplete="off"
+                spellCheck="false"
+                aria-describedby={marketValidation.status === "idle" ? undefined : "market-validation"}
+                aria-invalid={marketValidation.status === "error"}
+              />
+            </label>
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={() => void validateMarket()}
+              disabled={marketValidation.status === "checking" || starting}
+            >
+              {marketValidation.status === "checking" ? "Validating market" : "Validate market"}
+            </button>
+          </div>
+
+          {marketValidation.status === "checking" && (
+            <p id="market-validation" className="validation-state" role="status">
+              Checking the market identifier locally.
+            </p>
+          )}
+          {marketValidation.status === "valid" && (
+            <p id="market-validation" className="validation-state validation-valid" role="status">
+              <span aria-hidden="true">✓</span>
+              Validated as <strong>{marketValidation.ticker}</strong>
+            </p>
+          )}
+          {marketValidation.status === "error" && (
+            <p id="market-validation" className="validation-state inline-error" role="alert">
+              {marketValidation.message}
+            </p>
+          )}
+
+          <div className="launch-actions">
+            <label className="cost-confirmation">
+              <input
+                type="checkbox"
+                checked={costConfirmed}
+                onChange={(event) => setCostConfirmed(event.target.checked)}
+                disabled={!marketIsValid || starting}
+              />
+              <span>This run calls live Gemini and may incur provider cost.</span>
+            </label>
+            <button
+              type="submit"
+              className="button button-primary"
+              disabled={starting || liveBlocked || !marketIsValid || !costConfirmed}
+            >
+              {starting ? "Starting forecast" : "Start forecast"}
+            </button>
+          </div>
         </form>
         {liveBlocked && readiness.status === "ready" && (
           <p className="inline-warning">
@@ -142,10 +214,7 @@ export function ControlRoomPage() {
       <div className="control-grid">
         <section className="instrument-section" aria-labelledby="active-heading">
           <div className="section-heading">
-            <div>
-              <p className="eyebrow">Live work</p>
-              <h2 id="active-heading">Active operations</h2>
-            </div>
+            <h2 id="active-heading">Active operations</h2>
             <button type="button" className="text-button" onClick={refreshOperations}>
               Refresh
             </button>
@@ -157,7 +226,7 @@ export function ControlRoomPage() {
           {operations.status === "ready" && groupedOperations.active.length === 0 && (
             <EmptyState
               title="No work is running"
-              detail="Start a forecast above. Its actual pipeline stages will appear here."
+              detail="Start a forecast above. Its persisted pipeline stages will appear here."
             />
           )}
           {groupedOperations.active.length > 0 && (
@@ -176,18 +245,19 @@ export function ControlRoomPage() {
 
         <section className="instrument-section attention-section" aria-labelledby="attention-heading">
           <div className="section-heading">
-            <div>
-              <p className="eyebrow">Needs attention</p>
-              <h2 id="attention-heading">Unresolved failures</h2>
-            </div>
-            <span className="section-count">{groupedOperations.attention.length}</span>
+            <h2 id="attention-heading">Failed or interrupted</h2>
           </div>
-          {groupedOperations.attention.length === 0 ? (
+          {operations.status === "loading" && <LoadingState label="Loading failed work" />}
+          {operations.status === "error" && (
+            <ErrorState title="Failed work is unavailable" error={operations.error} />
+          )}
+          {operations.status === "ready" && groupedOperations.attention.length === 0 && (
             <EmptyState
-              title="No interrupted work"
-              detail="Failed or interrupted operations remain here until a later run supersedes them."
+              title="No failed operations"
+              detail="Failed and interrupted work stays visible here for inspection."
             />
-          ) : (
+          )}
+          {operations.status === "ready" && groupedOperations.attention.length > 0 && (
             <ul className="attention-list">
               {groupedOperations.attention.slice(0, 4).map((operation: OperationSummary) => (
                 <li key={operation.id}>
@@ -211,28 +281,6 @@ export function ControlRoomPage() {
           )}
         </section>
       </div>
-
-      <section className="instrument-section recent-section" aria-labelledby="recent-heading">
-        <div className="section-heading">
-          <div>
-            <p className="eyebrow">Truth ledger</p>
-            <h2 id="recent-heading">Recent conclusions</h2>
-          </div>
-        </div>
-        {recentRuns.status === "loading" && <LoadingState label="Loading recent conclusions" />}
-        {recentRuns.status === "error" && (
-          <ErrorState title="Recent conclusions are unavailable" error={recentRuns.error} />
-        )}
-        {recentRuns.status === "ready" && recentRuns.data.runs.length === 0 && (
-          <EmptyState
-            title="The ledger is empty"
-            detail="A completed or failed forecast will leave an auditable record here."
-          />
-        )}
-        {recentRuns.status === "ready" && recentRuns.data.runs.length > 0 && (
-          <RunTable runs={recentRuns.data.runs} caption="Five most recent forecast runs" />
-        )}
-      </section>
     </>
   );
 }

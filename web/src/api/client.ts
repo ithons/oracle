@@ -1,6 +1,7 @@
 import type {
   ForecastStartRequest,
   ForecastStartResponse,
+  MarketParseResponse,
   MarketRunsResponse,
   OperationListResponse,
   OperationSummary,
@@ -88,6 +89,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function getReadiness(signal?: AbortSignal): Promise<ReadinessResponse> {
   return requestJson("/system/readiness", {}, { signal });
+}
+
+export function parseMarket(value: string, signal?: AbortSignal): Promise<MarketParseResponse> {
+  const params = new URLSearchParams({ value });
+  return requestJson(`/markets/parse?${params.toString()}`, {}, { signal });
 }
 
 export interface RunQuery {

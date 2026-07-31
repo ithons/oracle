@@ -49,20 +49,37 @@ test("keeps live work disabled when readiness is blocked", async ({ page }) => {
 
   await page.goto("/", { waitUntil: "networkidle" });
   const start = page.getByRole("button", { name: "Start forecast" });
+  await expect(page.getByRole("heading", { name: "New forecast", level: 1 })).toBeVisible();
+  await expect(page.getByRole("navigation", { name: "Primary navigation" })).toBeVisible();
+  await expect(page.getByText("Recent conclusions")).toHaveCount(0);
   await page.getByLabel("Kalshi ticker or URL").fill("KXHERMETIC-26DEC31-T1");
+  await page.getByRole("button", { name: "Validate market" }).click();
+  await expect(page.getByText("KXHERMETIC-26DEC31-T1", { exact: true })).toBeVisible();
   await page
     .getByRole("checkbox", {
       name: "This run calls live Gemini and may incur provider cost.",
     })
     .check();
 
-  await expect(page.getByText("Blocked", { exact: true }).first()).toBeVisible();
+  await expect(page.getByRole("link", { name: /System blocked/i })).toBeVisible();
   await expect(start).toBeDisabled();
   await expect(
     page.getByText(
       "Live forecasts are blocked until the System page reports every required check ready.",
     ),
   ).toBeVisible();
+  await expectNoWcagViolations(page);
+  expect(externalRequests).toEqual([]);
+});
+
+test("keeps the system route focused on readiness", async ({ page }) => {
+  const externalRequests = captureExternalRequests(page);
+
+  await page.goto("/system", { waitUntil: "networkidle" });
+
+  await expect(page.getByRole("heading", { name: "System readiness", level: 1 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Preflight checks", level: 2 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Operation history" })).toHaveCount(0);
   await expectNoWcagViolations(page);
   expect(externalRequests).toEqual([]);
 });

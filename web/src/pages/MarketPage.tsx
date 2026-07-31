@@ -19,17 +19,15 @@ export function MarketPage({ ticker }: { readonly ticker: string }) {
 
   return (
     <>
-      <header className="page-header market-header">
+      <header className="page-header record-header market-header">
         <div>
-          <AppLink to="/ledger" className="back-link">Ledger</AppLink>
-          <p className="eyebrow">Market cohort / {ticker}</p>
-          <h1>{latest?.title ?? ticker}</h1>
-          <p className="lede">Reruns stay aligned so belief movement and configuration drift remain visible.</p>
-        </div>
-        <div className="cohort-summary">
-          <strong>{runs.length}</strong>
-          <span>{runs.length === 1 ? "persisted run" : "persisted runs"}</span>
-          {hashes.size > 1 && <small>{hashes.size} configuration versions</small>}
+          <div className="record-context">
+            <AppLink to="/ledger" className="back-link">Ledger</AppLink>
+            <span>{ticker}</span>
+            <span>{runs.length} {runs.length === 1 ? "run" : "runs"}</span>
+            {hashes.size > 1 && <span>{hashes.size} configurations</span>}
+          </div>
+          <h1 className="record-question">{latest?.title ?? ticker}</h1>
         </div>
       </header>
 
@@ -42,10 +40,7 @@ export function MarketPage({ ticker }: { readonly ticker: string }) {
         <>
           <section className="instrument-section" aria-labelledby="latest-trace-heading">
             <div className="section-heading">
-              <div>
-                <p className="eyebrow">Newest run</p>
-                <h2 id="latest-trace-heading">Latest belief trace</h2>
-              </div>
+              <h2 id="latest-trace-heading">Latest belief trace</h2>
               <AppLink to={`/runs/${encodeURIComponent(latest.id)}`} className="text-link">
                 Inspect full run
               </AppLink>
@@ -60,10 +55,7 @@ export function MarketPage({ ticker }: { readonly ticker: string }) {
 
           <section className="instrument-section" aria-labelledby="cohort-heading">
             <div className="section-heading">
-              <div>
-                <p className="eyebrow">Repeat measurement</p>
-                <h2 id="cohort-heading">Cohort comparison</h2>
-              </div>
+              <h2 id="cohort-heading">Cohort comparison</h2>
               {hashes.size > 1 && <span className="inline-warning">Configuration drift detected</span>}
             </div>
             <RunTable runs={runs} caption={`Forecast runs for ${ticker}`} />

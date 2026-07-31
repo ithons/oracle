@@ -50,11 +50,10 @@ export function LedgerPage() {
 
   return (
     <>
-      <header className="page-header">
+      <header className="route-header">
         <div>
-          <p className="eyebrow">Oracle / truth ledger</p>
-          <h1>Every conclusion keeps its evidence.</h1>
-          <p className="lede">Compare blind belief, revealed belief, gate result, and resolution.</p>
+          <h1>Run ledger</h1>
+          <p>Find persisted runs by market, integrity state, or resolution.</p>
         </div>
       </header>
 
@@ -80,12 +79,9 @@ export function LedgerPage() {
 
       <section className="instrument-section ledger-section" aria-labelledby="ledger-heading">
         <div className="section-heading">
-          <div>
-            <p className="eyebrow">Persisted runs</p>
-            <h2 id="ledger-heading">Forecast ledger</h2>
-          </div>
+          <h2 id="ledger-heading">Forecast runs</h2>
           {runs.status === "ready" && (
-            <span className="section-count">{runs.data.total}</span>
+            <span className="result-count">{runs.data.total} matching runs</span>
           )}
         </div>
         {runs.status === "loading" && <LoadingState label="Loading forecast ledger" />}
@@ -96,7 +92,7 @@ export function LedgerPage() {
             detail={
               query.length > 0 || view !== "all"
                 ? "Change the search or view. No hidden fallback data is being shown."
-                : "Start a forecast from the Control Room to create the first ledger entry."
+                : "Start a forecast to create the first ledger entry."
             }
           />
         )}

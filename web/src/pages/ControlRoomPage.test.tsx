@@ -33,8 +33,8 @@ describe("ControlRoomPage", () => {
       if (url.endsWith("/operations")) {
         return jsonResponse({ operations: [] });
       }
-      if (url.includes("/runs?")) {
-        return jsonResponse({ runs: [], total: 0, limit: 5, offset: 0 });
+      if (url.includes("/markets/parse?")) {
+        return jsonResponse({ status: "ok", ticker: "KXTEST-YES", source: "ticker" });
       }
       if (url.endsWith("/forecasts") && init?.method === "POST") {
         return jsonResponse({
@@ -67,10 +67,15 @@ describe("ControlRoomPage", () => {
     expect(start).toBeDisabled();
 
     await user.type(screen.getByLabelText("Kalshi ticker or URL"), "KXTEST-YES");
+    const costConfirmation = screen.getByRole("checkbox", {
+      name: "This run calls live Gemini and may incur provider cost.",
+    });
+    expect(costConfirmation).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Validate market" }));
+    expect(await screen.findByText("KXTEST-YES")).toBeInTheDocument();
+    expect(costConfirmation).toBeEnabled();
     await user.click(
-      screen.getByRole("checkbox", {
-        name: "This run calls live Gemini and may incur provider cost.",
-      }),
+      costConfirmation,
     );
     expect(start).toBeEnabled();
     await user.click(start);
@@ -87,6 +92,7 @@ describe("ControlRoomPage", () => {
       expect(body).not.toHaveProperty("mode");
       expect(new Headers(request?.headers).get("X-CSRF-Token")).toBe("csrf-test");
     });
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/runs?"))).toBe(false);
   });
 
   it("disables start and cancellation when this process is read-only", async () => {

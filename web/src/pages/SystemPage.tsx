@@ -1,32 +1,35 @@
-import { getOperations, getReadiness } from "../api/client";
+import { getReadiness } from "../api/client";
 import { ErrorState, LoadingState } from "../components/AsyncState";
 import { StatusPill } from "../components/StatusPill";
 import { useApi } from "../hooks/useApi";
-import { formatDate, sentenceCase, shortId } from "../utils/format";
-import { AppLink } from "../utils/router";
+import { formatDate } from "../utils/format";
 
 export function SystemPage() {
   const readiness = useApi(getReadiness, "system-readiness");
-  const operations = useApi(getOperations, "system-operations");
 
   return (
     <>
-      <header className="page-header">
+      <header className="route-header">
         <div>
-          <p className="eyebrow">Oracle / system</p>
-          <h1>Know what is ready before trusting a run.</h1>
-          <p className="lede">Local capabilities, explicit blockers, and durable operation history.</p>
+          <h1>System readiness</h1>
+          <p>Resolve every blocked check before starting live provider work.</p>
         </div>
-        {readiness.status === "ready" && <StatusPill status={readiness.data.status} />}
+        {readiness.status === "ready" && (
+          <div className="route-status">
+            <span>Current state</span>
+            <StatusPill status={readiness.data.status} />
+          </div>
+        )}
       </header>
 
-      <section className="instrument-section" aria-labelledby="readiness-heading">
+      <section className="instrument-section readiness-section" aria-labelledby="readiness-heading">
         <div className="section-heading">
-          <div>
-            <p className="eyebrow">Preflight</p>
-            <h2 id="readiness-heading">Readiness checks</h2>
-          </div>
-          {readiness.status === "ready" && <span>Oracle {readiness.data.version}</span>}
+          <h2 id="readiness-heading">Preflight checks</h2>
+          {readiness.status === "ready" && (
+            <span className="check-meta">
+              Oracle {readiness.data.version} · checked {formatDate(readiness.data.checked_at)}
+            </span>
+          )}
         </div>
         {readiness.status === "loading" && <LoadingState label="Checking local capabilities" />}
         {readiness.status === "error" && (
@@ -45,62 +48,6 @@ export function SystemPage() {
               </li>
             ))}
           </ul>
-        )}
-      </section>
-
-      <section className="instrument-section" aria-labelledby="history-heading">
-        <div className="section-heading">
-          <div>
-            <p className="eyebrow">Durable control record</p>
-            <h2 id="history-heading">Operation history</h2>
-          </div>
-          {operations.status === "ready" && (
-            <span className="section-count">{operations.data.operations.length}</span>
-          )}
-        </div>
-        {operations.status === "loading" && <LoadingState label="Loading operation history" />}
-        {operations.status === "error" && (
-          <ErrorState title="Operation history is unavailable" error={operations.error} />
-        )}
-        {operations.status === "ready" && operations.data.operations.length === 0 && (
-          <p className="muted">No operation has been accepted by this database.</p>
-        )}
-        {operations.status === "ready" && operations.data.operations.length > 0 && (
-          <div className="table-shell">
-            <table className="data-table">
-              <caption className="sr-only">Durable operation history</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Operation</th>
-                  <th scope="col">Kind</th>
-                  <th scope="col">Target</th>
-                  <th scope="col">Stage</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Started</th>
-                </tr>
-              </thead>
-              <tbody>
-                {operations.data.operations.map((operation) => (
-                  <tr key={operation.id}>
-                    <th scope="row">{shortId(operation.id)}</th>
-                    <td>{sentenceCase(operation.kind)}</td>
-                    <td>
-                      {operation.run_id === null ? (
-                        operation.market ?? "No target"
-                      ) : (
-                        <AppLink to={`/runs/${encodeURIComponent(operation.run_id)}`}>
-                          {operation.market ?? shortId(operation.run_id)}
-                        </AppLink>
-                      )}
-                    </td>
-                    <td>{operation.current_stage === null ? "Not started" : sentenceCase(operation.current_stage)}</td>
-                    <td><StatusPill status={operation.status} /></td>
-                    <td>{formatDate(operation.started_at ?? operation.created_at)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
         )}
       </section>
     </>

@@ -1,0 +1,42 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { SystemPage } from "./SystemPage";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("SystemPage", () => {
+  it("shows readiness without loading operation history", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          status: "blocked",
+          version: "test",
+          checked_at: "2026-07-31T20:00:00Z",
+          csrf_token: "csrf-test",
+          checks: [
+            {
+              id: "credentials",
+              label: "Google credentials",
+              status: "blocked",
+              detail: "Application Default Credentials are missing.",
+              action: "Run gcloud auth application-default login.",
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<SystemPage />);
+
+    expect(await screen.findByRole("heading", { name: "System readiness", level: 1 })).toBeVisible();
+    expect(await screen.findByText("Google credentials")).toBeVisible();
+    expect(screen.queryByRole("heading", { name: "Operation history" })).not.toBeInTheDocument();
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/v1/system/readiness");
+  });
+});
