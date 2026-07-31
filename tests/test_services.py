@@ -18,7 +18,12 @@ from oracle.config import (
 from oracle.observability.telemetry import InMemoryTelemetrySink
 from oracle.orchestration.workflow import RunExecutionMode
 from oracle.persistence.models import ForecastRunRow
-from oracle.persistence.session import create_db_engine, create_session_factory, session_scope
+from oracle.persistence.session import (
+    create_db_engine,
+    create_schema,
+    create_session_factory,
+    session_scope,
+)
 from oracle.services import forecasting as forecasting_service
 from oracle.services.forecasting import (
     ForecastRequest,
@@ -79,6 +84,42 @@ def test_readiness_service_rejects_missing_persistent_database(tmp_path: Path) -
     assert checks["database"].status == "fail"
     assert str(database_path) in checks["database"].detail
     assert "uv run oracle init-db" in checks["database"].detail
+
+
+def test_readiness_service_rejects_stale_persistent_database(tmp_path: Path) -> None:
+    settings = _persistent_settings(tmp_path)
+    engine = create_db_engine(settings.database.url)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, name VARCHAR(128) NOT NULL UNIQUE, "
+            "applied_at DATETIME NOT NULL)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO schema_migrations VALUES "
+            "(1, 'initial_runtime_schema', '2026-01-01 00:00:00')"
+        )
+    engine.dispose()
+
+    report = ReadinessService(settings).inspect()
+
+    checks = {check.name: check for check in report.checks}
+    assert checks["database"].status == "fail"
+    assert "schema is version 1, expected 8" in checks["database"].detail
+    assert "uv run oracle init-db" in checks["database"].detail
+
+
+def test_readiness_service_accepts_current_persistent_database(tmp_path: Path) -> None:
+    settings = _persistent_settings(tmp_path)
+    engine = create_db_engine(settings.database.url)
+    create_schema(engine)
+    engine.dispose()
+
+    report = ReadinessService(settings).inspect()
+
+    checks = {check.name: check for check in report.checks}
+    assert checks["database"].status == "ok"
+    assert checks["database"].detail.endswith("is ready (schema 8)")
 
 
 def test_forecast_request_allows_only_explicit_live_or_experiment_modes() -> None:

@@ -7,10 +7,13 @@ from pathlib import Path
 from typing import Literal
 
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
 
 from oracle.config import Settings
 from oracle.core.types import ForecastPhase
 from oracle.llm.gemini import vertex_project_from_settings
+from oracle.persistence.migrations import MIGRATIONS, current_schema_version
+from oracle.persistence.session import create_db_engine
 from oracle.services.runtime import (
     ForecastEngineChoice,
     ResearchEngineChoice,
@@ -207,13 +210,38 @@ def _database_check(settings: Settings) -> ReadinessCheck:
         return ReadinessCheck(
             "database", "fail", f"parent directory is not writable: {parent}"
         )
-    if not database_path.exists():
+    if not database_path.is_file():
         return ReadinessCheck(
             "database",
             "fail",
             f"database does not exist: {database_path}; run `uv run oracle init-db`",
         )
-    return ReadinessCheck("database", "ok", f"{database_path} exists")
+    try:
+        engine = create_db_engine(settings.database.url)
+        try:
+            with engine.connect() as connection:
+                actual_version = current_schema_version(connection)
+        finally:
+            engine.dispose()
+    except (OSError, SQLAlchemyError) as exc:
+        return ReadinessCheck(
+            "database",
+            "fail",
+            f"could not inspect {database_path}: {exc}",
+        )
+    expected_version = max(migration.version for migration in MIGRATIONS)
+    if actual_version != expected_version:
+        return ReadinessCheck(
+            "database",
+            "fail",
+            f"database schema is version {actual_version}, expected {expected_version}; "
+            "run `uv run oracle init-db`",
+        )
+    return ReadinessCheck(
+        "database",
+        "ok",
+        f"{database_path} is ready (schema {actual_version})",
+    )
 
 
 def _file_check(name: str, path: Path, *, expect_directory: bool) -> ReadinessCheck:
