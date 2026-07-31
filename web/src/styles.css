@@ -1,6 +1,4 @@
-@import "tailwindcss";
-
-@theme {
+:root {
   --color-canvas: #f3f6f2;
   --color-paper: #ffffff;
   --color-ink: #16201d;
