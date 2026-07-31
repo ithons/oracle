@@ -14,3 +14,8 @@ data/
 .env
 .env.*
 !.env.example
+
+# Local Codex metadata
+AGENTS.md
+.agents/
+.codex/
