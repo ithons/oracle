@@ -16,6 +16,7 @@ from oracle.config import (
     ToolSettings,
 )
 from oracle.observability.telemetry import InMemoryTelemetrySink
+from oracle.orchestration.workflow import RunExecutionMode
 from oracle.persistence.models import ForecastRunRow
 from oracle.persistence.session import create_db_engine, create_session_factory, session_scope
 from oracle.services import forecasting as forecasting_service
@@ -67,6 +68,35 @@ def test_readiness_service_returns_structured_failures(tmp_path: Path) -> None:
     assert checks["research tools"].status == "fail"
     assert checks["research tools"].detail == "no blind-safe tools are runnable"
     assert checks["database"].status == "ok"
+
+
+def test_forecast_request_allows_only_explicit_live_or_experiment_modes() -> None:
+    default = ForecastRequest(market="KXABC-26DEC31-T1")
+    experiment = ForecastRequest(
+        market="KXABC-26DEC31-T1",
+        execution_mode=RunExecutionMode.EXPERIMENT,
+    )
+
+    assert forecasting_service._request_execution_mode(default) is RunExecutionMode.LIVE
+    assert (
+        forecasting_service._request_execution_mode(experiment)
+        is RunExecutionMode.EXPERIMENT
+    )
+    with pytest.raises(ForecastRequestError, match="non-smoke"):
+        forecasting_service._request_execution_mode(
+            ForecastRequest(
+                market="KXABC-26DEC31-T1",
+                smoke_test=True,
+                execution_mode=RunExecutionMode.EXPERIMENT,
+            )
+        )
+    with pytest.raises(ForecastRequestError, match="live or experiment"):
+        forecasting_service._request_execution_mode(
+            ForecastRequest(
+                market="KXABC-26DEC31-T1",
+                execution_mode=RunExecutionMode.REPLAY,
+            )
+        )
 
 
 def test_prepare_reuses_caller_supplied_running_run_id(tmp_path: Path) -> None:

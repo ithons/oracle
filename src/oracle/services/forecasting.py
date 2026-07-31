@@ -63,6 +63,7 @@ class ForecastRequest:
     forecast_engine: ForecastEngineChoice = ForecastEngineChoice.LLM
     research_engine: ResearchEngineChoice = ResearchEngineChoice.LLM
     smoke_test: bool = False
+    execution_mode: RunExecutionMode | None = None
     telemetry_sink: TelemetrySink | None = None
 
 
@@ -104,9 +105,7 @@ class ForecastService:
             raise ForecastRequestError("run_id requires a persisted forecast request")
         identifier = parse_market_identifier(request.market)
         forecast_engine, research_engine = _engine_choices(request)
-        execution_mode = (
-            RunExecutionMode.SMOKE if request.smoke_test else RunExecutionMode.LIVE
-        )
+        execution_mode = _request_execution_mode(request)
         if not request.smoke_test:
             validate_real_forecast_mode(
                 forecast_engine_choice=forecast_engine,
@@ -249,6 +248,25 @@ def _engine_choices(
     if request.smoke_test:
         return ForecastEngineChoice.DETERMINISTIC, ResearchEngineChoice.DETERMINISTIC
     return request.forecast_engine, request.research_engine
+
+
+def _request_execution_mode(request: ForecastRequest) -> RunExecutionMode:
+    if request.smoke_test:
+        if request.execution_mode not in {None, RunExecutionMode.SMOKE}:
+            raise ForecastRequestError(
+                "smoke_test cannot use a non-smoke execution mode"
+            )
+        return RunExecutionMode.SMOKE
+    if request.execution_mode is None:
+        return RunExecutionMode.LIVE
+    if request.execution_mode not in {
+        RunExecutionMode.LIVE,
+        RunExecutionMode.EXPERIMENT,
+    }:
+        raise ForecastRequestError(
+            "forecast service execution mode must be live or experiment"
+        )
+    return request.execution_mode
 
 
 def build_market_client(
