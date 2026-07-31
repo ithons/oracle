@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle import __version__
+from oracle.api.evaluation_cohorts import create_evaluation_cohort_router
 from oracle.api.jobs import (
     ForecastOperationManager,
     OperationManagerClosedError,
@@ -168,6 +169,11 @@ def create_app(
     app.add_middleware(
         LocalBrowserSecurityMiddleware,
         security=browser_security,
+    )
+    app.include_router(
+        create_evaluation_cohort_router(
+            lambda: _ready_factory(get_session_factory),
+        )
     )
 
     def require_manager() -> ForecastOperationManager:
