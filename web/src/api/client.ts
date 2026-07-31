@@ -1,6 +1,15 @@
 import type {
+  EvaluationCohortListResponse,
+  EvaluationTargetKind,
+  ExperimentCatalogResponse,
+  ExperimentPreflightRequest,
+  ExperimentPreflightResponse,
+  ExperimentStartRequest,
+  ExperimentStartResponse,
+  ExperimentSummaryResponse,
   ForecastPreflightRequest,
   ForecastPreflightResponse,
+  ForecastPhase,
   ForecastStartRequest,
   ForecastStartResponse,
   MarketRunsResponse,
@@ -273,6 +282,68 @@ export function getReplaySummary(
   signal?: AbortSignal,
 ): Promise<ReplaySummaryResponse> {
   return requestJson(`/replays/${encodeURIComponent(operationId)}/summary`, {}, { signal });
+}
+
+export interface EvaluationCohortQuery {
+  readonly cohortId?: string | undefined;
+  readonly targetKind?: EvaluationTargetKind | undefined;
+  readonly agentId?: string | undefined;
+  readonly phase?: ForecastPhase | undefined;
+  readonly domain?: string | undefined;
+  readonly bucketCount: number;
+  readonly limit: number;
+  readonly offset: number;
+}
+
+export function getEvaluationCohorts(
+  query: EvaluationCohortQuery,
+  signal?: AbortSignal,
+): Promise<EvaluationCohortListResponse> {
+  const params = new URLSearchParams({
+    bucket_count: String(query.bucketCount),
+    limit: String(query.limit),
+    offset: String(query.offset),
+  });
+  if (query.cohortId !== undefined) params.set("cohort_id", query.cohortId);
+  if (query.targetKind !== undefined) params.set("target_kind", query.targetKind);
+  if (query.agentId !== undefined) params.set("agent_id", query.agentId);
+  if (query.phase !== undefined) params.set("phase", query.phase);
+  if (query.domain !== undefined) params.set("domain", query.domain);
+  return requestJson(`/evaluations/cohorts?${params.toString()}`, {}, { signal });
+}
+
+export function getExperimentCatalog(signal?: AbortSignal): Promise<ExperimentCatalogResponse> {
+  return requestJson("/experiments/catalog", {}, { signal });
+}
+
+export function preflightExperiment(
+  request: ExperimentPreflightRequest,
+  csrfToken: string,
+  signal?: AbortSignal,
+): Promise<ExperimentPreflightResponse> {
+  return requestJson(
+    "/experiments/preflight",
+    { method: "POST", body: JSON.stringify(request) },
+    { csrfToken, signal },
+  );
+}
+
+export function startExperiment(
+  request: ExperimentStartRequest,
+  csrfToken: string,
+): Promise<ExperimentStartResponse> {
+  return requestJson(
+    "/experiments",
+    { method: "POST", body: JSON.stringify(request) },
+    { csrfToken },
+  );
+}
+
+export function getExperimentSummary(
+  operationId: string,
+  signal?: AbortSignal,
+): Promise<ExperimentSummaryResponse> {
+  return requestJson(`/experiments/${encodeURIComponent(operationId)}/summary`, {}, { signal });
 }
 
 export function cancelOperation(

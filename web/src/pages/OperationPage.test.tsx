@@ -3,6 +3,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
+  ExperimentPreflight,
+  ExperimentSummaryResponse,
   OperationDetail,
   OperationKind,
   OperationSummary,
@@ -192,6 +194,109 @@ describe("OperationPage", () => {
     ).toBe(true);
   });
 
+  it("requires a fresh server-bound authorization for an experiment retry", async () => {
+    const detail = operationDetail({ kind: "experiment" });
+    const retry = operationSummary({
+      id: "experiment-retry",
+      kind: "experiment",
+      retry_of_operation_id: detail.id,
+      market: null,
+      run_id: null,
+    });
+    const fetchMock = operationFetch(detail, {
+      retry,
+      experimentPreflight: experimentPreflight(),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(
+      "experiment-retry-key" as ReturnType<typeof crypto.randomUUID>,
+    );
+    renderOperation(detail.id);
+    const user = userEvent.setup();
+
+    const retryButton = await screen.findByRole("button", { name: "Retry operation" });
+    expect(retryButton).toBeDisabled();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Refresh experiment authorization" }),
+    );
+
+    const confirmation = await screen.findByRole("checkbox", {
+      name: /This basket can make 26 Gemini generation calls/,
+    });
+    const authorization = screen.getByRole("region", {
+      name: "Fresh experiment authorization",
+    });
+    expect(within(authorization).getByText("1 of 1 markets verified.")).toBeVisible();
+    expect(within(authorization).getByText("KXRATE-26DEC-T4.5")).toBeVisible();
+    expect(within(authorization).getByText("c".repeat(64))).toBeVisible();
+    expect(within(authorization).getByText("b".repeat(64))).toBeVisible();
+    expect(within(authorization).getByText("28")).toBeVisible();
+    await user.click(confirmation);
+    expect(retryButton).toBeEnabled();
+    await user.click(retryButton);
+
+    const preflightCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).endsWith("/experiments/preflight"),
+    );
+    expect(JSON.parse(String(preflightCall?.[1]?.body))).toEqual({
+      catalog_id: "experiment_edge_audit",
+    });
+    const retryCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).endsWith(`/${detail.id}/retry`),
+    );
+    expect(JSON.parse(String(retryCall?.[1]?.body))).toEqual({
+      idempotency_key: "experiment-retry-key",
+      confirm_live_cost: true,
+      config_fingerprint: "a".repeat(64),
+      authorization_fingerprint: "b".repeat(64),
+      preflight_hash: "c".repeat(64),
+    });
+  });
+
+  it("loads verified usage and records only for a successful experiment", async () => {
+    const detail: OperationDetail = {
+      ...operationDetail({ kind: "experiment" }),
+      status: "succeeded",
+      market: null,
+      run_id: null,
+      error_type: null,
+      error_message: null,
+    };
+    const fetchMock = operationFetch(detail, {
+      experimentSummary: experimentSummaryResponse(detail.id),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderOperation(detail.id);
+    const user = userEvent.setup();
+
+    expect(await screen.findByRole("heading", { name: "Edge audit experiment" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Experiment workbench" })).toHaveAttribute(
+      "href",
+      "/experiments",
+    );
+    expect(
+      await screen.findByRole("heading", { name: "Verified experiment artifact" }),
+    ).toBeVisible();
+    expect(screen.getByText("Observed usage against authorization")).toBeVisible();
+    const usage = screen
+      .getByRole("heading", { name: "Observed usage against authorization" })
+      .closest("section");
+    expect(usage).not.toBeNull();
+    expect(within(usage as HTMLElement).getByText("Gemini calls").parentElement)
+      .toHaveTextContent("3 / 26 ceiling");
+    expect(screen.getByRole("table", { name: "Experiment result records by market" }))
+      .toHaveTextContent("KXRATE-26DEC-T4.5");
+    await user.click(screen.getByText("Verified authorization identity"));
+    expect(screen.getByText("e".repeat(64))).toBeVisible();
+    expect(
+      fetchMock.mock.calls.some(([input]) =>
+        String(input).endsWith(`/experiments/${detail.id}/summary`),
+      ),
+    ).toBe(true);
+  });
+
   it.each(["forecast", "replay"] as const)(
     "disables %s retry when the operation worker is blocked",
     async (kind: OperationKind) => {
@@ -322,6 +427,8 @@ function operationFetch(
     readonly acknowledged?: OperationDetail;
     readonly cancelResponse?: Promise<Response>;
     readonly readiness?: ReadinessResponse;
+    readonly experimentPreflight?: ExperimentPreflight;
+    readonly experimentSummary?: ExperimentSummaryResponse;
     readonly replaySummary?: ReplaySummaryResponse;
     readonly retry?: OperationSummary;
   } = {},
@@ -342,6 +449,17 @@ function operationFetch(
     }
     if (url.endsWith(`/replays/${detail.id}/summary`)) {
       return jsonResponse(actions.replaySummary ?? replaySummaryResponse(detail.id));
+    }
+    if (url.endsWith("/experiments/preflight") && init?.method === "POST") {
+      return jsonResponse({
+        preflight: actions.experimentPreflight ?? experimentPreflight(),
+        preflight_hash: "c".repeat(64),
+      });
+    }
+    if (url.endsWith(`/experiments/${detail.id}/summary`)) {
+      return jsonResponse(
+        actions.experimentSummary ?? experimentSummaryResponse(detail.id),
+      );
     }
     if (url.endsWith(`/operations/${detail.id}`)) return jsonResponse(detail);
     return new Response(JSON.stringify({ detail: "unknown test request" }), {
@@ -392,6 +510,109 @@ function replaySummaryResponse(operationId: string): ReplaySummaryResponse {
   };
 }
 
+function experimentPreflight(): ExperimentPreflight {
+  const experiment = {
+    catalog_id: "experiment_edge_audit",
+    source_path: "config/experiments/edge_audit.toml",
+    experiment_id: "edge_audit_v1",
+    config_fingerprint: "a".repeat(64),
+    basket_size: 1,
+    tickers: ["KXRATE-26DEC-T4.5"],
+    min_valid_markets: 1,
+    valid: true,
+    validation_issues: [],
+  } as const;
+  return {
+    experiment,
+    markets: [
+      {
+        ticker: "KXRATE-26DEC-T4.5",
+        label: "December policy rate",
+        domain: "economics",
+        series_ticker: "KXRATE",
+      },
+    ],
+    availability_checked: true,
+    market_availability: [
+      { ticker: "KXRATE-26DEC-T4.5", available: true, blocker: null },
+    ],
+    verified_market_count: 1,
+    ready: true,
+    blockers: [],
+    authorization_fingerprint: "b".repeat(64),
+    provider: "vertex",
+    model: "gemini-3.6-flash",
+    thinking_level: "high",
+    agent_count: 6,
+    agent_roster_fingerprint: "d".repeat(64),
+    gemini_calls_per_market: 26,
+    gemini_call_ceiling: 26,
+    gemini_provider_request_ceiling: 52,
+    firecrawl_search_request_ceiling: 4,
+    firecrawl_scrape_request_ceiling: 12,
+    firecrawl_credit_ceiling: 28,
+    confirmation_text:
+      "This basket can make 26 Gemini generation calls and use at most 28 Firecrawl credits.",
+  };
+}
+
+function experimentSummaryResponse(operationId: string): ExperimentSummaryResponse {
+  const preflight = experimentPreflight();
+  const basket = preflight.markets;
+  return {
+    operation_id: operationId,
+    summary_artifact_hash: "e".repeat(64),
+    summary: {
+      schema_version: "oracle.edge_audit.summary.v1",
+      catalog_id: preflight.experiment.catalog_id,
+      config_fingerprint: "a".repeat(64),
+      model: "gemini-3.6-flash",
+      thinking_level: "high",
+      authorized_preflight: preflight,
+      basket,
+      records: [
+        {
+          experiment_id: "edge_audit_v1",
+          requested_ticker: "KXRATE-26DEC-T4.5",
+          market_ticker: "KXRATE-26DEC-T4.5",
+          run_id: "run-experiment-one",
+          label: "December policy rate",
+          domain: "economics",
+          created_at: "2026-07-31T04:00:00Z",
+          raw_probability: 0.57,
+          final_probability: 0.54,
+          market_probability: 0.51,
+          production_action: "NO EDGE",
+          primary_rejection_reason: "UNCERTAINTY_BLOCKED",
+          shadow_policies: [],
+          trade_candidate: null,
+        },
+      ],
+      failures: [],
+      summary: {
+        experiment_id: "edge_audit_v1",
+        output_path: null,
+        valid_records: 1,
+        failures: [],
+        rejection_reason_counts: { UNCERTAINTY_BLOCKED: 1 },
+        production_action_counts: { "NO EDGE": 1 },
+        shadow_action_counts: {},
+        trade_candidate_count: 0,
+        trade_candidate_action_counts: {},
+        cohort_complete: true,
+      },
+      observed_usage: {
+        complete: true,
+        gemini_calls: 3,
+        gemini_provider_requests: 3,
+        firecrawl_search_requests: 1,
+        firecrawl_scrape_requests: 2,
+        firecrawl_reported_or_estimated_credits: 5,
+      },
+    },
+  };
+}
+
 function activeOperationDetail(): OperationDetail {
   const detail = operationDetail();
   return {
@@ -418,7 +639,15 @@ function operationDetail(
             api_key: "<redacted>",
             live_cost_confirmation: CONFIRMATION,
           }
-        : { replay_manifest: "fixtures/replay.jsonl" },
+        : kind === "experiment"
+          ? {
+              catalog_id: "experiment_edge_audit",
+              config_fingerprint: "a".repeat(64),
+              authorization_fingerprint: "b".repeat(64),
+              preflight_hash: "0".repeat(64),
+              live_cost_confirmation: "Historical experiment authorization.",
+            }
+          : { replay_manifest: "fixtures/replay.jsonl" },
     result: { run_id: "run-result" },
     events: [
       {

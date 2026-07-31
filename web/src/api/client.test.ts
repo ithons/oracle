@@ -4,15 +4,20 @@ import {
   acknowledgeOperation,
   ApiError,
   cancelOperation,
+  getEvaluationCohorts,
+  getExperimentCatalog,
+  getExperimentSummary,
   getOutcomeHistory,
   getOutcomeStatuses,
   getReplayCatalog,
   getReplaySummary,
   getRuns,
   preflightReplay,
+  preflightExperiment,
   preflightForecast,
   retryOperation,
   startOutcomeSync,
+  startExperiment,
   startReplay,
 } from "./client";
 
@@ -186,6 +191,84 @@ describe("API client", () => {
     expect(new Headers(startRequest?.headers).get("X-CSRF-Token")).toBe("replay-token");
     expect(fetchMock.mock.calls[3]?.[0]).toBe(
       "/api/v1/replays/operation%2Fone/summary",
+    );
+  });
+
+  it("encodes every evaluation cohort filter without changing enum values", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ summaries: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await getEvaluationCohorts({
+      cohortId: "a".repeat(64),
+      targetKind: "agent",
+      agentId: "rates/researcher",
+      phase: "blind_revision",
+      domain: "macro policy",
+      bucketCount: 20,
+      limit: 25,
+      offset: 50,
+    });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "/api/v1/evaluations/cohorts?bucket_count=20&limit=25&offset=50" +
+        `&cohort_id=${"a".repeat(64)}&target_kind=agent&agent_id=rates%2Fresearcher` +
+        "&phase=blind_revision&domain=macro+policy",
+    );
+  });
+
+  it("binds experiment launch and summary retrieval to server fingerprints", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () =>
+      new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await getExperimentCatalog();
+    await preflightExperiment({ catalog_id: "experiment:edge" }, "experiment-token");
+    await startExperiment(
+      {
+        catalog_id: "experiment:edge",
+        config_fingerprint: "a".repeat(64),
+        authorization_fingerprint: "b".repeat(64),
+        preflight_hash: "c".repeat(64),
+        idempotency_key: "experiment-start-key",
+        confirm_live_cost: true,
+      },
+      "experiment-token",
+    );
+    await getExperimentSummary("operation/edge");
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/v1/experiments/catalog");
+    const [preflightUrl, preflightRequest] = fetchMock.mock.calls[1] ?? [];
+    expect(preflightUrl).toBe("/api/v1/experiments/preflight");
+    expect(JSON.parse(String(preflightRequest?.body))).toEqual({
+      catalog_id: "experiment:edge",
+    });
+    expect(new Headers(preflightRequest?.headers).get("X-CSRF-Token")).toBe(
+      "experiment-token",
+    );
+    const [startUrl, startRequest] = fetchMock.mock.calls[2] ?? [];
+    expect(startUrl).toBe("/api/v1/experiments");
+    expect(JSON.parse(String(startRequest?.body))).toEqual({
+      catalog_id: "experiment:edge",
+      config_fingerprint: "a".repeat(64),
+      authorization_fingerprint: "b".repeat(64),
+      preflight_hash: "c".repeat(64),
+      idempotency_key: "experiment-start-key",
+      confirm_live_cost: true,
+    });
+    expect(new Headers(startRequest?.headers).get("X-CSRF-Token")).toBe(
+      "experiment-token",
+    );
+    expect(fetchMock.mock.calls[3]?.[0]).toBe(
+      "/api/v1/experiments/operation%2Fedge/summary",
     );
   });
 

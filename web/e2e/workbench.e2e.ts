@@ -14,6 +14,10 @@ const WCAG_2_2_AA_TAGS = [
   "wcag22aa",
 ] as const;
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
 function captureExternalRequests(page: Page): string[] {
   const externalRequests: string[] = [];
   page.on("request", (request) => {
@@ -255,6 +259,150 @@ test("uses a keyboard-operable exact replay preflight with a zero-spend seal", a
   expect(externalRequests).toEqual([]);
 });
 
+test("presents truthful evaluation evidence as an accessible chart and table on mobile", async ({
+  page,
+}) => {
+  const externalRequests = captureExternalRequests(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const summary = evaluationSummaryFixture();
+  await page.route("**/api/v1/evaluations/cohorts**", async (route) => {
+    const url = new URL(route.request().url());
+    expect(url.searchParams.get("bucket_count")).toBe("10");
+    expect(url.searchParams.get("limit")).toBe("25");
+    expect(url.searchParams.get("offset")).toBe("0");
+    await route.fulfill({
+      json: {
+        summaries: [summary],
+        total: 1,
+        limit: 25,
+        offset: 0,
+        bucket_count: 10,
+      },
+    });
+  });
+
+  await page.goto("/evaluation", { waitUntil: "networkidle" });
+
+  await expect(page.getByRole("heading", { name: "Evaluation evidence", level: 1 })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Evaluation" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await expect(
+    page.getByRole("img", { name: /Calibration plot for agent:base-rate:blind/ }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("table", { name: "Calibration bins for agent:base-rate:blind" }),
+  ).toBeVisible();
+  await expect(page.getByText("Paired unique markets")).toBeVisible();
+  await expect(page.getByText(/Negative values favor the target/)).toBeVisible();
+  const cardBounds = await page.locator(".cohort-card").evaluate((element) => {
+    const rectangle = element.getBoundingClientRect();
+    return { left: rectangle.left, right: rectangle.right };
+  });
+  expect(cardBounds.left).toBeGreaterThanOrEqual(0);
+  expect(cardBounds.right).toBeLessThanOrEqual(390);
+  await expectNoWcagViolations(page);
+  expect(externalRequests).toEqual([]);
+});
+
+test("uses keyboard confirmation for an exact hash-bound experiment basket on mobile", async ({
+  page,
+}) => {
+  const externalRequests = captureExternalRequests(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const entry = experimentCatalogFixture();
+  const preflight = experimentPreflightFixture(entry);
+  await page.route("**/api/v1/system/readiness", async (route) => {
+    await route.fulfill({
+      json: {
+        status: "ready",
+        version: "e2e",
+        checked_at: "2026-07-31T04:00:00Z",
+        checks: [],
+        csrf_token: "e2e-csrf-token",
+      },
+    });
+  });
+  await page.route("**/api/v1/experiments/catalog", async (route) => {
+    await route.fulfill({ json: { experiments: [entry] } });
+  });
+  await page.route("**/api/v1/experiments/preflight", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().postDataJSON()).toEqual({ catalog_id: entry.catalog_id });
+    expect(route.request().headers()["x-csrf-token"]).toBe("e2e-csrf-token");
+    await route.fulfill({
+      json: { preflight, preflight_hash: "c".repeat(64) },
+    });
+  });
+  await page.route("**/api/v1/experiments", async (route) => {
+    if (route.request().method() !== "POST") {
+      await route.fallback();
+      return;
+    }
+    const body: unknown = route.request().postDataJSON();
+    expect(body).toMatchObject({
+      catalog_id: entry.catalog_id,
+      config_fingerprint: "a".repeat(64),
+      authorization_fingerprint: "b".repeat(64),
+      preflight_hash: "c".repeat(64),
+      confirm_live_cost: true,
+    });
+    expect(isRecord(body) && typeof body.idempotency_key === "string").toBe(true);
+    await route.fulfill({
+      status: 202,
+      json: {
+        operation: {
+          id: "experiment-e2e-operation",
+          kind: "experiment",
+          status: "queued",
+          current_stage: null,
+          run_id: null,
+          market: null,
+          created_at: "2026-07-31T04:00:00Z",
+          started_at: null,
+          completed_at: null,
+          error_type: null,
+          error_message: null,
+          acknowledged_at: null,
+          retry_of_operation_id: null,
+        },
+      },
+    });
+  });
+
+  await page.goto("/experiments", { waitUntil: "networkidle" });
+  const choice = page.getByRole("radio", { name: /edge_audit_e2e/ });
+  await choice.focus();
+  await page.keyboard.press("Space");
+  await expect(choice).toBeChecked();
+  const inspect = page.getByRole("button", { name: "Run live preflight" });
+  await inspect.focus();
+  await page.keyboard.press("Enter");
+
+  await expect(page.getByRole("heading", { name: "Ready for confirmation" })).toBeVisible();
+  await expect(page.getByText("KXHERMETIC-26DEC31-T1", { exact: true }).last()).toBeVisible();
+  const confirmation = page.getByRole("checkbox", {
+    name: /Authorize this exact live ceiling/,
+  });
+  await confirmation.focus();
+  await page.keyboard.press("Space");
+  await expect(confirmation).toBeChecked();
+  const launch = page.getByRole("button", { name: "Launch confirmed basket" });
+  await expect(launch).toBeEnabled();
+  await launch.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("link", { name: /Open operation experiment-/ })).toBeVisible();
+  const specimenBounds = await page.locator(".experiment-authorization").evaluate((element) => {
+    const rectangle = element.getBoundingClientRect();
+    return { left: rectangle.left, right: rectangle.right };
+  });
+  expect(specimenBounds.left).toBeGreaterThanOrEqual(0);
+  expect(specimenBounds.right).toBeLessThanOrEqual(390);
+  await expectNoWcagViolations(page);
+  expect(externalRequests).toEqual([]);
+});
+
 function outcomeObservationFixture() {
   return {
     id: "observation-e2e",
@@ -300,5 +448,97 @@ function replayDatasetFixture() {
     shard_byte_limit: 67_108_864,
     record_byte_limit: 1_048_576,
     manifest_byte_limit: 1_048_576,
+  } as const;
+}
+
+function evaluationSummaryFixture() {
+  return {
+    evaluator_version: 2,
+    cohort_id: "a".repeat(64),
+    cohort: {
+      manifest_hash: "b".repeat(64),
+      config_hash: "c".repeat(64),
+      actual_model_fingerprint: "d".repeat(64),
+      research_quality_status: "PASS",
+      research_quality_version: 2,
+      execution_mode: "live",
+      domain: "economics",
+    },
+    target_kind: "agent",
+    target_id: "agent:base-rate:blind",
+    agent_id: "base-rate",
+    phase: "blind",
+    forecast_count: 12,
+    unique_market_count: 10,
+    excluded_count: 1,
+    exclusion_counts: [{ reason: "missing_outcome", count: 1 }],
+    mean_brier_score: 0.18,
+    mean_log_loss: 0.54,
+    calibration_bins: [
+      {
+        bin_index: 0,
+        lower_bound: 0.2,
+        upper_bound: 0.3,
+        includes_upper_bound: false,
+        forecast_count: 12,
+        unique_market_count: 10,
+        mean_probability: 0.24,
+        empirical_outcome_rate: 0.25,
+        mean_brier_score: 0.18,
+      },
+    ],
+    paired_market_baseline_count: 11,
+    paired_market_baseline_unique_market_count: 9,
+    mean_paired_brier_delta_vs_market: -0.02,
+    paired_brier_delta_definition: "target_minus_market_baseline",
+  } as const;
+}
+
+function experimentCatalogFixture() {
+  return {
+    catalog_id: "experiment_e2e",
+    source_path: "config/experiments/edge_audit_e2e.toml",
+    experiment_id: "edge_audit_e2e",
+    config_fingerprint: "a".repeat(64),
+    basket_size: 1,
+    tickers: ["KXHERMETIC-26DEC31-T1"],
+    min_valid_markets: 1,
+    valid: true,
+    validation_issues: [],
+  } as const;
+}
+
+function experimentPreflightFixture(entry: ReturnType<typeof experimentCatalogFixture>) {
+  return {
+    experiment: entry,
+    markets: [
+      {
+        ticker: "KXHERMETIC-26DEC31-T1",
+        label: "Hermetic experiment market",
+        domain: "e2e",
+        series_ticker: "KXHERMETIC",
+      },
+    ],
+    availability_checked: true,
+    market_availability: [
+      { ticker: "KXHERMETIC-26DEC31-T1", available: true, blocker: null },
+    ],
+    verified_market_count: 1,
+    ready: true,
+    blockers: [],
+    authorization_fingerprint: "b".repeat(64),
+    provider: "vertex",
+    model: "gemini-3.6-flash",
+    thinking_level: "high",
+    agent_count: 6,
+    agent_roster_fingerprint: "d".repeat(64),
+    gemini_calls_per_market: 26,
+    gemini_call_ceiling: 26,
+    gemini_provider_request_ceiling: 52,
+    firecrawl_search_request_ceiling: 4,
+    firecrawl_scrape_request_ceiling: 12,
+    firecrawl_credit_ceiling: 28,
+    confirmation_text:
+      "This basket can make 26 Gemini generation calls and use at most 28 Firecrawl credits.",
   } as const;
 }

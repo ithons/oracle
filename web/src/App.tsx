@@ -1,5 +1,7 @@
 import { AppShell } from "./components/AppShell";
 import { ControlRoomPage } from "./pages/ControlRoomPage";
+import { EvaluationPage } from "./pages/EvaluationPage";
+import { ExperimentsPage } from "./pages/ExperimentsPage";
 import { LedgerPage } from "./pages/LedgerPage";
 import { MarketPage } from "./pages/MarketPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
@@ -27,6 +29,12 @@ export default function App() {
       break;
     case "lab":
       page = <ReplayLabPage />;
+      break;
+    case "evaluation":
+      page = <EvaluationPage />;
+      break;
+    case "experiments":
+      page = <ExperimentsPage />;
       break;
     case "market":
       page = <MarketPage ticker={route.ticker} />;

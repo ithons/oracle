@@ -93,6 +93,9 @@ export interface OperationDetail extends OperationSummary {
 export interface OperationRetryRequest {
   readonly idempotency_key: string;
   readonly confirm_live_cost: boolean;
+  readonly config_fingerprint?: string | undefined;
+  readonly authorization_fingerprint?: string | undefined;
+  readonly preflight_hash?: string | undefined;
 }
 
 export interface OperationRetryResponse {
@@ -338,6 +341,273 @@ export interface ReplaySummaryResponse {
   readonly operation_id: string;
   readonly summary_artifact_hash: string;
   readonly summary: ReplaySummary;
+}
+
+export type EvaluationTargetKind =
+  | "agent"
+  | "blind_aggregate"
+  | "final_price_exposed_aggregate"
+  | "market_baseline";
+
+export type ForecastPhase =
+  | "blind"
+  | "blind_revision"
+  | "market_reveal"
+  | "market_aware"
+  | "final";
+
+export type EvaluationExclusionReason =
+  | "upstream_excluded"
+  | "missing_probability"
+  | "invalid_probability"
+  | "missing_target_timestamp"
+  | "invalid_target_timestamp"
+  | "missing_outcome"
+  | "missing_outcome_observation_id"
+  | "outcome_market_mismatch"
+  | "invalid_outcome_timestamp"
+  | "target_not_before_resolution";
+
+export interface EvaluationCohortIdentity {
+  readonly manifest_hash: string;
+  readonly config_hash: string;
+  readonly actual_model_fingerprint: string;
+  readonly research_quality_status: "PASS" | "DEGRADED" | "FAIL";
+  readonly research_quality_version: number;
+  readonly execution_mode: "unspecified" | "live" | "smoke" | "replay" | "experiment";
+  readonly domain: string | null;
+}
+
+export interface CalibrationBinSummary {
+  readonly bin_index: number;
+  readonly lower_bound: number;
+  readonly upper_bound: number;
+  readonly includes_upper_bound: boolean;
+  readonly forecast_count: number;
+  readonly unique_market_count: number;
+  readonly mean_probability: number | null;
+  readonly empirical_outcome_rate: number | null;
+  readonly mean_brier_score: number | null;
+}
+
+export interface EvaluationExclusionCount {
+  readonly reason: EvaluationExclusionReason;
+  readonly count: number;
+}
+
+export interface EvaluationCohortSummary {
+  readonly evaluator_version: 2;
+  readonly cohort_id: string;
+  readonly cohort: EvaluationCohortIdentity;
+  readonly target_kind: EvaluationTargetKind;
+  readonly target_id: string;
+  readonly agent_id: string | null;
+  readonly phase: ForecastPhase | null;
+  readonly forecast_count: number;
+  readonly unique_market_count: number;
+  readonly excluded_count: number;
+  readonly exclusion_counts: readonly EvaluationExclusionCount[];
+  readonly mean_brier_score: number | null;
+  readonly mean_log_loss: number | null;
+  readonly calibration_bins: readonly CalibrationBinSummary[];
+  readonly paired_market_baseline_count: number;
+  readonly paired_market_baseline_unique_market_count: number;
+  readonly mean_paired_brier_delta_vs_market: number | null;
+  readonly paired_brier_delta_definition: "target_minus_market_baseline";
+}
+
+export interface EvaluationCohortListResponse {
+  readonly summaries: readonly EvaluationCohortSummary[];
+  readonly total: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly bucket_count: number;
+}
+
+export interface ExperimentCatalogEntry {
+  readonly catalog_id: string;
+  readonly source_path: string;
+  readonly experiment_id: string | null;
+  readonly config_fingerprint: string | null;
+  readonly basket_size: number;
+  readonly tickers: readonly string[];
+  readonly min_valid_markets: number | null;
+  readonly valid: boolean;
+  readonly validation_issues: readonly string[];
+}
+
+export interface ExperimentCatalogResponse {
+  readonly experiments: readonly ExperimentCatalogEntry[];
+}
+
+export interface ExperimentMarketSpec {
+  readonly ticker: string;
+  readonly label: string | null;
+  readonly domain: string | null;
+  readonly series_ticker: string | null;
+}
+
+export interface ExperimentMarketAvailability {
+  readonly ticker: string;
+  readonly available: boolean;
+  readonly blocker: string | null;
+}
+
+export interface ExperimentPreflight {
+  readonly experiment: ExperimentCatalogEntry;
+  readonly markets: readonly ExperimentMarketSpec[];
+  readonly availability_checked: boolean;
+  readonly market_availability: readonly ExperimentMarketAvailability[];
+  readonly verified_market_count: number;
+  readonly ready: boolean;
+  readonly blockers: readonly string[];
+  readonly authorization_fingerprint: string | null;
+  readonly provider: "vertex";
+  readonly model: "gemini-3.6-flash";
+  readonly thinking_level: "high";
+  readonly agent_count: number;
+  readonly agent_roster_fingerprint: string;
+  readonly gemini_calls_per_market: number;
+  readonly gemini_call_ceiling: number;
+  readonly gemini_provider_request_ceiling: number;
+  readonly firecrawl_search_request_ceiling: number;
+  readonly firecrawl_scrape_request_ceiling: number;
+  readonly firecrawl_credit_ceiling: number;
+  readonly confirmation_text: string;
+}
+
+export interface ExperimentPreflightRequest {
+  readonly catalog_id: string;
+}
+
+export interface ExperimentPreflightResponse {
+  readonly preflight: ExperimentPreflight;
+  readonly preflight_hash: string;
+}
+
+export interface ExperimentStartRequest {
+  readonly catalog_id: string;
+  readonly config_fingerprint: string;
+  readonly authorization_fingerprint: string;
+  readonly preflight_hash: string;
+  readonly idempotency_key: string;
+  readonly confirm_live_cost: true;
+}
+
+export interface ExperimentStartResponse {
+  readonly operation: OperationSummary;
+}
+
+export interface ExperimentObservedUsage {
+  readonly complete: boolean;
+  readonly gemini_calls: number;
+  readonly gemini_provider_requests: number;
+  readonly firecrawl_search_requests: number;
+  readonly firecrawl_scrape_requests: number;
+  readonly firecrawl_reported_or_estimated_credits: number;
+}
+
+export type RecommendationAction = "BUY YES" | "BUY NO" | "NO EDGE";
+export type RecommendationSide = "YES" | "NO";
+export type ExperimentRejectionReason =
+  | "DATA_QUALITY_BLOCKED"
+  | "NO_BELIEF_EDGE"
+  | "UNCERTAINTY_BLOCKED"
+  | "SPREAD_FEE_BLOCKED"
+  | "MISSING_EXECUTABLE_PRICE"
+  | "MARKET_PULL_COLLAPSED_EDGE"
+  | "MARKET_NOT_ACTIVE"
+  | "STALE_QUOTE"
+  | "INSUFFICIENT_QUANTITY";
+export type ShadowPolicyId =
+  | "current_conservative"
+  | "point_edge_only"
+  | "half_interval"
+  | "raw_blind_only";
+
+export interface ExperimentShadowPolicyResult {
+  readonly policy_id: ShadowPolicyId;
+  readonly action: RecommendationAction;
+  readonly side: RecommendationSide | null;
+  readonly executable_price: number | null;
+  readonly expected_edge: number | null;
+  readonly conservative_edge: number | null;
+  readonly primary_rejection_reason: ExperimentRejectionReason | null;
+  readonly available: boolean;
+  readonly note: string | null;
+}
+
+export interface ExperimentTradeCandidate {
+  readonly action: RecommendationAction;
+  readonly side: RecommendationSide;
+  readonly executable_price: number;
+  readonly probability: number;
+  readonly conservative_probability: number;
+  readonly point_edge: number;
+  readonly conservative_edge: number;
+  readonly conservative_shortfall: number;
+  readonly uncertainty_gap: number;
+  readonly break_even_probability: number;
+  readonly actionable_probability: number;
+  readonly paper_trade: boolean;
+  readonly note: string;
+}
+
+export interface ExperimentRecord {
+  readonly experiment_id: string;
+  readonly requested_ticker: string;
+  readonly market_ticker: string;
+  readonly run_id: string;
+  readonly label: string | null;
+  readonly domain: string | null;
+  readonly created_at: string;
+  readonly raw_probability: number;
+  readonly final_probability: number;
+  readonly market_probability: number | null;
+  readonly production_action: RecommendationAction;
+  readonly primary_rejection_reason: ExperimentRejectionReason | null;
+  readonly shadow_policies: readonly ExperimentShadowPolicyResult[];
+  readonly trade_candidate: ExperimentTradeCandidate | null;
+}
+
+export interface ExperimentFailure {
+  readonly requested_ticker: string;
+  readonly resolved_ticker: string | null;
+  readonly error_type: string;
+  readonly message: string;
+}
+
+export interface ExperimentAggregateSummary {
+  readonly experiment_id: string;
+  readonly output_path: string | null;
+  readonly valid_records: number;
+  readonly failures: readonly ExperimentFailure[];
+  readonly rejection_reason_counts: Readonly<Record<string, number>>;
+  readonly production_action_counts: Readonly<Record<string, number>>;
+  readonly shadow_action_counts: Readonly<Record<string, Readonly<Record<string, number>>>>;
+  readonly trade_candidate_count: number;
+  readonly trade_candidate_action_counts: Readonly<Record<string, number>>;
+  readonly cohort_complete: boolean;
+}
+
+export interface ExperimentSummaryArtifact {
+  readonly schema_version: "oracle.edge_audit.summary.v1";
+  readonly catalog_id: string;
+  readonly config_fingerprint: string;
+  readonly model: "gemini-3.6-flash";
+  readonly thinking_level: "high";
+  readonly authorized_preflight: ExperimentPreflight;
+  readonly basket: readonly ExperimentMarketSpec[];
+  readonly records: readonly ExperimentRecord[];
+  readonly failures: readonly ExperimentFailure[];
+  readonly summary: ExperimentAggregateSummary;
+  readonly observed_usage: ExperimentObservedUsage;
+}
+
+export interface ExperimentSummaryResponse {
+  readonly operation_id: string;
+  readonly summary_artifact_hash: string;
+  readonly summary: ExperimentSummaryArtifact;
 }
 
 export interface ForecastPreflightRequest {

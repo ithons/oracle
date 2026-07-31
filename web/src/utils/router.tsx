@@ -97,6 +97,8 @@ export type RouteMatch =
   | { readonly page: "ledger" }
   | { readonly page: "outcomes" }
   | { readonly page: "lab" }
+  | { readonly page: "evaluation" }
+  | { readonly page: "experiments" }
   | { readonly page: "market"; readonly ticker: string }
   | { readonly page: "run"; readonly runId: string }
   | { readonly page: "operation"; readonly operationId: string }
@@ -115,6 +117,12 @@ export function matchRoute(pathname: string): RouteMatch {
   }
   if (pathname === "/lab") {
     return { page: "lab" };
+  }
+  if (pathname === "/evaluation") {
+    return { page: "evaluation" };
+  }
+  if (pathname === "/experiments") {
+    return { page: "experiments" };
   }
   if (pathname === "/system") {
     return { page: "system" };

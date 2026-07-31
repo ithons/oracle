@@ -8,6 +8,8 @@ describe("matchRoute", () => {
     expect(matchRoute("/ledger")).toEqual({ page: "ledger" });
     expect(matchRoute("/outcomes")).toEqual({ page: "outcomes" });
     expect(matchRoute("/lab")).toEqual({ page: "lab" });
+    expect(matchRoute("/evaluation")).toEqual({ page: "evaluation" });
+    expect(matchRoute("/experiments")).toEqual({ page: "experiments" });
     expect(matchRoute("/system")).toEqual({ page: "system" });
     expect(matchRoute("/runs/run%2Fone")).toEqual({ page: "run", runId: "run/one" });
     expect(matchRoute("/operations/operation%2Fone")).toEqual({

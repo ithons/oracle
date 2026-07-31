@@ -2,16 +2,22 @@ import { type FormEvent, useEffect, useState } from "react";
 
 import {
   acknowledgeOperation,
+  ApiError,
   cancelOperation,
+  getExperimentSummary,
   getOperation,
   getReadiness,
   getReplaySummary,
+  preflightExperiment,
   retryOperation,
 } from "../api/client";
 import type {
+  ExperimentPreflight,
+  ExperimentSummaryArtifact,
   OperationDetail,
   OperationEvent,
   OperationKind,
+  OperationRetryRequest,
   OperationSummary,
   ReplaySummary,
 } from "../api/contracts";
@@ -25,6 +31,16 @@ import { AppLink } from "../utils/router";
 const ACTIVE_STATUSES = new Set(["queued", "running", "cancel_requested"]);
 const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "interrupted"]);
 
+type ExperimentRetryInspection =
+  | { readonly status: "idle" }
+  | { readonly status: "checking" }
+  | {
+      readonly status: "ready";
+      readonly preflight: ExperimentPreflight;
+      readonly preflightHash: string;
+    }
+  | { readonly status: "error"; readonly message: string };
+
 export function OperationPage({ operationId }: { readonly operationId: string }) {
   const [operation, setOperation] = useState<Loadable<OperationDetail>>({ status: "loading" });
   const [streamState, setStreamState] = useState<EventStreamState>("closed");
@@ -35,6 +51,8 @@ export function OperationPage({ operationId }: { readonly operationId: string })
     "acknowledge" | "cancel" | "retry" | null
   >(null);
   const [costConfirmed, setCostConfirmed] = useState(false);
+  const [experimentRetryInspection, setExperimentRetryInspection] =
+    useState<ExperimentRetryInspection>({ status: "idle" });
   const [createdRetry, setCreatedRetry] = useState<OperationSummary | null>(null);
   const readiness = useApi(getReadiness, `operation-readiness-${operationId}`);
 
@@ -45,6 +63,7 @@ export function OperationPage({ operationId }: { readonly operationId: string })
     setActionError(null);
     setActionFeedback(null);
     setCostConfirmed(false);
+    setExperimentRetryInspection({ status: "idle" });
     setCreatedRetry(null);
     void getOperation(operationId, controller.signal)
       .then((detail) => setOperation({ status: "ready", data: detail }))
@@ -106,8 +125,9 @@ export function OperationPage({ operationId }: { readonly operationId: string })
   const detail = operation.data;
   const isTerminal = TERMINAL_STATUSES.has(detail.status);
   const csrfToken = readiness.status === "ready" ? readiness.data.csrf_token : undefined;
-  const forecastRetryBlocked =
-    detail.kind === "forecast" &&
+  const paidOperation = detail.kind === "forecast" || detail.kind === "experiment";
+  const paidRetryBlocked =
+    paidOperation &&
     readiness.status === "ready" &&
     readiness.data.status === "blocked";
   const operationWorkerBlocked =
@@ -115,8 +135,22 @@ export function OperationPage({ operationId }: { readonly operationId: string })
     readiness.data.checks.some(
       (check) => check.id === "operation_worker" && check.status === "blocked",
     );
-  const storedLiveCostConfirmation =
-    detail.kind === "forecast" ? liveCostConfirmation(detail) : null;
+  const storedLiveCostConfirmation = detail.kind === "forecast" ? liveCostConfirmation(detail) : null;
+  const experimentCatalogId =
+    detail.kind === "experiment" ? operationRequestString(detail, "catalog_id") : null;
+  const experimentRetryAuthorization =
+    experimentRetryInspection.status === "ready" &&
+    experimentRetryInspection.preflight.ready &&
+    experimentRetryInspection.preflight.experiment.config_fingerprint !== null &&
+    experimentRetryInspection.preflight.authorization_fingerprint !== null
+      ? experimentRetryInspection
+      : null;
+  const retryCostConfirmation =
+    detail.kind === "forecast"
+      ? storedLiveCostConfirmation
+      : detail.kind === "experiment"
+        ? experimentRetryAuthorization?.preflight.confirmation_text ?? null
+        : null;
   const orderedEvents = [...detail.events].sort((left, right) => left.sequence - right.sequence);
 
   async function acknowledgeTerminal() {
@@ -167,6 +201,50 @@ export function OperationPage({ operationId }: { readonly operationId: string })
     }
   }
 
+  async function refreshExperimentAuthorization() {
+    if (experimentCatalogId === null) {
+      setExperimentRetryInspection({
+        status: "error",
+        message: "Experiment retry is disabled because the catalog identity is missing.",
+      });
+      return;
+    }
+    if (csrfToken === undefined) {
+      setExperimentRetryInspection({
+        status: "error",
+        message: "System readiness must finish before the basket can be re-authorized.",
+      });
+      return;
+    }
+    setExperimentRetryInspection({ status: "checking" });
+    setCostConfirmed(false);
+    setActionError(null);
+    setActionFeedback(null);
+    try {
+      const response = await preflightExperiment({ catalog_id: experimentCatalogId }, csrfToken);
+      if (response.preflight.experiment.catalog_id !== experimentCatalogId) {
+        setExperimentRetryInspection({
+          status: "error",
+          message: "Experiment preflight returned a different catalog entry.",
+        });
+        return;
+      }
+      setExperimentRetryInspection({
+        status: "ready",
+        preflight: response.preflight,
+        preflightHash: response.preflight_hash,
+      });
+    } catch (error: unknown) {
+      setExperimentRetryInspection({
+        status: "error",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Oracle could not refresh experiment authorization.",
+      });
+    }
+  }
+
   async function submitRetry(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (operationWorkerBlocked) {
@@ -177,8 +255,12 @@ export function OperationPage({ operationId }: { readonly operationId: string })
       setActionError("Forecast retry is disabled because the historical cost record is incomplete.");
       return;
     }
-    if (detail.kind === "forecast" && !costConfirmed) {
-      setActionError("Confirm the live provider cost before retrying this forecast.");
+    if (detail.kind === "experiment" && experimentRetryAuthorization === null) {
+      setActionError("Refresh a ready experiment preflight before retrying this operation.");
+      return;
+    }
+    if (paidOperation && !costConfirmed) {
+      setActionError("Confirm the live provider cost before retrying this operation.");
       return;
     }
     if (csrfToken === undefined) {
@@ -189,12 +271,22 @@ export function OperationPage({ operationId }: { readonly operationId: string })
     setActionError(null);
     setActionFeedback(null);
     try {
+      const retryRequest: OperationRetryRequest = {
+        idempotency_key: crypto.randomUUID(),
+        confirm_live_cost: paidOperation ? costConfirmed : false,
+        ...(detail.kind === "experiment" && experimentRetryAuthorization !== null
+          ? {
+              config_fingerprint:
+                experimentRetryAuthorization.preflight.experiment.config_fingerprint ?? undefined,
+              authorization_fingerprint:
+                experimentRetryAuthorization.preflight.authorization_fingerprint ?? undefined,
+              preflight_hash: experimentRetryAuthorization.preflightHash,
+            }
+          : {}),
+      };
       const response = await retryOperation(
         detail.id,
-        {
-          idempotency_key: crypto.randomUUID(),
-          confirm_live_cost: detail.kind === "forecast" ? costConfirmed : false,
-        },
+        retryRequest,
         csrfToken,
       );
       setCreatedRetry(response.operation);
@@ -215,9 +307,23 @@ export function OperationPage({ operationId }: { readonly operationId: string })
       setActionFeedback(`Retry created as ${response.operation.id}.`);
       setCostConfirmed(false);
     } catch (error: unknown) {
-      setActionError(
-        error instanceof Error ? error.message : "Oracle could not retry this operation.",
-      );
+      if (
+        detail.kind === "experiment" &&
+        error instanceof ApiError &&
+        error.status === 409 &&
+        /changed|preflight|authorization|not available/i.test(error.message)
+      ) {
+        setExperimentRetryInspection({
+          status: "error",
+          message: `${error.message} Refresh experiment authorization before retrying.`,
+        });
+        setCostConfirmed(false);
+        setActionError(null);
+      } else {
+        setActionError(
+          error instanceof Error ? error.message : "Oracle could not retry this operation.",
+        );
+      }
     } finally {
       setPendingAction(null);
     }
@@ -369,7 +475,35 @@ export function OperationPage({ operationId }: { readonly operationId: string })
                     </p>
                   ) : (
                     <form className="retry-form" onSubmit={(event) => void submitRetry(event)}>
-                      {detail.kind === "forecast" && storedLiveCostConfirmation !== null ? (
+                      {detail.kind === "experiment" && (
+                        <div className="experiment-retry-preflight">
+                          <button
+                            type="button"
+                            className="button button-quiet"
+                            disabled={
+                              pendingAction !== null ||
+                              experimentRetryInspection.status === "checking"
+                            }
+                            onClick={() => void refreshExperimentAuthorization()}
+                          >
+                            {experimentRetryInspection.status === "checking"
+                              ? "Refreshing authorization"
+                              : "Refresh experiment authorization"}
+                          </button>
+                          {experimentRetryInspection.status === "ready" && (
+                            <ExperimentRetryAuthorization
+                              preflight={experimentRetryInspection.preflight}
+                              preflightHash={experimentRetryInspection.preflightHash}
+                            />
+                          )}
+                          {experimentRetryInspection.status === "error" && (
+                            <p className="inline-error" role="alert">
+                              {experimentRetryInspection.message}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                      {paidOperation && retryCostConfirmation !== null ? (
                         <label className="cost-confirmation">
                           <input
                             type="checkbox"
@@ -378,22 +512,27 @@ export function OperationPage({ operationId }: { readonly operationId: string })
                             disabled={
                               pendingAction !== null ||
                               operationWorkerBlocked ||
-                              forecastRetryBlocked
+                              paidRetryBlocked
                             }
                           />
-                          <span>{storedLiveCostConfirmation}</span>
+                          <span>{retryCostConfirmation}</span>
                         </label>
                       ) : detail.kind === "forecast" ? (
                         <p className="inline-warning">
                           This operation&apos;s historical cost record is incomplete because its
-                          stored confirmation is missing. Forecast retry is disabled.
+                          stored confirmation is missing. Paid retry is disabled.
+                        </p>
+                      ) : detail.kind === "experiment" ? (
+                        <p className="inline-warning">
+                          Refresh and verify the current basket before authorizing another paid
+                          attempt.
                         </p>
                       ) : (
                         <p>Start a new attempt from the same sanitized request.</p>
                       )}
-                      {forecastRetryBlocked && (
+                      {paidRetryBlocked && (
                         <p className="inline-error">
-                          System readiness currently blocks a live forecast retry.
+                          System readiness currently blocks this live provider retry.
                         </p>
                       )}
                       {operationWorkerBlocked && (
@@ -409,9 +548,9 @@ export function OperationPage({ operationId }: { readonly operationId: string })
                           pendingAction !== null ||
                           csrfToken === undefined ||
                           operationWorkerBlocked ||
-                          forecastRetryBlocked ||
-                          (detail.kind === "forecast" && storedLiveCostConfirmation === null) ||
-                          (detail.kind === "forecast" && !costConfirmed)
+                          paidRetryBlocked ||
+                          (paidOperation && retryCostConfirmation === null) ||
+                          (paidOperation && !costConfirmed)
                         }
                       >
                         {pendingAction === "retry" ? "Creating retry" : "Retry operation"}
@@ -441,6 +580,9 @@ export function OperationPage({ operationId }: { readonly operationId: string })
 
       {detail.kind === "replay" && detail.status === "succeeded" && (
         <ReplayResult operationId={detail.id} />
+      )}
+      {detail.kind === "experiment" && detail.status === "succeeded" && (
+        <ExperimentResult operationId={detail.id} />
       )}
 
       <section className="instrument-section" aria-labelledby="operation-audit-heading">
@@ -490,6 +632,67 @@ function ReplayResult({ operationId }: { readonly operationId: string }) {
           summary={result.data.summary}
           artifactHash={result.data.summary_artifact_hash}
         />
+      )}
+    </section>
+  );
+}
+
+function ExperimentRetryAuthorization({
+  preflight,
+  preflightHash,
+}: {
+  readonly preflight: ExperimentPreflight;
+  readonly preflightHash: string;
+}) {
+  return (
+    <section
+      className="experiment-retry-authorization"
+      aria-label="Fresh experiment authorization"
+    >
+      <header>
+        <strong>Fresh exact authorization</strong>
+        <StatusPill status={preflight.ready ? "ready" : "blocked"} />
+      </header>
+      <p>
+        {preflight.verified_market_count} of {preflight.markets.length} markets verified.
+      </p>
+      <dl className="experiment-retry-costs">
+        <div><dt>Gemini calls</dt><dd>{preflight.gemini_call_ceiling}</dd></div>
+        <div><dt>Provider requests</dt><dd>{preflight.gemini_provider_request_ceiling}</dd></div>
+        <div><dt>Firecrawl searches</dt><dd>{preflight.firecrawl_search_request_ceiling}</dd></div>
+        <div><dt>Firecrawl scrapes</dt><dd>{preflight.firecrawl_scrape_request_ceiling}</dd></div>
+        <div><dt>Firecrawl credits</dt><dd>{preflight.firecrawl_credit_ceiling}</dd></div>
+      </dl>
+      <div className="experiment-retry-basket">
+        <strong>Exact basket</strong>
+        <ol>
+          {preflight.markets.map((market) => (
+            <li key={market.ticker}>
+              <code>{market.ticker}</code>
+              <span>{market.label ?? market.domain ?? "Unlabelled market"}</span>
+            </li>
+          ))}
+        </ol>
+      </div>
+      <dl className="experiment-retry-identity">
+        <div>
+          <dt>Config fingerprint</dt>
+          <dd><code>{preflight.experiment.config_fingerprint ?? "Unavailable"}</code></dd>
+        </div>
+        <div>
+          <dt>Authorization fingerprint</dt>
+          <dd><code>{preflight.authorization_fingerprint ?? "Unavailable"}</code></dd>
+        </div>
+        <div>
+          <dt>Preflight hash</dt>
+          <dd><code>{preflightHash}</code></dd>
+        </div>
+      </dl>
+      {preflight.blockers.length > 0 && (
+        <div className="experiment-retry-blockers" role="alert">
+          <strong>Retry blockers</strong>
+          <ul>{preflight.blockers.map((blocker) => <li key={blocker}>{blocker}</li>)}</ul>
+        </div>
       )}
     </section>
   );
@@ -587,6 +790,233 @@ function ReplaySummaryRecord({
   );
 }
 
+function ExperimentResult({ operationId }: { readonly operationId: string }) {
+  const result = useApi(
+    (signal) => getExperimentSummary(operationId, signal),
+    `experiment-summary-${operationId}`,
+  );
+
+  return (
+    <section
+      className="instrument-section experiment-result"
+      aria-labelledby="experiment-result-heading"
+    >
+      <div className="section-heading">
+        <div>
+          <h2 id="experiment-result-heading">Verified experiment artifact</h2>
+          <p className="section-description">
+            Basket results and observed provider usage loaded from the integrity-checked,
+            content-addressed summary.
+          </p>
+        </div>
+        {result.status === "ready" && <StatusPill status="verified" />}
+      </div>
+      {result.status === "loading" && (
+        <LoadingState label="Loading verified experiment summary" />
+      )}
+      {result.status === "error" && (
+        <ErrorState title="Experiment summary is unavailable" error={result.error} />
+      )}
+      {result.status === "ready" && (
+        <ExperimentSummaryRecord
+          summary={result.data.summary}
+          artifactHash={result.data.summary_artifact_hash}
+        />
+      )}
+    </section>
+  );
+}
+
+function ExperimentSummaryRecord({
+  summary,
+  artifactHash,
+}: {
+  readonly summary: ExperimentSummaryArtifact;
+  readonly artifactHash: string;
+}) {
+  const authorized = summary.authorized_preflight;
+  const aggregate = summary.summary;
+  return (
+    <article className="experiment-result-record">
+      <header>
+        <div>
+          <span className="record-kicker">{summary.schema_version}</span>
+          <h3>{aggregate.experiment_id}</h3>
+          <p>
+            {aggregate.valid_records} completed records from an authorized basket of {summary.basket.length} markets.
+          </p>
+        </div>
+        <StatusPill status={aggregate.cohort_complete ? "complete" : "incomplete"} />
+      </header>
+
+      <dl className="experiment-result-counts" aria-label="Experiment completion counts">
+        <ResultFact label="Authorized markets" value={summary.basket.length} />
+        <ResultFact label="Valid records" value={aggregate.valid_records} />
+        <ResultFact label="Failed markets" value={summary.failures.length} tone="fault" />
+        <ResultFact label="Trade candidates" value={aggregate.trade_candidate_count} />
+      </dl>
+
+      <section className="experiment-usage" aria-labelledby="experiment-usage-heading">
+        <div className="section-heading">
+          <div>
+            <h4 id="experiment-usage-heading">Observed usage against authorization</h4>
+            <p className="section-description">
+              Actual requests are shown beside the maximum approved before launch.
+            </p>
+          </div>
+          <StatusPill status={summary.observed_usage.complete ? "complete" : "incomplete"} />
+        </div>
+        <dl>
+          <UsageFact label="Gemini calls" used={summary.observed_usage.gemini_calls} ceiling={authorized.gemini_call_ceiling} />
+          <UsageFact label="Provider requests" used={summary.observed_usage.gemini_provider_requests} ceiling={authorized.gemini_provider_request_ceiling} />
+          <UsageFact label="Firecrawl searches" used={summary.observed_usage.firecrawl_search_requests} ceiling={authorized.firecrawl_search_request_ceiling} />
+          <UsageFact label="Firecrawl scrapes" used={summary.observed_usage.firecrawl_scrape_requests} ceiling={authorized.firecrawl_scrape_request_ceiling} />
+          <UsageFact label="Firecrawl credits" used={summary.observed_usage.firecrawl_reported_or_estimated_credits} ceiling={authorized.firecrawl_credit_ceiling} />
+        </dl>
+      </section>
+
+      <div className="experiment-summary-grid">
+        <CountBreakdown title="Production actions" counts={aggregate.production_action_counts} />
+        <CountBreakdown title="Primary rejections" counts={aggregate.rejection_reason_counts} />
+      </div>
+
+      {summary.records.length > 0 && (
+        <section className="experiment-records" aria-labelledby="experiment-records-heading">
+          <h4 id="experiment-records-heading">Per-market records</h4>
+          <div
+            className="table-scroll"
+            tabIndex={0}
+            aria-label="Scrollable experiment result records"
+          >
+            <table>
+              <caption className="sr-only">Experiment result records by market</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Market</th>
+                  <th scope="col">Raw</th>
+                  <th scope="col">Final</th>
+                  <th scope="col">Market</th>
+                  <th scope="col">Production action</th>
+                  <th scope="col">Primary rejection</th>
+                  <th scope="col">Run</th>
+                </tr>
+              </thead>
+              <tbody>
+                {summary.records.map((record) => (
+                  <tr key={record.run_id}>
+                    <th scope="row">
+                      {record.market_ticker}
+                      {record.domain !== null && <small>{record.domain}</small>}
+                    </th>
+                    <td>{formatResultProbability(record.raw_probability)}</td>
+                    <td>{formatResultProbability(record.final_probability)}</td>
+                    <td>{formatResultProbability(record.market_probability)}</td>
+                    <td>{record.production_action}</td>
+                    <td>{record.primary_rejection_reason ?? "None"}</td>
+                    <td>
+                      <AppLink to={`/runs/${encodeURIComponent(record.run_id)}`}>
+                        {shortId(record.run_id)}
+                      </AppLink>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {summary.failures.length > 0 && (
+        <section className="experiment-failures" aria-labelledby="experiment-failures-heading">
+          <h4 id="experiment-failures-heading">Market failures</h4>
+          <ul>
+            {summary.failures.map((failure) => (
+              <li key={`${failure.requested_ticker}:${failure.error_type}`}>
+                <strong>{failure.requested_ticker}</strong>
+                <span>{failure.error_type}: {failure.message}</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <details className="experiment-result-provenance">
+        <summary>Verified authorization identity</summary>
+        <dl>
+          <div><dt>Catalog</dt><dd>{summary.catalog_id}</dd></div>
+          <div><dt>Config fingerprint</dt><dd><code>{summary.config_fingerprint}</code></dd></div>
+          <div><dt>Authorization fingerprint</dt><dd><code>{authorized.authorization_fingerprint ?? "Unavailable"}</code></dd></div>
+          <div><dt>Agent roster fingerprint</dt><dd><code>{authorized.agent_roster_fingerprint}</code></dd></div>
+          <div><dt>Runtime</dt><dd>{summary.model}, {summary.thinking_level} thinking</dd></div>
+          <div><dt>Artifact hash</dt><dd><code>{artifactHash}</code></dd></div>
+        </dl>
+      </details>
+    </article>
+  );
+}
+
+function ResultFact({
+  label,
+  value,
+  tone,
+}: {
+  readonly label: string;
+  readonly value: number;
+  readonly tone?: "fault" | undefined;
+}) {
+  return (
+    <div className={tone === undefined ? undefined : `metric-${tone}`}>
+      <dt>{label}</dt>
+      <dd>{value}</dd>
+    </div>
+  );
+}
+
+function UsageFact({
+  label,
+  used,
+  ceiling,
+}: {
+  readonly label: string;
+  readonly used: number;
+  readonly ceiling: number;
+}) {
+  return (
+    <div>
+      <dt>{label}</dt>
+      <dd>{used} <span>/ {ceiling} ceiling</span></dd>
+    </div>
+  );
+}
+
+function CountBreakdown({
+  title,
+  counts,
+}: {
+  readonly title: string;
+  readonly counts: Readonly<Record<string, number>>;
+}) {
+  const entries = Object.entries(counts).sort(([left], [right]) => left.localeCompare(right));
+  return (
+    <section>
+      <h4>{title}</h4>
+      {entries.length === 0 ? (
+        <p className="muted">None recorded.</p>
+      ) : (
+        <dl>
+          {entries.map(([label, count]) => (
+            <div key={label}><dt>{sentenceCase(label)}</dt><dd>{count}</dd></div>
+          ))}
+        </dl>
+      )}
+    </section>
+  );
+}
+
+function formatResultProbability(value: number | null): string {
+  return value === null ? "Not available" : `${(value * 100).toFixed(1)}%`;
+}
+
 function ReplayScoreRow({
   label,
   brier,
@@ -620,12 +1050,14 @@ function formatSignedScore(value: number | null): string {
 function operationHome(kind: OperationKind): { readonly href: string; readonly label: string } {
   if (kind === "outcome_sync") return { href: "/outcomes", label: "Outcome register" };
   if (kind === "replay") return { href: "/lab", label: "Replay lab" };
+  if (kind === "experiment") return { href: "/experiments", label: "Experiment workbench" };
   return { href: "/", label: "Forecast desk" };
 }
 
 function operationTitle(kind: OperationKind): string {
   if (kind === "outcome_sync") return "Outcome synchronization";
   if (kind === "replay") return "Deterministic replay";
+  if (kind === "experiment") return "Edge audit experiment";
   return `${sentenceCase(kind)} operation`;
 }
 
@@ -720,6 +1152,11 @@ function liveCostConfirmation(detail: OperationDetail): string | null {
   return typeof confirmation === "string" && confirmation.trim().length > 0
     ? confirmation
     : null;
+}
+
+function operationRequestString(detail: OperationDetail, key: string): string | null {
+  const value = detail.request[key];
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
 function mergeOperationEvent(

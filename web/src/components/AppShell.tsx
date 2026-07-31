@@ -9,6 +9,8 @@ const NAVIGATION = [
   { href: "/", label: "Forecast" },
   { href: "/ledger", label: "Ledger" },
   { href: "/outcomes", label: "Outcomes" },
+  { href: "/evaluation", label: "Evaluation" },
+  { href: "/experiments", label: "Experiments" },
   { href: "/lab", label: "Lab" },
 ] as const;
 

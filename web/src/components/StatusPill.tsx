@@ -7,13 +7,31 @@ const OK = new Set([
   "completed",
   "succeeded",
   "passed",
+  "pass",
   "accepted",
   "valid",
   "verified",
+  "complete",
 ]);
 const ACTIVE = new Set(["queued", "running", "cancel_requested", "in_progress"]);
-const WARNING = new Set(["degraded", "warning", "interrupted", "unresolved", "not_found", "stale"]);
-const FAULT = new Set(["blocked", "failed", "cancelled", "rejected", "fetch_failed", "error"]);
+const WARNING = new Set([
+  "degraded",
+  "warning",
+  "interrupted",
+  "unresolved",
+  "not_found",
+  "stale",
+  "incomplete",
+]);
+const FAULT = new Set([
+  "blocked",
+  "failed",
+  "fail",
+  "cancelled",
+  "rejected",
+  "fetch_failed",
+  "error",
+]);
 
 export function statusTone(status: string): StatusTone {
   const normalized = status.toLowerCase();
