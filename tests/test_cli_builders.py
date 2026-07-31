@@ -28,8 +28,10 @@ from oracle.config import (
 from oracle.core.types import ForecastPhase, JsonValue
 from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.drafts import ForecastDraft
+from oracle.llm.gemini import ADCCredentialBinding
 from oracle.market.schemas import ForecastQuestion
 from oracle.persistence.blob_store import BlobStore
+from oracle.providers.runtime import ProviderAttemptJournal
 from oracle.recommendation.fees import KalshiMemberType
 from oracle.research.drafts import EvidenceGraphDraft
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
@@ -383,13 +385,71 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(
         ),
     )
 
-    tools = build_research_tools(settings, specs)
+    provider_journal = cast(ProviderAttemptJournal, object())
+    tools = build_research_tools(
+        settings,
+        specs,
+        provider_journal=provider_journal,
+    )
 
     assert [type(tool) for tool in tools] == [
         KalshiMarketMetadataTool,
         FirecrawlSearchTool,
         FirecrawlScrapeTool,
     ]
+    search = cast(FirecrawlSearchTool, tools[1])
+    scrape = cast(FirecrawlScrapeTool, tools[2])
+    assert search._provider_journal is provider_journal
+    assert scrape._provider_journal is provider_journal
+
+
+def test_build_llm_client_binds_provider_journal(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    registry_path = tmp_path / "tools.toml"
+    registry_path.write_text("tools = []\n", encoding="utf-8")
+    settings = _settings(tmp_path=tmp_path, registry_path=registry_path)
+    runtime_inputs = capture_runtime_inputs(settings)
+    bound_inputs = replace(
+        runtime_inputs,
+        provider_routing=replace(
+            runtime_inputs.provider_routing,
+            vertex_project="test-project",
+            vertex_adc_binding=cast(ADCCredentialBinding, object()),
+        ),
+    )
+    provider_journal = cast(ProviderAttemptJournal, object())
+    captured: dict[str, object] = {}
+    client = object()
+
+    def build_token_provider(**kwargs: object) -> object:
+        del kwargs
+        return object()
+
+    def build_vertex_client(**kwargs: object) -> object:
+        captured.update(kwargs)
+        return client
+
+    monkeypatch.setattr(
+        runtime_service,
+        "GCloudADCAccessTokenProvider",
+        build_token_provider,
+    )
+    monkeypatch.setattr(
+        runtime_service,
+        "VertexGeminiStructuredClient",
+        build_vertex_client,
+    )
+
+    built = build_llm_client(
+        settings,
+        runtime_inputs=bound_inputs,
+        provider_journal=provider_journal,
+    )
+
+    assert built is client
+    assert captured["provider_journal"] is provider_journal
 
 
 def test_default_paid_runtime_exposes_exact_blind_tool_set(

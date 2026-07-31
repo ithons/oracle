@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,24 @@ from oracle.llm.gemini import (
     vertex_project_from_settings,
     vertex_quota_project_from_settings,
 )
+from oracle.observability.provider_receipts import (
+    ProviderAttemptIdentity,
+    ProviderAttemptReceipt,
+    ProviderAttemptStart,
+    ProviderAuthorization,
+    ProviderErrorCode,
+    ProviderName,
+    ProviderOperation,
+    ProviderTerminalStatus,
+    ProviderUsageStatus,
+    RedactedProviderStartMetadata,
+    validate_provider_receipt_for_start,
+)
+from oracle.persistence.provider_receipts import (
+    ProviderDispatchAuthority,
+    ProviderReceiptStorageError,
+)
+from oracle.providers.runtime import ProviderJournalRequiredError
 from oracle.research.drafts import ResearchPlanDraft
 
 
@@ -419,6 +439,176 @@ async def test_vertex_gemini_client_names_empty_transport_errors() -> None:
         )
 
 
+async def test_live_vertex_client_requires_journal_before_token_access() -> None:
+    token_provider = _CountingAccessTokenProvider()
+    client = VertexGeminiStructuredClient(
+        project="test-project",
+        token_provider=token_provider,
+    )
+
+    with pytest.raises(ProviderJournalRequiredError, match="durable attempt journal"):
+        await client.complete_schema(
+            prompt_name="blind_forecast",
+            prompt_version="1",
+            messages=("Return JSON.",),
+            response_model=ForecastDraft,
+            metadata={},
+        )
+
+    assert token_provider.calls == 0
+    assert client.llm_call_records[0].provider_request_count == 0
+
+
+async def test_journaled_vertex_success_records_exact_served_usage() -> None:
+    journal = _RecordingProviderJournal(request_limit=1)
+    client = VertexGeminiStructuredClient(
+        project="test-project",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=_journaled_gemini_response())
+        ),
+        provider_journal=journal,
+        max_retries=0,
+    )
+
+    result = await client.complete_schema(
+        prompt_name="blind_forecast",
+        prompt_version="1",
+        messages=("Return JSON.",),
+        response_model=ForecastDraft,
+        metadata={"phase": "blind"},
+    )
+
+    assert result.probability == 0.71
+    receipt = journal.receipts[0]
+    assert receipt.terminal_status is ProviderTerminalStatus.SUCCEEDED
+    assert receipt.usage_status is ProviderUsageStatus.EXACT
+    assert receipt.observed_usage.request_count_min == 1
+    assert receipt.observed_usage.request_count_max == 1
+    assert receipt.observed_usage.gemini_prompt_tokens == 10
+    assert receipt.observed_usage.gemini_thought_tokens == 4
+    assert receipt.observed_usage.gemini_output_tokens == 6
+    assert receipt.observed_usage.gemini_tool_tokens == 2
+    assert receipt.observed_usage.gemini_total_tokens == 22
+    assert receipt.observed_usage.gemini_cache_tokens == 3
+    assert receipt.metadata.provider_model_version == "gemini-3.6-flash-001"
+    assert receipt.metadata.provider_response_id_hash is not None
+    assert client.llm_call_records[0].provider_attempt_id == receipt.attempt_id
+
+
+async def test_journaled_vertex_retry_preserves_incomplete_total_usage() -> None:
+    calls = 0
+    journal = _RecordingProviderJournal(request_limit=2)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(503, json={"error": {"message": "busy"}})
+        return httpx.Response(200, json=_journaled_gemini_response())
+
+    client = VertexGeminiStructuredClient(
+        project="test-project",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(handler),
+        provider_journal=journal,
+        max_retries=1,
+        retry_base_delay_seconds=0,
+    )
+
+    await client.complete_schema(
+        prompt_name="blind_forecast",
+        prompt_version="1",
+        messages=("Return JSON.",),
+        response_model=ForecastDraft,
+        metadata={},
+    )
+
+    receipt = journal.receipts[0]
+    assert receipt.terminal_status is ProviderTerminalStatus.SUCCEEDED
+    assert receipt.usage_status is ProviderUsageStatus.INCOMPLETE
+    assert receipt.observed_usage.request_count_min == 2
+    assert receipt.observed_usage.request_count_max == 2
+    assert all(value is None for value in receipt.observed_usage.gemini_values())
+    assert receipt.metadata.retry_count == 1
+
+
+async def test_journaled_vertex_maps_rate_limit_receipt() -> None:
+    journal = _RecordingProviderJournal(request_limit=1)
+    client = VertexGeminiStructuredClient(
+        project="test-project",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(lambda request: httpx.Response(429)),
+        provider_journal=journal,
+        max_retries=0,
+    )
+
+    with pytest.raises(GeminiClientError, match="HTTP 429"):
+        await client.complete_schema(
+            prompt_name="blind_forecast",
+            prompt_version="1",
+            messages=("Return JSON.",),
+            response_model=ForecastDraft,
+            metadata={},
+        )
+
+    receipt = journal.receipts[0]
+    assert receipt.terminal_status is ProviderTerminalStatus.ERROR
+    assert receipt.terminal_error_code is ProviderErrorCode.RATE_LIMIT
+    assert receipt.observed_usage.request_count_min == 1
+    assert receipt.observed_usage.request_count_max == 1
+    assert receipt.metadata.http_status == 429
+
+
+async def test_journaled_vertex_cancellation_before_dispatch_records_zero() -> None:
+    journal = _RecordingProviderJournal(request_limit=1)
+    client = VertexGeminiStructuredClient(
+        project="test-project",
+        token_provider=_CancellingAccessTokenProvider(),
+        provider_journal=journal,
+        max_retries=0,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await client.complete_schema(
+            prompt_name="blind_forecast",
+            prompt_version="1",
+            messages=("Return JSON.",),
+            response_model=ForecastDraft,
+            metadata={},
+        )
+
+    receipt = journal.receipts[0]
+    assert receipt.terminal_status is ProviderTerminalStatus.CANCELLED
+    assert receipt.usage_status is ProviderUsageStatus.INCOMPLETE
+    assert receipt.observed_usage.request_count_min == 0
+    assert receipt.observed_usage.request_count_max == 0
+
+
+async def test_journaled_vertex_terminal_failure_is_fatal() -> None:
+    journal = _RecordingProviderJournal(request_limit=1, fail_terminal=True)
+    client = VertexGeminiStructuredClient(
+        project="test-project",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=_journaled_gemini_response())
+        ),
+        provider_journal=journal,
+        max_retries=0,
+    )
+
+    with pytest.raises(ProviderReceiptStorageError, match="terminal write failed"):
+        await client.complete_schema(
+            prompt_name="blind_forecast",
+            prompt_version="1",
+            messages=("Return JSON.",),
+            response_model=ForecastDraft,
+            metadata={},
+        )
+
+    assert client.llm_call_records[0].status == "failed"
+
+
 def test_vertex_settings_read_google_vertex_env(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setenv("GOOGLE_VERTEX_PROJECT", "project-from-zshrc")
     monkeypatch.setenv("GOOGLE_VERTEX_LOCATION", "global")
@@ -572,6 +762,102 @@ class _CountingAccessTokenProvider(AccessTokenProvider):
 class _FailingAccessTokenProvider(AccessTokenProvider):
     async def token(self) -> str:
         raise GeminiClientError("ADC unavailable")
+
+
+class _CancellingAccessTokenProvider(AccessTokenProvider):
+    async def token(self) -> str:
+        raise asyncio.CancelledError
+
+
+class _RecordingProviderJournal:
+    def __init__(self, *, request_limit: int, fail_terminal: bool = False) -> None:
+        self._request_limit = request_limit
+        self._fail_terminal = fail_terminal
+        self.starts: list[ProviderAttemptStart] = []
+        self.receipts: list[ProviderAttemptReceipt] = []
+
+    def reserve_vertex(self, *, logical_request_hash: str) -> ProviderDispatchAuthority:
+        timestamp = datetime.now(UTC)
+        start = ProviderAttemptStart(
+            identity=ProviderAttemptIdentity.from_idempotency_key(
+                f"test-gemini:{logical_request_hash}:{len(self.starts) + 1}"
+            ),
+            owner_operation_id="test-operation",
+            run_id="test-run",
+            provider=ProviderName.VERTEX,
+            model=GEMINI_MODEL,
+            provider_operation=ProviderOperation.GENERATE_CONTENT,
+            authorization=ProviderAuthorization(
+                scope_hash="a" * 64,
+                request_limit=self._request_limit,
+            ),
+            authorized_at=timestamp,
+            started_at=timestamp,
+            recorded_at=timestamp,
+            metadata=RedactedProviderStartMetadata(
+                region="global",
+                thinking_level="high",
+            ),
+        )
+        self.starts.append(start)
+        return ProviderDispatchAuthority(start=start)
+
+    def reserve_firecrawl(
+        self,
+        *,
+        logical_request_hash: str,
+        operation: ProviderOperation,
+    ) -> ProviderDispatchAuthority:
+        del logical_request_hash, operation
+        raise NotImplementedError
+
+    def append_terminal(self, receipt: ProviderAttemptReceipt) -> None:
+        if self._fail_terminal:
+            raise ProviderReceiptStorageError("terminal write failed")
+        validate_provider_receipt_for_start(self.starts[-1], receipt)
+        self.receipts.append(receipt)
+
+
+def _journaled_gemini_response() -> dict[str, object]:
+    return {
+        "responseId": "response-1",
+        "modelVersion": "gemini-3.6-flash-001",
+        "candidates": [
+            {
+                "finishReason": "STOP",
+                "content": {
+                    "parts": [
+                        {
+                            "text": json.dumps(
+                                {
+                                    "probability": 0.71,
+                                    "interval_lower": 0.61,
+                                    "interval_upper": 0.79,
+                                    "confidence": 0.63,
+                                    "effective_sample_size": 9.0,
+                                    "major_assumptions": ["Base rates apply."],
+                                    "key_uncertainties": [
+                                        "Late evidence may arrive."
+                                    ],
+                                    "reasoning_summary": "Evidence favors Yes.",
+                                    "estimated_calibration": 0.59,
+                                    "evidence_ids": ["claim_1"],
+                                }
+                            )
+                        }
+                    ]
+                },
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 10,
+            "thoughtsTokenCount": 4,
+            "candidatesTokenCount": 6,
+            "toolUsePromptTokenCount": 2,
+            "cachedContentTokenCount": 3,
+            "totalTokenCount": 22,
+        },
+    }
 
 
 def _fake_adc_environment(

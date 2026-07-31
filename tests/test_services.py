@@ -49,6 +49,7 @@ from oracle.persistence.session import (
     create_session_factory,
     session_scope,
 )
+from oracle.providers.runtime import ProviderAttemptJournal
 from oracle.research.schemas import ResearchPlan
 from oracle.research.source_cache import SourceCache
 from oracle.runtime_inputs import RuntimeInputs, capture_runtime_inputs
@@ -59,6 +60,7 @@ from oracle.services.forecasting import (
     ForecastRunConflictError,
     ForecastService,
     PreparedForecast,
+    ValidatedPaidOperation,
     start_persisted_run,
 )
 from oracle.services.readiness import ReadinessService
@@ -318,6 +320,141 @@ def test_prepare_reuses_caller_supplied_running_run_id(
 
     with pytest.raises(ForecastRunConflictError, match="owned by another execution"):
         asyncio.run(service.execute(repeated))
+
+
+def test_provider_context_binds_operation_run_scope_and_retry_limit(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    settings = _settings(tmp_path)
+    engine = create_db_engine(settings.database.url)
+    factory = create_session_factory(engine)
+    captured: dict[str, object] = {}
+    journal = cast(ProviderAttemptJournal, object())
+
+    def capture_context(**kwargs: object) -> ProviderAttemptJournal:
+        captured.update(kwargs)
+        return journal
+
+    monkeypatch.setattr(
+        forecasting_service,
+        "ProviderExecutionContext",
+        capture_context,
+    )
+
+    built = ForecastService(
+        settings,
+        session_factory=factory,
+    )._build_provider_execution_context(
+        request=ForecastRequest(
+            market="KXABC-26DEC31-T1",
+            operation_id="op_context_test",
+        ),
+        run_id="run_context_test",
+        authorization_fingerprint="b" * 64,
+    )
+
+    assert built is journal
+    assert captured == {
+        "session_factory": factory,
+        "owner_operation_id": "op_context_test",
+        "run_id": "run_context_test",
+        "authorization_scope_hash": "b" * 64,
+        "vertex_request_limit": settings.llm.max_retries + 1,
+    }
+
+
+def test_prepare_shares_provider_context_after_link_validation(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    settings = _persistent_settings(tmp_path)
+    config_fingerprint = _stub_live_preparation(settings, monkeypatch)
+    events: list[str] = []
+    journals: list[object] = []
+    journal = cast(ProviderAttemptJournal, object())
+    llm_client = object()
+
+    class OrderedForecastService(_AuthorizedForecastService):
+        def _validate_paid_operation(
+            self,
+            request: ForecastRequest,
+            *,
+            market_ticker: str,
+            execution_mode: RunExecutionMode,
+            requested_run_id: str | None,
+            require_link: bool,
+        ) -> ValidatedPaidOperation:
+            events.append("validate-linked" if require_link else "validate-unlinked")
+            return super()._validate_paid_operation(
+                request,
+                market_ticker=market_ticker,
+                execution_mode=execution_mode,
+                requested_run_id=requested_run_id,
+                require_link=require_link,
+            )
+
+        def _build_provider_execution_context(
+            self,
+            *,
+            request: ForecastRequest,
+            run_id: str,
+            authorization_fingerprint: str,
+        ) -> ProviderAttemptJournal:
+            del request, run_id, authorization_fingerprint
+            events.append("context")
+            return journal
+
+    def build_client(*args: object, **kwargs: object) -> object:
+        del args
+        events.append("llm")
+        journals.append(kwargs["provider_journal"])
+        return llm_client
+
+    def build_research(*args: object, **kwargs: object) -> DeterministicResearchEngine:
+        del args
+        events.append("research")
+        journals.append(kwargs["provider_journal"])
+        return DeterministicResearchEngine()
+
+    def build_forecasting(
+        *args: object,
+        **kwargs: object,
+    ) -> DeterministicForecastingEngine:
+        del args
+        events.append("forecasting")
+        journals.append(kwargs["provider_journal"])
+        return DeterministicForecastingEngine()
+
+    monkeypatch.setattr(forecasting_service, "build_llm_client", build_client)
+    monkeypatch.setattr(forecasting_service, "build_research_engine", build_research)
+    monkeypatch.setattr(
+        forecasting_service,
+        "build_forecasting_engine",
+        build_forecasting,
+    )
+
+    prepared = OrderedForecastService(settings).prepare(
+        ForecastRequest(
+            market="KXABC-26DEC31-T1",
+            expected_config_fingerprint=config_fingerprint,
+            operation_id="op_order_test",
+        ),
+        run_id="run_order_test",
+        on_run_started=lambda _run_id: events.append("link"),
+    )
+
+    assert prepared.llm_client is llm_client
+    assert events == [
+        "validate-unlinked",
+        "link",
+        "validate-linked",
+        "context",
+        "llm",
+        "research",
+        "forecasting",
+    ]
+    assert journals == [journal, journal, journal]
 
 
 def test_persisted_run_rejects_a_stale_authorized_config(tmp_path: Path) -> None:
@@ -772,9 +909,22 @@ class _AuthorizedForecastService(ForecastService):
         execution_mode: RunExecutionMode,
         requested_run_id: str | None,
         require_link: bool,
-    ) -> Callable[[ForecastQuestion], None]:
+    ) -> ValidatedPaidOperation:
         del market_ticker, execution_mode, requested_run_id, require_link
-        return request.question_validator or (lambda _question: None)
+        return ValidatedPaidOperation(
+            question_validator=request.question_validator or (lambda _question: None),
+            authorization_fingerprint="a" * 64,
+        )
+
+    def _build_provider_execution_context(
+        self,
+        *,
+        request: ForecastRequest,
+        run_id: str,
+        authorization_fingerprint: str,
+    ) -> ProviderAttemptJournal:
+        del request, run_id, authorization_fingerprint
+        return cast(ProviderAttemptJournal, object())
 
 
 def _stub_live_preparation(settings: Settings, monkeypatch: MonkeyPatch) -> str:

@@ -7,6 +7,7 @@ from typing import Protocol
 from oracle.core.hashing import sha256_json
 from oracle.core.types import ForecastPhase, JsonValue, VisibilityPhase
 from oracle.market.quarantine import PriceLeakageError, assert_price_blind
+from oracle.persistence.provider_receipts import FatalProviderJournalError
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.registry import ToolRegistry, ToolSpec
 from oracle.tools.schemas import (
@@ -86,6 +87,8 @@ class ToolExecutor:
         try:
             payload = await tool.run(request)
             _assert_blind_safe(request, payload)
+        except FatalProviderJournalError:
+            raise
         except ToolProviderResponseError as exc:
             latency_ms = int((perf_counter() - started) * 1000)
             error = f"{type(exc).__name__}: provider response rejected after receipt"
@@ -99,6 +102,7 @@ class ToolExecutor:
             _assert_blind_safe(request, failure_payload)
             result = ToolExecutionResult(
                 request=request,
+                provider_attempt_id=exc.provider_attempt_id,
                 visibility=visibility,
                 cache_key=cache_key,
                 cached=False,
@@ -163,6 +167,7 @@ class ToolExecutor:
                 _assert_blind_safe(request, failure_payload)
                 return ToolExecutionResult(
                     request=request,
+                    provider_attempt_id=payload.provider_attempt_id,
                     visibility=visibility,
                     cache_key=cache_key,
                     cached=False,
@@ -174,6 +179,7 @@ class ToolExecutor:
                 )
         return ToolExecutionResult(
             request=request,
+            provider_attempt_id=payload.provider_attempt_id,
             visibility=visibility,
             cache_key=cache_key,
             cached=False,

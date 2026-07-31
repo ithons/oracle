@@ -163,7 +163,14 @@ def _has_live_research_tool(settings: Settings) -> bool:
             resolve_runtime_path(settings.tools.registry_path)
         )
         specs = registry.allowed_for_phase(ForecastPhase.BLIND)
-        tool_ids = {tool.spec.tool_id for tool in build_research_tools(settings, specs)}
+        tool_ids = {
+            tool.spec.tool_id
+            for tool in build_research_tools(
+                settings,
+                specs,
+                provider_journal=None,
+            )
+        }
         return {"web_search", "web_fetch"} <= tool_ids
     except (OSError, ValueError):
         return False
@@ -175,7 +182,11 @@ def _tool_checks(settings: Settings) -> tuple[ReadinessCheck, ...]:
             resolve_runtime_path(settings.tools.registry_path)
         )
         specs = registry.allowed_for_phase(ForecastPhase.BLIND)
-        tools = build_research_tools(settings, specs)
+        tools = build_research_tools(
+            settings,
+            specs,
+            provider_journal=None,
+        )
     except (OSError, ValueError) as exc:
         return (ReadinessCheck("research tools", "fail", str(exc)),)
     if not tools:

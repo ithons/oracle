@@ -22,6 +22,7 @@ from oracle.llm.prompts import PromptRegistry
 from oracle.llm.provider import LLMTraceProvider, StructuredLLMClient
 from oracle.market.quarantine import assert_price_blind
 from oracle.market.schemas import ForecastQuestion
+from oracle.persistence.provider_receipts import FatalProviderJournalError
 from oracle.recommendation.schemas import MarketReveal
 
 
@@ -98,6 +99,8 @@ class StructuredLLMForecastingEngine:
                     response_model=CritiqueDraft,
                     metadata=metadata,
                 )
+            except FatalProviderJournalError:
+                raise
             except RuntimeError as exc:
                 fallback = _fallback_critique(
                     forecast,

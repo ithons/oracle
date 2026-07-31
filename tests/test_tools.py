@@ -1,16 +1,37 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
 import httpx
 import pytest
 
+from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, VisibilityPhase
 from oracle.market.kalshi_client import KalshiClient
 from oracle.market.quarantine import PriceLeakageError, assert_price_blind
+from oracle.observability.provider_receipts import (
+    ProviderAttemptIdentity,
+    ProviderAttemptReceipt,
+    ProviderAttemptStart,
+    ProviderAuthorization,
+    ProviderDispatchStatus,
+    ProviderErrorCode,
+    ProviderName,
+    ProviderOperation,
+    ProviderTerminalStatus,
+    ProviderUsageStatus,
+    RedactedProviderStartMetadata,
+    validate_provider_receipt_for_start,
+)
 from oracle.orchestration.local import DeterministicResearchEngine
 from oracle.persistence.blob_store import BlobStore
+from oracle.persistence.provider_receipts import (
+    FatalProviderJournalError,
+    ProviderDispatchAuthority,
+)
+from oracle.providers.runtime import ProviderJournalRequiredError
 from oracle.research.gathering import ResearchDocumentGatherer, ResearchGatheringError
 from oracle.research.schemas import (
     ResearchPlan,
@@ -26,6 +47,7 @@ from oracle.tools.registry import ToolPermissionError, ToolRegistry, ToolSpec
 from oracle.tools.schemas import (
     ToolCacheEntry,
     ToolCostCeilingError,
+    ToolProviderResponseError,
     ToolRequest,
     ToolResultPayload,
 )
@@ -470,6 +492,195 @@ async def test_research_gatherer_rejects_empty_live_research_without_bootstrap(
         await gatherer.gather_documents(plan)
 
 
+async def test_firecrawl_requires_journal_before_network() -> None:
+    spec = _firecrawl_search_spec()
+    sends = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sends
+        sends += 1
+        return httpx.Response(200, json=_firecrawl_search_success())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        tool = FirecrawlSearchTool(spec, api_key="test-key", client=client)
+        with pytest.raises(WebToolError, match="between 1 and 10"):
+            await tool.run(
+                _firecrawl_search_request("invalid-before-journal").model_copy(
+                    update={"parameters": {"max_results": 11}}
+                )
+            )
+        with pytest.raises(ProviderJournalRequiredError):
+            await tool.run(_firecrawl_search_request("journal-required"))
+
+    assert sends == 0
+
+
+async def test_firecrawl_reserves_before_dispatch_and_correlates_success() -> None:
+    events: list[str] = []
+    journal = RecordingProviderJournal(events=events)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        events.append("send")
+        return httpx.Response(200, json=_firecrawl_search_success())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await FirecrawlSearchTool(
+            _firecrawl_search_spec(),
+            api_key="test-key",
+            client=client,
+            provider_journal=journal,
+        ).run(_firecrawl_search_request("journalled-success"))
+
+    assert events == ["reserve", "send", "terminal"]
+    assert result.provider_attempt_id == journal.starts[0].identity.attempt_id
+    assert "provider_attempt_id" not in result.model_dump()
+    receipt = journal.receipts[0]
+    assert receipt.attempt_id == result.provider_attempt_id
+    assert receipt.terminal_status is ProviderTerminalStatus.SUCCEEDED
+    assert receipt.usage_status is ProviderUsageStatus.EXACT
+    assert receipt.observed_usage.request_count_min == 1
+    assert receipt.observed_usage.request_count_max == 1
+    assert receipt.observed_usage.firecrawl_reported_credits == 2
+    assert receipt.metadata.provider_response_id_hash is not None
+
+
+async def test_firecrawl_http_error_records_reported_spend_and_safe_code() -> None:
+    journal = RecordingProviderJournal()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                403,
+                json={"success": False, "creditsUsed": 2, "secret": "test-secret"},
+            )
+        )
+    ) as client:
+        tool = FirecrawlSearchTool(
+            _firecrawl_search_spec(),
+            api_key="test-key",
+            client=client,
+            provider_journal=journal,
+        )
+        with pytest.raises(ToolProviderResponseError) as raised:
+            await tool.run(_firecrawl_search_request("http-error"))
+
+    assert raised.value.provider_attempt_id == journal.starts[0].identity.attempt_id
+    assert "test-secret" not in str(raised.value)
+    receipt = journal.receipts[0]
+    assert receipt.terminal_status is ProviderTerminalStatus.ERROR
+    assert receipt.terminal_error_code is ProviderErrorCode.AUTHORIZATION
+    assert receipt.usage_status is ProviderUsageStatus.EXACT
+    assert receipt.observed_usage.firecrawl_reported_credits == 2
+
+
+async def test_firecrawl_transport_error_preserves_open_request_range() -> None:
+    journal = RecordingProviderJournal()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("test-secret", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        tool = FirecrawlSearchTool(
+            _firecrawl_search_spec(),
+            api_key="test-key",
+            client=client,
+            provider_journal=journal,
+        )
+        with pytest.raises(ToolProviderResponseError) as raised:
+            await tool.run(_firecrawl_search_request("transport-error"))
+
+    assert raised.value.provider_attempt_id == journal.starts[0].identity.attempt_id
+    assert "test-secret" not in str(raised.value)
+    receipt = journal.receipts[0]
+    assert receipt.terminal_error_code is ProviderErrorCode.TRANSPORT
+    assert receipt.usage_status is ProviderUsageStatus.INCOMPLETE
+    assert receipt.observed_usage.request_count_min == 0
+    assert receipt.observed_usage.request_count_max == 1
+    assert receipt.observed_usage.firecrawl_unresolved_credits_max is None
+
+
+async def test_firecrawl_cancellation_during_post_preserves_ambiguity() -> None:
+    journal = RecordingProviderJournal()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        raise asyncio.CancelledError
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        tool = FirecrawlSearchTool(
+            _firecrawl_search_spec(),
+            api_key="test-key",
+            client=client,
+            provider_journal=journal,
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await tool.run(_firecrawl_search_request("cancel-during-post"))
+
+    receipt = journal.receipts[0]
+    assert receipt.terminal_status is ProviderTerminalStatus.CANCELLED
+    assert receipt.usage_status is ProviderUsageStatus.INCOMPLETE
+    assert receipt.observed_usage.request_count_min == 0
+    assert receipt.observed_usage.request_count_max == 1
+
+
+async def test_firecrawl_cancellation_before_post_records_zero_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    journal = RecordingProviderJournal()
+
+    async def cancel_before_post(client_context: object) -> httpx.AsyncClient:
+        del client_context
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(
+        "oracle.tools.web._ManagedAsyncClient.__aenter__",
+        cancel_before_post,
+    )
+    tool = FirecrawlSearchTool(
+        _firecrawl_search_spec(),
+        api_key="test-key",
+        provider_journal=journal,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await tool.run(_firecrawl_search_request("cancel-before-post"))
+
+    receipt = journal.receipts[0]
+    assert receipt.terminal_status is ProviderTerminalStatus.CANCELLED
+    assert receipt.usage_status is ProviderUsageStatus.EXACT
+    assert receipt.observed_usage.request_count_min == 0
+    assert receipt.observed_usage.request_count_max == 0
+    assert receipt.metadata.dispatch_status is ProviderDispatchStatus.NOT_DISPATCHED
+
+
+async def test_firecrawl_terminal_write_failure_escapes_unchanged() -> None:
+    class JournalWriteError(RuntimeError, FatalProviderJournalError):
+        pass
+
+    journal = RecordingProviderJournal(append_error=JournalWriteError("disk full"))
+    sends = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sends
+        sends += 1
+        return httpx.Response(200, json=_firecrawl_search_success())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        spec = _firecrawl_search_spec()
+        tool = FirecrawlSearchTool(
+            spec,
+            api_key="test-key",
+            client=client,
+            provider_journal=journal,
+        )
+        executor = ToolExecutor(registry=ToolRegistry((spec,)), tools=(tool,))
+        with pytest.raises(JournalWriteError, match="disk full"):
+            await executor.execute(
+                _firecrawl_search_request("terminal-write-failure")
+            )
+
+    assert sends == 1
+    assert journal.receipts == []
+
+
 async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metadata() -> None:
     spec = ToolSpec(
         tool_id="web_fetch",
@@ -479,6 +690,7 @@ async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metada
         market_visible_allowed=True,
         cache_ttl_seconds=300,
     )
+    journal = RecordingProviderJournal()
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == "https://firecrawl.test/v2/scrape"
@@ -520,6 +732,7 @@ async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metada
             api_key="test-key",
             endpoint="https://firecrawl.test/v2/scrape",
             client=client,
+            provider_journal=journal,
         )
         result = await tool.run(
             ToolRequest(
@@ -551,6 +764,12 @@ async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metada
     assert result.raw_output["credits_used"] is None
     assert result.raw_output["estimated_credits"] == 1
     assert result.raw_output["credit_cost_kind"] == "estimate"
+    assert result.provider_attempt_id == journal.starts[0].identity.attempt_id
+    receipt = journal.receipts[0]
+    assert receipt.usage_status is ProviderUsageStatus.ESTIMATED
+    assert receipt.observed_usage.firecrawl_estimated_credits == 1
+    assert receipt.observed_usage.firecrawl_unresolved_credits_min == 1
+    assert receipt.observed_usage.firecrawl_unresolved_credits_max == 1
 
 
 @pytest.mark.parametrize(
@@ -584,13 +803,19 @@ async def test_firecrawl_scrape_fails_closed_on_invalid_reported_cost(
     response: dict[str, object] = {"success": True, "data": data}
     if response_credits is not None:
         response["creditsUsed"] = response_credits
+    journal = RecordingProviderJournal()
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(
             lambda request: httpx.Response(200, json=response)
         )
     ) as client:
-        tool = FirecrawlScrapeTool(spec, api_key="test-key", client=client)
+        tool = FirecrawlScrapeTool(
+            spec,
+            api_key="test-key",
+            client=client,
+            provider_journal=journal,
+        )
         with pytest.raises(error_type, match=message):
             await tool.run(
                 ToolRequest(
@@ -601,6 +826,15 @@ async def test_firecrawl_scrape_fails_closed_on_invalid_reported_cost(
                     parameters={"url": "https://example.test/report"},
                 )
             )
+
+    receipt = journal.receipts[0]
+    if response_credits == 2 and data_credits is None:
+        assert receipt.usage_status is ProviderUsageStatus.EXACT
+        assert receipt.observed_usage.firecrawl_reported_credits == 2
+    else:
+        assert receipt.usage_status is ProviderUsageStatus.INCOMPLETE
+        assert receipt.observed_usage.firecrawl_reported_credits is None
+        assert receipt.observed_usage.firecrawl_unresolved_credits_max is None
 
 
 async def test_firecrawl_search_tool_maps_price_blind_results_and_costs() -> None:
@@ -672,6 +906,7 @@ async def test_firecrawl_search_tool_maps_price_blind_results_and_costs() -> Non
             api_key="test-key",
             endpoint="https://firecrawl.test/v2/search",
             client=client,
+            provider_journal=RecordingProviderJournal(),
         ).run(
             ToolRequest(
                 request_id="search_1",
@@ -712,7 +947,12 @@ async def test_firecrawl_search_tool_rejects_invalid_contracts() -> None:
             )
         )
     ) as client:
-        tool = FirecrawlSearchTool(spec, api_key="test-key", client=client)
+        tool = FirecrawlSearchTool(
+            spec,
+            api_key="test-key",
+            client=client,
+            provider_journal=RecordingProviderJournal(),
+        )
         with pytest.raises(WebToolError, match="search id"):
             await tool.run(
                 ToolRequest(
@@ -776,9 +1016,19 @@ async def test_firecrawl_executor_preserves_reported_spend_after_rejection(
         )
     ) as client:
         tool = (
-            FirecrawlSearchTool(spec, api_key="test-key", client=client)
+            FirecrawlSearchTool(
+                spec,
+                api_key="test-key",
+                client=client,
+                provider_journal=RecordingProviderJournal(),
+            )
             if tool_id == "web_search"
-            else FirecrawlScrapeTool(spec, api_key="test-key", client=client)
+            else FirecrawlScrapeTool(
+                spec,
+                api_key="test-key",
+                client=client,
+                provider_journal=RecordingProviderJournal(),
+            )
         )
         result = await ToolExecutor(
             registry=ToolRegistry((spec,)),
@@ -828,12 +1078,18 @@ async def test_firecrawl_search_stops_on_reported_credit_overage() -> None:
         "id": "search-overage",
         "creditsUsed": 99,
     }
+    journal = RecordingProviderJournal()
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(
             lambda request: httpx.Response(200, json=response)
         )
     ) as client:
-        tool = FirecrawlSearchTool(spec, api_key="test-key", client=client)
+        tool = FirecrawlSearchTool(
+            spec,
+            api_key="test-key",
+            client=client,
+            provider_journal=journal,
+        )
         executor = ToolExecutor(registry=ToolRegistry((spec,)), tools=(tool,))
         with pytest.raises(ToolCostCeilingError, match="99 > 2") as raised:
             await executor.execute(
@@ -849,6 +1105,11 @@ async def test_firecrawl_search_stops_on_reported_credit_overage() -> None:
     assert failed_result is not None
     assert not failed_result.succeeded
     assert failed_result.payload.raw_output["credits_used"] == 99
+    assert failed_result.provider_attempt_id == journal.starts[0].identity.attempt_id
+    receipt = journal.receipts[0]
+    assert receipt.terminal_error_code is ProviderErrorCode.COST_CEILING
+    assert receipt.usage_status is ProviderUsageStatus.EXACT
+    assert receipt.observed_usage.firecrawl_reported_credits == 99
 
 
 async def test_firecrawl_scrape_rejects_blocked_final_url() -> None:
@@ -875,7 +1136,12 @@ async def test_firecrawl_scrape_rejects_blocked_final_url() -> None:
             )
         )
     ) as client:
-        tool = FirecrawlScrapeTool(spec, api_key="test-key", client=client)
+        tool = FirecrawlScrapeTool(
+            spec,
+            api_key="test-key",
+            client=client,
+            provider_journal=RecordingProviderJournal(),
+        )
         with pytest.raises(WebToolError, match="prediction-market domains"):
             await tool.run(
                 ToolRequest(
@@ -1014,6 +1280,106 @@ class FakeTool:
             ),
             raw_output={"calls": self.calls},
         )
+
+
+def _firecrawl_search_spec() -> ToolSpec:
+    return ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=0,
+    )
+
+
+def _firecrawl_search_request(request_id: str) -> ToolRequest:
+    return ToolRequest(
+        request_id=request_id,
+        tool_id="web_search",
+        phase=ForecastPhase.BLIND,
+        query="current evidence",
+    )
+
+
+def _firecrawl_search_success() -> dict[str, object]:
+    return {
+        "success": True,
+        "data": {
+            "web": [
+                {
+                    "url": "https://example.test/source",
+                    "title": "Source",
+                    "description": "Evidence.",
+                }
+            ]
+        },
+        "id": "search-test",
+        "creditsUsed": 2,
+    }
+
+
+class RecordingProviderJournal:
+    def __init__(
+        self,
+        *,
+        events: list[str] | None = None,
+        append_error: Exception | None = None,
+    ) -> None:
+        self.events = [] if events is None else events
+        self.append_error = append_error
+        self.starts: list[ProviderAttemptStart] = []
+        self.receipts: list[ProviderAttemptReceipt] = []
+
+    def reserve_vertex(self, *, logical_request_hash: str) -> ProviderDispatchAuthority:
+        del logical_request_hash
+        raise AssertionError("test journal does not support Vertex")
+
+    def reserve_firecrawl(
+        self,
+        *,
+        logical_request_hash: str,
+        operation: ProviderOperation,
+    ) -> ProviderDispatchAuthority:
+        self.events.append("reserve")
+        ordinal = len(self.starts) + 1
+        estimate = 2 if operation is ProviderOperation.SEARCH else 1
+        tool_id = "web_search" if operation is ProviderOperation.SEARCH else "web_fetch"
+        timestamp = utc_now()
+        start = ProviderAttemptStart(
+            identity=ProviderAttemptIdentity.from_idempotency_key(
+                f"test-firecrawl:{ordinal}:{logical_request_hash}"
+            ),
+            owner_operation_id="op_test_firecrawl",
+            run_id="run_test_firecrawl",
+            provider=ProviderName.FIRECRAWL,
+            model=None,
+            provider_operation=operation,
+            authorization=ProviderAuthorization(
+                scope_hash="a" * 64,
+                request_limit=1,
+                firecrawl_credit_estimate=estimate,
+                firecrawl_credit_limit=estimate,
+            ),
+            authorized_at=timestamp,
+            started_at=timestamp,
+            recorded_at=timestamp,
+            metadata=RedactedProviderStartMetadata(tool_id=tool_id),
+        )
+        self.starts.append(start)
+        return ProviderDispatchAuthority(start=start)
+
+    def append_terminal(self, receipt: ProviderAttemptReceipt) -> None:
+        self.events.append("terminal")
+        start = next(
+            start
+            for start in self.starts
+            if start.identity.attempt_id == receipt.attempt_id
+        )
+        validate_provider_receipt_for_start(start, receipt)
+        if self.append_error is not None:
+            raise self.append_error
+        self.receipts.append(receipt)
 
 
 class FailingTool:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -21,8 +22,22 @@ from oracle.config import (
     LLMSettings,
 )
 from oracle.core.hashing import sha256_bytes, sha256_json
+from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
 from oracle.llm.provider import LLMCallRecord
+from oracle.observability.provider_receipts import (
+    ProviderAttemptReceipt,
+    ProviderAttemptStart,
+    ProviderErrorCode,
+    ProviderFinishReason,
+    ProviderObservedUsage,
+    ProviderTerminalStatus,
+    ProviderUsageStatus,
+    RedactedProviderTerminalMetadata,
+    provider_attempt_start_hash,
+)
+from oracle.persistence.provider_receipts import FatalProviderJournalError
+from oracle.providers.runtime import ProviderAttemptJournal, require_provider_journal
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -74,10 +89,39 @@ class GeminiClientError(RuntimeError):
         *,
         retry_count: int = 0,
         provider_request_count: int = 0,
+        provider_error_code: ProviderErrorCode = ProviderErrorCode.INTERNAL,
+        http_status: int | None = None,
     ) -> None:
         super().__init__(message)
         self.retry_count = retry_count
         self.provider_request_count = provider_request_count
+        self.provider_error_code = provider_error_code
+        self.http_status = http_status
+
+
+@dataclass(slots=True)
+class _RequestObservation:
+    dispatched: int = 0
+    responses: int = 0
+    last_http_status: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _GeminiUsage:
+    prompt: int
+    thought: int
+    output: int
+    total: int
+    cache: int
+    tool: int
+
+
+@dataclass(frozen=True, slots=True)
+class _GeminiResponseFacts:
+    finish_reason: ProviderFinishReason
+    response_id_hash: str
+    model_version: str
+    usage: _GeminiUsage
 
 
 class AccessTokenProvider:
@@ -442,6 +486,7 @@ class VertexGeminiStructuredClient:
         retry_base_delay_seconds: float = 0.5,
         token_provider: AccessTokenProvider | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        provider_journal: ProviderAttemptJournal | None = None,
     ) -> None:
         if not project.strip():
             raise GeminiClientError(
@@ -459,6 +504,12 @@ class VertexGeminiStructuredClient:
         self._retry_base_delay_seconds = max(0.0, retry_base_delay_seconds)
         self._token_provider = token_provider or GCloudADCAccessTokenProvider()
         self._transport = transport
+        self._provider_journal = provider_journal
+        # MockTransport cannot reach Vertex and keeps protocol unit tests isolated.
+        self._allow_unjournaled_mock_transport = isinstance(
+            transport,
+            httpx.MockTransport,
+        )
         self._llm_call_records: list[LLMCallRecord] = []
 
     @property
@@ -472,6 +523,7 @@ class VertexGeminiStructuredClient:
         *,
         token_provider: AccessTokenProvider | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        provider_journal: ProviderAttemptJournal | None = None,
     ) -> VertexGeminiStructuredClient:
         project = vertex_project_from_settings(settings)
         if project is None:
@@ -487,6 +539,7 @@ class VertexGeminiStructuredClient:
             retry_base_delay_seconds=settings.retry_base_delay_seconds,
             token_provider=token_provider,
             transport=transport,
+            provider_journal=provider_journal,
         )
 
     async def complete_schema(
@@ -519,7 +572,17 @@ class VertexGeminiStructuredClient:
         token_output: int | None = None
         retry_count = 0
         provider_request_count = 0
+        attempt_start: ProviderAttemptStart | None = None
+        provider_facts: _GeminiResponseFacts | None = None
+        observation = _RequestObservation()
         try:
+            if self._provider_journal is not None:
+                authority = self._provider_journal.reserve_vertex(
+                    logical_request_hash=input_hash,
+                )
+                attempt_start = authority.start
+            elif not self._allow_unjournaled_mock_transport:
+                require_provider_journal(None)
             token = await self._token_provider.token()
             headers = {"Authorization": f"Bearer {token}"}
             if self._quota_project is not None:
@@ -530,36 +593,118 @@ class VertexGeminiStructuredClient:
                 payload=payload,
                 prompt_name=prompt_name,
                 prompt_version=prompt_version,
+                observation=observation,
             )
-            provider_request_count = retry_count + 1
+            provider_request_count = observation.dispatched
 
             try:
                 response_payload = response.json()
             except json.JSONDecodeError as exc:
-                raise GeminiClientError("Vertex Gemini response was not valid JSON") from exc
+                raise GeminiClientError(
+                    "Vertex Gemini response was not valid JSON",
+                    retry_count=retry_count,
+                    provider_request_count=provider_request_count,
+                    provider_error_code=ProviderErrorCode.INVALID_RESPONSE,
+                    http_status=response.status_code,
+                ) from exc
             output_hash = sha256_json(response_payload)
             token_input, token_output = _usage_counts(response_payload)
+            if attempt_start is not None:
+                provider_facts = _gemini_response_facts(response_payload)
+                if provider_facts.finish_reason is not ProviderFinishReason.STOP:
+                    raise GeminiClientError(
+                        "Vertex Gemini response did not finish normally",
+                        retry_count=retry_count,
+                        provider_request_count=provider_request_count,
+                        provider_error_code=ProviderErrorCode.INVALID_RESPONSE,
+                        http_status=response.status_code,
+                    )
             text = _extract_text(response_payload)
             try:
                 parsed = json.loads(text)
             except json.JSONDecodeError as exc:
                 raise GeminiClientError(
-                    f"Vertex Gemini returned invalid JSON for {prompt_name}@{prompt_version}"
+                    f"Vertex Gemini returned invalid JSON for {prompt_name}@{prompt_version}",
+                    retry_count=retry_count,
+                    provider_request_count=provider_request_count,
+                    provider_error_code=ProviderErrorCode.INVALID_RESPONSE,
+                    http_status=response.status_code,
                 ) from exc
             try:
                 result = response_model.model_validate(parsed)
             except ValidationError as exc:
                 raise GeminiClientError(
                     f"Vertex Gemini JSON did not match {response_model.__name__} for "
-                    f"{prompt_name}@{prompt_version}: {_validation_error_summary(exc)}"
+                    f"{prompt_name}@{prompt_version}: {_validation_error_summary(exc)}",
+                    retry_count=retry_count,
+                    provider_request_count=provider_request_count,
+                    provider_error_code=ProviderErrorCode.INVALID_RESPONSE,
+                    http_status=response.status_code,
                 ) from exc
+            if attempt_start is not None:
+                require_provider_journal(self._provider_journal).append_terminal(
+                    _vertex_terminal_receipt(
+                        attempt_start,
+                        terminal_status=ProviderTerminalStatus.SUCCEEDED,
+                        observation=observation,
+                        response_facts=provider_facts,
+                    )
+                )
+        except asyncio.CancelledError as exc:
+            retry_count = max(0, observation.dispatched - 1)
+            provider_request_count = observation.dispatched
+            self._record_call(
+                provider_attempt_id=_attempt_id(attempt_start),
+                prompt_name=prompt_name,
+                prompt_version=prompt_version,
+                input_hash=input_hash,
+                output_hash=output_hash,
+                latency_ms=_elapsed_ms(started_monotonic),
+                token_input=token_input,
+                token_output=token_output,
+                retry_count=retry_count,
+                provider_request_count=provider_request_count,
+                status="failed",
+                error_type=type(exc).__name__,
+                error_message="Vertex Gemini request was cancelled",
+                metadata=call_metadata,
+            )
+            if attempt_start is not None:
+                require_provider_journal(self._provider_journal).append_terminal(
+                    _vertex_terminal_receipt(
+                        attempt_start,
+                        terminal_status=ProviderTerminalStatus.CANCELLED,
+                        observation=observation,
+                    )
+                )
+            raise
+        except FatalProviderJournalError as exc:
+            self._record_call(
+                provider_attempt_id=_attempt_id(attempt_start),
+                prompt_name=prompt_name,
+                prompt_version=prompt_version,
+                input_hash=input_hash,
+                output_hash=output_hash,
+                latency_ms=_elapsed_ms(started_monotonic),
+                token_input=token_input,
+                token_output=token_output,
+                retry_count=max(0, observation.dispatched - 1),
+                provider_request_count=observation.dispatched,
+                status="failed",
+                error_type=type(exc).__name__,
+                error_message="provider journal rejected Gemini execution",
+                metadata=call_metadata,
+            )
+            raise
         except Exception as exc:
             retry_count = max(retry_count, getattr(exc, "retry_count", 0))
             provider_request_count = max(
                 provider_request_count,
+                observation.dispatched,
                 getattr(exc, "provider_request_count", 0),
             )
             self._record_call(
+                provider_attempt_id=_attempt_id(attempt_start),
                 prompt_name=prompt_name,
                 prompt_version=prompt_version,
                 input_hash=input_hash,
@@ -574,8 +719,20 @@ class VertexGeminiStructuredClient:
                 error_message=str(exc),
                 metadata=call_metadata,
             )
+            if attempt_start is not None:
+                require_provider_journal(self._provider_journal).append_terminal(
+                    _vertex_terminal_receipt(
+                        attempt_start,
+                        terminal_status=ProviderTerminalStatus.ERROR,
+                        observation=observation,
+                        response_facts=provider_facts,
+                        error_code=_provider_error_code(exc),
+                        http_status=_provider_http_status(exc),
+                    )
+                )
             raise
         self._record_call(
+            provider_attempt_id=_attempt_id(attempt_start),
             prompt_name=prompt_name,
             prompt_version=prompt_version,
             input_hash=input_hash,
@@ -593,6 +750,7 @@ class VertexGeminiStructuredClient:
     def _record_call(
         self,
         *,
+        provider_attempt_id: str | None,
         prompt_name: str,
         prompt_version: str,
         input_hash: str,
@@ -610,6 +768,7 @@ class VertexGeminiStructuredClient:
         self._llm_call_records.append(
             LLMCallRecord(
                 sequence=len(self._llm_call_records) + 1,
+                provider_attempt_id=provider_attempt_id,
                 prompt_name=prompt_name,
                 prompt_version=prompt_version,
                 provider="vertex-gemini",
@@ -656,6 +815,7 @@ class VertexGeminiStructuredClient:
         payload: JsonValue,
         prompt_name: str,
         prompt_version: str,
+        observation: _RequestObservation,
     ) -> tuple[httpx.Response, int]:
         attempts = self._max_retries + 1
         async with httpx.AsyncClient(
@@ -665,18 +825,24 @@ class VertexGeminiStructuredClient:
         ) as client:
             for attempt_index in range(attempts):
                 try:
+                    observation.dispatched += 1
                     response = await client.post(url, headers=headers, json=payload)
+                    observation.responses += 1
+                    observation.last_http_status = response.status_code
                     response.raise_for_status()
                     return response, attempt_index
                 except httpx.HTTPStatusError as exc:
                     exhausted = attempt_index >= attempts - 1
                     if not _retryable_status(exc.response.status_code) or exhausted:
-                        detail = _http_error_detail(exc.response)
                         raise GeminiClientError(
                             f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
-                            f"HTTP {exc.response.status_code}{detail}",
+                            f"HTTP {exc.response.status_code}",
                             retry_count=attempt_index,
                             provider_request_count=attempt_index + 1,
+                            provider_error_code=_http_provider_error_code(
+                                exc.response.status_code
+                            ),
+                            http_status=exc.response.status_code,
                         ) from exc
                     await self._retry_delay(attempt_index)
                 except httpx.HTTPError as exc:
@@ -686,6 +852,7 @@ class VertexGeminiStructuredClient:
                             f"{_http_exception_detail(exc)}",
                             retry_count=attempt_index,
                             provider_request_count=attempt_index + 1,
+                            provider_error_code=ProviderErrorCode.TRANSPORT,
                         ) from exc
                     await self._retry_delay(attempt_index)
         raise GeminiClientError(
@@ -806,6 +973,199 @@ def _usage_counts(payload: JsonValue) -> tuple[int | None, int | None]:
     )
 
 
+def _gemini_response_facts(payload: JsonValue) -> _GeminiResponseFacts:
+    if not isinstance(payload, dict):
+        raise _invalid_response("Vertex Gemini response was not an object")
+    response_id = _required_provider_text(payload.get("responseId"), "responseId")
+    model_version = _required_provider_text(
+        payload.get("modelVersion"),
+        "modelVersion",
+    )
+    if len(model_version) > 128 or any(
+        character
+        not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/-"
+        for character in model_version
+    ):
+        raise _invalid_response("Vertex Gemini modelVersion was invalid")
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        raise _invalid_response("Vertex Gemini response had no candidate")
+    candidate = candidates[0]
+    if not isinstance(candidate, dict):
+        raise _invalid_response("Vertex Gemini candidate was not an object")
+    raw_finish_reason = _required_provider_text(
+        candidate.get("finishReason"),
+        "finishReason",
+    )
+    usage_payload = payload.get("usageMetadata")
+    if not isinstance(usage_payload, dict):
+        raise _invalid_response("Vertex Gemini response had no usageMetadata")
+    prompt = _required_usage_count(usage_payload, "promptTokenCount")
+    output = _required_usage_count(usage_payload, "candidatesTokenCount")
+    total = _required_usage_count(usage_payload, "totalTokenCount")
+    thought = _optional_usage_count(usage_payload, "thoughtsTokenCount")
+    cache = _optional_usage_count(usage_payload, "cachedContentTokenCount")
+    tool = _optional_usage_count(usage_payload, "toolUsePromptTokenCount")
+    if total != prompt + thought + output + tool:
+        raise _invalid_response(
+            "Vertex Gemini totalTokenCount did not match its billable components"
+        )
+    return _GeminiResponseFacts(
+        finish_reason=_provider_finish_reason(raw_finish_reason),
+        response_id_hash=sha256_json({"provider_response_id": response_id}),
+        model_version=model_version,
+        usage=_GeminiUsage(
+            prompt=prompt,
+            thought=thought,
+            output=output,
+            total=total,
+            cache=cache,
+            tool=tool,
+        ),
+    )
+
+
+def _vertex_terminal_receipt(
+    start: ProviderAttemptStart,
+    *,
+    terminal_status: ProviderTerminalStatus,
+    observation: _RequestObservation,
+    response_facts: _GeminiResponseFacts | None = None,
+    error_code: ProviderErrorCode | None = None,
+    http_status: int | None = None,
+) -> ProviderAttemptReceipt:
+    if terminal_status is ProviderTerminalStatus.SUCCEEDED and response_facts is None:
+        raise ValueError("successful Gemini receipt requires response facts")
+    exact_usage = (
+        response_facts is not None
+        and observation.dispatched == 1
+        and observation.responses == 1
+    )
+    prompt_tokens: int | None = None
+    thought_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    cache_tokens: int | None = None
+    tool_tokens: int | None = None
+    if exact_usage and response_facts is not None:
+        prompt_tokens = response_facts.usage.prompt
+        thought_tokens = response_facts.usage.thought
+        output_tokens = response_facts.usage.output
+        total_tokens = response_facts.usage.total
+        cache_tokens = response_facts.usage.cache
+        tool_tokens = response_facts.usage.tool
+    usage = ProviderObservedUsage(
+        request_count_min=observation.responses,
+        request_count_max=observation.dispatched,
+        gemini_prompt_tokens=prompt_tokens,
+        gemini_thought_tokens=thought_tokens,
+        gemini_output_tokens=output_tokens,
+        gemini_total_tokens=total_tokens,
+        gemini_cache_tokens=cache_tokens,
+        gemini_tool_tokens=tool_tokens,
+    )
+    timestamp = utc_now()
+    return ProviderAttemptReceipt(
+        attempt_id=start.identity.attempt_id,
+        start_hash=provider_attempt_start_hash(start),
+        authorization_scope_hash=start.authorization.scope_hash,
+        terminal_status=terminal_status,
+        usage_status=(
+            ProviderUsageStatus.EXACT
+            if exact_usage
+            else ProviderUsageStatus.INCOMPLETE
+        ),
+        observed_usage=usage,
+        finished_at=timestamp,
+        recorded_at=timestamp,
+        terminal_error_code=(
+            error_code
+            if terminal_status is ProviderTerminalStatus.ERROR
+            else None
+        ),
+        metadata=RedactedProviderTerminalMetadata(
+            http_status=http_status or observation.last_http_status,
+            retry_count=max(0, observation.dispatched - 1),
+            finish_reason=(
+                response_facts.finish_reason if response_facts is not None else None
+            ),
+            provider_response_id_hash=(
+                response_facts.response_id_hash if response_facts is not None else None
+            ),
+            provider_model_version=(
+                response_facts.model_version if response_facts is not None else None
+            ),
+        ),
+    )
+
+
+def _required_provider_text(value: object, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise _invalid_response(f"Vertex Gemini {field_name} was missing")
+    return value.strip()
+
+
+def _required_usage_count(payload: dict[str, JsonValue], key: str) -> int:
+    value = _non_negative_int(payload.get(key))
+    if value is None:
+        raise _invalid_response(f"Vertex Gemini {key} was missing or invalid")
+    return value
+
+
+def _optional_usage_count(payload: dict[str, JsonValue], key: str) -> int:
+    if key not in payload:
+        return 0
+    value = _non_negative_int(payload.get(key))
+    if value is None:
+        raise _invalid_response(f"Vertex Gemini {key} was invalid")
+    return value
+
+
+def _provider_finish_reason(value: str) -> ProviderFinishReason:
+    mapping = {
+        "STOP": ProviderFinishReason.STOP,
+        "MAX_TOKENS": ProviderFinishReason.MAX_TOKENS,
+        "SAFETY": ProviderFinishReason.SAFETY,
+        "RECITATION": ProviderFinishReason.RECITATION,
+        "BLOCKLIST": ProviderFinishReason.BLOCKLIST,
+        "PROHIBITED_CONTENT": ProviderFinishReason.PROHIBITED_CONTENT,
+        "SPII": ProviderFinishReason.SENSITIVE_INFORMATION,
+        "MALFORMED_FUNCTION_CALL": ProviderFinishReason.MALFORMED_FUNCTION_CALL,
+    }
+    return mapping.get(value.upper(), ProviderFinishReason.OTHER)
+
+
+def _invalid_response(message: str) -> GeminiClientError:
+    return GeminiClientError(
+        message,
+        provider_error_code=ProviderErrorCode.INVALID_RESPONSE,
+    )
+
+
+def _attempt_id(start: ProviderAttemptStart | None) -> str | None:
+    return start.identity.attempt_id if start is not None else None
+
+
+def _provider_error_code(error: Exception) -> ProviderErrorCode:
+    if isinstance(error, GeminiClientError):
+        return error.provider_error_code
+    return ProviderErrorCode.INTERNAL
+
+
+def _provider_http_status(error: Exception) -> int | None:
+    return error.http_status if isinstance(error, GeminiClientError) else None
+
+
+def _http_provider_error_code(status_code: int) -> ProviderErrorCode:
+    if status_code == 401:
+        return ProviderErrorCode.AUTHENTICATION
+    if status_code == 403:
+        return ProviderErrorCode.AUTHORIZATION
+    if status_code == 429:
+        return ProviderErrorCode.RATE_LIMIT
+    return ProviderErrorCode.HTTP
+
+
 def _non_negative_int(value: JsonValue) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
@@ -814,18 +1174,6 @@ def _non_negative_int(value: JsonValue) -> int | None:
 
 def _elapsed_ms(started_monotonic: float) -> int:
     return max(0, round((monotonic() - started_monotonic) * 1000))
-
-
-def _http_error_detail(response: httpx.Response) -> str:
-    try:
-        payload = response.json()
-    except json.JSONDecodeError:
-        text = response.text.strip()
-        return f": {text[:500]}" if text else ""
-    message = _google_error_message(payload)
-    if message is not None:
-        return f": {message[:500]}"
-    return f": {json.dumps(payload, sort_keys=True)[:500]}"
 
 
 def _retryable_status(status_code: int) -> bool:
@@ -848,18 +1196,6 @@ def _validation_error_summary(error: ValidationError) -> str:
         f"{'.'.join(str(part) for part in issue['loc']) or '<root>'}: {issue['msg']}"
         for issue in error.errors()[:5]
     )
-
-
-def _google_error_message(payload: object) -> str | None:
-    if not isinstance(payload, dict):
-        return None
-    error = payload.get("error")
-    if not isinstance(error, dict):
-        return None
-    message = error.get("message")
-    if isinstance(message, str) and message.strip():
-        return message.strip()
-    return None
 
 
 def _texts_from_interaction_steps(steps: list[JsonValue]) -> list[str]:

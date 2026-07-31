@@ -1,14 +1,31 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+from collections.abc import Callable
+from datetime import datetime
 from types import TracebackType
 from urllib.parse import urlparse
 
 import httpx
 
+from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
 from oracle.market.quarantine import PriceLeakageError, assert_price_blind
+from oracle.observability.provider_receipts import (
+    ProviderAttemptReceipt,
+    ProviderAttemptStart,
+    ProviderErrorCode,
+    ProviderObservedUsage,
+    ProviderOperation,
+    ProviderTerminalStatus,
+    ProviderUsageStatus,
+    RedactedProviderTerminalMetadata,
+    build_firecrawl_zero_dispatch_cancellation_receipt,
+    provider_attempt_start_hash,
+)
+from oracle.providers.runtime import ProviderAttemptJournal, require_provider_journal
 from oracle.research.source_cache import SourceDocument
 from oracle.tools.registry import ToolSpec
 from oracle.tools.schemas import (
@@ -53,12 +70,14 @@ class FirecrawlSearchTool:
         endpoint: str = FIRECRAWL_SEARCH_ENDPOINT,
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 20.0,
+        provider_journal: ProviderAttemptJournal | None = None,
     ) -> None:
         self.spec = spec
         self._api_key = _required_api_key(api_key)
         self._endpoint = endpoint
         self._client = client
         self._timeout_seconds = timeout_seconds
+        self._provider_journal = provider_journal
 
     async def run(self, request: ToolRequest) -> ToolResultPayload:
         query = _search_query(request.query)
@@ -73,48 +92,24 @@ class FirecrawlSearchTool:
             "excludeDomains": list(_PREDICTION_MARKET_DOMAINS),
             "timeout": _FIRECRAWL_SERVER_TIMEOUT_MS,
         }
-        async with _client_context(self._client, timeout_seconds=self._timeout_seconds) as client:
-            response = await client.post(
-                self._endpoint,
-                json=body,
-                headers=_authorization_headers(self._api_key),
-            )
-        payload = _firecrawl_payload(
-            response,
-            operation="search",
+        journal = require_provider_journal(self._provider_journal)
+        return await _run_firecrawl(
+            journal=journal,
+            provider_operation=ProviderOperation.SEARCH,
+            body=body,
+            endpoint=self._endpoint,
+            api_key=self._api_key,
+            client=self._client,
+            timeout_seconds=self._timeout_seconds,
             estimated_credits=FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
-        )
-        credits_hint = _reported_credit_hint(payload)
-        _raise_if_credit_ceiling_exceeded(
-            operation="search",
-            credits_used=credits_hint,
-            estimated_credits=FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
-        )
-        try:
-            return _search_result_from_payload(
+            credit_hint=lambda payload: _reported_credit_hint(payload),
+            transform=lambda response, payload: _search_result_from_payload(
                 response=response,
                 payload=payload,
                 limit=limit,
                 endpoint=self._endpoint,
-            )
-        except ToolProviderResponseError:
-            raise
-        except WebToolError as exc:
-            raise FirecrawlResponseError(
-                str(exc),
-                provider="firecrawl",
-                operation="search",
-                credits_used=credits_hint,
-                estimated_credits=FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
-            ) from exc
-        except Exception as exc:
-            raise FirecrawlResponseError(
-                "Firecrawl search response could not be safely processed",
-                provider="firecrawl",
-                operation="search",
-                credits_used=credits_hint,
-                estimated_credits=FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
-            ) from exc
+            ),
+        )
 
 
 class FirecrawlScrapeTool:
@@ -126,12 +121,14 @@ class FirecrawlScrapeTool:
         endpoint: str = FIRECRAWL_SCRAPE_ENDPOINT,
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 20.0,
+        provider_journal: ProviderAttemptJournal | None = None,
     ) -> None:
         self.spec = spec
         self._api_key = _required_api_key(api_key)
         self._endpoint = endpoint
         self._client = client
         self._timeout_seconds = timeout_seconds
+        self._provider_journal = provider_journal
 
     async def run(self, request: ToolRequest) -> ToolResultPayload:
         source_url = _targeted_scrape_url(request)
@@ -147,51 +144,361 @@ class FirecrawlScrapeTool:
             "parsers": [],
             "storeInCache": True,
         }
-        async with _client_context(self._client, timeout_seconds=self._timeout_seconds) as client:
-            response = await client.post(
-                self._endpoint,
-                json=body,
-                headers=_authorization_headers(self._api_key),
-            )
-        payload = _firecrawl_payload(
-            response,
-            operation="scrape",
+        journal = require_provider_journal(self._provider_journal)
+        return await _run_firecrawl(
+            journal=journal,
+            provider_operation=ProviderOperation.SCRAPE,
+            body=body,
+            endpoint=self._endpoint,
+            api_key=self._api_key,
+            client=self._client,
+            timeout_seconds=self._timeout_seconds,
             estimated_credits=FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
-        )
-        credits_hint = _reported_credit_hint(
-            payload,
-            _optional_object(payload.get("data")),
-        )
-        _raise_if_credit_ceiling_exceeded(
-            operation="scrape",
-            credits_used=credits_hint,
-            estimated_credits=FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
-        )
-        try:
-            return _scrape_result_from_payload(
+            credit_hint=lambda payload: _reported_credit_hint(
+                payload,
+                _optional_object(payload.get("data")),
+            ),
+            transform=lambda response, payload: _scrape_result_from_payload(
                 response=response,
                 payload=payload,
                 source_url=source_url,
                 endpoint=self._endpoint,
+            ),
+        )
+
+
+async def _run_firecrawl(
+    *,
+    journal: ProviderAttemptJournal,
+    provider_operation: ProviderOperation,
+    body: dict[str, JsonValue],
+    endpoint: str,
+    api_key: str,
+    client: httpx.AsyncClient | None,
+    timeout_seconds: float,
+    estimated_credits: int,
+    credit_hint: Callable[[dict[object, object]], int | None],
+    transform: Callable[
+        [httpx.Response, dict[object, object]],
+        ToolResultPayload,
+    ],
+) -> ToolResultPayload:
+    operation = provider_operation.value
+    logical_request: JsonValue = {
+        "provider": "firecrawl",
+        "operation": operation,
+        "request": body,
+    }
+    authority = journal.reserve_firecrawl(
+        logical_request_hash=sha256_json(logical_request),
+        operation=provider_operation,
+    )
+    start = authority.start
+    attempt_id = start.identity.attempt_id
+    response: httpx.Response | None = None
+    reported_credits: int | None = None
+    dispatch_started = False
+    credit_signal_incomplete = True
+
+    try:
+        async with _client_context(client, timeout_seconds=timeout_seconds) as active_client:
+            dispatch_started = True
+            response = await active_client.post(
+                endpoint,
+                json=body,
+                headers=_authorization_headers(api_key),
             )
-        except ToolProviderResponseError:
-            raise
-        except WebToolError as exc:
-            raise FirecrawlResponseError(
+        payload = _firecrawl_payload(
+            response,
+            operation=operation,
+            estimated_credits=estimated_credits,
+        )
+        credit_signal_incomplete = _credit_signal_is_incomplete(
+            payload,
+            operation=provider_operation,
+        )
+        reported_credits = credit_hint(payload)
+        _raise_if_credit_ceiling_exceeded(
+            operation=operation,
+            credits_used=reported_credits,
+            estimated_credits=estimated_credits,
+        )
+        result = transform(response, payload)
+    except asyncio.CancelledError:
+        receipt = _firecrawl_cancellation_receipt(
+            start,
+            response=response,
+            dispatch_started=dispatch_started,
+            estimated_credits=estimated_credits,
+        )
+        journal.append_terminal(receipt)
+        raise
+    except Exception as exc:
+        error, error_code = _safe_firecrawl_error(
+            exc,
+            operation=operation,
+            attempt_id=attempt_id,
+            response=response,
+            reported_credits=reported_credits,
+            estimated_credits=estimated_credits,
+        )
+        receipt = _firecrawl_error_receipt(
+            start,
+            response=response,
+            reported_credits=error.credits_used,
+            estimated_credits=estimated_credits,
+            error_code=error_code,
+            credit_signal_incomplete=credit_signal_incomplete,
+        )
+        journal.append_terminal(receipt)
+        raise error from exc
+
+    result_credits = _optional_nonnegative_int(result.raw_output.get("credits_used"))
+    receipt = _firecrawl_response_receipt(
+        start,
+        terminal_status=ProviderTerminalStatus.SUCCEEDED,
+        response=response,
+        reported_credits=result_credits,
+        estimated_credits=estimated_credits,
+        provider_response_id_hash=_provider_response_id_hash(result),
+    )
+    journal.append_terminal(receipt)
+    return result.model_copy(update={"provider_attempt_id": attempt_id})
+
+
+def _firecrawl_cancellation_receipt(
+    start: ProviderAttemptStart,
+    *,
+    response: httpx.Response | None,
+    dispatch_started: bool,
+    estimated_credits: int,
+) -> ProviderAttemptReceipt:
+    timestamp = _provider_terminal_timestamp(start)
+    if not dispatch_started:
+        return build_firecrawl_zero_dispatch_cancellation_receipt(
+            start,
+            cancelled_at=timestamp,
+        )
+    if response is not None:
+        return _firecrawl_response_receipt(
+            start,
+            terminal_status=ProviderTerminalStatus.CANCELLED,
+            response=response,
+            reported_credits=None,
+            estimated_credits=estimated_credits,
+        )
+    return ProviderAttemptReceipt(
+        attempt_id=start.identity.attempt_id,
+        start_hash=provider_attempt_start_hash(start),
+        authorization_scope_hash=start.authorization.scope_hash,
+        terminal_status=ProviderTerminalStatus.CANCELLED,
+        usage_status=ProviderUsageStatus.INCOMPLETE,
+        observed_usage=ProviderObservedUsage(
+            request_count_min=0,
+            request_count_max=1,
+            firecrawl_estimated_credits=estimated_credits,
+            firecrawl_unresolved_credits_min=0,
+            firecrawl_unresolved_credits_max=None,
+        ),
+        finished_at=timestamp,
+        recorded_at=timestamp,
+    )
+
+
+def _firecrawl_error_receipt(
+    start: ProviderAttemptStart,
+    *,
+    response: httpx.Response | None,
+    reported_credits: int | None,
+    estimated_credits: int,
+    error_code: ProviderErrorCode,
+    credit_signal_incomplete: bool,
+) -> ProviderAttemptReceipt:
+    if response is not None:
+        return _firecrawl_response_receipt(
+            start,
+            terminal_status=ProviderTerminalStatus.ERROR,
+            response=response,
+            reported_credits=reported_credits,
+            estimated_credits=estimated_credits,
+            error_code=error_code,
+            credit_signal_incomplete=credit_signal_incomplete,
+        )
+    timestamp = _provider_terminal_timestamp(start)
+    return ProviderAttemptReceipt(
+        attempt_id=start.identity.attempt_id,
+        start_hash=provider_attempt_start_hash(start),
+        authorization_scope_hash=start.authorization.scope_hash,
+        terminal_status=ProviderTerminalStatus.ERROR,
+        usage_status=ProviderUsageStatus.INCOMPLETE,
+        observed_usage=ProviderObservedUsage(
+            request_count_min=0,
+            request_count_max=1,
+            firecrawl_estimated_credits=estimated_credits,
+            firecrawl_unresolved_credits_min=0,
+            firecrawl_unresolved_credits_max=None,
+        ),
+        finished_at=timestamp,
+        recorded_at=timestamp,
+        terminal_error_code=error_code,
+    )
+
+
+def _firecrawl_response_receipt(
+    start: ProviderAttemptStart,
+    *,
+    terminal_status: ProviderTerminalStatus,
+    response: httpx.Response,
+    reported_credits: int | None,
+    estimated_credits: int,
+    error_code: ProviderErrorCode | None = None,
+    provider_response_id_hash: str | None = None,
+    credit_signal_incomplete: bool = False,
+) -> ProviderAttemptReceipt:
+    if credit_signal_incomplete:
+        usage_status = ProviderUsageStatus.INCOMPLETE
+        usage = ProviderObservedUsage(
+            request_count_min=1,
+            request_count_max=1,
+            firecrawl_estimated_credits=estimated_credits,
+            firecrawl_unresolved_credits_min=0,
+            firecrawl_unresolved_credits_max=None,
+        )
+    elif reported_credits is None:
+        usage_status = ProviderUsageStatus.ESTIMATED
+        usage = ProviderObservedUsage(
+            request_count_min=1,
+            request_count_max=1,
+            firecrawl_estimated_credits=estimated_credits,
+            firecrawl_unresolved_credits_min=estimated_credits,
+            firecrawl_unresolved_credits_max=estimated_credits,
+        )
+    else:
+        usage_status = ProviderUsageStatus.EXACT
+        usage = ProviderObservedUsage(
+            request_count_min=1,
+            request_count_max=1,
+            firecrawl_reported_credits=reported_credits,
+            firecrawl_unresolved_credits_min=0,
+            firecrawl_unresolved_credits_max=0,
+        )
+    timestamp = _provider_terminal_timestamp(start)
+    return ProviderAttemptReceipt(
+        attempt_id=start.identity.attempt_id,
+        start_hash=provider_attempt_start_hash(start),
+        authorization_scope_hash=start.authorization.scope_hash,
+        terminal_status=terminal_status,
+        usage_status=usage_status,
+        observed_usage=usage,
+        finished_at=timestamp,
+        recorded_at=timestamp,
+        terminal_error_code=error_code,
+        metadata=RedactedProviderTerminalMetadata(
+            http_status=response.status_code,
+            provider_response_id_hash=provider_response_id_hash,
+        ),
+    )
+
+
+def _credit_signal_is_incomplete(
+    payload: dict[object, object],
+    *,
+    operation: ProviderOperation,
+) -> bool:
+    if operation is ProviderOperation.SEARCH:
+        return _optional_nonnegative_int(payload.get("creditsUsed")) is None
+    data = _optional_object(payload.get("data"))
+    observed = [
+        source.get("creditsUsed")
+        for source in (payload, data)
+        if "creditsUsed" in source
+    ]
+    if not observed:
+        return False
+    parsed = [_optional_nonnegative_int(value) for value in observed]
+    return any(value is None for value in parsed) or len(set(parsed)) != 1
+
+
+def _provider_terminal_timestamp(start: ProviderAttemptStart) -> datetime:
+    return max(utc_now(), start.recorded_at)
+
+
+def _provider_response_id_hash(result: ToolResultPayload) -> str | None:
+    response_id = result.raw_output.get("search_id")
+    if not isinstance(response_id, str) or not response_id:
+        return None
+    return sha256_json({"provider": "firecrawl", "response_id": response_id})
+
+
+def _safe_firecrawl_error(
+    exc: Exception,
+    *,
+    operation: str,
+    attempt_id: str,
+    response: httpx.Response | None,
+    reported_credits: int | None,
+    estimated_credits: int,
+) -> tuple[ToolProviderResponseError, ProviderErrorCode]:
+    if isinstance(exc, ToolCostCeilingError):
+        return (
+            ToolCostCeilingError(
                 str(exc),
                 provider="firecrawl",
-                operation="scrape",
-                credits_used=credits_hint,
-                estimated_credits=FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
-            ) from exc
-        except Exception as exc:
-            raise FirecrawlResponseError(
-                "Firecrawl scrape response could not be safely processed",
-                provider="firecrawl",
-                operation="scrape",
-                credits_used=credits_hint,
-                estimated_credits=FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
-            ) from exc
+                operation=operation,
+                credits_used=exc.credits_used,
+                estimated_credits=estimated_credits,
+                provider_attempt_id=attempt_id,
+            ),
+            ProviderErrorCode.COST_CEILING,
+        )
+
+    credits_used = (
+        exc.credits_used
+        if isinstance(exc, ToolProviderResponseError)
+        else reported_credits
+    )
+    if isinstance(exc, httpx.HTTPError):
+        message = f"Firecrawl {operation} request failed during transport"
+        error_code = ProviderErrorCode.TRANSPORT
+    elif isinstance(exc, (ToolProviderResponseError, WebToolError)):
+        message = str(exc)
+        error_code = _response_error_code(response)
+    else:
+        message = (
+            f"Firecrawl {operation} response could not be safely processed"
+            if response is not None
+            else f"Firecrawl {operation} request failed before a response was observed"
+        )
+        error_code = (
+            ProviderErrorCode.INTERNAL
+            if response is None
+            else ProviderErrorCode.INVALID_RESPONSE
+        )
+    return (
+        FirecrawlResponseError(
+            message,
+            provider="firecrawl",
+            operation=operation,
+            credits_used=credits_used,
+            estimated_credits=estimated_credits,
+            provider_attempt_id=attempt_id,
+        ),
+        error_code,
+    )
+
+
+def _response_error_code(response: httpx.Response | None) -> ProviderErrorCode:
+    if response is None:
+        return ProviderErrorCode.INTERNAL
+    if response.status_code == 401:
+        return ProviderErrorCode.AUTHENTICATION
+    if response.status_code == 403:
+        return ProviderErrorCode.AUTHORIZATION
+    if response.status_code == 429:
+        return ProviderErrorCode.RATE_LIMIT
+    if response.is_error:
+        return ProviderErrorCode.HTTP
+    return ProviderErrorCode.INVALID_RESPONSE
 
 
 def _search_result_from_payload(

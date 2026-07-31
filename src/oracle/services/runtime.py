@@ -9,6 +9,7 @@ from oracle.llm.gemini import GCloudADCAccessTokenProvider, VertexGeminiStructur
 from oracle.llm.provider import LLMTraceProvider, StructuredLLMClient
 from oracle.market.kalshi_client import KalshiClient
 from oracle.persistence.blob_store import BlobStore
+from oracle.providers.runtime import ProviderAttemptJournal
 from oracle.recommendation.schemas import RecommendationConfig
 from oracle.research.llm import StructuredLLMResearchEngine
 from oracle.research.source_cache import SourceCache
@@ -95,6 +96,7 @@ def paid_runtime_input_blockers(
             settings,
             runtime_inputs.tool_registry.allowed_for_phase(ForecastPhase.BLIND),
             runtime_inputs=runtime_inputs,
+            provider_journal=None,
         )
     }
     missing_runnable_tools = sorted(
@@ -121,10 +123,16 @@ def build_forecasting_engine(
     *,
     llm_client: StructuredLLMClient | None = None,
     runtime_inputs: RuntimeInputs | None = None,
+    provider_journal: ProviderAttemptJournal | None = None,
 ) -> StructuredLLMForecastingEngine:
     inputs = runtime_inputs or capture_runtime_inputs(settings)
     return StructuredLLMForecastingEngine(
-        client=llm_client or build_llm_client(settings, runtime_inputs=inputs),
+        client=llm_client
+        or build_llm_client(
+            settings,
+            runtime_inputs=inputs,
+            provider_journal=provider_journal,
+        ),
         prompts=inputs.prompts,
         agents=inputs.agents,
     )
@@ -136,16 +144,23 @@ def build_research_engine(
     *,
     llm_client: StructuredLLMClient | None = None,
     runtime_inputs: RuntimeInputs | None = None,
+    provider_journal: ProviderAttemptJournal | None = None,
 ) -> StructuredLLMResearchEngine:
     inputs = runtime_inputs or capture_runtime_inputs(settings)
     tool_executor = build_tool_executor(
         settings,
         blob_store,
         runtime_inputs=inputs,
+        provider_journal=provider_journal,
     )
     source_cache = SourceCache(blob_store)
     return StructuredLLMResearchEngine(
-        client=llm_client or build_llm_client(settings, runtime_inputs=inputs),
+        client=llm_client
+        or build_llm_client(
+            settings,
+            runtime_inputs=inputs,
+            provider_journal=provider_journal,
+        ),
         prompts=inputs.prompts,
         source_cache=source_cache,
         tool_executor=tool_executor,
@@ -166,6 +181,7 @@ def build_llm_client(
     settings: Settings,
     *,
     runtime_inputs: RuntimeInputs | None = None,
+    provider_journal: ProviderAttemptJournal | None = None,
 ) -> StructuredLLMClient:
     llm_settings = settings.llm
     if llm_settings.provider == "vertex":
@@ -192,8 +208,12 @@ def build_llm_client(
                     binding=routing.vertex_adc_binding,
                     timeout_seconds=llm_settings.timeout_seconds,
                 ),
+                provider_journal=provider_journal,
             )
-        return VertexGeminiStructuredClient.from_settings(llm_settings)
+        return VertexGeminiStructuredClient.from_settings(
+            llm_settings,
+            provider_journal=provider_journal,
+        )
     raise RuntimeConfigurationError(
         f"unsupported LLM provider for this project: {llm_settings.provider}"
     )
@@ -208,6 +228,7 @@ def build_tool_executor(
     blob_store: BlobStore,
     *,
     runtime_inputs: RuntimeInputs | None = None,
+    provider_journal: ProviderAttemptJournal | None = None,
 ) -> ToolExecutor:
     inputs = runtime_inputs or capture_runtime_inputs(settings)
     registry = inputs.tool_registry
@@ -216,6 +237,7 @@ def build_tool_executor(
         settings,
         tool_specs,
         runtime_inputs=inputs,
+        provider_journal=provider_journal,
     )
     return ToolExecutor(
         registry=registry,
@@ -232,6 +254,7 @@ def build_research_tools(
     tool_specs: tuple[ToolSpec, ...],
     *,
     runtime_inputs: RuntimeInputs | None = None,
+    provider_journal: ProviderAttemptJournal | None = None,
 ) -> tuple[ResearchTool, ...]:
     firecrawl_api_key = (
         runtime_inputs.provider_routing.firecrawl_api_key
@@ -244,6 +267,7 @@ def build_research_tools(
             settings,
             spec,
             firecrawl_api_key=firecrawl_api_key,
+            provider_journal=provider_journal,
         )
         if live_tool is not None:
             tools.append(live_tool)
@@ -255,6 +279,7 @@ def _build_live_tool(
     spec: ToolSpec,
     *,
     firecrawl_api_key: str | None,
+    provider_journal: ProviderAttemptJournal | None,
 ) -> ResearchTool | None:
     if settings.tools.live_api_enabled and spec.tool_id == "kalshi_market_metadata":
         return KalshiMarketMetadataTool(
@@ -273,11 +298,13 @@ def _build_live_tool(
             spec,
             api_key=firecrawl_api_key,
             timeout_seconds=settings.kalshi.timeout_seconds,
+            provider_journal=provider_journal,
         )
     if spec.tool_id == "web_fetch":
         return FirecrawlScrapeTool(
             spec,
             api_key=firecrawl_api_key,
             timeout_seconds=settings.kalshi.timeout_seconds,
+            provider_journal=provider_journal,
         )
     return None

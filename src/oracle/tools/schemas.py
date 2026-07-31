@@ -21,6 +21,7 @@ class ToolProviderResponseError(RuntimeError):
         operation: str,
         credits_used: int | None,
         estimated_credits: int,
+        provider_attempt_id: str | None = None,
     ) -> None:
         super().__init__(message)
         if not provider or not operation:
@@ -31,10 +32,15 @@ class ToolProviderResponseError(RuntimeError):
             raise ValueError("reported tool credits must be a nonnegative integer")
         if type(estimated_credits) is not int or estimated_credits < 0:
             raise ValueError("estimated tool credits must be a nonnegative integer")
+        if provider_attempt_id is not None and not _is_provider_attempt_id(
+            provider_attempt_id
+        ):
+            raise ValueError("tool provider attempt ID is invalid")
         self.provider = provider
         self.operation = operation
         self.credits_used = credits_used
         self.estimated_credits = estimated_credits
+        self.provider_attempt_id = provider_attempt_id
         self.execution_result: ToolExecutionResult | None = None
 
     def spend_payload(self) -> dict[str, JsonValue]:
@@ -67,6 +73,11 @@ class ToolRequest(OracleModel):
 
 
 class ToolResultPayload(OracleModel):
+    provider_attempt_id: str | None = Field(
+        default=None,
+        pattern=r"^pat_[0-9a-f]{40}$",
+        exclude=True,
+    )
     documents: tuple[SourceDocument, ...] = ()
     raw_output: dict[str, JsonValue] = Field(default_factory=dict)
 
@@ -97,3 +108,11 @@ class ToolCacheEntry(OracleModel):
     created_at: datetime
     expires_at: datetime | None = None
     integrity_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+def _is_provider_attempt_id(value: str) -> bool:
+    return (
+        len(value) == 44
+        and value.startswith("pat_")
+        and all(character in "0123456789abcdef" for character in value[4:])
+    )

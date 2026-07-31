@@ -49,6 +49,7 @@ from oracle.persistence.session import (
     create_session_factory,
     session_scope,
 )
+from oracle.providers.runtime import ProviderAttemptJournal, ProviderExecutionContext
 from oracle.research.gathering import (
     MAX_SCRAPE_REQUESTS_PER_RUN,
     MAX_SEARCH_REQUESTS_PER_RUN,
@@ -93,6 +94,15 @@ class ForecastRequest:
     question_validator: Callable[[ForecastQuestion], None] | None = None
     expected_config_fingerprint: str | None = None
     operation_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedPaidOperation:
+    question_validator: Callable[[ForecastQuestion], None]
+    authorization_fingerprint: str
+
+    def __call__(self, question: ForecastQuestion) -> None:
+        self.question_validator(question)
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,13 +154,14 @@ class ForecastService:
                 "Oracle source changed after process start; restart Oracle before paid work"
             )
         validate_real_forecast_mode(settings=self._settings)
-        question_validator = self._validate_paid_operation(
+        paid_authorization = self._validate_paid_operation(
             request,
             market_ticker=identifier.ticker,
             execution_mode=execution_mode,
             requested_run_id=run_id,
             require_link=False,
         )
+        question_validator = paid_authorization.question_validator
 
         runtime_inputs = capture_runtime_inputs(
             self._settings,
@@ -196,9 +207,31 @@ class ForecastService:
         try:
             if on_run_started is not None:
                 on_run_started(run_start.run_id)
+            linked_authorization = self._validate_paid_operation(
+                request,
+                market_ticker=identifier.ticker,
+                execution_mode=execution_mode,
+                requested_run_id=run_start.run_id,
+                require_link=True,
+            )
+            if (
+                linked_authorization.authorization_fingerprint
+                != paid_authorization.authorization_fingerprint
+            ):
+                raise ForecastRequestError(
+                    "provider authorization changed while linking the forecast run"
+                )
+            provider_journal = self._build_provider_execution_context(
+                request=request,
+                run_id=run_start.run_id,
+                authorization_fingerprint=(
+                    linked_authorization.authorization_fingerprint
+                ),
+            )
             llm_client = build_llm_client(
                 self._settings,
                 runtime_inputs=runtime_inputs,
+                provider_journal=provider_journal,
             )
             workflow = OracleWorkflow(
                 market_client=market_client,
@@ -207,11 +240,13 @@ class ForecastService:
                     blob_store,
                     llm_client=llm_client,
                     runtime_inputs=runtime_inputs,
+                    provider_journal=provider_journal,
                 ),
                 forecasting_engine=build_forecasting_engine(
                     self._settings,
                     llm_client=llm_client,
                     runtime_inputs=runtime_inputs,
+                    provider_journal=provider_journal,
                 ),
                 recommendation_config=build_recommendation_config(self._settings),
                 telemetry_sink=request.telemetry_sink,
@@ -331,7 +366,7 @@ class ForecastService:
         execution_mode: RunExecutionMode,
         requested_run_id: str | None,
         require_link: bool,
-    ) -> Callable[[ForecastQuestion], None]:
+    ) -> ValidatedPaidOperation:
         if request.operation_id is None or self._session_factory is None:
             raise ForecastRequestError(
                 "paid provider work requires a running browser operation"
@@ -347,6 +382,10 @@ class ForecastService:
         if requested_run_id is None:
             raise ForecastRequestError("paid provider work requires an exact run ID")
         operation_request = operation.request
+        authorization_fingerprint = _required_operation_sha256(
+            operation_request,
+            "authorization_fingerprint",
+        )
         generation = operation_request.get("confirmation_generation")
         if (
             operation_request.get("live_cost_confirmed") is not True
@@ -375,7 +414,10 @@ class ForecastService:
                 market_ticker=market_ticker,
                 expected_config_fingerprint=request.expected_config_fingerprint,
             )
-            return _forecast_question_validator(preflight)
+            return ValidatedPaidOperation(
+                question_validator=_forecast_question_validator(preflight),
+                authorization_fingerprint=authorization_fingerprint,
+            )
         if execution_mode is RunExecutionMode.EXPERIMENT:
             expected_run_id = _experiment_run_id(request.operation_id, market_ticker)
             if requested_run_id != expected_run_id:
@@ -388,8 +430,32 @@ class ForecastService:
                 market_ticker=market_ticker,
                 expected_config_fingerprint=request.expected_config_fingerprint,
             )
-            return _experiment_question_validator(contract_fingerprint)
+            return ValidatedPaidOperation(
+                question_validator=_experiment_question_validator(
+                    contract_fingerprint
+                ),
+                authorization_fingerprint=authorization_fingerprint,
+            )
         raise ForecastRequestError("paid provider work has an invalid execution mode")
+
+    def _build_provider_execution_context(
+        self,
+        *,
+        request: ForecastRequest,
+        run_id: str,
+        authorization_fingerprint: str,
+    ) -> ProviderAttemptJournal:
+        if request.operation_id is None or self._session_factory is None:
+            raise ForecastRequestError(
+                "paid provider work requires a durable operation journal"
+            )
+        return ProviderExecutionContext(
+            session_factory=self._session_factory,
+            owner_operation_id=request.operation_id,
+            run_id=run_id,
+            authorization_scope_hash=authorization_fingerprint,
+            vertex_request_limit=self._settings.llm.max_retries + 1,
+        )
 
     def _persist_failure(
         self,
