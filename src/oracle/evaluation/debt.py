@@ -123,6 +123,7 @@ class EvaluationDebtReport(OracleModel):
     markets: tuple[EvaluationMarketDebt, ...]
     runs: tuple[EvaluationRunCoverage, ...]
     total_run_count: int = Field(ge=0)
+    filtered_run_count: int = Field(ge=0)
     limit: int = Field(ge=1, le=500)
     offset: int = Field(ge=0)
 
@@ -483,24 +484,39 @@ class EvaluationDebtRepository:
 def read_evaluation_debt(
     session_factory: sessionmaker[Session],
     *,
+    statuses: tuple[EvaluationCoverageStatus, ...] | None = None,
+    market: str | None = None,
+    retryable: bool | None = None,
     limit: int = 100,
     offset: int = 0,
     clock: Callable[[], datetime] = utc_now,
 ) -> EvaluationDebtReport:
     if not 1 <= limit <= 500:
         raise ValueError("limit must be from 1 through 500")
-    if offset < 0:
-        raise ValueError("offset must be nonnegative")
+    if not 0 <= offset <= 1_000_000:
+        raise ValueError("offset must be from 0 through 1000000")
+    normalized_market = market.strip() if market is not None else None
+    if normalized_market is not None and not 1 <= len(normalized_market) <= 128:
+        raise ValueError("market must contain from 1 through 128 characters")
     with session_factory() as session:
         runs = EvaluationDebtRepository(session).list_run_coverage()
     markets = _summarize_markets(runs)
     summary = _summarize_runs(runs, markets)
+    selected_statuses = frozenset(statuses or ())
+    filtered_runs = tuple(
+        run
+        for run in runs
+        if (not selected_statuses or run.status in selected_statuses)
+        and (normalized_market is None or run.market_ticker == normalized_market)
+        and (retryable is None or run.retryable is retryable)
+    )
     return EvaluationDebtReport(
         observed_at=_utc(clock()),
         summary=summary,
         markets=markets,
-        runs=runs[offset : offset + limit],
+        runs=filtered_runs[offset : offset + limit],
         total_run_count=len(runs),
+        filtered_run_count=len(filtered_runs),
         limit=limit,
         offset=offset,
     )

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from oracle import __version__
 from oracle.api.evaluation_cohorts import create_evaluation_cohort_router
+from oracle.api.evaluation_debt import create_evaluation_debt_router
 from oracle.api.experiment_routes import create_experiment_router
 from oracle.api.jobs import (
     ForecastOperationManager,
@@ -204,6 +205,11 @@ def create_app(
 
     app.include_router(
         create_evaluation_cohort_router(
+            lambda: _ready_factory(get_session_factory),
+        )
+    )
+    app.include_router(
+        create_evaluation_debt_router(
             lambda: _ready_factory(get_session_factory),
         )
     )
