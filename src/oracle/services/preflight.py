@@ -76,6 +76,11 @@ class ForecastPreflightService:
         if not isinstance(raw_market, dict):
             raise ValueError("Kalshi market response does not contain a market object")
         market = parse_kalshi_market(cast(dict[str, Any], raw_market))
+        if market.ticker != identifier.ticker:
+            raise ValueError(
+                f"Kalshi returned market {market.ticker} for requested "
+                f"{identifier.ticker}"
+            )
         question = self._compiler.compile_question(market)
         blockers = ReadinessService(self._settings).real_forecast_blockers(
             forecast_engine=ForecastEngineChoice.LLM,

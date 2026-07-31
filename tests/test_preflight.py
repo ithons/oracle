@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 from sqlalchemy import create_engine
@@ -42,6 +43,30 @@ async def test_preflight_reads_one_market_without_exposing_prices(
     assert "14 Firecrawl credits" in result.confirmation_text
     assert not {"price_snapshot", "yes_bid", "yes_ask", "no_bid", "no_ask"} & payload.keys()
     assert "0.73" not in result.model_dump_json()
+
+
+async def test_preflight_rejects_a_mismatched_market_response(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    settings = _ready_settings(tmp_path, monkeypatch)
+    payload = _market_payload()
+    market = payload["market"]
+    assert isinstance(market, dict)
+    market["ticker"] = "KXOTHER-26DEC31-T1"
+    service = ForecastPreflightService(
+        settings,
+        market_client=FakeMarketMetadataClient(payload),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            "Kalshi returned market KXOTHER-26DEC31-T1 for requested "
+            "KXABC-26DEC31-T1"
+        ),
+    ):
+        await service.inspect("KXABC-26DEC31-T1")
 
 
 def test_preflight_api_is_csrf_protected_and_creates_no_operation(
