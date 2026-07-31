@@ -12,6 +12,10 @@ imported by version 7, preserves them as rejected history, and reopens their mar
 provider-backed synchronization. Version 13 replays each existing operation lifecycle, verifies
 its event chain and retry links against the mutable row, then appends the canonical projection
 snapshot used to detect later drift.
+Version 14 adds the append-only provider-attempt journal that accounts for every live Gemini and
+Firecrawl request. Version 15 freezes the provenance graph of terminal forecast runs. Version 16
+correlates provider attempts with their execution traces so custody checks can reconcile request,
+retry, token, and terminal-status evidence.
 Version 10 databases containing legacy tool-call rows must be reinitialized because their payload
 hashes were not guaranteed durable. Startup rejects an unversioned non-empty database rather than
 guessing that its schema matches.

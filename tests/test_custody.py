@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import Engine
+from sqlalchemy.orm import Session
 
 import oracle.persistence.custody as custody
 from oracle.config import GEMINI_MODEL
@@ -62,9 +63,13 @@ from oracle.persistence.models import (
     LLMCallRow,
     MarketRow,
     OperationKind,
+    ProviderAttemptRow,
     ToolCallRow,
 )
-from oracle.persistence.provider_receipts import ProviderAttemptReceiptRepository
+from oracle.persistence.provider_receipts import (
+    ProviderAttemptReceiptRepository,
+    _start_values,
+)
 from oracle.persistence.repositories import (
     ArtifactRepository,
     ForecastRunRepository,
@@ -152,7 +157,11 @@ def _provider_record() -> tuple[ProviderAttemptStart, ProviderAttemptReceipt]:
         recorded_at=authorized_at + timedelta(seconds=2),
         metadata=RedactedProviderStartMetadata(tool_id="web_fetch"),
     )
-    receipt = ProviderAttemptReceipt(
+    return start, _firecrawl_receipt(start)
+
+
+def _firecrawl_receipt(start: ProviderAttemptStart) -> ProviderAttemptReceipt:
+    return ProviderAttemptReceipt(
         attempt_id=start.identity.attempt_id,
         start_hash=provider_attempt_start_hash(start),
         authorization_scope_hash=start.authorization.scope_hash,
@@ -168,7 +177,6 @@ def _provider_record() -> tuple[ProviderAttemptStart, ProviderAttemptReceipt]:
         finished_at=start.recorded_at + timedelta(seconds=1),
         recorded_at=start.recorded_at + timedelta(seconds=2),
     )
-    return start, receipt
 
 
 def _vertex_provider_record() -> tuple[ProviderAttemptStart, ProviderAttemptReceipt]:
@@ -221,7 +229,13 @@ def _vertex_provider_record() -> tuple[ProviderAttemptStart, ProviderAttemptRece
     return start, receipt
 
 
-def _authorize_provider_record(engine: Engine, start: ProviderAttemptStart) -> None:
+def _authorize_provider_record(
+    engine: Engine,
+    start: ProviderAttemptStart,
+    *,
+    kind: OperationKind = OperationKind.FORECAST,
+    request_overrides: Mapping[str, JsonValue] | None = None,
+) -> None:
     market_ticker = "CUSTODY-MARKET"
     request: dict[str, JsonValue] = {
         "market": market_ticker,
@@ -241,6 +255,8 @@ def _authorize_provider_record(engine: Engine, start: ProviderAttemptStart) -> N
         "live_cost_confirmed": True,
         "confirmation_generation": 1,
     }
+    if request_overrides is not None:
+        request.update(request_overrides)
     factory = create_session_factory(engine)
     with session_scope(factory) as session:
         ForecastRunRepository(session).start_run(
@@ -252,13 +268,62 @@ def _authorize_provider_record(engine: Engine, start: ProviderAttemptStart) -> N
         operations = OperationRepository(session)
         operations.submit(
             operation_id=start.owner_operation_id,
-            kind=OperationKind.FORECAST,
+            kind=kind,
             idempotency_key="authorize-custody-provider-call",
             request=request,
             run_id=start.run_id,
             created_at=start.authorized_at,
         )
         assert operations.claim_next(started_at=start.authorized_at) is not None
+
+
+def _insert_unchecked_provider_start(
+    session: Session,
+    start: ProviderAttemptStart,
+) -> None:
+    session.add(ProviderAttemptRow(**_start_values(start)))
+    session.flush()
+
+
+def _upgrade_real_version_fifteen_trace_tables(engine: Engine) -> None:
+    with engine.begin() as connection:
+        for table_name in ("llm_calls", "tool_calls"):
+            definition = connection.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table_name,),
+            ).scalar_one()
+            assert isinstance(definition, str)
+            legacy_definition = definition.replace(
+                "provider_attempt_id VARCHAR(44), \n\t",
+                "",
+                1,
+            ).replace(
+                ", \n\tFOREIGN KEY(provider_attempt_id) "
+                "REFERENCES provider_attempts (attempt_id)",
+                "",
+                1,
+            )
+            assert legacy_definition != definition
+            assert "provider_attempt_id" not in legacy_definition
+            schema_objects = tuple(
+                connection.exec_driver_sql(
+                    "SELECT name, sql FROM sqlite_master "
+                    "WHERE tbl_name = ? AND type IN ('index', 'trigger') "
+                    "AND sql IS NOT NULL ORDER BY type, name",
+                    (table_name,),
+                ).all()
+            )
+            connection.exec_driver_sql(f"DROP TABLE {table_name}")
+            connection.exec_driver_sql(legacy_definition)
+            for object_name, object_sql in schema_objects:
+                if object_name == f"ix_{table_name}_provider_attempt_id":
+                    continue
+                assert isinstance(object_sql, str)
+                connection.exec_driver_sql(object_sql)
+        connection.exec_driver_sql(
+            "DELETE FROM schema_migrations WHERE version = 16"
+        )
+    create_schema(engine)
 
 
 def test_whole_store_audit_verifies_database_hashes_and_blob_closure(
@@ -391,6 +456,145 @@ def test_provider_journal_audit_validates_rows_and_detects_tampering(
     assert not tampered.ok
     assert "missing_integrity_trigger" in codes
     assert "provider_terminal_integrity_error" in codes
+
+
+def test_provider_journal_audit_rejects_unapproved_operation_kind(
+    tmp_path: Path,
+) -> None:
+    _, engine, blob_store = _new_store(tmp_path)
+    start, receipt = _provider_record()
+    _authorize_provider_record(engine, start, kind=OperationKind.REPLAY)
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        _insert_unchecked_provider_start(session, start)
+        ProviderAttemptReceiptRepository(session).append_terminal(receipt)
+        session.add(
+            ToolCallRow(
+                id="unchecked-replay-provider-trace",
+                run_id=start.run_id,
+                provider_attempt_id=start.identity.attempt_id,
+                tool_id="web_fetch",
+                phase="blind",
+                input_hash="e" * 64,
+                output_hash=None,
+                cached=False,
+                succeeded=True,
+                error=None,
+                latency_ms=1,
+            )
+        )
+
+    audit = _audit_store(engine, blob_store)
+
+    assert not audit.ok
+    assert any(
+        finding.code == "provider_start_authorization_error"
+        and finding.subject == f"provider_attempt/{start.identity.attempt_id}"
+        and "cannot authorize paid forecasting work" in finding.detail
+        for finding in audit.findings
+    )
+
+
+def test_provider_journal_audit_recomputes_operation_ceilings(
+    tmp_path: Path,
+) -> None:
+    _, engine, blob_store = _new_store(tmp_path)
+    first, first_receipt = _provider_record()
+    second_identity = ProviderAttemptIdentity.from_idempotency_key(
+        "custody-provider-call-over-ceiling"
+    )
+    second = ProviderAttemptStart(
+        identity=second_identity,
+        owner_operation_id=first.owner_operation_id,
+        run_id=first.run_id,
+        provider=ProviderName.FIRECRAWL,
+        provider_operation=ProviderOperation.SCRAPE,
+        authorization=first.authorization,
+        authorized_at=first.authorized_at + timedelta(seconds=30),
+        started_at=first.started_at + timedelta(seconds=30),
+        recorded_at=first.recorded_at + timedelta(seconds=30),
+        metadata=first.metadata,
+    )
+    _authorize_provider_record(
+        engine,
+        first,
+        request_overrides={"firecrawl_scrape_request_ceiling": 1},
+    )
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        repository = ProviderAttemptReceiptRepository(session)
+        repository.reserve_start(first)
+        repository.append_terminal(first_receipt)
+        _insert_unchecked_provider_start(session, second)
+        repository.append_terminal(_firecrawl_receipt(second))
+        for sequence, start in enumerate((first, second), start=1):
+            session.add(
+                ToolCallRow(
+                    id=f"over-ceiling-provider-trace-{sequence}",
+                    run_id=start.run_id,
+                    provider_attempt_id=start.identity.attempt_id,
+                    tool_id="web_fetch",
+                    phase="blind",
+                    input_hash=str(sequence) * 64,
+                    output_hash=None,
+                    cached=False,
+                    succeeded=True,
+                    error=None,
+                    latency_ms=1,
+                )
+            )
+
+    audit = _audit_store(engine, blob_store)
+
+    assert not audit.ok
+    assert any(
+        finding.code == "provider_operation_ceiling_error"
+        and finding.subject == f"operation/{first.owner_operation_id}"
+        and "scrape request ceiling" in finding.detail
+        for finding in audit.findings
+    )
+
+
+def test_provider_journal_audit_rejects_run_that_was_never_running(
+    tmp_path: Path,
+) -> None:
+    _, engine, blob_store = _new_store(tmp_path)
+    start, receipt = _provider_record()
+    _authorize_provider_record(engine, start)
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        repository = ProviderAttemptReceiptRepository(session)
+        repository.reserve_start(start)
+        repository.append_terminal(receipt)
+        session.add(
+            ToolCallRow(
+                id="pending-run-provider-trace",
+                run_id=start.run_id,
+                provider_attempt_id=start.identity.attempt_id,
+                tool_id="web_fetch",
+                phase="blind",
+                input_hash="f" * 64,
+                output_hash=None,
+                cached=False,
+                succeeded=True,
+                error=None,
+                latency_ms=1,
+            )
+        )
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE forecast_runs SET status = 'pending' WHERE id = ?",
+            (start.run_id,),
+        )
+
+    audit = _audit_store(engine, blob_store)
+
+    assert not audit.ok
+    assert any(
+        finding.code == "provider_start_authorization_error"
+        and "never running" in finding.detail
+        for finding in audit.findings
+    )
 
 
 def test_provider_journal_audit_rejects_orphaned_and_reused_attempts(
@@ -653,6 +857,35 @@ def test_whole_store_audit_rejects_table_collation_changes(tmp_path: Path) -> No
     assert any(
         finding.code == "table_definition_mismatch"
         and finding.subject == "database/table/markets"
+        for finding in audit.findings
+    )
+
+
+def test_whole_store_audit_accepts_version_sixteen_append_column_ddl(
+    tmp_path: Path,
+) -> None:
+    _, engine, blob_store = _new_store(tmp_path)
+    _upgrade_real_version_fifteen_trace_tables(engine)
+
+    with engine.connect() as connection:
+        definitions = tuple(
+            normalize_sqlite_ddl(str(sql))
+            for sql in connection.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' "
+                "AND name IN ('llm_calls', 'tool_calls') ORDER BY name"
+            ).scalars()
+        )
+    assert all(
+        "provider_attempt_id varchar(44) references provider_attempts (attempt_id)"
+        in definition
+        for definition in definitions
+    )
+
+    audit = _audit_store(engine, blob_store)
+
+    assert audit.ok
+    assert not any(
+        finding.code == "table_definition_mismatch"
         for finding in audit.findings
     )
 

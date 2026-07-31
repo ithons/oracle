@@ -56,6 +56,7 @@ from oracle.persistence.migrations import (
 from oracle.persistence.models import (
     ArtifactRow,
     ConfigSnapshotRow,
+    ForecastRunRow,
     LLMCallRow,
     OperationEventRow,
     OperationRow,
@@ -65,7 +66,10 @@ from oracle.persistence.models import (
     ToolCallRow,
 )
 from oracle.persistence.provider_receipts import (
+    ProviderPaidWorkAuthorizationError,
     ProviderReceiptIntegrityError,
+    validate_provider_operation_ceiling,
+    validate_provider_paid_work_scope,
     validate_provider_receipt_mapping,
     validate_provider_start_mapping,
 )
@@ -1041,7 +1045,12 @@ def _exact_schema_ddl_findings(connection: Connection) -> list[AuditFinding]:
             )
         )
     for kind, name in sorted(set(expected) & set(actual)):
-        if expected[(kind, name)] == actual[(kind, name)]:
+        if _sqlite_schema_definition_matches(
+            kind=kind,
+            name=name,
+            expected=expected[(kind, name)],
+            actual=actual[(kind, name)],
+        ):
             continue
         findings.append(
             AuditFinding(
@@ -1052,6 +1061,138 @@ def _exact_schema_ddl_findings(connection: Connection) -> list[AuditFinding]:
             )
         )
     return findings
+
+
+def _sqlite_schema_definition_matches(
+    *,
+    kind: str,
+    name: str,
+    expected: str,
+    actual: str,
+) -> bool:
+    if expected == actual:
+        return True
+    if kind != "table" or name not in {"llm_calls", "tool_calls"}:
+        return False
+    return _provider_trace_table_definitions_equivalent(expected, actual)
+
+
+def _provider_trace_table_definitions_equivalent(
+    expected: str,
+    actual: str,
+) -> bool:
+    expected_definition = _sqlite_table_definition(expected)
+    actual_definition = _sqlite_table_definition(actual)
+    if expected_definition is None or actual_definition is None:
+        return False
+    expected_prefix, expected_clauses, expected_suffix = expected_definition
+    actual_prefix, actual_clauses, actual_suffix = actual_definition
+    if expected_prefix != actual_prefix or expected_suffix != actual_suffix:
+        return False
+
+    expected_correlation = tuple(
+        clause for clause in expected_clauses if "provider_attempt_id" in clause
+    )
+    actual_correlation = tuple(
+        clause for clause in actual_clauses if "provider_attempt_id" in clause
+    )
+    if set(expected_correlation) != {
+        "provider_attempt_id varchar(44)",
+        "foreign key(provider_attempt_id) references provider_attempts (attempt_id)",
+    }:
+        return False
+    if actual_correlation != (
+        "provider_attempt_id varchar(44) references provider_attempts (attempt_id)",
+    ):
+        return False
+    return tuple(
+        clause for clause in expected_clauses if "provider_attempt_id" not in clause
+    ) == tuple(
+        clause for clause in actual_clauses if "provider_attempt_id" not in clause
+    )
+
+
+def _sqlite_table_definition(
+    sql: str,
+) -> tuple[str, tuple[str, ...], str] | None:
+    opening = sql.find("(")
+    if opening < 0:
+        return None
+    closing = _matching_sql_parenthesis(sql, opening)
+    if closing is None:
+        return None
+    clauses = _split_sql_clauses(sql[opening + 1 : closing])
+    if clauses is None:
+        return None
+    return sql[: opening + 1], clauses, sql[closing:]
+
+
+def _matching_sql_parenthesis(sql: str, opening: int) -> int | None:
+    depth = 0
+    quote: str | None = None
+    index = opening
+    while index < len(sql):
+        character = sql[index]
+        if quote is not None:
+            if character == quote:
+                if index + 1 < len(sql) and sql[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = None
+            index += 1
+            continue
+        if character in {"'", '"', "`"}:
+            quote = character
+        elif character == "[":
+            quote = "]"
+        elif character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
+def _split_sql_clauses(body: str) -> tuple[str, ...] | None:
+    clauses: list[str] = []
+    start = 0
+    depth = 0
+    quote: str | None = None
+    index = 0
+    while index < len(body):
+        character = body[index]
+        if quote is not None:
+            if character == quote:
+                if index + 1 < len(body) and body[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = None
+            index += 1
+            continue
+        if character in {"'", '"', "`"}:
+            quote = character
+        elif character == "[":
+            quote = "]"
+        elif character == "(":
+            depth += 1
+        elif character == ")":
+            if depth == 0:
+                return None
+            depth -= 1
+        elif character == "," and depth == 0:
+            clause = body[start:index].strip()
+            if not clause:
+                return None
+            clauses.append(clause)
+            start = index + 1
+        index += 1
+    final_clause = body[start:].strip()
+    if quote is not None or depth != 0 or not final_clause:
+        return None
+    clauses.append(final_clause)
+    return tuple(clauses)
 
 
 def _schema_column_findings(
@@ -1701,6 +1842,7 @@ def _provider_journal_findings(connection: Connection) -> tuple[AuditFinding, ..
                 )
                 continue
             receipts[attempt_id] = receipt
+    findings.extend(_provider_authorization_findings(connection, starts=starts))
     findings.extend(
         _provider_trace_correlation_findings(
             connection,
@@ -1709,6 +1851,94 @@ def _provider_journal_findings(connection: Connection) -> tuple[AuditFinding, ..
         )
     )
     return tuple(findings)
+
+
+def _provider_authorization_findings(
+    connection: Connection,
+    *,
+    starts: Mapping[str, ProviderAttemptStart],
+) -> list[AuditFinding]:
+    if not starts:
+        return []
+
+    required_tables = {
+        "forecast_runs": {column.name for column in ForecastRunRow.__table__.columns},
+        "operation_events": {
+            column.name for column in OperationEventRow.__table__.columns
+        },
+        "operations": {column.name for column in OperationRow.__table__.columns},
+    }
+    if any(
+        table_name not in inspect(connection).get_table_names()
+        or not _has_columns(connection, table_name, columns)
+        for table_name, columns in required_tables.items()
+    ):
+        return [
+            AuditFinding(
+                code="provider_start_authorization_error",
+                severity=FindingSeverity.ERROR,
+                subject=f"provider_attempt/{attempt_id}",
+                detail="provider authorization history is unavailable",
+            )
+            for attempt_id in sorted(starts)
+        ]
+
+    findings: list[AuditFinding] = []
+    requests: dict[str, Mapping[str, object]] = {}
+    starts_by_owner: dict[str, list[ProviderAttemptStart]] = {}
+    with Session(bind=connection) as session:
+        operations = OperationRepository(session)
+        for attempt_id, start in sorted(starts.items()):
+            starts_by_owner.setdefault(start.owner_operation_id, []).append(start)
+            try:
+                operation = operations.get(start.owner_operation_id)
+                if operation is None:
+                    raise ProviderPaidWorkAuthorizationError(
+                        "provider attempt owner operation does not exist"
+                    )
+                run = session.get(ForecastRunRow, start.run_id)
+                if run is None:
+                    raise ProviderPaidWorkAuthorizationError(
+                        "provider attempt forecast run does not exist"
+                    )
+                validated_request = validate_provider_paid_work_scope(
+                    operation,
+                    run,
+                    start,
+                )
+            except (
+                OperationStateError,
+                ProviderPaidWorkAuthorizationError,
+                TypeError,
+                ValueError,
+            ) as exc:
+                findings.append(
+                    AuditFinding(
+                        code="provider_start_authorization_error",
+                        severity=FindingSeverity.ERROR,
+                        subject=f"provider_attempt/{attempt_id}",
+                        detail=str(exc),
+                    )
+                )
+                continue
+            requests[start.owner_operation_id] = validated_request
+
+    for owner_operation_id, owner_starts in sorted(starts_by_owner.items()):
+        owner_request = requests.get(owner_operation_id)
+        if owner_request is None:
+            continue
+        try:
+            validate_provider_operation_ceiling(owner_request, owner_starts)
+        except ProviderPaidWorkAuthorizationError as exc:
+            findings.append(
+                AuditFinding(
+                    code="provider_operation_ceiling_error",
+                    severity=FindingSeverity.ERROR,
+                    subject=f"operation/{owner_operation_id}",
+                    detail=str(exc),
+                )
+            )
+    return findings
 
 
 def _provider_trace_correlation_findings(

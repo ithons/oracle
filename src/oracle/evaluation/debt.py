@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
@@ -144,7 +144,6 @@ class _ScoringAttempt:
     started_at: datetime
     observed_at: datetime | None
     stage_status: StageStatus
-    retried_by_operation_id: str | None
     error_type: str | None
 
 
@@ -462,7 +461,6 @@ class EvaluationDebtRepository:
             )
         )
         repository = OperationRepository(self._session)
-        details: dict[str, OperationDetailRecord] = {}
         attempts: dict[str, list[_ScoringAttempt]] = defaultdict(list)
         for operation_id in operation_ids:
             try:
@@ -475,7 +473,6 @@ class EvaluationDebtRepository:
                 raise EvaluationDebtIntegrityError(
                     f"outcome operation {operation_id!r} disappeared during debt inspection"
                 )
-            details[operation_id] = detail
             for attempt in _operation_scoring_attempts(detail):
                 if attempt.run_id is not None:
                     run = self._session.get(ForecastRunRow, attempt.run_id)
@@ -485,15 +482,7 @@ class EvaluationDebtRepository:
                         )
                 attempts[attempt.market_ticker].append(attempt)
         return {
-            market_ticker: tuple(
-                sorted(
-                    (
-                        _resolve_retry_lineage(attempt, details=details)
-                        for attempt in items
-                    ),
-                    key=_attempt_sort_key,
-                )
-            )
+            market_ticker: tuple(sorted(items, key=_attempt_sort_key))
             for market_ticker, items in attempts.items()
         }
 
@@ -675,7 +664,6 @@ def _operation_scoring_attempts(
                     started_at=_utc(started_at),
                     observed_at=_utc(event.created_at),
                     stage_status=stage_status,
-                    retried_by_operation_id=detail.lineage.retried_by_operation_id,
                     error_type=error_type_value or started_error_type,
                 )
             )
@@ -689,7 +677,6 @@ def _operation_scoring_attempts(
                 started_at=_utc(started_at),
                 observed_at=_utc(event.created_at),
                 stage_status=StageStatus.COMPLETED,
-                retried_by_operation_id=detail.lineage.retried_by_operation_id,
                 error_type=None,
             )
             for attributed_run_id in evaluated_run_ids or ()
@@ -703,7 +690,6 @@ def _operation_scoring_attempts(
                 started_at=_utc(started_at),
                 observed_at=_utc(event.created_at),
                 stage_status=StageStatus.FAILED,
-                retried_by_operation_id=detail.lineage.retried_by_operation_id,
                 error_type=error_type_value or started_error_type,
             )
             for attributed_run_id in failed_run_ids or ()
@@ -738,7 +724,6 @@ def _operation_scoring_attempts(
                         else None
                     ),
                     stage_status=stage_status,
-                    retried_by_operation_id=detail.lineage.retried_by_operation_id,
                     error_type=error_type or operation.error_type,
                 )
             )
@@ -813,68 +798,10 @@ def _attempt_reasons(
     return ()
 
 
-def _resolve_retry_lineage(
-    attempt: _ScoringAttempt,
-    *,
-    details: dict[str, OperationDetailRecord],
-) -> _ScoringAttempt:
-    successor_id = attempt.retried_by_operation_id
-    if successor_id is None:
-        return attempt
-    visited = {attempt.operation_id}
-    while successor_id is not None:
-        if successor_id in visited:
-            raise EvaluationDebtIntegrityError("scoring retry lineage contains a cycle")
-        visited.add(successor_id)
-        successor = details.get(successor_id)
-        if successor is None:
-            raise EvaluationDebtIntegrityError("scoring retry lineage is incomplete")
-        if _operation_has_scoring_attempt(
-            successor,
-            market_ticker=attempt.market_ticker,
-            run_id=attempt.run_id,
-        ):
-            return attempt
-        status = successor.operation.status
-        if status in {
-            OperationStatus.QUEUED,
-            OperationStatus.RUNNING,
-            OperationStatus.CANCEL_REQUESTED,
-        }:
-            return attempt
-        if status is OperationStatus.SUCCEEDED:
-            raise EvaluationDebtIntegrityError(
-                "successful scoring retry has no evaluation event for its market"
-            )
-        successor_id = successor.lineage.retried_by_operation_id
-    return replace(attempt, retried_by_operation_id=None)
-
-
-def _operation_has_scoring_attempt(
-    detail: OperationDetailRecord,
-    *,
-    market_ticker: str,
-    run_id: str | None,
-) -> bool:
-    return any(
-        attempt.market_ticker == market_ticker
-        and (
-            (run_id is None and attempt.run_id is None)
-            or (
-                run_id is not None
-                and (attempt.run_id is None or attempt.run_id == run_id)
-            )
-        )
-        for attempt in _operation_scoring_attempts(detail)
-    )
-
-
 def _is_retryable(attempt: _ScoringAttempt | None) -> bool:
     if attempt is None:
         return True
     if attempt.stage_status is StageStatus.RUNNING:
-        return False
-    if attempt.retried_by_operation_id is not None:
         return False
     return attempt.error_type != "OperationIntegrityError"
 

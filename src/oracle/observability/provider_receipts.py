@@ -571,13 +571,14 @@ def _validate_vertex_usage(
         raise ValueError("complete Gemini usage cannot be marked incomplete")
     metadata = receipt.metadata
     if receipt.terminal_status is ProviderTerminalStatus.SUCCEEDED and (
-        metadata.finish_reason is None
+        metadata.finish_reason is not ProviderFinishReason.STOP
         or metadata.provider_response_id_hash is None
         or metadata.provider_model_version != start.model
         or start.model != GEMINI_MODEL
     ):
         raise ValueError(
-            "successful Vertex receipts require the authorized served model and response metadata"
+            "successful Vertex receipts require a STOP finish reason, the authorized "
+            "served model, and response metadata"
         )
 
 

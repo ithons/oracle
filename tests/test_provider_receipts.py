@@ -644,6 +644,16 @@ def test_vertex_usage_requires_exact_reconciled_provider_counters() -> None:
     with pytest.raises(ValueError, match="authorized served model"):
         validate_provider_receipt_for_start(start, wrong_model)
 
+    truncated = terminal.model_copy(
+        update={
+            "metadata": terminal.metadata.model_copy(
+                update={"finish_reason": ProviderFinishReason.MAX_TOKENS}
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="STOP finish reason"):
+        validate_provider_receipt_for_start(start, truncated)
+
 
 def test_zero_requests_cannot_claim_positive_tokens_or_credits() -> None:
     with pytest.raises(ValidationError, match="positive usage"):

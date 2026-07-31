@@ -202,7 +202,7 @@ async def test_failed_retry_chain_preserves_attempt_history_and_retryability(
         OperationStatus.INTERRUPTED,
     ),
 )
-async def test_terminal_retry_without_scoring_reopens_retryability(
+async def test_unscoped_terminal_retry_does_not_claim_market_debt(
     tmp_path: Path,
     terminal_status: OperationStatus,
 ) -> None:
@@ -233,7 +233,7 @@ async def test_terminal_retry_without_scoring_reopens_retryability(
     "active_status",
     (OperationStatus.QUEUED, OperationStatus.RUNNING),
 )
-async def test_active_retry_without_scoring_remains_non_retryable(
+async def test_unscoped_active_retry_does_not_claim_market_debt(
     tmp_path: Path,
     active_status: OperationStatus,
 ) -> None:
@@ -253,10 +253,13 @@ async def test_active_retry_without_scoring_remains_non_retryable(
 
     report = read_evaluation_debt(scenario.factory)
 
-    assert report.runs[0].retryable is False
+    run = report.runs[0]
+    assert run.retryable is True
+    assert run.scoring_attempt_count == 1
+    assert run.last_operation_id == original
 
 
-async def test_retry_lineage_follows_no_scoring_successors_to_current_state(
+async def test_unscoped_retry_chain_does_not_claim_market_debt(
     tmp_path: Path,
 ) -> None:
     scenario = await _scenario(tmp_path, run_id="lineage-retry-run")
@@ -280,7 +283,7 @@ async def test_retry_lineage_follows_no_scoring_successors_to_current_state(
         created_at=scenario.evaluated_at + timedelta(minutes=5),
     )
 
-    assert read_evaluation_debt(scenario.factory).runs[0].retryable is False
+    assert read_evaluation_debt(scenario.factory).runs[0].retryable is True
 
     _finish_retry_without_scoring(
         scenario,
@@ -291,7 +294,7 @@ async def test_retry_lineage_follows_no_scoring_successors_to_current_state(
     assert read_evaluation_debt(scenario.factory).runs[0].retryable is True
 
 
-async def test_successful_retry_without_scoring_fails_closed(
+async def test_successful_generic_retry_without_scoring_does_not_claim_market_debt(
     tmp_path: Path,
 ) -> None:
     scenario = await _scenario(tmp_path, run_id="missing-success-event-run")
@@ -308,8 +311,35 @@ async def test_successful_retry_without_scoring_fails_closed(
         created_at=scenario.evaluated_at + timedelta(minutes=3),
     )
 
-    with pytest.raises(EvaluationDebtIntegrityError, match="no evaluation event"):
-        read_evaluation_debt(scenario.factory)
+    run = read_evaluation_debt(scenario.factory).runs[0]
+
+    assert run.retryable is True
+    assert run.scoring_attempt_count == 1
+    assert run.last_operation_id == original
+
+
+async def test_active_retry_claims_debt_only_after_market_scoring_starts(
+    tmp_path: Path,
+) -> None:
+    scenario = await _scenario(tmp_path, run_id="scoped-active-retry-run")
+    original = _failed_scoring_operation(
+        scenario,
+        operation_id="score-scoped-active-original",
+        started_at=scenario.evaluated_at + timedelta(minutes=1),
+    )
+    _active_scoring_retry(
+        scenario,
+        source_operation_id=original,
+        operation_id="score-scoped-active-retry",
+        started_at=scenario.evaluated_at + timedelta(minutes=3),
+    )
+
+    run = read_evaluation_debt(scenario.factory).runs[0]
+
+    assert run.retryable is False
+    assert run.scoring_attempt_count == 2
+    assert run.last_operation_id == "score-scoped-active-retry"
+    assert EvaluationDebtReason.SCORING_IN_PROGRESS in run.reasons
 
 
 async def test_interrupted_attempt_reopens_after_terminal_retry_without_scoring(
@@ -899,6 +929,32 @@ def _retry_without_scoring(
                 finished_at=created_at + timedelta(minutes=1),
             )
     return operation_id
+
+
+def _active_scoring_retry(
+    scenario: _Scenario,
+    *,
+    source_operation_id: str,
+    operation_id: str,
+    started_at: datetime,
+) -> None:
+    with session_scope(scenario.factory) as session:
+        operations = OperationRepository(session)
+        operations.retry_terminal(
+            source_operation_id,
+            new_operation_id=operation_id,
+            idempotency_key=operation_id,
+            created_at=started_at - timedelta(seconds=1),
+        )
+        claimed = operations.claim_next(started_at=started_at)
+        assert claimed is not None and claimed.operation_id == operation_id
+        operations.record_stage(
+            operation_id,
+            stage_name="outcome_evaluation",
+            status=StageStatus.RUNNING,
+            payload={"market_ticker": _TICKER},
+            created_at=started_at,
+        )
 
 
 def _finish_retry_without_scoring(

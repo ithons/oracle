@@ -41,7 +41,11 @@ from oracle.persistence.models import (
     ProviderAttemptReceiptRow,
     ProviderAttemptRow,
 )
-from oracle.persistence.repositories import OperationRepository, OperationStateError
+from oracle.persistence.repositories import (
+    OperationRecord,
+    OperationRepository,
+    OperationStateError,
+)
 
 
 class FatalProviderJournalError(Exception):
@@ -621,10 +625,6 @@ def _validate_durable_paid_work_authorization(
         raise ProviderPaidWorkAuthorizationError(
             "provider attempt owner operation is not running"
         )
-    if operation.started_at is None or start.authorized_at < operation.started_at:
-        raise ProviderPaidWorkAuthorizationError(
-            "provider attempt authorization predates its running operation"
-        )
 
     run = session.get(ForecastRunRow, start.run_id)
     if run is None:
@@ -634,6 +634,60 @@ def _validate_durable_paid_work_authorization(
     if run.status != RunStatus.RUNNING.value:
         raise ProviderPaidWorkAuthorizationError(
             "provider attempt forecast run is not running"
+        )
+    return validate_provider_paid_work_scope(operation, run, start)
+
+
+def validate_provider_paid_work_scope(
+    operation: OperationRecord,
+    run: ForecastRunRow,
+    start: ProviderAttemptStart,
+) -> Mapping[str, object]:
+    """Validate durable linkage, timing, and the confirmed paid-work envelope."""
+
+    if operation.started_at is None or start.authorized_at < operation.started_at:
+        raise ProviderPaidWorkAuthorizationError(
+            "provider attempt authorization predates its running operation"
+        )
+    if (
+        operation.cancel_requested_at is not None
+        and start.authorized_at >= operation.cancel_requested_at
+    ):
+        raise ProviderPaidWorkAuthorizationError(
+            "provider attempt was authorized after operation cancellation"
+        )
+    if (
+        operation.completed_at is not None
+        and start.authorized_at >= operation.completed_at
+    ):
+        raise ProviderPaidWorkAuthorizationError(
+            "provider attempt was authorized after its operation completed"
+        )
+    if start.authorized_at < run.created_at:
+        raise ProviderPaidWorkAuthorizationError(
+            "provider attempt authorization predates its forecast run"
+        )
+    try:
+        run_status = RunStatus(run.status)
+    except ValueError as exc:
+        raise ProviderPaidWorkAuthorizationError(
+            "provider attempt forecast run has an unknown status"
+        ) from exc
+    if run_status is RunStatus.PENDING:
+        raise ProviderPaidWorkAuthorizationError(
+            "provider attempt forecast run was never running"
+        )
+    if run_status is RunStatus.RUNNING and run.completed_at is not None:
+        raise ProviderPaidWorkAuthorizationError(
+            "running provider attempt forecast run has a completion timestamp"
+        )
+    if run_status is not RunStatus.RUNNING and run.completed_at is None:
+        raise ProviderPaidWorkAuthorizationError(
+            "terminal provider attempt forecast run has no completion timestamp"
+        )
+    if run.completed_at is not None and start.authorized_at >= run.completed_at:
+        raise ProviderPaidWorkAuthorizationError(
+            "provider attempt was authorized after its forecast run completed"
         )
     _validate_operation_run_link(
         operation.operation_id,
@@ -736,121 +790,94 @@ def _validate_cumulative_operation_ceiling(
     request: Mapping[str, object],
     start: ProviderAttemptStart,
 ) -> None:
-    if start.provider is ProviderName.VERTEX:
-        logical_calls = _provider_attempt_count(
-            session,
-            owner_operation_id=start.owner_operation_id,
-            provider=ProviderName.VERTEX,
+    rows = session.scalars(
+        select(ProviderAttemptRow).where(
+            ProviderAttemptRow.owner_operation_id == start.owner_operation_id
         )
-        authorized_requests = _provider_authorized_request_sum(
-            session,
-            owner_operation_id=start.owner_operation_id,
-            provider=ProviderName.VERTEX,
-        )
-        call_ceiling = cast(int, request["gemini_call_ceiling"])
-        provider_request_ceiling = cast(
-            int,
-            request["gemini_provider_request_ceiling"],
-        )
-        if logical_calls + 1 > call_ceiling:
-            raise ProviderPaidWorkAuthorizationError(
-                "Gemini logical call ceiling would be exceeded"
-            )
-        if (
-            authorized_requests + start.authorization.request_limit
-            > provider_request_ceiling
-        ):
-            raise ProviderPaidWorkAuthorizationError(
-                "Gemini provider request ceiling would be exceeded"
-            )
-        return
+    ).all()
+    existing = tuple(
+        ProviderAttemptReceiptRepository._start_record(row) for row in rows
+    )
+    validate_provider_operation_ceiling(request, (*existing, start))
 
-    search_count = _provider_attempt_count(
-        session,
-        owner_operation_id=start.owner_operation_id,
-        provider=ProviderName.FIRECRAWL,
-        operation=ProviderOperation.SEARCH,
-    )
-    scrape_count = _provider_attempt_count(
-        session,
-        owner_operation_id=start.owner_operation_id,
-        provider=ProviderName.FIRECRAWL,
-        operation=ProviderOperation.SCRAPE,
-    )
-    credit_total = _firecrawl_authorized_credit_sum(
-        session,
-        owner_operation_id=start.owner_operation_id,
-    )
-    next_search_count = search_count + (
-        1 if start.provider_operation is ProviderOperation.SEARCH else 0
-    )
-    next_scrape_count = scrape_count + (
-        1 if start.provider_operation is ProviderOperation.SCRAPE else 0
-    )
-    attempt_credits = start.authorization.firecrawl_credit_limit
-    if attempt_credits is None:
+
+def validate_provider_operation_ceiling(
+    request: Mapping[str, object],
+    starts: Sequence[ProviderAttemptStart],
+) -> None:
+    """Validate cumulative provider authorization against one operation envelope."""
+
+    owner_ids = {start.owner_operation_id for start in starts}
+    if len(owner_ids) > 1:
         raise ProviderPaidWorkAuthorizationError(
-            "Firecrawl attempt has no authorized credit ceiling"
+            "provider attempts do not share one owner operation"
         )
-    if next_search_count > cast(int, request["firecrawl_search_request_ceiling"]):
+
+    call_ceiling = request.get("gemini_call_ceiling")
+    provider_request_ceiling = request.get("gemini_provider_request_ceiling")
+    search_ceiling = request.get("firecrawl_search_request_ceiling")
+    scrape_ceiling = request.get("firecrawl_scrape_request_ceiling")
+    credit_ceiling = request.get("firecrawl_credit_ceiling")
+    if not _positive_int(call_ceiling) or not _positive_int(provider_request_ceiling):
+        raise ProviderPaidWorkAuthorizationError(
+            "operation has an invalid Gemini cumulative authorization envelope"
+        )
+    if (
+        not _nonnegative_int(search_ceiling)
+        or not _nonnegative_int(scrape_ceiling)
+        or not _positive_int(credit_ceiling)
+    ):
+        raise ProviderPaidWorkAuthorizationError(
+            "operation has an invalid Firecrawl cumulative authorization envelope"
+        )
+
+    vertex_starts = tuple(
+        start for start in starts if start.provider is ProviderName.VERTEX
+    )
+    if len(vertex_starts) > cast(int, call_ceiling):
+        raise ProviderPaidWorkAuthorizationError(
+            "Gemini logical call ceiling would be exceeded"
+        )
+    if (
+        sum(start.authorization.request_limit for start in vertex_starts)
+        > cast(int, provider_request_ceiling)
+    ):
+        raise ProviderPaidWorkAuthorizationError(
+            "Gemini provider request ceiling would be exceeded"
+        )
+
+    firecrawl_starts = tuple(
+        start for start in starts if start.provider is ProviderName.FIRECRAWL
+    )
+    search_count = sum(
+        start.provider_operation is ProviderOperation.SEARCH
+        for start in firecrawl_starts
+    )
+    scrape_count = sum(
+        start.provider_operation is ProviderOperation.SCRAPE
+        for start in firecrawl_starts
+    )
+    if search_count > cast(int, search_ceiling):
         raise ProviderPaidWorkAuthorizationError(
             "Firecrawl search request ceiling would be exceeded"
         )
-    if next_scrape_count > cast(int, request["firecrawl_scrape_request_ceiling"]):
+    if scrape_count > cast(int, scrape_ceiling):
         raise ProviderPaidWorkAuthorizationError(
             "Firecrawl scrape request ceiling would be exceeded"
         )
-    if credit_total + attempt_credits > cast(int, request["firecrawl_credit_ceiling"]):
+    firecrawl_credits = tuple(
+        start.authorization.firecrawl_credit_limit for start in firecrawl_starts
+    )
+    if any(credits is None for credits in firecrawl_credits):
+        raise ProviderPaidWorkAuthorizationError(
+            "Firecrawl attempt has no authorized credit ceiling"
+        )
+    if sum(cast(int, credits) for credits in firecrawl_credits) > cast(
+        int, credit_ceiling
+    ):
         raise ProviderPaidWorkAuthorizationError(
             "Firecrawl credit ceiling would be exceeded"
         )
-
-
-def _provider_attempt_count(
-    session: Session,
-    *,
-    owner_operation_id: str,
-    provider: ProviderName,
-    operation: ProviderOperation | None = None,
-) -> int:
-    statement = select(func.count()).select_from(ProviderAttemptRow).where(
-        ProviderAttemptRow.owner_operation_id == owner_operation_id,
-        ProviderAttemptRow.provider == provider.value,
-    )
-    if operation is not None:
-        statement = statement.where(
-            ProviderAttemptRow.provider_operation == operation.value
-        )
-    return int(session.scalar(statement) or 0)
-
-
-def _provider_authorized_request_sum(
-    session: Session,
-    *,
-    owner_operation_id: str,
-    provider: ProviderName,
-) -> int:
-    value = session.scalar(
-        select(func.sum(ProviderAttemptRow.authorized_request_limit)).where(
-            ProviderAttemptRow.owner_operation_id == owner_operation_id,
-            ProviderAttemptRow.provider == provider.value,
-        )
-    )
-    return int(value or 0)
-
-
-def _firecrawl_authorized_credit_sum(
-    session: Session,
-    *,
-    owner_operation_id: str,
-) -> int:
-    value = session.scalar(
-        select(func.sum(ProviderAttemptRow.authorized_firecrawl_credit_limit)).where(
-            ProviderAttemptRow.owner_operation_id == owner_operation_id,
-            ProviderAttemptRow.provider == ProviderName.FIRECRAWL.value,
-        )
-    )
-    return int(value or 0)
 
 
 def _lock_owner_operation(session: Session, owner_operation_id: str) -> None:
