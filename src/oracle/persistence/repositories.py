@@ -12,7 +12,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.hashing import sha256_json
-from oracle.core.time import utc_now
+from oracle.core.time import normalize_utc, utc_iso_or_none, utc_now
 from oracle.core.types import ForecastPhase, JsonValue, RecommendationAction, RunStatus, StageStatus
 from oracle.evaluation.outcome_observations import (
     OutcomeDisposition,
@@ -4262,13 +4262,13 @@ def _operation_record(row: OperationRow) -> OperationRecord:
         result=(_json_diagnostics(row.result_payload) if row.result_payload is not None else None),
         run_id=row.run_id,
         current_stage=row.current_stage,
-        created_at=row.created_at,
-        started_at=row.started_at,
-        completed_at=row.completed_at,
-        cancel_requested_at=row.cancel_requested_at,
+        created_at=normalize_utc(row.created_at),
+        started_at=_optional_stored_utc(row.started_at),
+        completed_at=_optional_stored_utc(row.completed_at),
+        cancel_requested_at=_optional_stored_utc(row.cancel_requested_at),
         error_type=row.error_type,
         error_message=row.error_message,
-        acknowledged_at=row.acknowledged_at,
+        acknowledged_at=_optional_stored_utc(row.acknowledged_at),
         retry_of_operation_id=row.retry_of_operation_id,
     )
 
@@ -4284,7 +4284,7 @@ def _operation_event_record(row: OperationEventRow) -> OperationEventRecord:
         stage_name=row.stage_name,
         stage_status=StageStatus(row.stage_status) if row.stage_status is not None else None,
         payload=_json_diagnostics(row.payload),
-        created_at=row.created_at,
+        created_at=normalize_utc(row.created_at),
     )
 
 
@@ -4748,9 +4748,7 @@ def _optional_aware_utc(label: str, value: datetime | None) -> datetime | None:
 
 
 def _stored_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
+    return normalize_utc(value)
 
 
 def _optional_stored_utc(value: datetime | None) -> datetime | None:
@@ -5013,7 +5011,7 @@ def _config_snapshot_row_payload(row: ConfigSnapshotRow) -> dict[str, JsonValue]
 
 
 def _iso_or_none(value: datetime | None) -> str | None:
-    return value.isoformat() if value is not None else None
+    return utc_iso_or_none(value)
 
 
 def _json_value(value: object) -> JsonValue:

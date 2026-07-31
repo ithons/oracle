@@ -7,7 +7,6 @@ from datetime import UTC, datetime
 from sqlalchemy import (
     Column,
     Connection,
-    DateTime,
     Integer,
     MetaData,
     String,
@@ -17,6 +16,7 @@ from sqlalchemy import (
 )
 
 from oracle.core.time import utc_now
+from oracle.persistence.datetime_type import UTCDateTime
 from oracle.persistence.models import Base
 
 _MIGRATION_METADATA = MetaData()
@@ -25,7 +25,7 @@ _SCHEMA_MIGRATIONS = Table(
     _MIGRATION_METADATA,
     Column("version", Integer, primary_key=True),
     Column("name", String(128), nullable=False, unique=True),
-    Column("applied_at", DateTime(timezone=True), nullable=False),
+    Column("applied_at", UTCDateTime(), nullable=False),
 )
 
 

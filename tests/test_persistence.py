@@ -519,7 +519,7 @@ async def test_repository_persists_decision_reveal_timestamp_and_selected_fee() 
     yes_audit = cast(dict[str, JsonValue], audit["yes"])
     assert [reveal.purpose for reveal in reveals] == ["forecast", "decision"]
     assert production is not None
-    assert production.decided_at == result.decision_market_reveal.revealed_at.replace(tzinfo=None)
+    assert production.decided_at == result.decision_market_reveal.revealed_at
     assert production.fee_per_contract == yes_audit["fee_per_contract"]
     assert production.fee_per_contract != result.decision_market_reveal.fee_per_contract
     assert refresh_stage is not None
@@ -665,13 +665,13 @@ async def test_repository_persists_real_stage_and_llm_provenance() -> None:
 
     assert {stage.name for stage in stages} == set(terminal_events)
     assert all(
-        stage.started_at == terminal_events[stage.name].started_at.replace(tzinfo=None)
+        stage.started_at == terminal_events[stage.name].started_at
         for stage in stages
     )
     for stage in stages:
         completed_at = terminal_events[stage.name].completed_at
         assert completed_at is not None
-        assert stage.completed_at == completed_at.replace(tzinfo=None)
+        assert stage.completed_at == completed_at
     assert stored_call is not None
     assert stored_call.input_tokens == 10
     assert stored_call.output_tokens == 4

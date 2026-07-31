@@ -6,7 +6,6 @@ from enum import StrEnum
 from sqlalchemy import (
     JSON,
     CheckConstraint,
-    DateTime,
     Float,
     ForeignKey,
     ForeignKeyConstraint,
@@ -17,6 +16,8 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+from oracle.persistence.datetime_type import UTCDateTime
 
 
 class Base(DeclarativeBase):
@@ -63,8 +64,8 @@ class MarketRow(Base):
     rules: Mapped[str | None] = mapped_column(Text)
     settlement_sources: Mapped[list[str]] = mapped_column(JSON, default=list)
     category: Mapped[str | None] = mapped_column(String(128))
-    close_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    expected_expiration_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    close_time: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    expected_expiration_time: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
 class MarketSnapshotRow(Base):
@@ -72,7 +73,7 @@ class MarketSnapshotRow(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     market_ticker: Mapped[str] = mapped_column(ForeignKey("markets.ticker"), index=True)
-    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    fetched_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     visibility_phase: Mapped[str] = mapped_column(String(32), index=True)
     raw_artifact_hash: Mapped[str] = mapped_column(String(64))
     price_fields: Mapped[dict[str, float | None]] = mapped_column(JSON, default=dict)
@@ -88,8 +89,8 @@ class ForecastRunRow(Base):
     status: Mapped[str] = mapped_column(String(32), index=True)
     execution_mode: Mapped[str] = mapped_column(String(32), index=True, default="unspecified")
     config_hash: Mapped[str] = mapped_column(String(64))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     error_type: Mapped[str | None] = mapped_column(String(256))
     error_message: Mapped[str | None] = mapped_column(Text)
 
@@ -122,14 +123,14 @@ class OperationRow(Base):
     result_payload: Mapped[dict[str, object] | None] = mapped_column(JSON)
     run_id: Mapped[str | None] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
     current_stage: Mapped[str | None] = mapped_column(String(128))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     error_type: Mapped[str | None] = mapped_column(String(256))
     error_message: Mapped[str | None] = mapped_column(Text)
     acknowledged_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         index=True,
     )
     retry_of_operation_id: Mapped[str | None] = mapped_column(
@@ -168,7 +169,7 @@ class OperationEventRow(Base):
     stage_name: Mapped[str | None] = mapped_column(String(128))
     stage_status: Mapped[str | None] = mapped_column(String(32))
     payload: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
 
 
 class RunStageRow(Base):
@@ -182,8 +183,8 @@ class RunStageRow(Base):
     input_hash: Mapped[str | None] = mapped_column(String(64))
     output_hash: Mapped[str | None] = mapped_column(String(64))
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     duration_ms: Mapped[int | None] = mapped_column(Integer)
     error_type: Mapped[str | None] = mapped_column(String(256))
     error_message: Mapped[str | None] = mapped_column(Text)
@@ -195,7 +196,7 @@ class ArtifactRow(Base):
     sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
     content_type: Mapped[str] = mapped_column(String(128))
     byte_count: Mapped[int] = mapped_column(Integer)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
 
 
 class SourceRow(Base):
@@ -216,8 +217,8 @@ class SourceFetchRow(Base):
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     source_id: Mapped[str] = mapped_column(ForeignKey("sources.id"), index=True)
-    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
-    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    fetched_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    published_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     content_hash: Mapped[str] = mapped_column(String(64))
     raw_artifact_hash: Mapped[str] = mapped_column(String(64))
     metadata_json: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
@@ -262,7 +263,7 @@ class EvidenceClaimRow(Base):
     credibility: Mapped[float] = mapped_column(Float)
     recency: Mapped[float] = mapped_column(Float)
     importance: Mapped[float] = mapped_column(Float)
-    extracted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    extracted_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
 
 
 class ResearchQualityReportRow(Base):
@@ -280,7 +281,7 @@ class ResearchQualityReportRow(Base):
     status: Mapped[str] = mapped_column(String(16), index=True)
     issues_json: Mapped[list[dict[str, object]]] = mapped_column(JSON, default=list)
     metrics_json: Mapped[dict[str, object]] = mapped_column(JSON)
-    generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    generated_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
 
 
 class EvidenceEdgeRow(Base):
@@ -434,7 +435,7 @@ class MarketRevealRow(Base):
         default="forecast",
         server_default="forecast",
     )
-    revealed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    revealed_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     yes_bid: Mapped[float | None] = mapped_column(Float)
     yes_ask: Mapped[float | None] = mapped_column(Float)
     no_bid: Mapped[float | None] = mapped_column(Float)
@@ -472,7 +473,7 @@ class PolicyDecisionRow(Base):
     conservative_edge: Mapped[float | None] = mapped_column(Float)
     primary_rejection_reason: Mapped[str | None] = mapped_column(String(64), index=True)
     domain: Mapped[str | None] = mapped_column(String(128), index=True)
-    decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    decided_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     diagnostics: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
 
 
@@ -490,8 +491,8 @@ class PolicyEvaluationRow(Base):
     action: Mapped[str] = mapped_column(String(32), index=True)
     side: Mapped[str | None] = mapped_column(String(16))
     outcome: Mapped[int] = mapped_column(Integer)
-    resolved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
-    decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    resolved_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    decided_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     executable_price: Mapped[float | None] = mapped_column(Float)
     fee_per_contract: Mapped[float] = mapped_column(Float, default=0.0)
     point_edge: Mapped[float | None] = mapped_column(Float)
@@ -552,14 +553,14 @@ class OutcomeObservationRow(Base):
     payload_ticker: Mapped[str | None] = mapped_column(String(128), index=True)
     provider: Mapped[str | None] = mapped_column(String(64), index=True)
     endpoint_tier: Mapped[str | None] = mapped_column(String(32), index=True)
-    attempted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
-    fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempted_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    fetched_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     http_status: Mapped[int | None] = mapped_column(Integer)
     fetch_status: Mapped[str | None] = mapped_column(String(32), index=True)
     provider_status: Mapped[str | None] = mapped_column(String(128))
     observed_outcome: Mapped[int | None] = mapped_column(Integer)
     provider_resolved_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         index=True,
     )
     payload_artifact_hash: Mapped[str | None] = mapped_column(ForeignKey("artifacts.sha256"))
@@ -579,12 +580,12 @@ class OutcomeRow(Base):
     )
 
     market_ticker: Mapped[str] = mapped_column(ForeignKey("markets.ticker"), primary_key=True)
-    resolved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    resolved_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     outcome: Mapped[int] = mapped_column(Integer)
     accepted_observation_id: Mapped[str] = mapped_column(
         ForeignKey("outcome_observations.id"),
     )
-    accepted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    accepted_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     settlement_payload: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
 
 
@@ -666,13 +667,13 @@ class EvaluationRecordRow(Base):
     status: Mapped[str] = mapped_column(String(32), index=True)
     probability: Mapped[float | None] = mapped_column(Float)
     outcome: Mapped[int | None] = mapped_column(Integer)
-    target_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    target_timestamp: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    resolved_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)
     outcome_observation_id: Mapped[str | None] = mapped_column(
         ForeignKey("outcome_observations.id"),
         index=True,
     )
-    evaluated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    evaluated_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     brier_score: Mapped[float | None] = mapped_column(Float)
     log_loss: Mapped[float | None] = mapped_column(Float)
     calibration_bucket: Mapped[int | None] = mapped_column(Integer)
@@ -716,8 +717,8 @@ class CacheEntryRow(Base):
     namespace: Mapped[str] = mapped_column(String(128), index=True)
     visibility_phase: Mapped[str] = mapped_column(String(64), index=True)
     artifact_hash: Mapped[str] = mapped_column(String(64))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
-    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)
 
 
 class ConfigSnapshotRow(Base):
@@ -725,7 +726,7 @@ class ConfigSnapshotRow(Base):
 
     hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     payload: Mapped[dict[str, object]] = mapped_column(JSON)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
 
 
 ForecastRunRow.market = relationship("MarketRow")

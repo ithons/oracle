@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import create_engine
@@ -13,10 +13,16 @@ from oracle.core.types import (
     RunStatus,
     StageStatus,
 )
-from oracle.evaluation.schemas import MarketOutcome
+from oracle.evaluation.outcome_observations import (
+    OutcomeDisposition,
+    OutcomeEndpointTier,
+    OutcomeFetchStatus,
+    OutcomeProvider,
+)
 from oracle.evidence.schemas import ResearchTaskStatus
 from oracle.persistence.models import (
     AggregationRow,
+    ArtifactRow,
     ForecastRunRow,
     MarketRow,
     OperationEventKind,
@@ -27,12 +33,13 @@ from oracle.persistence.models import (
     ResearchTaskRow,
 )
 from oracle.persistence.repositories import (
-    EvaluationRepository,
     ForecastRunRepository,
     InspectionRepository,
     OperationRepository,
     OperationStateError,
     OutcomeConflictError,
+    OutcomeObservationInput,
+    OutcomeRepository,
 )
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
 
@@ -112,6 +119,33 @@ def test_operation_submission_is_idempotent_and_events_are_sequenced() -> None:
                 error_type="LateFailure",
                 error_message="terminal operations are immutable",
             )
+
+
+def test_persisted_timestamps_round_trip_as_utc_instants() -> None:
+    factory = _session_factory()
+    local_time = datetime(
+        2026,
+        1,
+        2,
+        12,
+        tzinfo=timezone(timedelta(hours=5, minutes=30)),
+    )
+
+    with session_scope(factory) as session:
+        OperationRepository(session).submit(
+            operation_id="utc-operation",
+            kind=OperationKind.REPLAY,
+            idempotency_key="utc-operation-key",
+            request={"catalog_id": "examples:test"},
+            created_at=local_time,
+        )
+
+    with session_scope(factory) as session:
+        stored = OperationRepository(session).get("utc-operation")
+
+    assert stored is not None
+    assert stored.created_at == local_time.astimezone(UTC)
+    assert stored.created_at.tzinfo is UTC
 
 
 def test_operation_cancellation_is_truthful_for_queued_and_running_work() -> None:
@@ -224,7 +258,7 @@ def test_terminal_acknowledgement_and_manual_retry_are_durable() -> None:
         retry_detail = repository.get_detail("retry-operation")
 
     assert acknowledged.acknowledged_at == acknowledged_at
-    assert repeated_acknowledgement.acknowledged_at == acknowledged_at.replace(tzinfo=None)
+    assert repeated_acknowledgement.acknowledged_at == acknowledged_at
     assert retry.operation_id == repeated_retry.operation_id == "retry-operation"
     assert retry.status is OperationStatus.QUEUED
     assert retry.request == {"market": "KXTEST", "model": "gemini-3.6-flash"}
@@ -340,42 +374,74 @@ def test_terminal_operation_failure_also_terminalizes_its_linked_run() -> None:
 
     assert run is not None
     assert run.status == RunStatus.FAILED.value
-    assert run.completed_at == failed_at.replace(tzinfo=None)
+    assert run.completed_at == failed_at
     assert run.error_type == "PersistenceFailure"
 
 
 def test_outcomes_are_idempotent_but_conflicts_are_rejected() -> None:
     factory = _session_factory()
     resolved_at = datetime(2026, 1, 2, tzinfo=UTC)
+    first = _accepted_outcome_observation(
+        observation_id="outcome-observation-first",
+        operation_id="outcome-sync-first",
+        market_ticker="KXTEST",
+        resolved_at=resolved_at,
+        outcome=True,
+        artifact_hash="1" * 64,
+    )
+    duplicate = _accepted_outcome_observation(
+        observation_id="outcome-observation-duplicate",
+        operation_id="outcome-sync-duplicate",
+        market_ticker="KXTEST",
+        resolved_at=resolved_at,
+        outcome=True,
+        artifact_hash="2" * 64,
+    )
+    conflicting = _accepted_outcome_observation(
+        observation_id="outcome-observation-conflict",
+        operation_id="outcome-sync-conflict",
+        market_ticker="KXTEST",
+        resolved_at=resolved_at,
+        outcome=False,
+        artifact_hash="3" * 64,
+    )
+    accepted_at = resolved_at + timedelta(hours=2)
 
     with session_scope(factory) as session:
         session.add(_market("KXTEST", "Target market"))
-        EvaluationRepository(session).save_outcome(
-            MarketOutcome(
-                market_ticker="KXTEST",
-                resolved_at=resolved_at,
-                outcome=True,
-                settlement_payload={"source": "first"},
-            )
+        for observation in (first, duplicate, conflicting):
+            _seed_outcome_provenance(session, observation)
+        outcome_repository = OutcomeRepository(session)
+        stored_first = outcome_repository.append_observation(first)
+        accepted_first = outcome_repository.accept_outcome(
+            stored_first.observation_id,
+            market_ticker="KXTEST",
+            accepted_at=accepted_at,
         )
-
-    with session_scope(factory) as session:
-        repository = EvaluationRepository(session)
-        repository.save_outcome(
-            MarketOutcome(
+        assert outcome_repository.append_observation(first) == stored_first
+        assert (
+            outcome_repository.accept_outcome(
+                stored_first.observation_id,
                 market_ticker="KXTEST",
-                resolved_at=resolved_at + timedelta(hours=1),
-                outcome=True,
-                settlement_payload={"source": "duplicate"},
+                accepted_at=accepted_at + timedelta(minutes=1),
             )
+            == accepted_first
         )
+        stored_duplicate = outcome_repository.append_observation(duplicate)
+        assert (
+            outcome_repository.accept_outcome(
+                stored_duplicate.observation_id,
+                market_ticker="KXTEST",
+                accepted_at=accepted_at,
+            )
+            == accepted_first
+        )
+        stored_conflicting = outcome_repository.append_observation(conflicting)
         with pytest.raises(OutcomeConflictError, match="refusing conflicting outcome"):
-            repository.save_outcome(
-                MarketOutcome(
-                    market_ticker="KXTEST",
-                    resolved_at=resolved_at,
-                    outcome=False,
-                )
+            outcome_repository.accept_outcome(
+                stored_conflicting.observation_id,
+                market_ticker="KXTEST",
+                accepted_at=accepted_at,
             )
 
     with session_scope(factory) as session:
@@ -383,12 +449,21 @@ def test_outcomes_are_idempotent_but_conflicts_are_rejected() -> None:
 
     assert stored is not None
     assert bool(stored.outcome) is True
-    assert stored.settlement_payload == {"source": "first"}
+    assert stored.accepted_observation_id == first.observation_id
+    assert stored.settlement_payload == {}
 
 
 def test_inspection_filters_before_paginating() -> None:
     factory = _session_factory()
     base_time = datetime(2026, 1, 2, tzinfo=UTC)
+    observation = _accepted_outcome_observation(
+        observation_id="target-outcome-observation",
+        operation_id="target-outcome-sync",
+        market_ticker="KXTARGET",
+        resolved_at=base_time,
+        outcome=False,
+        artifact_hash="4" * 64,
+    )
 
     with session_scope(factory) as session:
         session.add_all(
@@ -410,23 +485,24 @@ def test_inspection_filters_before_paginating() -> None:
                 ),
             )
         )
-        EvaluationRepository(session).save_outcome(
-            MarketOutcome(
-                market_ticker="KXTARGET",
-                resolved_at=base_time,
-                outcome=False,
-            )
+        _seed_outcome_provenance(session, observation)
+        outcome_repository = OutcomeRepository(session)
+        stored = outcome_repository.append_observation(observation)
+        outcome_repository.accept_outcome(
+            stored.observation_id,
+            market_ticker="KXTARGET",
+            accepted_at=base_time + timedelta(hours=2),
         )
 
     with session_scope(factory) as session:
-        repository = InspectionRepository(session)
-        matching = repository.list_runs(limit=1, query="Target question")
-        failed = repository.list_runs(statuses=(RunStatus.FAILED,))
-        resolved = repository.list_runs(outcome_available=True)
-        second_page = repository.list_runs(limit=1, offset=1)
-        matching_total = repository.count_runs(query="Target question")
-        resolved_total = repository.count_runs(outcome_available=True)
-        attention = repository.list_runs(attention_only=True)
+        inspection_repository = InspectionRepository(session)
+        matching = inspection_repository.list_runs(limit=1, query="Target question")
+        failed = inspection_repository.list_runs(statuses=(RunStatus.FAILED,))
+        resolved = inspection_repository.list_runs(outcome_available=True)
+        second_page = inspection_repository.list_runs(limit=1, offset=1)
+        matching_total = inspection_repository.count_runs(query="Target question")
+        resolved_total = inspection_repository.count_runs(outcome_available=True)
+        attention = inspection_repository.list_runs(attention_only=True)
 
     assert [run["id"] for run in matching] == ["target-run"]
     assert [run["id"] for run in failed] == ["decoy-run-2"]
@@ -499,6 +575,58 @@ def _market(ticker: str, title: str) -> MarketRow:
         category="test",
         close_time=None,
         expected_expiration_time=None,
+    )
+
+
+def _accepted_outcome_observation(
+    *,
+    observation_id: str,
+    operation_id: str,
+    market_ticker: str,
+    resolved_at: datetime,
+    outcome: bool,
+    artifact_hash: str,
+) -> OutcomeObservationInput:
+    attempted_at = resolved_at + timedelta(hours=1)
+    return OutcomeObservationInput(
+        observation_id=observation_id,
+        operation_id=operation_id,
+        market_ticker=market_ticker,
+        payload_ticker=market_ticker,
+        provider=OutcomeProvider.KALSHI,
+        endpoint_tier=OutcomeEndpointTier.HISTORICAL,
+        attempted_at=attempted_at,
+        fetched_at=attempted_at + timedelta(minutes=1),
+        http_status=200,
+        fetch_status=OutcomeFetchStatus.FETCHED,
+        provider_status="finalized",
+        observed_outcome=outcome,
+        provider_resolved_at=resolved_at,
+        payload_artifact_hash=artifact_hash,
+        disposition=OutcomeDisposition.ACCEPTED,
+        issue=None,
+    )
+
+
+def _seed_outcome_provenance(
+    session: Session,
+    observation: OutcomeObservationInput,
+) -> None:
+    assert observation.payload_artifact_hash is not None
+    session.add(
+        ArtifactRow(
+            sha256=observation.payload_artifact_hash,
+            content_type="application/json",
+            byte_count=2,
+            created_at=observation.attempted_at,
+        )
+    )
+    OperationRepository(session).submit(
+        operation_id=observation.operation_id,
+        kind=OperationKind.OUTCOME_SYNC,
+        idempotency_key=f"outcome-observation:{observation.observation_id}",
+        request={"market_ticker": observation.market_ticker},
+        created_at=observation.attempted_at,
     )
 
 
