@@ -161,7 +161,13 @@ def test_missing_or_unknown_fetch_provenance_fails_quality(
 
 
 @pytest.mark.asyncio
-async def test_live_quality_failure_stops_before_forecasting() -> None:
+@pytest.mark.parametrize(
+    "execution_mode",
+    (RunExecutionMode.LIVE, RunExecutionMode.EXPERIMENT),
+)
+async def test_paid_quality_failure_stops_before_forecasting(
+    execution_mode: RunExecutionMode,
+) -> None:
     plan = _plan()
     graph = EvidenceGraph(
         research_coverage=ResearchCoverage(
@@ -181,7 +187,7 @@ async def test_live_quality_failure_stops_before_forecasting() -> None:
         market_client=StaticMarketClient(_market()),
         research_engine=_StaticResearchEngine(plan, graph),
         forecasting_engine=forecasting,
-        execution_mode=RunExecutionMode.LIVE,
+        execution_mode=execution_mode,
     )
 
     with pytest.raises(ResearchQualityGateError):
@@ -194,8 +200,13 @@ async def test_live_quality_failure_stops_before_forecasting() -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_degraded_quality_forces_no_edge_but_keeps_shadow_action(
+@pytest.mark.parametrize(
+    "execution_mode",
+    (RunExecutionMode.LIVE, RunExecutionMode.EXPERIMENT),
+)
+async def test_paid_degraded_quality_forces_no_edge_but_keeps_shadow_action(
     tmp_path: Path,
+    execution_mode: RunExecutionMode,
 ) -> None:
     plan = _plan()
     graph = _live_graph(tmp_path, plan=plan, publisher_count=1)
@@ -204,7 +215,7 @@ async def test_live_degraded_quality_forces_no_edge_but_keeps_shadow_action(
         market_client=_ExecutableMarketClient(_market()),
         research_engine=_StaticResearchEngine(plan, graph),
         forecasting_engine=DeterministicForecastingEngine(),
-        execution_mode=RunExecutionMode.LIVE,
+        execution_mode=execution_mode,
     ).run(_market().ticker)
 
     assert result.research_quality.status is ResearchQualityStatus.DEGRADED

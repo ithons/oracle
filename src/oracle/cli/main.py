@@ -44,7 +44,7 @@ from oracle.market.ingestion import MarketIngestionService
 from oracle.market.kalshi_client import KalshiClient, KalshiClientError, parse_kalshi_market
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.observability.telemetry import StageTelemetryEvent
-from oracle.orchestration.workflow import OracleWorkflow
+from oracle.orchestration.workflow import OracleWorkflow, RunExecutionMode
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.repositories import (
@@ -459,6 +459,7 @@ def edge_audit_experiment(
                     recommendation_config=build_recommendation_config(settings),
                     telemetry_sink=ConsoleTelemetrySink() if verbose else None,
                     llm_trace_provider=trace_provider(llm_client),
+                    execution_mode=RunExecutionMode.EXPERIMENT,
                 ).run(resolved_ticker)
             )
             run_id = build_run_id(resolved_ticker, result.model_dump(mode="json"))

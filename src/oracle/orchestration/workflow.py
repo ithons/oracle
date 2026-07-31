@@ -113,6 +113,10 @@ class ResearchQualityGateError(RuntimeError):
         super().__init__(f"live research quality gate failed: {codes}")
 
 
+def _enforces_live_research_quality(mode: RunExecutionMode) -> bool:
+    return mode in {RunExecutionMode.LIVE, RunExecutionMode.EXPERIMENT}
+
+
 class ForecastRunCheckpoint(OracleModel):
     execution_mode: RunExecutionMode = RunExecutionMode.UNSPECIFIED
     question: ForecastQuestion | None = None
@@ -316,7 +320,7 @@ class OracleWorkflow:
                 self._recommendation_config,
                 raw_aggregation=raw_aggregation,
                 data_quality_blocked=(
-                    self._execution_mode is RunExecutionMode.LIVE
+                    _enforces_live_research_quality(self._execution_mode)
                     and research_quality.status is ResearchQualityStatus.DEGRADED
                 ),
                 research_quality=cast(
@@ -355,7 +359,7 @@ class OracleWorkflow:
             report = missing_research_quality_report(plan=plan, evidence=evidence)
         self._update_checkpoint(research_quality=report)
         if (
-            self._execution_mode is RunExecutionMode.LIVE
+            _enforces_live_research_quality(self._execution_mode)
             and report.status is ResearchQualityStatus.FAIL
         ):
             raise ResearchQualityGateError(report)
