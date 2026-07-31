@@ -26,8 +26,8 @@ uv sync --all-groups
 
 Live forecasts use Vertex AI through Google Application Default Credentials:
 
-Oracle supports one model configuration: Gemini 3.6 Flash with `high` thinking. Sampling
-parameters are intentionally left to the model.
+Oracle supports one model configuration: Gemini 3.6 Flash with maximum (`high`) thinking.
+Sampling parameters are intentionally left to the model.
 
 ```bash
 gcloud auth application-default login
@@ -75,15 +75,20 @@ uv run oracle make-replay-record --help
 
 Every replay record needs a unique `case_id`, an offset-aware `as_of`, and `snapshot_at` provenance. Scored records also need an outcome resolved after `as_of`.
 
-## Truth ledger
+## Browser workbench
 
-Serve the read-only inspection interface after initializing the database:
+Launch the local workbench after initializing the database:
 
 ```bash
-uv run uvicorn oracle.api.app:app --reload
+uv run oracle gui
 ```
 
-The ledger groups reruns by market and exposes the blind-to-reveal seam, recommendation math, research failures, evidence sources, pipeline stages, LLM call metadata, configuration hashes, and outcomes. A missing or stale schema produces a setup error instead of mutating state.
+The launcher builds the React client, binds one worker to `127.0.0.1`, and opens the browser.
+Use `--no-open` when browser launch is undesirable. The workbench starts persisted live
+forecasts only after readiness passes and the user confirms provider cost. It exposes active
+stages, durable failures, the blind-to-reveal seam, recommendation math, evidence provenance,
+configuration hashes, and outcomes. A missing or stale schema produces a setup error instead
+of mutating state.
 
 ## Integrity model
 
@@ -97,6 +102,7 @@ Runs are append-only. Repeated forecasts retain independent traces, failures ret
 uv run pytest
 uv run ruff check
 uv run mypy src tests
+cd web && npm test && npm run typecheck && npm run build
 ```
 
 ## License

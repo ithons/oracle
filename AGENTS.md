@@ -2,31 +2,31 @@
 
 ## Project Structure & Module Organization
 
-Application code lives in responsibility-based packages under `src/oracle/`. Keep cross-stage data contracts in each package's `schemas.py` and shared primitives in `core/`. Tests are flat under `tests/`, with fixtures in `tests/fixtures/`. Configuration belongs in `config/`, prompt templates in `prompts/`, architecture notes in `docs/`, and sample inputs in `examples/`. Local SQLite state and generated outputs belong under `data/` and should not be committed.
+Python application code lives under `src/oracle/`; keep shared primitives in `core/`, persistence and migrations in `persistence/`, and browser API code in `api/`. The React/Vite client is in `web/src/`. Tests are flat under `tests/`, with inputs in `tests/fixtures/`. Configuration belongs in `config/`, prompts in `prompts/`, design notes in `docs/`, and examples in `examples/`. SQLite state, blobs, caches, and built browser assets are generated locally and must stay uncommitted.
 
 ## Build, Test, and Development Commands
 
-- `uv sync --all-groups`: create or update the project virtual environment.
-- `uv run oracle doctor`: validate local configuration and required credentials.
-- `uv run pytest`: run the complete test suite.
-- `uv run ruff check`: enforce formatting-independent style, imports, and common bug checks.
-- `uv run mypy src tests`: type-check production and test code in strict mode.
-- `uv run uvicorn oracle.api.app:app --reload`: serve the read-only inspection UI locally.
+- `uv sync --all-groups`: provision the Python virtual environment.
+- `uv run oracle init-db`: create or migrate the local SQLite database explicitly.
+- `uv run oracle gui`: build and serve the loopback browser workbench.
+- `uv run pytest && uv run ruff check && uv run mypy src tests`: run Python tests, linting, and strict typing.
+- `cd web && npm ci`: install the pinned frontend toolchain.
+- `cd web && npm test && npm run typecheck && npm run build`: verify and bundle the client.
 
-Use `uv run oracle --help` to discover CLI workflows. Run commands through `uv`.
+Run Python commands through `uv`; use `uv run oracle --help` for supported workflows.
 
 ## Coding Style & Naming Conventions
 
-Target Python 3.12 with four-space indentation and a 100-character line limit. Add complete type annotations and keep strict mypy checks clean. Use `snake_case` for modules, functions, and variables; `PascalCase` for classes and models; and uppercase names for constants. Prefer short, single-purpose functions. Stage-boundary models should remain frozen and reject unknown fields. Comments should explain intent or invariants, not restate code.
+Use four-space Python indentation, complete annotations, and a 100-character line limit. Use `snake_case` for Python symbols, `PascalCase` for classes and React components, and uppercase constants. TypeScript is strict: do not use `any`, and model API nullability exactly. Prefer short functions and frozen boundary models. Comments explain invariants or past failure modes, never obvious mechanics.
 
 ## Testing Guidelines
 
-Pytest, pytest-asyncio, and Hypothesis are available. Name files `test_<area>.py` and tests `test_<behavior>`. Add regression tests for every bug fix and cover failure paths explicitly. Changes involving blind forecasting or tool payloads must test that price-bearing fields remain quarantined. No numeric coverage threshold is configured, but new behavior must have focused tests.
+Name Python tests `test_<area>.py` and behaviors `test_<behavior>`. Frontend tests use Vitest and Testing Library beside the code as `*.test.ts(x)`. Add focused regression coverage for failures, cancellation, persistence, and API security. Changes to blind forecasting or tool payloads must prove price-bearing fields remain quarantined. No numeric coverage threshold is configured.
 
 ## Commit & Pull Request Guidelines
 
-Recent commits use concise, imperative subjects such as `Tighten policy evaluation checks`. Keep each commit focused and avoid mixing dependency updates with feature work. Pull requests should explain the motivation and behavioral impact, list validation commands run, and link relevant issues. Include screenshots only for inspection UI changes, and call out configuration or prompt changes explicitly.
+Use concise, imperative commit subjects, for example `Tighten policy evaluation checks`. Keep dependency changes isolated. Pull requests should explain motivation and behavior, link issues, list validation, and include desktop/mobile screenshots for UI changes. Call out schema, configuration, or prompt changes explicitly.
 
 ## Security & Configuration
 
-Never commit credentials, access tokens, `.env` files, local databases, or generated market data. Use Google Application Default Credentials and environment variables documented in `README.md`. Do not weaken the price-leakage checks without an explicit design review and targeted tests.
+Never commit credentials, `.env` files, databases, or generated market data. Use Google Application Default Credentials as documented in `README.md`. Keep the GUI bound to loopback and preserve its Host, origin, CSRF, and content-security checks. Do not weaken price-leakage controls without explicit review and targeted tests.
