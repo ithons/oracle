@@ -207,8 +207,13 @@ def _database_check(settings: Settings) -> ReadinessCheck:
         return ReadinessCheck(
             "database", "fail", f"parent directory is not writable: {parent}"
         )
-    state = "exists" if database_path.exists() else "will be created on first write"
-    return ReadinessCheck("database", "ok", f"{database_path} {state}")
+    if not database_path.exists():
+        return ReadinessCheck(
+            "database",
+            "fail",
+            f"database does not exist: {database_path}; run `uv run oracle init-db`",
+        )
+    return ReadinessCheck("database", "ok", f"{database_path} exists")
 
 
 def _file_check(name: str, path: Path, *, expect_directory: bool) -> ReadinessCheck:

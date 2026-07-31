@@ -70,6 +70,17 @@ def test_readiness_service_returns_structured_failures(tmp_path: Path) -> None:
     assert checks["database"].status == "ok"
 
 
+def test_readiness_service_rejects_missing_persistent_database(tmp_path: Path) -> None:
+    database_path = tmp_path / "oracle.sqlite3"
+
+    report = ReadinessService(_persistent_settings(tmp_path)).inspect()
+
+    checks = {check.name: check for check in report.checks}
+    assert checks["database"].status == "fail"
+    assert str(database_path) in checks["database"].detail
+    assert "uv run oracle init-db" in checks["database"].detail
+
+
 def test_forecast_request_allows_only_explicit_live_or_experiment_modes() -> None:
     default = ForecastRequest(market="KXABC-26DEC31-T1")
     experiment = ForecastRequest(
