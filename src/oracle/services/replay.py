@@ -25,6 +25,7 @@ from oracle.evaluation.backtest import (
     validate_backtest_dataset,
 )
 from oracle.persistence.blob_store import BlobStore
+from oracle.runtime_assets import runtime_asset_root
 
 REPLAY_MODE: Final = "deterministic_pipeline_replay"
 REPLAY_EXECUTION_NOTICE: Final = (
@@ -57,6 +58,8 @@ DEFAULT_REPLAY_CATALOG_ROOTS: Final = (
     ReplayCatalogRoot(namespace="examples", relative_path=Path("examples/backtests")),
     ReplayCatalogRoot(namespace="replays", relative_path=Path("data/replays")),
 )
+PACKAGED_REPLAY_CATALOG_ROOTS: Final = (DEFAULT_REPLAY_CATALOG_ROOTS[0],)
+WORKSPACE_REPLAY_CATALOG_ROOTS: Final = (DEFAULT_REPLAY_CATALOG_ROOTS[1],)
 
 
 class ReplayDatasetValidation(OracleModel):
@@ -115,6 +118,7 @@ class _ReplayCandidate:
     source_kind: ReplaySourceKind
     path: Path
     root: Path
+    boundary_root: Path
     manifest: BacktestDatasetManifest | None = None
     record_paths: tuple[Path, ...] | None = None
     discovery_error: str | None = None
@@ -129,21 +133,34 @@ class _PreparedReplay:
 class ReplayCatalog:
     def __init__(
         self,
-        repository_root: Path,
+        repository_root: Path | None = None,
         *,
+        workspace_root: Path | None = None,
         roots: tuple[ReplayCatalogRoot, ...] = DEFAULT_REPLAY_CATALOG_ROOTS,
     ) -> None:
-        self._repository_root = repository_root.resolve(strict=True)
+        self._repository_root = (repository_root or runtime_asset_root()).resolve(strict=True)
         if not self._repository_root.is_dir():
             raise ReplayCatalogError("replay repository root must be a directory")
-        self._roots = roots
-        _validate_catalog_root_configuration(self._repository_root, roots)
+        self._workspace_root = (
+            workspace_root.resolve(strict=True) if workspace_root is not None else None
+        )
+        if self._workspace_root is not None and not self._workspace_root.is_dir():
+            raise ReplayCatalogError("replay workspace root must be a directory")
+        if self._workspace_root is None:
+            self._bound_roots = tuple((self._repository_root, root) for root in roots)
+        else:
+            if roots != DEFAULT_REPLAY_CATALOG_ROOTS:
+                raise ReplayCatalogError(
+                    "custom replay roots cannot be combined with a workspace overlay"
+                )
+            self._bound_roots = (
+                *((self._repository_root, root) for root in PACKAGED_REPLAY_CATALOG_ROOTS),
+                *((self._workspace_root, root) for root in WORKSPACE_REPLAY_CATALOG_ROOTS),
+            )
+        _validate_catalog_root_configuration(self._bound_roots)
 
     def list_datasets(self) -> tuple[ReplayCatalogEntry, ...]:
-        return tuple(
-            self._prepare(candidate).entry
-            for candidate in self._discover_candidates()
-        )
+        return tuple(self._prepare(candidate).entry for candidate in self._discover_candidates())
 
     def inspect(self, catalog_id: str) -> ReplayCatalogEntry:
         candidate = self._candidate(catalog_id)
@@ -153,9 +170,7 @@ class ReplayCatalog:
         return self._prepare(self._candidate(catalog_id))
 
     def _candidate(self, catalog_id: str) -> _ReplayCandidate:
-        candidates = {
-            candidate.catalog_id: candidate for candidate in self._discover_candidates()
-        }
+        candidates = {candidate.catalog_id: candidate for candidate in self._discover_candidates()}
         candidate = candidates.get(catalog_id)
         if candidate is None:
             raise ReplayCatalogError(f"unknown replay catalog ID: {catalog_id}")
@@ -163,11 +178,17 @@ class ReplayCatalog:
 
     def _discover_candidates(self) -> tuple[_ReplayCandidate, ...]:
         candidates: list[_ReplayCandidate] = []
-        for configured_root in self._roots:
-            root = _resolve_catalog_root(self._repository_root, configured_root)
+        for boundary_root, configured_root in self._bound_roots:
+            root = _resolve_catalog_root(boundary_root, configured_root)
             if root is None:
                 continue
-            candidates.extend(_discover_root_candidates(configured_root, root))
+            candidates.extend(
+                _discover_root_candidates(
+                    configured_root,
+                    root,
+                    boundary_root=boundary_root,
+                )
+            )
         return _deduplicate_candidates(tuple(candidates))
 
     def _prepare(self, candidate: _ReplayCandidate) -> _PreparedReplay:
@@ -184,7 +205,7 @@ class ReplayCatalog:
                 raise ReplayCatalogError("dataset record files changed during validation")
             safe_dataset = _with_repository_relative_paths(
                 dataset,
-                repository_root=self._repository_root,
+                repository_root=candidate.boundary_root,
             )
             validation = validate_backtest_dataset(safe_dataset)
             entry = _entry_from_dataset(
@@ -195,19 +216,19 @@ class ReplayCatalog:
                 total_records=validation.total_records,
                 scored_records=validation.scored_records,
                 byte_count=sum(path.stat().st_size for path in record_paths),
-                repository_root=self._repository_root,
+                repository_root=candidate.boundary_root,
             )
             return _PreparedReplay(entry=entry, dataset=safe_dataset)
         except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
             issue = BacktestDatasetValidationIssue(
                 severity="error",
-                message=_safe_error_message(exc, self._repository_root),
+                message=_safe_error_message(exc, candidate.boundary_root),
             )
             return _PreparedReplay(
                 entry=_invalid_entry(
                     candidate,
                     issue=issue,
-                    repository_root=self._repository_root,
+                    repository_root=candidate.boundary_root,
                 ),
                 dataset=None,
             )
@@ -229,9 +250,7 @@ class ReplayService:
     def preflight(self, catalog_id: str) -> ReplayPreflight:
         entry = self._catalog.inspect(catalog_id)
         blockers = tuple(
-            issue.message
-            for issue in entry.validation.issues
-            if issue.severity == "error"
+            issue.message for issue in entry.validation.issues if issue.severity == "error"
         )
         if entry.content_hash is None and not blockers:
             blockers = ("dataset has no content fingerprint",)
@@ -253,9 +272,7 @@ class ReplayService:
         entry = prepared.entry
         if not entry.validation.valid or prepared.dataset is None:
             errors = "; ".join(
-                issue.message
-                for issue in entry.validation.issues
-                if issue.severity == "error"
+                issue.message for issue in entry.validation.issues if issue.severity == "error"
             )
             raise ReplayDatasetInvalidError(
                 f"replay dataset {catalog_id!r} is invalid: {errors or 'validation failed'}"
@@ -290,11 +307,10 @@ class ReplayService:
 
 
 def _validate_catalog_root_configuration(
-    repository_root: Path,
-    roots: tuple[ReplayCatalogRoot, ...],
+    bound_roots: tuple[tuple[Path, ReplayCatalogRoot], ...],
 ) -> None:
     namespaces: set[str] = set()
-    for root in roots:
+    for repository_root, root in bound_roots:
         if not root.namespace or ":" in root.namespace or "/" in root.namespace:
             raise ReplayCatalogError(f"invalid replay catalog namespace: {root.namespace!r}")
         if root.namespace in namespaces:
@@ -329,6 +345,8 @@ def _resolve_catalog_root(
 def _discover_root_candidates(
     configured_root: ReplayCatalogRoot,
     root: Path,
+    *,
+    boundary_root: Path,
 ) -> tuple[_ReplayCandidate, ...]:
     directories: list[tuple[Path, tuple[Path, ...], tuple[Path, ...]]] = []
     manifests: list[_ReplayCandidate] = []
@@ -338,24 +356,23 @@ def _discover_root_candidates(
     for current_raw, directory_names, file_names in os.walk(root, followlinks=False):
         current = Path(current_raw)
         directory_names[:] = [
-            name
-            for name in sorted(directory_names)
-            if not (current / name).is_symlink()
+            name for name in sorted(directory_names) if not (current / name).is_symlink()
         ]
         all_files = tuple(current / name for name in sorted(file_names))
         jsonl_files = tuple(
-            path
-            for path in all_files
-            if path.suffix.lower() == ".jsonl" and not path.is_symlink()
+            path for path in all_files if path.suffix.lower() == ".jsonl" and not path.is_symlink()
         )
-        manifest_files = tuple(
-            path for path in all_files if _is_manifest_candidate(path)
-        )
+        manifest_files = tuple(path for path in all_files if _is_manifest_candidate(path))
         directories.append((current, jsonl_files, manifest_files))
         if manifest_files:
             reserved_directories.add(current)
         for manifest_path in manifest_files:
-            candidate = _manifest_candidate(configured_root, root, manifest_path)
+            candidate = _manifest_candidate(
+                configured_root,
+                root,
+                manifest_path,
+                boundary_root=boundary_root,
+            )
             manifests.append(candidate)
             if candidate.record_paths is not None:
                 consumed_record_paths.update(candidate.record_paths)
@@ -369,7 +386,13 @@ def _discover_root_candidates(
             continue
         if len(remaining) == 1 or len(remaining) != len(jsonl_files):
             candidates.extend(
-                _file_candidate(configured_root, root, path) for path in remaining
+                _file_candidate(
+                    configured_root,
+                    root,
+                    path,
+                    boundary_root=boundary_root,
+                )
+                for path in remaining
             )
             continue
         candidates.append(
@@ -378,6 +401,7 @@ def _discover_root_candidates(
                 source_kind="directory",
                 path=directory,
                 root=root,
+                boundary_root=boundary_root,
                 record_paths=remaining,
             )
         )
@@ -400,6 +424,8 @@ def _manifest_candidate(
     configured_root: ReplayCatalogRoot,
     root: Path,
     path: Path,
+    *,
+    boundary_root: Path,
 ) -> _ReplayCandidate:
     logical_path = path.parent if path.name.lower() in {"manifest.json", "manifest.toml"} else path
     catalog_id = _catalog_id(configured_root, logical_path, root)
@@ -416,6 +442,7 @@ def _manifest_candidate(
             source_kind="manifest",
             path=path,
             root=root,
+            boundary_root=boundary_root,
             manifest=manifest,
             record_paths=record_paths,
         )
@@ -425,6 +452,7 @@ def _manifest_candidate(
             source_kind="manifest",
             path=path,
             root=root,
+            boundary_root=boundary_root,
             discovery_error=str(exc),
         )
 
@@ -433,12 +461,15 @@ def _file_candidate(
     configured_root: ReplayCatalogRoot,
     root: Path,
     path: Path,
+    *,
+    boundary_root: Path,
 ) -> _ReplayCandidate:
     return _ReplayCandidate(
         catalog_id=_catalog_id(configured_root, path, root),
         source_kind="jsonl",
         path=path,
         root=root,
+        boundary_root=boundary_root,
         record_paths=(path,),
     )
 
@@ -459,6 +490,10 @@ def _deduplicate_candidates(
     for candidate in ordered:
         existing = by_id.get(candidate.catalog_id)
         if existing is not None:
+            if existing.boundary_root != candidate.boundary_root:
+                raise ReplayCatalogError(
+                    f"replay catalog ID collision across roots: {candidate.catalog_id}"
+                )
             if (
                 existing.record_paths == candidate.record_paths
                 and existing.record_paths is not None
@@ -469,6 +504,7 @@ def _deduplicate_candidates(
                 source_kind=existing.source_kind,
                 path=existing.path,
                 root=existing.root,
+                boundary_root=existing.boundary_root,
                 discovery_error=(
                     f"multiple dataset sources map to catalog ID {candidate.catalog_id!r}"
                 ),
@@ -496,9 +532,7 @@ def _candidate_priority(candidate: _ReplayCandidate) -> tuple[int, str, str]:
 
 def _candidate_record_paths(candidate: _ReplayCandidate) -> tuple[Path, ...]:
     if candidate.source_kind == "manifest":
-        manifest = BacktestDatasetManifest.model_validate(
-            _read_manifest_mapping(candidate.path)
-        )
+        manifest = BacktestDatasetManifest.model_validate(_read_manifest_mapping(candidate.path))
         paths = tuple(
             _resolve_manifest_record_file(
                 record_file,

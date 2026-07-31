@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import KalshiClient
+from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
+from oracle.market.liveness import require_active_market
 from oracle.market.quarantine import assert_price_blind, redact_price_fields
 from oracle.market.urls import parse_market_identifier
 from oracle.research.source_cache import SourceDocument
@@ -20,7 +21,16 @@ class KalshiMarketMetadataTool:
         ticker = _request_ticker(request)
         payload = await self._client.get_market_payload(ticker)
         market_payload = payload.get("market", payload)
-        redacted = redact_price_fields(market_payload)
+        if not isinstance(market_payload, dict):
+            raise ValueError("Kalshi market response does not contain a market object")
+        require_active_market(parse_kalshi_market(market_payload))
+        redacted = redact_price_fields(
+            {
+                key: value
+                for key, value in market_payload.items()
+                if key in _BLIND_METADATA_FIELDS
+            }
+        )
         assert_price_blind(redacted)
         title = _title(redacted, fallback=ticker)
         document = SourceDocument(
@@ -34,7 +44,7 @@ class KalshiMarketMetadataTool:
                 "tool_id": request.tool_id,
                 "request_id": request.request_id,
                 "market_ticker": ticker,
-                "price_redacted": True,
+                "blind_safety_applied": True,
             },
         )
         return ToolResultPayload(
@@ -44,6 +54,24 @@ class KalshiMarketMetadataTool:
                 "redacted_payload": redacted,
             },
         )
+
+
+_BLIND_METADATA_FIELDS = {
+    "ticker",
+    "event_ticker",
+    "series_ticker",
+    "title",
+    "subtitle",
+    "category",
+    "rules_primary",
+    "rules_secondary",
+    "settlement_sources",
+    "close_time",
+    "expected_expiration_time",
+    "latest_expiration_time",
+    "updated_time",
+    "status",
+}
 
 
 def _request_ticker(request: ToolRequest) -> str:

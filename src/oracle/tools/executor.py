@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+import logging
 from time import perf_counter
 from typing import Protocol
 
 from oracle.core.hashing import sha256_json
-from oracle.core.types import ForecastPhase, VisibilityPhase
+from oracle.core.types import ForecastPhase, JsonValue, VisibilityPhase
 from oracle.market.quarantine import PriceLeakageError, assert_price_blind
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.registry import ToolRegistry, ToolSpec
-from oracle.tools.schemas import ToolExecutionResult, ToolRequest, ToolResultPayload
+from oracle.tools.schemas import (
+    ToolCostCeilingError,
+    ToolExecutionResult,
+    ToolProviderResponseError,
+    ToolRequest,
+    ToolResultPayload,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class ResearchTool(Protocol):
@@ -54,7 +63,11 @@ class ToolExecutor:
         visibility = visibility_for_phase(request.phase)
         cache_key = build_tool_cache_key(spec, request, visibility)
         if self._cache is not None and spec.cache_ttl_seconds > 0:
-            hit = self._cache.get(cache_key)
+            hit = self._cache.get(
+                cache_key,
+                namespace=spec.tool_id,
+                visibility=visibility,
+            )
             if hit is not None:
                 _assert_blind_safe(request, hit.payload)
                 return ToolExecutionResult(
@@ -73,11 +86,49 @@ class ToolExecutor:
         try:
             payload = await tool.run(request)
             _assert_blind_safe(request, payload)
+        except ToolProviderResponseError as exc:
+            latency_ms = int((perf_counter() - started) * 1000)
+            error = f"{type(exc).__name__}: provider response rejected after receipt"
+            failure_payload = ToolResultPayload(
+                raw_output={
+                    **exc.spend_payload(),
+                    "error": error,
+                    "tool_id": spec.tool_id,
+                }
+            )
+            _assert_blind_safe(request, failure_payload)
+            result = ToolExecutionResult(
+                request=request,
+                visibility=visibility,
+                cache_key=cache_key,
+                cached=False,
+                succeeded=False,
+                error=error,
+                latency_ms=latency_ms,
+                artifact_hash=None,
+                payload=failure_payload,
+            )
+            if isinstance(exc, ToolCostCeilingError):
+                exc.execution_result = result
+                raise
+            return result
         except PriceLeakageError:
             raise
         except Exception as exc:
             latency_ms = int((perf_counter() - started) * 1000)
-            error = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "Tool %s execution failed with %s",
+                spec.tool_id,
+                type(exc).__name__,
+            )
+            error = f"{type(exc).__name__}: tool execution failed"
+            failure_payload = ToolResultPayload(
+                raw_output={
+                    "error": error,
+                    "tool_id": spec.tool_id,
+                }
+            )
+            _assert_blind_safe(request, failure_payload)
             return ToolExecutionResult(
                 request=request,
                 visibility=visibility,
@@ -87,23 +138,40 @@ class ToolExecutor:
                 error=error,
                 latency_ms=latency_ms,
                 artifact_hash=None,
-                payload=ToolResultPayload(
-                    raw_output={
-                        "error": error,
-                        "tool_id": spec.tool_id,
-                    }
-                ),
+                payload=failure_payload,
             )
         latency_ms = int((perf_counter() - started) * 1000)
         entry = None
         if self._cache is not None and spec.cache_ttl_seconds > 0:
-            entry = self._cache.put(
-                key=cache_key,
-                namespace=spec.tool_id,
-                visibility=visibility,
-                payload=payload,
-                ttl_seconds=spec.cache_ttl_seconds,
-            )
+            try:
+                entry = self._cache.put(
+                    key=cache_key,
+                    namespace=spec.tool_id,
+                    visibility=visibility,
+                    payload=payload,
+                    ttl_seconds=spec.cache_ttl_seconds,
+                )
+            except Exception:
+                error = "ToolCacheWriteError: tool result could not be durably cached"
+                failure_payload = ToolResultPayload(
+                    raw_output={
+                        **_safe_firecrawl_spend(payload),
+                        "error": error,
+                        "tool_id": spec.tool_id,
+                    }
+                )
+                _assert_blind_safe(request, failure_payload)
+                return ToolExecutionResult(
+                    request=request,
+                    visibility=visibility,
+                    cache_key=cache_key,
+                    cached=False,
+                    succeeded=False,
+                    error=error,
+                    latency_ms=latency_ms,
+                    artifact_hash=None,
+                    payload=failure_payload,
+                )
         return ToolExecutionResult(
             request=request,
             visibility=visibility,
@@ -132,6 +200,7 @@ def build_tool_cache_key(
         {
             "tool_id": spec.tool_id,
             "tool_version": spec.version,
+            "cache_ttl_seconds": spec.cache_ttl_seconds,
             "visibility": visibility.value,
             "phase": request.phase.value,
             "query": request.query,
@@ -145,3 +214,29 @@ def build_tool_cache_key(
 def _assert_blind_safe(request: ToolRequest, payload: ToolResultPayload) -> None:
     if request.phase in {ForecastPhase.BLIND, ForecastPhase.BLIND_REVISION}:
         assert_price_blind(payload)
+
+
+def _safe_firecrawl_spend(payload: ToolResultPayload) -> dict[str, JsonValue]:
+    raw = payload.raw_output
+    operation = raw.get("operation")
+    credits_used = raw.get("credits_used")
+    estimated_credits = raw.get("estimated_credits")
+    if (
+        raw.get("provider") != "firecrawl"
+        or not isinstance(operation, str)
+        or operation not in {"search", "scrape"}
+        or (
+            credits_used is not None
+            and (type(credits_used) is not int or credits_used < 0)
+        )
+        or type(estimated_credits) is not int
+        or estimated_credits < 0
+    ):
+        return {}
+    return {
+        "provider": "firecrawl",
+        "operation": operation,
+        "credits_used": credits_used,
+        "estimated_credits": estimated_credits,
+        "credit_cost_kind": "reported" if credits_used is not None else "estimate",
+    }

@@ -116,6 +116,7 @@ class KalshiClient:
         async with httpx.AsyncClient(
             timeout=self._timeout,
             transport=self._transport,
+            trust_env=False,
         ) as client:
             for attempt in range(_MAX_REQUEST_ATTEMPTS):
                 try:

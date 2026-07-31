@@ -43,9 +43,11 @@ from oracle.services.experiments import (
     ExperimentConfigChangedError,
     ExperimentExecutionReceipt,
     ExperimentExecutionResult,
+    ExperimentObservedUsage,
     ExperimentPreflight,
     ExperimentProviderContractError,
     ForecastServiceMarketRunner,
+    attach_execution_incomplete_usage_receipt,
     derive_observed_usage,
     experiment_run_id,
     validate_observed_usage,
@@ -96,15 +98,22 @@ class LiveExperimentServiceFactory:
         *,
         settings: Settings,
         repository_root: Path,
+        workspace_root: Path | None = None,
         blob_store: BlobStore,
+        session_factory: sessionmaker[Session],
     ) -> None:
         self._settings = settings
         self._repository_root = repository_root
+        self._workspace_root = workspace_root
         self._blob_store = blob_store
+        self._session_factory = session_factory
 
     def create(self, operation_id: str) -> ExperimentOperationService:
         return EdgeAuditExperimentService(
-            catalog=ExperimentCatalog(self._repository_root),
+            catalog=ExperimentCatalog(
+                self._repository_root,
+                workspace_root=self._workspace_root,
+            ),
             blob_store=self._blob_store,
             listing_client=KalshiClient(
                 self._settings.kalshi.base_url,
@@ -115,6 +124,7 @@ class LiveExperimentServiceFactory:
                 ForecastServiceMarketRunner(
                     self._settings,
                     operation_id=operation_id,
+                    session_factory=self._session_factory,
                 ),
             ),
         )
@@ -346,13 +356,17 @@ class ExperimentOperationCoordinator:
             on_progress=on_progress,
             is_cancelled=is_cancelled,
         )
-        if is_cancelled():
-            raise asyncio.CancelledError
-        _validate_execution_result(
-            operation,
-            result,
-            blob_store=self._blob_store,
-        )
+        try:
+            if is_cancelled():
+                raise asyncio.CancelledError
+            _validate_execution_result(
+                operation,
+                result,
+                blob_store=self._blob_store,
+            )
+        except BaseException as exc:
+            attach_execution_incomplete_usage_receipt(exc, result)
+            raise
         return result
 
     def complete(
@@ -360,40 +374,40 @@ class ExperimentOperationCoordinator:
         operation: OperationRecord,
         result: ExperimentExecutionResult,
     ) -> None:
-        _validate_execution_result(
-            operation,
-            result,
-            blob_store=self._blob_store,
-        )
-        with session_scope(self._session_factory) as session:
-            repository = OperationRepository(session)
-            current = repository.get(operation.operation_id)
-            if current is None:
-                raise OperationStateError(
-                    f"unknown operation: {operation.operation_id}"
+        try:
+            _validate_execution_result(
+                operation,
+                result,
+                blob_store=self._blob_store,
+            )
+            with session_scope(self._session_factory) as session:
+                repository = OperationRepository(session)
+                current = repository.get(operation.operation_id)
+                if current is None:
+                    raise OperationStateError(f"unknown operation: {operation.operation_id}")
+                if current.status in {
+                    OperationStatus.CANCEL_REQUESTED,
+                    OperationStatus.CANCELLED,
+                }:
+                    raise asyncio.CancelledError
+                ArtifactRepository(session, self._blob_store).register_blob(
+                    result.receipt.summary_artifact_hash,
+                    content_type="application/json",
+                    created_at=utc_now(),
                 )
-            if current.status in {
-                OperationStatus.CANCEL_REQUESTED,
-                OperationStatus.CANCELLED,
-            }:
-                raise asyncio.CancelledError
-            ArtifactRepository(session, self._blob_store).register_blob(
-                result.receipt.summary_artifact_hash,
-                content_type="application/json",
-                created_at=utc_now(),
-            )
-            repository.mark_succeeded(
-                operation.operation_id,
-                result=_receipt_payload(result),
-            )
+                repository.mark_succeeded(
+                    operation.operation_id,
+                    result=_receipt_payload(result),
+                )
+        except BaseException as exc:
+            attach_execution_incomplete_usage_receipt(exc, result)
+            raise
 
     def read_summary(self, operation_id: str) -> VerifiedExperimentSummary:
         with session_scope(self._session_factory) as session:
             operation = OperationRepository(session).get(operation_id)
         if operation is None or operation.kind is not OperationKind.EXPERIMENT:
-            raise ExperimentOperationNotFoundError(
-                f"unknown experiment operation: {operation_id}"
-            )
+            raise ExperimentOperationNotFoundError(f"unknown experiment operation: {operation_id}")
         if operation.status is not OperationStatus.SUCCEEDED or operation.result is None:
             raise ExperimentSummaryUnavailableError(
                 f"experiment operation {operation_id!r} has no completed summary"
@@ -441,9 +455,7 @@ class ExperimentOperationCoordinator:
         preflight = await self._service_factory.create(operation_id).preflight(catalog_id)
         current_config = preflight.experiment.config_fingerprint
         if current_config != expected_config_fingerprint:
-            raise ExperimentConfigChangedError(
-                f"experiment {catalog_id!r} changed after preflight"
-            )
+            raise ExperimentConfigChangedError(f"experiment {catalog_id!r} changed after preflight")
         if not preflight.ready:
             details = "; ".join(preflight.blockers) or "validation failed"
             raise ExperimentBasketUnavailableError(
@@ -462,6 +474,7 @@ class ExperimentOperationCoordinator:
         if experiment_id is None:
             raise OperationStateError("experiment preflight has no experiment ID")
         max_retries = _preflight_max_retries(preflight)
+        market_contract_fingerprints = _preflight_contract_fingerprints(preflight)
         return {
             "catalog_id": catalog_id,
             "experiment_id": experiment_id,
@@ -473,9 +486,11 @@ class ExperimentOperationCoordinator:
             "thinking_level": preflight.thinking_level,
             "agent_count": preflight.agent_count,
             "agent_roster_fingerprint": preflight.agent_roster_fingerprint,
+            "runtime_config_fingerprint": preflight.runtime_config_fingerprint,
             "max_retries": max_retries,
             "market_count": len(preflight.markets),
             "tickers": [market.ticker for market in preflight.markets],
+            "market_contract_fingerprints": list(market_contract_fingerprints),
             "gemini_calls_per_market": preflight.gemini_calls_per_market,
             "gemini_call_ceiling": preflight.gemini_call_ceiling,
             "gemini_provider_request_ceiling": preflight.gemini_provider_request_ceiling,
@@ -519,9 +534,7 @@ class ExperimentOperationCoordinator:
             maximum=128,
         )
         if not confirm_live_cost:
-            raise OperationStateError(
-                "experiment submission requires live cost confirmation"
-            )
+            raise OperationStateError("experiment submission requires live cost confirmation")
 
 
 class OperationExperimentSink:
@@ -536,8 +549,7 @@ class OperationExperimentSink:
 
     def __call__(self, progress: EdgeAuditProgress) -> None:
         finished = (
-            progress.completed_markets + progress.failed_markets
-            == progress.market_count
+            progress.completed_markets + progress.failed_markets == progress.market_count
             and progress.stage in {"completed", "failed"}
         )
         payload: dict[str, JsonValue] = {
@@ -565,9 +577,7 @@ def _validate_execution_result(
     *,
     blob_store: BlobStore,
 ) -> None:
-    receipt = ExperimentExecutionReceipt.model_validate(
-        result.receipt.model_dump(mode="json")
-    )
+    receipt = ExperimentExecutionReceipt.model_validate(result.receipt.model_dump(mode="json"))
     summary, _ = _load_and_validate_artifact(
         operation,
         receipt,
@@ -578,19 +588,38 @@ def _validate_execution_result(
         summary,
         result.completed_runs,
     )
-    derived_usage = derive_observed_usage(
+    completed_usage = derive_observed_usage(
         completed=result.completed_runs,
-        failures=result.failures,
+        failures=(),
+    )
+    usage_matches = (
+        completed_usage == summary.observed_usage
+        if not result.failures
+        else (
+            not summary.observed_usage.complete
+            and _usage_contains(summary.observed_usage, completed_usage)
+        )
     )
     if (
-        tuple(completed.record for completed in result.completed_runs)
-        != summary.records
+        tuple(completed.record for completed in result.completed_runs) != summary.records
         or result.failures != summary.failures
-        or derived_usage != summary.observed_usage
+        or not usage_matches
     ):
-        raise OperationStateError(
-            "experiment execution result disagrees with its summary artifact"
-        )
+        raise OperationStateError("experiment execution result disagrees with its summary artifact")
+
+
+def _usage_contains(
+    total: ExperimentObservedUsage,
+    subset: ExperimentObservedUsage,
+) -> bool:
+    return (
+        total.gemini_calls >= subset.gemini_calls
+        and total.gemini_provider_requests >= subset.gemini_provider_requests
+        and total.firecrawl_search_requests >= subset.firecrawl_search_requests
+        and total.firecrawl_scrape_requests >= subset.firecrawl_scrape_requests
+        and total.firecrawl_reported_or_estimated_credits
+        >= subset.firecrawl_reported_or_estimated_credits
+    )
 
 
 def _load_and_validate_artifact(
@@ -637,9 +666,7 @@ def _validate_summary_identity(
     availability = authorized.market_availability
     min_valid_markets = authorized.experiment.min_valid_markets
     if min_valid_markets is None:
-        raise OperationStateError(
-            "experiment summary artifact has no authorized cohort threshold"
-        )
+        raise OperationStateError("experiment summary artifact has no authorized cohort threshold")
     expected_summary = build_experiment_summary(
         experiment_id=experiment_id,
         output_path=None,
@@ -686,11 +713,12 @@ def _validate_summary_identity(
         or request.get("model") != authorized.model
         or request.get("thinking_level") != authorized.thinking_level
         or request.get("agent_count") != authorized.agent_count
-        or request.get("agent_roster_fingerprint")
-        != authorized.agent_roster_fingerprint
+        or request.get("agent_roster_fingerprint") != authorized.agent_roster_fingerprint
+        or request.get("runtime_config_fingerprint") != authorized.runtime_config_fingerprint
+        or request.get("market_contract_fingerprints")
+        != list(_preflight_contract_fingerprints(authorized))
         or request.get("max_retries") != _preflight_max_retries(authorized)
-        or request.get("gemini_calls_per_market")
-        != authorized.gemini_calls_per_market
+        or request.get("gemini_calls_per_market") != authorized.gemini_calls_per_market
         or request.get("gemini_call_ceiling") != authorized.gemini_call_ceiling
         or request.get("gemini_provider_request_ceiling")
         != authorized.gemini_provider_request_ceiling
@@ -698,16 +726,14 @@ def _validate_summary_identity(
         != authorized.firecrawl_search_request_ceiling
         or request.get("firecrawl_scrape_request_ceiling")
         != authorized.firecrawl_scrape_request_ceiling
-        or request.get("firecrawl_credit_ceiling")
-        != authorized.firecrawl_credit_ceiling
+        or request.get("firecrawl_credit_ceiling") != authorized.firecrawl_credit_ceiling
         or request.get("live_cost_confirmation") != authorized.confirmation_text
         or sha256_json(authorized.model_dump(mode="json")) != preflight_hash
         or any(
             record.experiment_id != experiment_id
             or record.requested_ticker not in tickers
             or record.market_ticker != record.requested_ticker
-            or record.run_id
-            != experiment_run_id(operation.operation_id, record.requested_ticker)
+            or record.run_id != experiment_run_id(operation.operation_id, record.requested_ticker)
             for record in artifact.records
         )
         or any(
@@ -727,9 +753,7 @@ def _validate_completed_run_provenance(
     artifact: EdgeAuditSummaryArtifact,
     completed_runs: tuple[EdgeAuditCompletedMarket, ...],
 ) -> None:
-    authorized_markets = {
-        market.ticker: market for market in artifact.authorized_preflight.markets
-    }
+    authorized_markets = {market.ticker: market for market in artifact.authorized_preflight.markets}
     experiment_id = artifact.summary.experiment_id
     for completed in completed_runs:
         ticker = completed.requested.ticker
@@ -745,8 +769,7 @@ def _validate_completed_run_provenance(
         if (
             authorized_markets.get(ticker) != completed.requested
             or completed.resolved_ticker != ticker
-            or completed.execution.run_id
-            != experiment_run_id(operation.operation_id, ticker)
+            or completed.execution.run_id != experiment_run_id(operation.operation_id, ticker)
             or completed.execution.result.execution_mode is not RunExecutionMode.EXPERIMENT
             or completed.execution.result.question.market_ticker != ticker
             or completed.record != expected_record
@@ -830,6 +853,17 @@ def _request_authorization_fingerprint(
             request,
             "agent_roster_fingerprint",
         ),
+        "runtime_config_fingerprint": _required_sha256(
+            request,
+            "runtime_config_fingerprint",
+        ),
+        "market_contract_fingerprints": list(
+            _required_sha256_list(
+                request,
+                "market_contract_fingerprints",
+                expected_count=market_count,
+            )
+        ),
         "max_retries": _required_int(
             request,
             "max_retries",
@@ -880,10 +914,23 @@ def _preflight_max_retries(preflight: ExperimentPreflight) -> int:
     calls = preflight.gemini_call_ceiling
     requests = preflight.gemini_provider_request_ceiling
     if calls <= 0 or requests < calls or requests % calls != 0:
-        raise OperationStateError(
-            "experiment preflight has inconsistent Gemini request ceilings"
-        )
+        raise OperationStateError("experiment preflight has inconsistent Gemini request ceilings")
     return requests // calls - 1
+
+
+def _preflight_contract_fingerprints(
+    preflight: ExperimentPreflight,
+) -> tuple[str, ...]:
+    expected_tickers = tuple(market.ticker for market in preflight.markets)
+    availability_tickers = tuple(market.ticker for market in preflight.market_availability)
+    fingerprints = tuple(market.contract_fingerprint for market in preflight.market_availability)
+    if expected_tickers != availability_tickers or any(
+        fingerprint is None for fingerprint in fingerprints
+    ):
+        raise OperationStateError(
+            "experiment preflight has inconsistent market contract authorization"
+        )
+    return cast(tuple[str, ...], fingerprints)
 
 
 def _retry_source(
@@ -895,9 +942,7 @@ def _retry_source(
     if source is None:
         raise OperationStateError(f"unknown operation: {operation_id}")
     if source.kind is not OperationKind.EXPERIMENT:
-        raise OperationStateError(
-            f"operation {operation_id!r} is not an experiment operation"
-        )
+        raise OperationStateError(f"operation {operation_id!r} is not an experiment operation")
     if not source.status.is_terminal:
         raise OperationStateError(
             f"operation {operation_id!r} must be terminal before it can be retried"
@@ -919,8 +964,7 @@ def _verify_existing_launch(
         existing.kind is not OperationKind.EXPERIMENT
         or existing.request.get("catalog_id") != catalog_id
         or existing.request.get("config_fingerprint") != config_fingerprint
-        or existing.request.get("authorization_fingerprint")
-        != authorization_fingerprint
+        or existing.request.get("authorization_fingerprint") != authorization_fingerprint
         or existing.request.get("preflight_hash") != preflight_hash
         or existing.request.get("live_cost_confirmed") is not True
         or existing.request.get("confirmation_generation") != 1
@@ -944,8 +988,7 @@ def _verify_existing_retry(
         existing.kind is not OperationKind.EXPERIMENT
         or existing.retry_of_operation_id != source.operation_id
         or existing.request.get("config_fingerprint") != config_fingerprint
-        or existing.request.get("authorization_fingerprint")
-        != authorization_fingerprint
+        or existing.request.get("authorization_fingerprint") != authorization_fingerprint
         or existing.request.get("preflight_hash") != preflight_hash
         or existing.request.get("live_cost_confirmed") is not True
     ):
@@ -1010,6 +1053,22 @@ def _required_string_list(
     ):
         raise OperationStateError(f"operation request has an invalid {key}")
     return tuple(cast(list[str], value))
+
+
+def _required_sha256_list(
+    payload: Mapping[str, JsonValue],
+    key: str,
+    *,
+    expected_count: int,
+) -> tuple[str, ...]:
+    values = _required_string_list(
+        payload,
+        key,
+        expected_count=expected_count,
+    )
+    for value in values:
+        _require_sha256(value, label=f"operation request {key}")
+    return values
 
 
 def _require_sha256(value: str, *, label: str) -> None:

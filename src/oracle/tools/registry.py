@@ -54,11 +54,17 @@ class ToolRegistry:
 
     @classmethod
     def from_toml(cls, path: Path) -> ToolRegistry:
-        with path.open("rb") as file:
-            raw = tomllib.load(file)
+        return cls.from_bytes(path.read_bytes(), source=path)
+
+    @classmethod
+    def from_bytes(cls, content: bytes, *, source: Path) -> ToolRegistry:
+        try:
+            raw = tomllib.loads(content.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            raise ToolRegistryError(f"invalid tool config: {source}") from exc
         raw_tools = raw.get("tools")
         if not isinstance(raw_tools, list):
-            raise ToolRegistryError(f"tool config must contain [[tools]] entries: {path}")
+            raise ToolRegistryError(f"tool config must contain [[tools]] entries: {source}")
         return cls(tuple(ToolSpec.model_validate(raw_tool) for raw_tool in raw_tools))
 
     def get(self, tool_id: str) -> ToolSpec:

@@ -2,21 +2,55 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from asyncio import sleep, to_thread
 from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
 from time import monotonic
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, cast
 
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from oracle.config import GEMINI_MODEL, GEMINI_THINKING_LEVEL, LLMSettings
-from oracle.core.hashing import sha256_json
+from oracle.config import (
+    GEMINI_MODEL,
+    GEMINI_THINKING_LEVEL,
+    VERTEX_LOCATION,
+    LLMSettings,
+)
+from oracle.core.hashing import sha256_bytes, sha256_json
 from oracle.core.types import JsonValue
 from oracle.llm.provider import LLMCallRecord
 
 T = TypeVar("T", bound=BaseModel)
+
+_GCLOUD_TOKEN_SCOPES = (
+    "https://www.googleapis.com/auth/cloud-platform,"
+    "https://www.googleapis.com/auth/userinfo.email"
+)
+_GOOGLE_TOKENINFO_ENDPOINT = "https://www.googleapis.com/oauth2/v1/tokeninfo"
+_VERTEX_BASE_URL = "https://aiplatform.googleapis.com/v1"
+_CREDENTIAL_ROUTING_ENV_KEYS = (
+    "ALL_PROXY",
+    "CLOUDSDK_ACTIVE_CONFIG_NAME",
+    "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE",
+    "CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT",
+    "CLOUDSDK_CONFIG",
+    "CLOUDSDK_CORE_ACCOUNT",
+    "CURL_CA_BUNDLE",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "REQUESTS_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "all_proxy",
+    "https_proxy",
+    "http_proxy",
+    "no_proxy",
+)
 
 _STRIPPED_SCHEMA_KEYS = frozenset(
     {
@@ -34,9 +68,16 @@ _STRIPPED_SCHEMA_KEYS = frozenset(
 
 
 class GeminiClientError(RuntimeError):
-    def __init__(self, message: str, *, retry_count: int = 0) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_count: int = 0,
+        provider_request_count: int = 0,
+    ) -> None:
         super().__init__(message)
         self.retry_count = retry_count
+        self.provider_request_count = provider_request_count
 
 
 class AccessTokenProvider:
@@ -44,63 +85,340 @@ class AccessTokenProvider:
         raise NotImplementedError
 
 
+@dataclass(frozen=True, slots=True)
+class ADCCredentialBinding:
+    gcloud_path: Path
+    gcloud_content_hash: str
+    adc_locator_kind: Literal["environment", "gcloud_well_known"]
+    adc_path: Path = field(repr=False)
+    adc_source_fingerprint: str
+    routing_environment: tuple[tuple[str, str], ...] = field(repr=False)
+    routing_environment_fingerprint: str
+    principal_fingerprint: str
+    initial_access_token: str = field(repr=False, compare=False)
+    initial_cache_seconds: float = field(repr=False, compare=False)
+
+
+def capture_adc_credential_binding(
+    *,
+    timeout_seconds: float = 30.0,
+    tokeninfo_endpoint: str = _GOOGLE_TOKENINFO_ENDPOINT,
+    tokeninfo_transport: httpx.BaseTransport | None = None,
+) -> ADCCredentialBinding:
+    gcloud_path = _resolve_gcloud_path()
+    routing_environment = _capture_credential_routing_environment()
+    adc_locator_kind, adc_path = _resolve_adc_path(
+        gcloud_path,
+        routing_environment=routing_environment,
+        timeout_seconds=timeout_seconds,
+    )
+    gcloud_content_hash = _file_content_hash(gcloud_path, label="gcloud executable")
+    adc_source_fingerprint = _adc_source_fingerprint(adc_path)
+    routing_environment_fingerprint = sha256_json(dict(routing_environment))
+    token = _load_gcloud_token(
+        gcloud_path,
+        adc_path=adc_path,
+        routing_environment=routing_environment,
+        timeout_seconds=timeout_seconds,
+    )
+    principal_fingerprint, cache_seconds = _token_identity(
+        token,
+        endpoint=tokeninfo_endpoint,
+        transport=tokeninfo_transport,
+        timeout_seconds=timeout_seconds,
+    )
+    return ADCCredentialBinding(
+        gcloud_path=gcloud_path,
+        gcloud_content_hash=gcloud_content_hash,
+        adc_locator_kind=adc_locator_kind,
+        adc_path=adc_path,
+        adc_source_fingerprint=adc_source_fingerprint,
+        routing_environment=routing_environment,
+        routing_environment_fingerprint=routing_environment_fingerprint,
+        principal_fingerprint=principal_fingerprint,
+        initial_access_token=token,
+        initial_cache_seconds=cache_seconds,
+    )
+
+
 class GCloudADCAccessTokenProvider(AccessTokenProvider):
     def __init__(
         self,
         *,
-        command: tuple[str, ...] = (
-            "gcloud",
-            "auth",
-            "application-default",
-            "print-access-token",
-            "--scopes=https://www.googleapis.com/auth/cloud-platform",
-        ),
+        binding: ADCCredentialBinding | None = None,
         timeout_seconds: float = 30.0,
-        cache_seconds: float = 3000.0,
+        tokeninfo_endpoint: str = _GOOGLE_TOKENINFO_ENDPOINT,
+        tokeninfo_transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self._command = command
+        self._binding = binding or capture_adc_credential_binding(
+            timeout_seconds=timeout_seconds,
+            tokeninfo_endpoint=tokeninfo_endpoint,
+            tokeninfo_transport=tokeninfo_transport,
+        )
         self._timeout_seconds = timeout_seconds
-        self._cache_seconds = cache_seconds
-        self._token: str | None = None
-        self._expires_monotonic = 0.0
+        self._tokeninfo_endpoint = tokeninfo_endpoint
+        self._tokeninfo_transport = tokeninfo_transport
+        self._token: str | None = self._binding.initial_access_token
+        self._expires_monotonic = monotonic() + self._binding.initial_cache_seconds
 
     async def token(self) -> str:
         now = monotonic()
         if self._token is not None and now < self._expires_monotonic:
             return self._token
-        token = await to_thread(self._load_token)
+        token, cache_seconds = await to_thread(self._load_bound_token)
         self._token = token
-        self._expires_monotonic = monotonic() + self._cache_seconds
+        self._expires_monotonic = monotonic() + cache_seconds
         return token
 
-    def _load_token(self) -> str:
-        try:
-            result = subprocess.run(
-                self._command,
-                capture_output=True,
-                check=True,
-                text=True,
-                timeout=self._timeout_seconds,
+    def _load_bound_token(self) -> tuple[str, float]:
+        binding = self._binding
+        if _file_content_hash(binding.gcloud_path, label="gcloud executable") != (
+            binding.gcloud_content_hash
+        ):
+            raise GeminiClientError(
+                "gcloud changed after live provider authorization; run a fresh preflight"
             )
-        except FileNotFoundError as exc:
+        if _adc_source_fingerprint(binding.adc_path) != binding.adc_source_fingerprint:
             raise GeminiClientError(
-                "gcloud was not found. Install the Google Cloud CLI and run "
-                "gcloud auth application-default login."
-            ) from exc
-        except subprocess.CalledProcessError as exc:
-            message = exc.stderr.strip() or exc.stdout.strip() or str(exc)
+                "Application Default Credentials changed after live provider authorization; "
+                "run a fresh preflight"
+            )
+        token = _load_gcloud_token(
+            binding.gcloud_path,
+            adc_path=binding.adc_path,
+            routing_environment=binding.routing_environment,
+            timeout_seconds=self._timeout_seconds,
+        )
+        principal_fingerprint, cache_seconds = _token_identity(
+            token,
+            endpoint=self._tokeninfo_endpoint,
+            transport=self._tokeninfo_transport,
+            timeout_seconds=self._timeout_seconds,
+        )
+        if principal_fingerprint != binding.principal_fingerprint:
             raise GeminiClientError(
-                "failed to load Vertex ADC access token with gcloud: "
-                f"{message}. Run gcloud auth application-default login."
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
+                "Vertex credential principal changed after live provider authorization; "
+                "run a fresh preflight"
+            )
+        if _adc_source_fingerprint(binding.adc_path) != binding.adc_source_fingerprint:
             raise GeminiClientError(
-                "timed out loading Vertex ADC access token with gcloud"
-            ) from exc
-        token = result.stdout.strip()
-        if not token:
-            raise GeminiClientError("gcloud returned an empty Vertex ADC access token")
-        return token
+                "Application Default Credentials changed while loading an access token"
+            )
+        return token, cache_seconds
+
+
+def _resolve_gcloud_path() -> Path:
+    resolved = shutil.which("gcloud")
+    if resolved is None:
+        raise GeminiClientError(
+            "gcloud was not found. Install the Google Cloud CLI and run "
+            "gcloud auth application-default login."
+        )
+    try:
+        path = Path(resolved).resolve(strict=True)
+    except OSError as exc:
+        raise GeminiClientError("the resolved gcloud executable is unavailable") from exc
+    if not path.is_file():
+        raise GeminiClientError("the resolved gcloud executable is not a file")
+    return path
+
+
+def _capture_credential_routing_environment() -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (key, os.environ[key])
+        for key in _CREDENTIAL_ROUTING_ENV_KEYS
+        if key in os.environ
+    )
+
+
+def _resolve_adc_path(
+    gcloud_path: Path,
+    *,
+    routing_environment: tuple[tuple[str, str], ...],
+    timeout_seconds: float,
+) -> tuple[Literal["environment", "gcloud_well_known"], Path]:
+    routing = dict(routing_environment)
+    configured = routing.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if configured:
+        return "environment", _resolve_credential_file(Path(configured).expanduser())
+    result = _run_gcloud_command(
+        (
+            str(gcloud_path),
+            "info",
+            "--format=value(config.paths.global_config_dir)",
+        ),
+        routing_environment=routing_environment,
+        timeout_seconds=timeout_seconds,
+        action="resolve the gcloud ADC directory",
+    )
+    config_dir = result.stdout.strip()
+    if not config_dir:
+        raise GeminiClientError("gcloud returned no Application Default Credentials directory")
+    return (
+        "gcloud_well_known",
+        _resolve_credential_file(
+            Path(config_dir).expanduser() / "application_default_credentials.json"
+        ),
+    )
+
+
+def _resolve_credential_file(path: Path) -> Path:
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise GeminiClientError(
+            "Application Default Credentials were not found. Run "
+            "gcloud auth application-default login."
+        ) from exc
+    if not resolved.is_file():
+        raise GeminiClientError("Application Default Credentials source is not a file")
+    return resolved
+
+
+def _file_content_hash(path: Path, *, label: str) -> str:
+    try:
+        return sha256_bytes(path.read_bytes())
+    except OSError as exc:
+        raise GeminiClientError(f"could not read {label} for integrity verification") from exc
+
+
+def _adc_source_fingerprint(path: Path) -> str:
+    try:
+        resolved = path.resolve(strict=True)
+        stat = resolved.stat()
+    except OSError as exc:
+        raise GeminiClientError(
+            "Application Default Credentials source is unavailable"
+        ) from exc
+    if not resolved.is_file():
+        raise GeminiClientError("Application Default Credentials source is not a file")
+    return sha256_json(
+        {
+            "path": str(resolved),
+            "device": stat.st_dev,
+            "inode": stat.st_ino,
+            "size": stat.st_size,
+            "modified_ns": stat.st_mtime_ns,
+        }
+    )
+
+
+def _load_gcloud_token(
+    gcloud_path: Path,
+    *,
+    adc_path: Path,
+    routing_environment: tuple[tuple[str, str], ...],
+    timeout_seconds: float,
+) -> str:
+    result = _run_gcloud_command(
+        (
+            str(gcloud_path),
+            "auth",
+            "application-default",
+            "print-access-token",
+            f"--scopes={_GCLOUD_TOKEN_SCOPES}",
+        ),
+        routing_environment=routing_environment,
+        adc_path=adc_path,
+        timeout_seconds=timeout_seconds,
+        action="load a Vertex ADC access token",
+    )
+    token = result.stdout.strip()
+    if not token:
+        raise GeminiClientError("gcloud returned an empty Vertex ADC access token")
+    return token
+
+
+def _run_gcloud_command(
+    command: tuple[str, ...],
+    *,
+    routing_environment: tuple[tuple[str, str], ...],
+    timeout_seconds: float,
+    action: str,
+    adc_path: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    environment = os.environ.copy()
+    captured = dict(routing_environment)
+    for key in _CREDENTIAL_ROUTING_ENV_KEYS:
+        if key in captured:
+            environment[key] = captured[key]
+        else:
+            environment.pop(key, None)
+    if adc_path is not None:
+        environment["GOOGLE_APPLICATION_CREDENTIALS"] = str(adc_path)
+    try:
+        return subprocess.run(
+            command,
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=timeout_seconds,
+            env=environment,
+        )
+    except FileNotFoundError as exc:
+        raise GeminiClientError("the captured gcloud executable is unavailable") from exc
+    except subprocess.CalledProcessError as exc:
+        raise GeminiClientError(
+            f"failed to {action}. Run gcloud auth application-default login."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise GeminiClientError(f"timed out while trying to {action}") from exc
+
+
+def _token_identity(
+    token: str,
+    *,
+    endpoint: str,
+    transport: httpx.BaseTransport | None,
+    timeout_seconds: float,
+) -> tuple[str, float]:
+    try:
+        with httpx.Client(
+            timeout=timeout_seconds,
+            transport=transport,
+            trust_env=False,
+        ) as client:
+            response = client.post(endpoint, data={"access_token": token})
+            response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise GeminiClientError("could not verify the Vertex ADC principal") from exc
+    try:
+        payload = response.json()
+    except json.JSONDecodeError as exc:
+        raise GeminiClientError("Vertex ADC token identity response was not JSON") from exc
+    if not isinstance(payload, dict):
+        raise GeminiClientError("Vertex ADC token identity response was not an object")
+
+    identity: dict[str, JsonValue] = {}
+    for key in ("email", "user_id", "sub", "azp", "aud", "issued_to", "audience"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            identity[key] = value.strip()
+    scope = payload.get("scope")
+    if isinstance(scope, str) and scope.strip():
+        identity["scopes"] = cast(JsonValue, sorted(set(scope.split())))
+    if not any(key in identity for key in ("email", "user_id", "sub")):
+        raise GeminiClientError(
+            "Vertex ADC token identity did not expose a stable principal"
+        )
+    expires_in = _positive_number(payload.get("expires_in"))
+    if expires_in is None or expires_in <= 60:
+        raise GeminiClientError("Vertex ADC access token expires too soon for provider work")
+    return sha256_json(identity), min(3000.0, expires_in - 60.0)
+
+
+def _positive_number(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        return float(value) if value > 0 else None
+    if isinstance(value, str):
+        try:
+            parsed = float(value)
+        except ValueError:
+            return None
+        return parsed if parsed > 0 else None
+    return None
 
 
 class StaticAccessTokenProvider(AccessTokenProvider):
@@ -116,7 +434,7 @@ class VertexGeminiStructuredClient:
         self,
         *,
         project: str,
-        location: str = "us-central1",
+        location: str = VERTEX_LOCATION,
         quota_project: str | None = None,
         base_url: str | None = None,
         timeout_seconds: float = 120.0,
@@ -129,16 +447,13 @@ class VertexGeminiStructuredClient:
             raise GeminiClientError(
                 "missing Vertex project. Set llm.vertex_project or GOOGLE_VERTEX_PROJECT."
             )
-        if not location.strip():
-            raise GeminiClientError("missing Vertex location")
         self._project = project.strip()
-        self._location = location.strip()
+        try:
+            self._location = _validated_vertex_location(location)
+        except ValueError as exc:
+            raise GeminiClientError(str(exc)) from exc
         self._quota_project = _optional_str(quota_project)
-        self._base_url = (
-            base_url.rstrip("/")
-            if base_url
-            else _default_vertex_base_url(self._location)
-        )
+        self._base_url = _validated_vertex_base_url(base_url)
         self._timeout = httpx.Timeout(timeout_seconds)
         self._max_retries = max(0, max_retries)
         self._retry_base_delay_seconds = max(0.0, retry_base_delay_seconds)
@@ -167,7 +482,6 @@ class VertexGeminiStructuredClient:
             project=project,
             location=vertex_location_from_settings(settings),
             quota_project=vertex_quota_project_from_settings(settings),
-            base_url=settings.vertex_base_url,
             timeout_seconds=settings.timeout_seconds,
             max_retries=settings.max_retries,
             retry_base_delay_seconds=settings.retry_base_delay_seconds,
@@ -204,6 +518,7 @@ class VertexGeminiStructuredClient:
         token_input: int | None = None
         token_output: int | None = None
         retry_count = 0
+        provider_request_count = 0
         try:
             token = await self._token_provider.token()
             headers = {"Authorization": f"Bearer {token}"}
@@ -216,6 +531,7 @@ class VertexGeminiStructuredClient:
                 prompt_name=prompt_name,
                 prompt_version=prompt_version,
             )
+            provider_request_count = retry_count + 1
 
             try:
                 response_payload = response.json()
@@ -239,6 +555,10 @@ class VertexGeminiStructuredClient:
                 ) from exc
         except Exception as exc:
             retry_count = max(retry_count, getattr(exc, "retry_count", 0))
+            provider_request_count = max(
+                provider_request_count,
+                getattr(exc, "provider_request_count", 0),
+            )
             self._record_call(
                 prompt_name=prompt_name,
                 prompt_version=prompt_version,
@@ -248,6 +568,7 @@ class VertexGeminiStructuredClient:
                 token_input=token_input,
                 token_output=token_output,
                 retry_count=retry_count,
+                provider_request_count=provider_request_count,
                 status="failed",
                 error_type=type(exc).__name__,
                 error_message=str(exc),
@@ -263,6 +584,7 @@ class VertexGeminiStructuredClient:
             token_input=token_input,
             token_output=token_output,
             retry_count=retry_count,
+            provider_request_count=provider_request_count,
             status="completed",
             metadata=call_metadata,
         )
@@ -279,6 +601,7 @@ class VertexGeminiStructuredClient:
         token_input: int | None,
         token_output: int | None,
         retry_count: int,
+        provider_request_count: int,
         status: Literal["completed", "failed"],
         metadata: Mapping[str, JsonValue],
         error_type: str | None = None,
@@ -297,6 +620,7 @@ class VertexGeminiStructuredClient:
                 token_input=token_input,
                 token_output=token_output,
                 retry_count=retry_count,
+                provider_request_count=provider_request_count,
                 status=status,
                 error_type=error_type,
                 error_message=error_message,
@@ -318,7 +642,7 @@ class VertexGeminiStructuredClient:
                 },
             ],
             "generationConfig": {
-                "thinkingConfig": {"thinkingLevel": GEMINI_THINKING_LEVEL},
+                "thinkingConfig": {"thinkingLevel": GEMINI_THINKING_LEVEL.upper()},
                 "responseMimeType": "application/json",
                 "responseSchema": _sanitize_schema(response_model.model_json_schema()),
             },
@@ -337,6 +661,7 @@ class VertexGeminiStructuredClient:
         async with httpx.AsyncClient(
             timeout=self._timeout,
             transport=self._transport,
+            trust_env=False,
         ) as client:
             for attempt_index in range(attempts):
                 try:
@@ -351,6 +676,7 @@ class VertexGeminiStructuredClient:
                             f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
                             f"HTTP {exc.response.status_code}{detail}",
                             retry_count=attempt_index,
+                            provider_request_count=attempt_index + 1,
                         ) from exc
                     await self._retry_delay(attempt_index)
                 except httpx.HTTPError as exc:
@@ -359,12 +685,14 @@ class VertexGeminiStructuredClient:
                             f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
                             f"{_http_exception_detail(exc)}",
                             retry_count=attempt_index,
+                            provider_request_count=attempt_index + 1,
                         ) from exc
                     await self._retry_delay(attempt_index)
         raise GeminiClientError(
             f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
             "retry loop exited unexpectedly",
             retry_count=self._max_retries,
+            provider_request_count=self._max_retries + 1,
         )
 
     async def _retry_delay(self, attempt_index: int) -> None:
@@ -385,10 +713,15 @@ def vertex_project_from_settings(settings: LLMSettings) -> str | None:
 
 
 def vertex_location_from_settings(settings: LLMSettings) -> str:
-    return (
-        _first_env_value(settings.vertex_location_env, "GOOGLE_VERTEX_LOCATION")
-        or settings.vertex_location
-    )
+    seen: set[str] = set()
+    for env_name in (settings.vertex_location_env, "GOOGLE_VERTEX_LOCATION"):
+        normalized = env_name.strip()
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        if normalized in os.environ:
+            _validated_vertex_location(os.environ[normalized])
+    return _validated_vertex_location(settings.vertex_location)
 
 
 def vertex_quota_project_from_settings(settings: LLMSettings) -> str | None:
@@ -402,10 +735,23 @@ def vertex_quota_project_from_settings(settings: LLMSettings) -> str | None:
     )
 
 
-def _default_vertex_base_url(location: str) -> str:
-    if location == "global":
-        return "https://aiplatform.googleapis.com/v1"
-    return f"https://{location}-aiplatform.googleapis.com/v1"
+def _validated_vertex_location(value: str) -> str:
+    if value != VERTEX_LOCATION:
+        raise ValueError(
+            f"{GEMINI_MODEL} requires Vertex location {VERTEX_LOCATION!r}"
+        )
+    return VERTEX_LOCATION
+
+
+def _validated_vertex_base_url(value: str | None) -> str:
+    if value is None:
+        return _VERTEX_BASE_URL
+    endpoint = value.strip().rstrip("/")
+    if endpoint != _VERTEX_BASE_URL:
+        raise GeminiClientError(
+            "Vertex base URL must be the canonical global Google Vertex endpoint"
+        )
+    return endpoint
 
 
 def _extract_text(payload: JsonValue) -> str:

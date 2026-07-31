@@ -6,29 +6,37 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, func, inspect, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DatabaseError
 from sqlalchemy.orm import Session, sessionmaker
 
-from oracle.core.types import RunStatus
+from oracle.core.hashing import sha256_json
+from oracle.core.types import JsonValue, RunStatus
 from oracle.evaluation.outcome_observations import (
     OutcomeDisposition,
     OutcomeEndpointTier,
+    OutcomeEvidenceIntegrityError,
     OutcomeFetchStatus,
     OutcomeObservationIssue,
     OutcomeProvider,
 )
 from oracle.evaluation.schemas import MarketOutcome
 from oracle.persistence.blob_store import BlobStore
-from oracle.persistence.migrations import SchemaMigrationError
+from oracle.persistence.integrity import build_operation_event_hash
+from oracle.persistence.migrations import MIGRATIONS, SchemaMigrationError
 from oracle.persistence.models import (
     ArtifactRow,
+    Base,
+    EvaluationRecordRow,
     ForecastRunRow,
     MarketRow,
+    OperationEventRow,
     OperationKind,
+    OperationRow,
     OutcomeObservationRow,
     OutcomeRow,
+    PolicyEvaluationRow,
 )
 from oracle.persistence.repositories import (
     ArtifactRepository,
@@ -42,6 +50,7 @@ from oracle.persistence.repositories import (
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
 
 _TICKER = "KXABC-26DEC31-T1"
+_TRUSTED_TICKER = "KXABC-26DEC31-T2"
 _RESOLVED_AT = datetime(2026, 1, 1, tzinfo=UTC)
 _ATTEMPTED_AT = datetime(2026, 1, 2, 0, 1, tzinfo=UTC)
 _FETCHED_AT = datetime(2026, 1, 2, 0, 2, tzinfo=UTC)
@@ -49,7 +58,7 @@ _ACCEPTED_AT = datetime(2026, 1, 2, 0, 3, tzinfo=UTC)
 _ARTIFACT_HASH = "a" * 64
 
 
-def test_schema_seven_preserves_legacy_truth_with_matching_constraints() -> None:
+def test_schema_twelve_rejects_unverifiable_legacy_truth_with_matching_constraints() -> None:
     migrated = _legacy_v6_engine(outcome=1)
 
     create_schema(migrated)
@@ -66,14 +75,18 @@ def test_schema_seven_preserves_legacy_truth_with_matching_constraints() -> None
         outcome = connection.exec_driver_sql(
             "SELECT market_ticker, outcome, accepted_observation_id, accepted_at, "
             "settlement_payload FROM outcomes"
-        ).one()
+        ).one_or_none()
         observation = connection.exec_driver_sql(
             "SELECT market_ticker, payload_ticker, provider, endpoint_tier, "
-            "fetch_status, observed_outcome, provider_resolved_at, disposition, issue "
+            "fetched_at, fetch_status, observed_outcome, provider_resolved_at, "
+            "disposition, issue "
             "FROM outcome_observations"
         ).one()
-        migration_name = connection.exec_driver_sql(
+        migration_seven = connection.exec_driver_sql(
             "SELECT name FROM schema_migrations WHERE version = 7"
+        ).scalar_one()
+        migration_twelve = connection.exec_driver_sql(
+            "SELECT name FROM schema_migrations WHERE version = 12"
         ).scalar_one()
 
     assert outcome_columns["accepted_observation_id"]["nullable"] is False
@@ -81,21 +94,21 @@ def test_schema_seven_preserves_legacy_truth_with_matching_constraints() -> None
     assert "ck_outcome_binary" in checks
     assert ("accepted_observation_id",) in foreign_keys
     assert "uq_outcomes_accepted_observation_id" in indexes
-    assert tuple(outcome[:3]) == (_TICKER, 1, f"legacy:{_TICKER}")
-    assert outcome.accepted_at is not None
-    assert outcome.settlement_payload == '{"source":"legacy"}'
+    assert outcome is None
     assert tuple(observation) == (
         _TICKER,
-        _TICKER,
         None,
         None,
         None,
-        1,
-        "2026-01-01T00:00:00+00:00",
-        "accepted",
         None,
+        None,
+        None,
+        None,
+        "rejected",
+        "invalid_payload",
     )
-    assert migration_name == "immutable_outcome_observations"
+    assert migration_seven == "immutable_outcome_observations"
+    assert migration_twelve == "revalidate_legacy_outcomes"
 
     fresh = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(fresh)
@@ -120,11 +133,9 @@ def test_schema_seven_rejects_nonbinary_legacy_truth(outcome: object) -> None:
     (
         "UPDATE outcome_observations SET disposition = 'rejected'",
         "DELETE FROM outcome_observations",
-        "UPDATE outcomes SET outcome = 0",
-        "DELETE FROM outcomes",
     ),
 )
-def test_schema_seven_rejects_direct_truth_mutation(statement: str) -> None:
+def test_schema_twelve_restores_legacy_observation_immutability(statement: str) -> None:
     engine = _legacy_v6_engine(outcome=1)
     create_schema(engine)
 
@@ -132,13 +143,169 @@ def test_schema_seven_rejects_direct_truth_mutation(statement: str) -> None:
         connection.exec_driver_sql(statement)
 
 
-def test_observations_and_accepted_truth_round_trip_as_aware_immutable_records() -> None:
+def test_schema_twelve_reopens_legacy_outcome_without_touching_provider_evidence(
+    tmp_path: Path,
+) -> None:
+    engine = _schema_eleven_engine()
+    factory = create_session_factory(engine)
+    blob_store = BlobStore(tmp_path / "blobs")
+    operation_id = "trusted-outcome-sync"
+
+    with session_scope(factory) as session:
+        session.add_all(
+            (
+                _market(_TICKER),
+                _market(_TRUSTED_TICKER),
+                _completed_run("legacy-outcome-run", _TICKER, _ACCEPTED_AT),
+                _completed_run("trusted-outcome-run", _TRUSTED_TICKER, _ACCEPTED_AT),
+            )
+        )
+        operation, event = _schema_twelve_outcome_operation(
+            operation_id,
+            market_ticker=_TRUSTED_TICKER,
+        )
+        session.add_all((operation, event))
+
+    with session_scope(factory) as session:
+        trusted_input = _accepted_observation_for_market(
+            "trusted-observation",
+            operation_id,
+            _TRUSTED_TICKER,
+            attempted_at=_ATTEMPTED_AT,
+        )
+        trusted_input = _register_evidence(session, blob_store, trusted_input)
+        OutcomeRepository(session, blob_store).append_and_accept_outcome(
+            trusted_input,
+            accepted_at=_ACCEPTED_AT,
+        )
+        session.add(
+            OutcomeObservationRow(
+                id=f"legacy:{_TICKER}",
+                operation_id=None,
+                market_ticker=_TICKER,
+                payload_ticker=_TICKER,
+                provider=None,
+                endpoint_tier=None,
+                attempted_at=_ACCEPTED_AT,
+                fetched_at=_ACCEPTED_AT,
+                http_status=None,
+                fetch_status=None,
+                provider_status="legacy_import",
+                observed_outcome=1,
+                provider_resolved_at=_RESOLVED_AT,
+                payload_artifact_hash=None,
+                disposition=OutcomeDisposition.ACCEPTED.value,
+                issue=None,
+            )
+        )
+        session.add(
+            OutcomeRow(
+                market_ticker=_TICKER,
+                resolved_at=_RESOLVED_AT,
+                outcome=1,
+                accepted_observation_id=f"legacy:{_TICKER}",
+                accepted_at=_ACCEPTED_AT,
+                settlement_payload={"source": "legacy"},
+            )
+        )
+        session.add_all(
+            (
+                _evaluation_record(
+                    "legacy-evaluation",
+                    run_id="legacy-outcome-run",
+                    market_ticker=_TICKER,
+                    observation_id=f"legacy:{_TICKER}",
+                ),
+                _evaluation_record(
+                    "trusted-evaluation",
+                    run_id="trusted-outcome-run",
+                    market_ticker=_TRUSTED_TICKER,
+                    observation_id="trusted-observation",
+                ),
+                _policy_evaluation(
+                    "legacy-policy-evaluation",
+                    run_id="legacy-outcome-run",
+                    market_ticker=_TICKER,
+                ),
+                _policy_evaluation(
+                    "trusted-policy-evaluation",
+                    run_id="trusted-outcome-run",
+                    market_ticker=_TRUSTED_TICKER,
+                ),
+            )
+        )
+
+    create_schema(engine)
+
+    with session_scope(factory) as session:
+        repository = OutcomeRepository(session)
+        legacy = repository.get_observation(f"legacy:{_TICKER}")
+        trusted = repository.get_observation("trusted-observation")
+        sync_candidates = repository.list_sync_candidates()
+        evaluation_debt = repository.list_evaluation_debt_markets()
+        evaluation_count = session.scalar(select(func.count()).select_from(EvaluationRecordRow))
+        evaluation_ids = tuple(
+            session.scalars(select(EvaluationRecordRow.id).order_by(EvaluationRecordRow.id))
+        )
+        policy_evaluation_ids = tuple(
+            session.scalars(
+                select(PolicyEvaluationRow.decision_id).order_by(PolicyEvaluationRow.decision_id)
+            )
+        )
+        legacy_outcome = repository.get_accepted_outcome(_TICKER)
+        trusted_outcome = repository.get_accepted_outcome(_TRUSTED_TICKER)
+
+    assert legacy is not None
+    assert legacy.disposition is OutcomeDisposition.REJECTED
+    assert legacy.issue is OutcomeObservationIssue.INVALID_PAYLOAD
+    assert legacy.payload_ticker is None
+    assert legacy.fetched_at is None
+    assert legacy.observed_outcome is None
+    assert legacy.provider_resolved_at is None
+    assert legacy_outcome is None
+    assert trusted is not None
+    assert trusted.disposition is OutcomeDisposition.ACCEPTED
+    assert trusted.provider is OutcomeProvider.KALSHI
+    assert trusted_outcome is not None
+    assert trusted_outcome.accepted_observation_id == "trusted-observation"
+    assert tuple(candidate.market_ticker for candidate in sync_candidates) == (_TICKER,)
+    assert sync_candidates[0].endpoint_tier is OutcomeEndpointTier.LIVE
+    assert evaluation_debt == (_TRUSTED_TICKER,)
+    assert evaluation_count == 1
+    assert evaluation_ids == ("trusted-evaluation",)
+    assert policy_evaluation_ids == ("trusted-policy-evaluation",)
+
+    with engine.connect() as connection:
+        assert (
+            connection.exec_driver_sql(
+                "SELECT name FROM schema_migrations WHERE version = 12"
+            ).scalar_one()
+            == "revalidate_legacy_outcomes"
+        )
+
+    for statement in (
+        "UPDATE outcome_observations SET issue = NULL WHERE id = 'legacy:KXABC-26DEC31-T1'",
+        "DELETE FROM outcome_observations WHERE id = 'legacy:KXABC-26DEC31-T1'",
+        "UPDATE outcomes SET outcome = 0 WHERE market_ticker = 'KXABC-26DEC31-T2'",
+        "DELETE FROM outcomes WHERE market_ticker = 'KXABC-26DEC31-T2'",
+        "DELETE FROM evaluation_records",
+        "DELETE FROM policy_evaluations",
+    ):
+        with engine.begin() as connection, pytest.raises(DatabaseError, match="append-only"):
+            connection.exec_driver_sql(statement)
+
+
+def test_observations_and_accepted_truth_round_trip_as_aware_immutable_records(
+    tmp_path: Path,
+) -> None:
     factory = _factory()
+    blob_store = BlobStore(tmp_path / "blobs")
     _seed_market_operation_and_artifact(factory, operation_id="outcome-sync-1")
     observation = _accepted_observation("observation-1", "outcome-sync-1", outcome=True)
 
     with session_scope(factory) as session:
-        stored, accepted = OutcomeRepository(session).append_and_accept_outcome(
+        observation = _register_evidence(session, blob_store, observation)
+        stored, accepted = OutcomeRepository(session, blob_store).append_and_accept_outcome(
             observation,
             accepted_at=_ACCEPTED_AT,
         )
@@ -176,8 +343,35 @@ def test_observations_and_accepted_truth_round_trip_as_aware_immutable_records()
     assert "raw_payload" not in OutcomeObservationRow.__table__.columns
 
 
-def test_acceptance_requires_registered_provenance_and_atomic_failure_rolls_back() -> None:
+def test_acceptance_without_blob_store_fails_explicitly(tmp_path: Path) -> None:
     factory = _factory()
+    blob_store = BlobStore(tmp_path / "blobs")
+    _seed_market_operation_and_artifact(factory, operation_id="outcome-sync-1")
+
+    with session_scope(factory) as session:
+        observation = _register_evidence(
+            session,
+            blob_store,
+            _accepted_observation("observation-1", "outcome-sync-1", outcome=True),
+        )
+        stored = OutcomeRepository(session, blob_store).append_observation(observation)
+        with pytest.raises(
+            OutcomeEvidenceIntegrityError,
+            match="requires a BlobStore evidence verifier",
+        ):
+            OutcomeRepository(session).accept_outcome(
+                stored.observation_id,
+                market_ticker=_TICKER,
+                accepted_at=_ACCEPTED_AT,
+            )
+        assert session.get(OutcomeRow, _TICKER) is None
+
+
+def test_acceptance_requires_registered_provenance_and_atomic_failure_rolls_back(
+    tmp_path: Path,
+) -> None:
+    factory = _factory()
+    blob_store = BlobStore(tmp_path / "blobs")
     _seed_market_operation_and_artifact(factory, operation_id="outcome-sync-1")
     unknown_artifact = replace(
         _accepted_observation("unknown-artifact", "outcome-sync-1", outcome=True),
@@ -192,27 +386,39 @@ def test_acceptance_requires_registered_provenance_and_atomic_failure_rolls_back
 
     _seed_operation(factory, "outcome-sync-2")
     with session_scope(factory) as session:
-        repository = OutcomeRepository(session)
+        observation = _register_evidence(
+            session,
+            blob_store,
+            _accepted_observation("atomic-failure", "outcome-sync-2", outcome=True),
+        )
+        repository = OutcomeRepository(session, blob_store)
         with pytest.raises(ValueError, match="must not precede"):
             repository.append_and_accept_outcome(
-                _accepted_observation("atomic-failure", "outcome-sync-2", outcome=True),
+                observation,
                 accepted_at=_ATTEMPTED_AT,
             )
         assert repository.get_observation("atomic-failure") is None
         assert repository.get_accepted_outcome(_TICKER) is None
 
 
-def test_logical_attempts_are_idempotent_but_later_syncs_remain_append_only() -> None:
+def test_logical_attempts_are_idempotent_but_later_syncs_remain_append_only(
+    tmp_path: Path,
+) -> None:
     factory = _factory()
+    blob_store = BlobStore(tmp_path / "blobs")
     _seed_market_operation_and_artifact(factory, operation_id="outcome-sync-1")
     first = _accepted_observation("observation-1", "outcome-sync-1", outcome=True)
 
     with session_scope(factory) as session:
-        repository = OutcomeRepository(session)
-        stored = repository.append_observation(first)
-        duplicate_id = repository.append_observation(
-            _accepted_observation("observation-other", "outcome-sync-1", outcome=True)
+        first = _register_evidence(session, blob_store, first)
+        duplicate = _register_evidence(
+            session,
+            blob_store,
+            _accepted_observation("observation-other", "outcome-sync-1", outcome=True),
         )
+        repository = OutcomeRepository(session, blob_store)
+        stored = repository.append_observation(first)
+        duplicate_id = repository.append_observation(duplicate)
         accepted = repository.accept_outcome(
             stored.observation_id,
             market_ticker=_TICKER,
@@ -224,18 +430,24 @@ def test_logical_attempts_are_idempotent_but_later_syncs_remain_append_only() ->
     _seed_operation(factory, "outcome-sync-2")
     _seed_operation(factory, "outcome-sync-3")
     with session_scope(factory) as session:
-        repository = OutcomeRepository(session)
-        repeated_truth = repository.append_observation(
-            _accepted_observation("observation-2", "outcome-sync-2", outcome=True)
+        repository = OutcomeRepository(session, blob_store)
+        repeated = _register_evidence(
+            session,
+            blob_store,
+            _accepted_observation("observation-2", "outcome-sync-2", outcome=True),
         )
+        repeated_truth = repository.append_observation(repeated)
         still_first = repository.accept_outcome(
             repeated_truth.observation_id,
             market_ticker=_TICKER,
             accepted_at=_ACCEPTED_AT + timedelta(days=1),
         )
-        conflicting = repository.append_observation(
-            _accepted_observation("observation-3", "outcome-sync-3", outcome=False)
+        conflict = _register_evidence(
+            session,
+            blob_store,
+            _accepted_observation("observation-3", "outcome-sync-3", outcome=False),
         )
+        conflicting = repository.append_observation(conflict)
         with pytest.raises(OutcomeConflictError, match="refusing conflicting outcome"):
             repository.accept_outcome(
                 conflicting.observation_id,
@@ -309,8 +521,11 @@ def test_observation_validation_retains_mismatch_and_rejects_invalid_chronology(
         OutcomeRepository(session).append_observation(invalid)
 
 
-def test_sync_queries_are_fair_deduplicated_and_keep_acceptance_separate() -> None:
+def test_sync_queries_are_fair_deduplicated_and_keep_acceptance_separate(
+    tmp_path: Path,
+) -> None:
     factory = _factory()
+    blob_store = BlobStore(tmp_path / "blobs")
     base = datetime(2026, 2, 1, tzinfo=UTC)
     never_old = "KXNEVEROLD"
     never_new = "KXNEVERNEW"
@@ -349,7 +564,7 @@ def test_sync_queries_are_fair_deduplicated_and_keep_acceptance_separate() -> No
             )
         )
         operations = OperationRepository(session)
-        outcomes = OutcomeRepository(session)
+        outcomes = OutcomeRepository(session, blob_store)
         for index, ticker in enumerate(
             (live_retry, historical_retry, live_not_found, pending, accepted),
             start=1,
@@ -403,6 +618,8 @@ def test_sync_queries_are_fair_deduplicated_and_keep_acceptance_separate() -> No
                     disposition=OutcomeDisposition.NOT_FOUND,
                     issue=OutcomeObservationIssue.NOT_FOUND,
                 )
+            if ticker == accepted:
+                observation = _register_evidence(session, blob_store, observation)
             stored = outcomes.append_observation(observation)
             if ticker == accepted:
                 assert observation.fetched_at is not None
@@ -446,8 +663,9 @@ def test_sync_queries_are_fair_deduplicated_and_keep_acceptance_separate() -> No
     ]
 
 
-def test_evaluation_debt_is_distinct_from_outcome_sync_debt() -> None:
+def test_evaluation_debt_is_distinct_from_outcome_sync_debt(tmp_path: Path) -> None:
     factory = _factory()
+    blob_store = BlobStore(tmp_path / "blobs")
     base = datetime(2026, 3, 1, tzinfo=UTC)
     forecast_debt = "KXFORECASTDEBT"
     policy_debt = "KXPOLICYDEBT"
@@ -469,7 +687,7 @@ def test_evaluation_debt_is_distinct_from_outcome_sync_debt() -> None:
             )
         )
         operations = OperationRepository(session)
-        outcomes = OutcomeRepository(session)
+        outcomes = OutcomeRepository(session, blob_store)
         for index, ticker in enumerate((forecast_debt, policy_debt, clean), start=1):
             operation_id = f"sync-debt-{index}"
             operations.submit(
@@ -484,6 +702,7 @@ def test_evaluation_debt_is_distinct_from_outcome_sync_debt() -> None:
                 ticker,
                 attempted_at=base + timedelta(hours=index),
             )
+            observation = _register_evidence(session, blob_store, observation)
             outcomes.append_and_accept_outcome(
                 observation,
                 accepted_at=base + timedelta(hours=index, minutes=2),
@@ -623,6 +842,31 @@ def _accepted_observation_for_market(
     )
 
 
+def _register_evidence(
+    session: Session,
+    blob_store: BlobStore,
+    observation: OutcomeObservationInput,
+) -> OutcomeObservationInput:
+    assert observation.payload_ticker is not None
+    assert observation.observed_outcome is not None
+    assert observation.provider_resolved_at is not None
+    raw_payload: dict[str, JsonValue] = {
+        "market": {
+            "ticker": observation.payload_ticker,
+            "status": observation.provider_status,
+            "result": "yes" if observation.observed_outcome else "no",
+            "settlement_ts": observation.provider_resolved_at.isoformat(),
+        }
+    }
+    digest = blob_store.put_json(raw_payload)
+    ArtifactRepository(session, blob_store).register_blob(
+        digest,
+        content_type="application/json",
+        created_at=observation.fetched_at or observation.attempted_at,
+    )
+    return replace(observation, payload_artifact_hash=digest)
+
+
 def _market(ticker: str) -> MarketRow:
     return MarketRow(
         ticker=ticker,
@@ -661,6 +905,132 @@ def _completed_run(
         completed_at=completed_at,
         error_type=None,
         error_message=None,
+    )
+
+
+def _schema_twelve_outcome_operation(
+    operation_id: str,
+    *,
+    market_ticker: str,
+) -> tuple[OperationRow, OperationEventRow]:
+    request: dict[str, JsonValue] = {"market_ticker": market_ticker}
+    request_hash = sha256_json(request)
+    operation = OperationRow(
+        id=operation_id,
+        kind=OperationKind.OUTCOME_SYNC.value,
+        status="queued",
+        idempotency_key=f"{operation_id}-key",
+        request_hash=request_hash,
+        request_payload=request,
+        result_hash=None,
+        result_payload=None,
+        run_id=None,
+        current_stage=None,
+        created_at=_ATTEMPTED_AT,
+        started_at=None,
+        completed_at=None,
+        cancel_requested_at=None,
+        error_type=None,
+        error_message=None,
+        acknowledged_at=None,
+        retry_of_operation_id=None,
+    )
+    event_payload: dict[str, JsonValue] = {}
+    event = OperationEventRow(
+        operation_id=operation_id,
+        sequence=1,
+        event_kind="status",
+        operation_status="queued",
+        stage_name=None,
+        stage_status=None,
+        payload=event_payload,
+        created_at=_ATTEMPTED_AT,
+        previous_hash=None,
+        event_hash=build_operation_event_hash(
+            operation_id=operation_id,
+            sequence=1,
+            event_kind="status",
+            operation_status="queued",
+            stage_name=None,
+            stage_status=None,
+            payload=event_payload,
+            created_at=_ATTEMPTED_AT,
+            previous_hash=None,
+        ),
+    )
+    return operation, event
+
+
+def _evaluation_record(
+    evaluation_id: str,
+    *,
+    run_id: str,
+    market_ticker: str,
+    observation_id: str,
+) -> EvaluationRecordRow:
+    return EvaluationRecordRow(
+        id=evaluation_id,
+        derivation_hash="d" * 64,
+        source_hash="s" * 64,
+        evaluator_version=2,
+        run_id=run_id,
+        market_ticker=market_ticker,
+        target_kind="market_baseline",
+        target_id=f"{run_id}:market",
+        agent_id=None,
+        phase=None,
+        status="scored",
+        probability=0.6,
+        outcome=1,
+        target_timestamp=_ACCEPTED_AT - timedelta(days=1),
+        resolved_at=_RESOLVED_AT,
+        outcome_observation_id=observation_id,
+        evaluated_at=_ACCEPTED_AT,
+        brier_score=0.16,
+        log_loss=0.51,
+        calibration_bucket=6,
+        exclusion_reason=None,
+        exclusion_detail=None,
+        cohort_id="h" * 64,
+        manifest_hash="m" * 64,
+        config_hash="c" * 64,
+        actual_model_fingerprint="f" * 64,
+        research_quality_status="pass",
+        research_quality_version=1,
+        execution_mode="live",
+        domain=None,
+        source_type="market_baseline",
+        source_id=None,
+        source_stage_id=None,
+        derivation_json={"fixture": evaluation_id},
+        payload={"fixture": evaluation_id},
+    )
+
+
+def _policy_evaluation(
+    decision_id: str,
+    *,
+    run_id: str,
+    market_ticker: str,
+) -> PolicyEvaluationRow:
+    return PolicyEvaluationRow(
+        decision_id=decision_id,
+        run_id=run_id,
+        market_ticker=market_ticker,
+        policy_id="policy-v1",
+        source="forecast",
+        action="buy",
+        side="yes",
+        outcome=1,
+        resolved_at=_RESOLVED_AT,
+        decided_at=_ACCEPTED_AT - timedelta(days=1),
+        executable_price=0.4,
+        fee_per_contract=0.01,
+        point_edge=0.2,
+        conservative_edge=0.1,
+        primary_rejection_reason=None,
+        realized_return=0.59,
+        hit=1,
     )
 
 
@@ -714,6 +1084,25 @@ def _seed_operation(factory: sessionmaker[Session], operation_id: str) -> None:
         )
 
 
+def _schema_eleven_engine() -> Engine:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, name VARCHAR(128) NOT NULL UNIQUE, "
+            "applied_at DATETIME NOT NULL)"
+        )
+        for migration in MIGRATIONS:
+            if migration.version > 11:
+                break
+            migration.upgrade(connection)
+            connection.exec_driver_sql(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                (migration.version, migration.name, "2026-01-01 00:00:00"),
+            )
+    return engine
+
+
 def _legacy_v6_engine(*, outcome: object) -> Engine:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     with engine.begin() as connection:
@@ -741,8 +1130,12 @@ def _legacy_v6_engine(*, outcome: object) -> Engine:
             "INSERT INTO markets VALUES (?)",
             (_TICKER,),
         )
-        connection.exec_driver_sql("CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)")
+        Base.metadata.tables["operations"].create(connection)
         connection.exec_driver_sql("CREATE TABLE artifacts (sha256 VARCHAR(64) PRIMARY KEY)")
+        connection.exec_driver_sql(
+            "CREATE TABLE tool_calls (id VARCHAR(64) PRIMARY KEY, error TEXT)"
+        )
+        connection.exec_driver_sql("CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)")
         connection.exec_driver_sql(
             "INSERT INTO outcomes VALUES (?, '2026-01-01 00:00:00+00:00', ?, "
             '\'{"source":"legacy"}\')',

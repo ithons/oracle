@@ -35,6 +35,7 @@ class LLMCallRecord(OracleModel):
     token_input: int | None = Field(default=None, ge=0)
     token_output: int | None = Field(default=None, ge=0)
     retry_count: int = Field(default=0, ge=0)
+    provider_request_count: int | None = Field(default=None, ge=0)
     status: Literal["completed", "failed"]
     raw_artifact_hash: str | None = None
     error_type: str | None = None

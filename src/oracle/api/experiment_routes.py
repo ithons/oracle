@@ -69,6 +69,7 @@ def create_experiment_router(
     *,
     manager_provider: Callable[[], BrowserExperimentManager],
     repository_root: Path,
+    workspace_root: Path | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1/experiments", tags=["experiments"])
 
@@ -79,7 +80,7 @@ def create_experiment_router(
         except ExperimentCatalogError as exc:
             raise HTTPException(
                 status_code=422,
-                detail=_safe_catalog_detail(exc, repository_root),
+                detail=_safe_catalog_detail(exc, repository_root, workspace_root),
             ) from exc
         except ExperimentProviderContractError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -90,13 +91,11 @@ def create_experiment_router(
         request: ExperimentPreflightRequest,
     ) -> ExperimentPreflightPayload:
         try:
-            preflight = await manager_provider().preflight_experiment(
-                request.catalog_id
-            )
+            preflight = await manager_provider().preflight_experiment(request.catalog_id)
         except ExperimentCatalogError as exc:
             raise HTTPException(
                 status_code=_catalog_error_status(exc),
-                detail=_safe_catalog_detail(exc, repository_root),
+                detail=_safe_catalog_detail(exc, repository_root, workspace_root),
             ) from exc
         except ExperimentProviderContractError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -118,9 +117,7 @@ def create_experiment_router(
             operation = await manager_provider().submit_experiment(
                 catalog_id=request.catalog_id,
                 expected_config_fingerprint=request.config_fingerprint,
-                expected_authorization_fingerprint=(
-                    request.authorization_fingerprint
-                ),
+                expected_authorization_fingerprint=(request.authorization_fingerprint),
                 expected_preflight_hash=request.preflight_hash,
                 idempotency_key=request.idempotency_key,
                 confirm_live_cost=request.confirm_live_cost,
@@ -132,7 +129,7 @@ def create_experiment_router(
         except ExperimentCatalogError as exc:
             raise HTTPException(
                 status_code=_catalog_error_status(exc),
-                detail=_safe_catalog_detail(exc, repository_root),
+                detail=_safe_catalog_detail(exc, repository_root, workspace_root),
             ) from exc
         except ExperimentProviderContractError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -168,5 +165,12 @@ def _catalog_error_status(exc: ExperimentCatalogError) -> int:
     return 404 if str(exc).startswith("unknown experiment catalog ID:") else 422
 
 
-def _safe_catalog_detail(exc: ExperimentCatalogError, repository_root: Path) -> str:
-    return str(exc).replace(str(repository_root.resolve()), ".")
+def _safe_catalog_detail(
+    exc: ExperimentCatalogError,
+    repository_root: Path,
+    workspace_root: Path | None,
+) -> str:
+    detail = str(exc).replace(str(repository_root.resolve()), ".")
+    if workspace_root is not None:
+        detail = detail.replace(str(workspace_root.resolve()), ".")
+    return detail

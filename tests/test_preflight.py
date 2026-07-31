@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -12,10 +13,14 @@ from sqlalchemy.pool import StaticPool
 from oracle.api.app import create_app
 from oracle.api.security import BrowserSecurity
 from oracle.config import DatabaseSettings, Settings, StorageSettings, load_settings
+from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
+from oracle.llm.gemini import ADCCredentialBinding
 from oracle.market.kalshi_client import KalshiClientError
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.services.preflight import ForecastPreflightService
+from oracle.services.readiness import ReadinessCheck, ReadinessReport, ReadinessService
+from oracle.services.runtime import ForecastEngineChoice, ResearchEngineChoice
 
 _CSRF_TOKEN = "preflight-test-token"
 
@@ -28,18 +33,26 @@ async def test_preflight_reads_one_market_without_exposing_prices(
     market_client = FakeMarketMetadataClient(_market_payload())
     service = ForecastPreflightService(settings, market_client=market_client)
 
-    result = await service.inspect(
-        "https://kalshi.com/markets/example-market/KXABC-26DEC31-T1"
-    )
+    result = await service.inspect("https://kalshi.com/markets/example-market/KXABC-26DEC31-T1")
     payload = result.model_dump(mode="json")
 
     assert market_client.calls == ["KXABC-26DEC31-T1"]
     assert result.market_ticker == "KXABC-26DEC31-T1"
     assert result.ready
     assert result.blockers == ()
+    assert result.provider == "vertex"
+    assert result.config_fingerprint is not None
+    assert result.authorization_fingerprint is not None
+    assert result.agent_count == 6
+    assert result.agent_roster_fingerprint is not None
+    assert result.max_retries == 2
+    assert result.gemini_call_ceiling == 26
+    assert result.gemini_provider_request_ceiling == 78
     assert result.firecrawl_search_request_ceiling == 4
     assert result.firecrawl_scrape_request_ceiling == 6
     assert result.firecrawl_credit_ceiling == 14
+    assert "26 Gemini logical generation calls" in result.confirmation_text
+    assert "78 provider HTTP attempts" in result.confirmation_text
     assert "14 Firecrawl credits" in result.confirmation_text
     assert not {"price_snapshot", "yes_bid", "yes_ask", "no_bid", "no_ask"} & payload.keys()
     assert "0.73" not in result.model_dump_json()
@@ -61,12 +74,113 @@ async def test_preflight_rejects_a_mismatched_market_response(
 
     with pytest.raises(
         ValueError,
-        match=(
-            "Kalshi returned market KXOTHER-26DEC31-T1 for requested "
-            "KXABC-26DEC31-T1"
-        ),
+        match=("Kalshi returned market KXOTHER-26DEC31-T1 for requested KXABC-26DEC31-T1"),
     ):
         await service.inspect("KXABC-26DEC31-T1")
+
+
+async def test_preflight_rejects_regional_vertex_environment_before_adc_capture(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    settings = _ready_settings(tmp_path, monkeypatch)
+    capture_calls = 0
+
+    def capture_credentials() -> ADCCredentialBinding:
+        nonlocal capture_calls
+        capture_calls += 1
+        return _test_adc_binding(tmp_path)
+
+    monkeypatch.setattr(
+        "oracle.runtime_inputs.capture_adc_credential_binding",
+        capture_credentials,
+    )
+    monkeypatch.setenv("GOOGLE_VERTEX_LOCATION", "us-central1")
+    service = ForecastPreflightService(
+        settings,
+        market_client=FakeMarketMetadataClient(_market_payload()),
+    )
+
+    result = await service.inspect("KXABC-26DEC31-T1")
+
+    assert not result.ready
+    assert result.blockers == (
+        "forecast configuration: gemini-3.6-flash requires Vertex location 'global'",
+    )
+    assert capture_calls == 0
+
+
+async def test_preflight_blocks_a_non_active_market(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    settings = _ready_settings(tmp_path, monkeypatch)
+    payload = _market_payload()
+    market = payload["market"]
+    assert isinstance(market, dict)
+    market["status"] = "closed"
+    service = ForecastPreflightService(
+        settings,
+        market_client=FakeMarketMetadataClient(payload),
+    )
+
+    result = await service.inspect("KXABC-26DEC31-T1")
+
+    assert not result.ready
+    assert result.authorization_fingerprint is None
+    assert result.gemini_call_ceiling == 26
+    assert "current status is closed" in result.blockers[0]
+    assert "0.73" not in result.model_dump_json()
+
+
+async def test_preflight_blocks_an_active_market_past_its_close_time(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    settings = _ready_settings(tmp_path, monkeypatch)
+    payload = _market_payload()
+    market = payload["market"]
+    assert isinstance(market, dict)
+    market["close_time"] = "2000-01-01T00:00:00Z"
+    service = ForecastPreflightService(
+        settings,
+        market_client=FakeMarketMetadataClient(payload),
+    )
+
+    result = await service.inspect("KXABC-26DEC31-T1")
+
+    assert not result.ready
+    assert result.authorization_fingerprint is None
+    assert "past its close time" in result.blockers[0]
+
+
+def test_paid_readiness_blocks_failures_but_not_warnings(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    service = ReadinessService(load_settings())
+    monkeypatch.setattr(
+        ReadinessService,
+        "real_forecast_blockers",
+        lambda self, **kwargs: (),
+    )
+    monkeypatch.setattr(
+        ReadinessService,
+        "inspect",
+        lambda self: ReadinessReport(
+            checks=(
+                ReadinessCheck("credentials", "warn", "token not exercised"),
+                ReadinessCheck("database", "fail", "schema is stale"),
+                ReadinessCheck("prompts", "ok", "prompts"),
+            )
+        ),
+    )
+
+    blockers = service.paid_forecast_blockers(
+        forecast_engine=ForecastEngineChoice.LLM,
+        research_engine=ResearchEngineChoice.LLM,
+    )
+
+    assert blockers == ("database: schema is stale",)
 
 
 def test_preflight_api_is_csrf_protected_and_creates_no_operation(
@@ -105,7 +219,17 @@ def test_preflight_api_is_csrf_protected_and_creates_no_operation(
         "Resolves Yes if the official condition is met."
     )
     assert operations.status_code == 200
-    assert operations.json() == {"operations": []}
+    assert response.json()["preflight_hash"] == sha256_json(
+        {key: value for key, value in response.json().items() if key != "preflight_hash"}
+    )
+    operation_payload = operations.json()
+    assert {key: operation_payload[key] for key in ("operations", "total", "limit", "offset")} == {
+        "operations": [],
+        "total": 0,
+        "limit": 100,
+        "offset": 0,
+    }
+    assert datetime.fromisoformat(operation_payload["snapshot_at"]).tzinfo is not None
     assert market_client.calls == ["KXABC-26DEC31-T1"]
 
 
@@ -170,6 +294,15 @@ class FailingMarketMetadataClient:
 
 def _ready_settings(tmp_path: Path, monkeypatch: MonkeyPatch) -> Settings:
     monkeypatch.setenv("FIRECRAWL_API_KEY", "test-firecrawl-key")
+    monkeypatch.setattr(
+        "oracle.runtime_inputs.capture_adc_credential_binding",
+        lambda: _test_adc_binding(tmp_path),
+    )
+    monkeypatch.setattr(
+        ReadinessService,
+        "paid_forecast_blockers",
+        lambda self, **kwargs: (),
+    )
     settings = load_settings()
     return settings.model_copy(
         update={
@@ -187,6 +320,22 @@ def _ready_settings(tmp_path: Path, monkeypatch: MonkeyPatch) -> Settings:
     )
 
 
+def _test_adc_binding(tmp_path: Path) -> ADCCredentialBinding:
+    source = tmp_path / "test-adc-source"
+    return ADCCredentialBinding(
+        gcloud_path=tmp_path / "gcloud",
+        gcloud_content_hash="a" * 64,
+        adc_locator_kind="environment",
+        adc_path=source,
+        adc_source_fingerprint="b" * 64,
+        routing_environment=(),
+        routing_environment_fingerprint="c" * 64,
+        principal_fingerprint="d" * 64,
+        initial_access_token="test-access-token",
+        initial_cache_seconds=3000.0,
+    )
+
+
 def _market_payload() -> dict[str, JsonValue]:
     return {
         "market": {
@@ -196,8 +345,8 @@ def _market_payload() -> dict[str, JsonValue]:
             "subtitle": "The official condition is met by December 31, 2026.",
             "rules_primary": "Resolves Yes if the official condition is met.",
             "settlement_sources": "Official source",
-            "close_time": "2026-12-31T23:00:00Z",
-            "expected_expiration_time": "2027-01-01T00:00:00Z",
+            "close_time": "2099-12-31T23:00:00Z",
+            "expected_expiration_time": "2100-01-01T00:00:00Z",
             "status": "active",
             "yes_bid_dollars": "0.72",
             "yes_ask_dollars": "0.73",

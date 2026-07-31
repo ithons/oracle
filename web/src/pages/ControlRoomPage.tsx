@@ -1,12 +1,19 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { getOperations, getReadiness, preflightForecast, startForecast } from "../api/client";
+import {
+  ApiError,
+  getOperations,
+  getReadiness,
+  preflightForecast,
+  startForecast,
+} from "../api/client";
 import type { ForecastPreflightResponse, OperationSummary } from "../api/contracts";
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
 import { OperationRow } from "../components/OperationRow";
 import { StatusPill } from "../components/StatusPill";
 import { useApi } from "../hooks/useApi";
 import { formatDate, sentenceCase } from "../utils/format";
+import { releaseIdempotencyKey, reserveIdempotencyKey } from "../utils/idempotency";
 import { AppLink, useRouter } from "../utils/router";
 
 const ACTIVE = new Set(["queued", "running", "cancel_requested"]);
@@ -31,7 +38,10 @@ export function ControlRoomPage() {
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   const readiness = useApi(getReadiness, "readiness");
-  const operations = useApi(getOperations, `operations-${refresh}`);
+  const operations = useApi(
+    (signal) => getOperations({ limit: 100, offset: 0 }, signal),
+    `operations-${refresh}`,
+  );
   const refreshOperations = useCallback(() => setRefresh((value) => value + 1), []);
 
   useEffect(() => () => activePreflight.current?.abort(), []);
@@ -110,21 +120,40 @@ export function ControlRoomPage() {
       setStartError("Complete a ready market preflight before starting this forecast.");
       return;
     }
+    const preflight = marketPreflight.data;
+    if (
+      preflight.config_fingerprint === null ||
+      preflight.authorization_fingerprint === null
+    ) {
+      setStartError("Run preflight again because its authorization identity is incomplete.");
+      return;
+    }
     if (!costConfirmed) {
-      setStartError("Confirm the live provider cost before starting this forecast.");
+      setStartError("Confirm the request and credit envelope before starting this forecast.");
       return;
     }
     if (actionCsrfToken === undefined) {
       setStartError("System readiness changed. Run preflight again before starting.");
       return;
     }
+    const identity = JSON.stringify({
+      requested_market: preflight.requested_market,
+      config_fingerprint: preflight.config_fingerprint,
+      authorization_fingerprint: preflight.authorization_fingerprint,
+      preflight_hash: preflight.preflight_hash,
+    });
     setStarting(true);
     setStartError(null);
+    let idempotencyKey: string | undefined;
     try {
+      idempotencyKey = await reserveIdempotencyKey("forecast-start", identity);
       const response = await startForecast(
         {
-          market: marketPreflight.data.market_ticker,
-          idempotency_key: crypto.randomUUID(),
+          market: preflight.requested_market,
+          config_fingerprint: preflight.config_fingerprint,
+          authorization_fingerprint: preflight.authorization_fingerprint,
+          preflight_hash: preflight.preflight_hash,
+          idempotency_key: idempotencyKey,
           confirm_live_cost: true,
         },
         actionCsrfToken,
@@ -136,9 +165,25 @@ export function ControlRoomPage() {
       refreshOperations();
       if (response.operation.run_id !== null) {
         navigate(`/runs/${encodeURIComponent(response.operation.run_id)}`);
+      } else {
+        navigate(`/operations/${encodeURIComponent(response.operation.id)}`);
       }
     } catch (error: unknown) {
-      setStartError(error instanceof Error ? error.message : "Oracle could not start the forecast.");
+      if (isStaleAuthorizationConflict(error)) {
+        if (idempotencyKey !== undefined) {
+          releaseIdempotencyKey("forecast-start", identity, idempotencyKey);
+        }
+        setMarketPreflight({
+          status: "error",
+          message: `${error.message} Run preflight again before starting.`,
+        });
+        setCostConfirmed(false);
+        setStartError(null);
+      } else {
+        setStartError(
+          error instanceof Error ? error.message : "Oracle could not start the forecast.",
+        );
+      }
     } finally {
       setStarting(false);
     }
@@ -150,11 +195,15 @@ export function ControlRoomPage() {
     readiness.status === "ready" && readiness.data.status !== "blocked"
       ? readiness.data.csrf_token
       : undefined;
-  const preflightReady = marketPreflight.status === "complete" && marketPreflight.data.ready;
+  const preflightReady =
+    marketPreflight.status === "complete" &&
+    marketPreflight.data.ready &&
+    marketPreflight.data.config_fingerprint !== null &&
+    marketPreflight.data.authorization_fingerprint !== null;
   const costConfirmationText =
     marketPreflight.status === "complete"
       ? marketPreflight.data.confirmation_text
-      : "Run preflight to reveal the live provider cost ceiling.";
+      : "Run preflight to reveal the request and credit envelope.";
 
   return (
     <>
@@ -175,6 +224,7 @@ export function ControlRoomPage() {
               <span>Kalshi ticker or URL</span>
               <input
                 value={market}
+                disabled={starting}
                 onChange={(event) => updateMarket(event.target.value)}
                 placeholder="KX... or https://kalshi.com/markets/..."
                 autoComplete="off"
@@ -275,7 +325,7 @@ export function ControlRoomPage() {
                 <OperationRow
                   key={operation.id}
                   operation={operation}
-                  csrfToken={actionCsrfToken}
+                  csrfToken={browserCsrfToken}
                   onChanged={refreshOperations}
                 />
               ))}
@@ -286,6 +336,9 @@ export function ControlRoomPage() {
         <section className="instrument-section attention-section" aria-labelledby="attention-heading">
           <div className="section-heading">
             <h2 id="attention-heading">Failed or interrupted</h2>
+            <AppLink className="text-link" to="/operations">
+              All operations
+            </AppLink>
           </div>
           {operations.status === "loading" && <LoadingState label="Loading failed work" />}
           {operations.status === "error" && (
@@ -375,12 +428,32 @@ function PreflightRecord({ preflight }: { readonly preflight: ForecastPreflightR
               <dd>{sentenceCase(preflight.execution_mode)}</dd>
             </div>
             <div>
+              <dt>Provider</dt>
+              <dd>{sentenceCase(preflight.provider)}</dd>
+            </div>
+            <div>
               <dt>Model</dt>
               <dd>{modelLabel(preflight.model)}</dd>
             </div>
             <div>
               <dt>Reasoning</dt>
               <dd>{sentenceCase(preflight.thinking_level)} thinking</dd>
+            </div>
+            <div>
+              <dt>Agents</dt>
+              <dd>{preflight.agent_count}</dd>
+            </div>
+            <div>
+              <dt>Gemini logical calls</dt>
+              <dd>{preflight.gemini_call_ceiling}</dd>
+            </div>
+            <div>
+              <dt>Provider HTTP attempts</dt>
+              <dd>{preflight.gemini_provider_request_ceiling}</dd>
+            </div>
+            <div>
+              <dt>Max retries per logical call</dt>
+              <dd>{preflight.max_retries}</dd>
             </div>
             <div>
               <dt>Firecrawl search</dt>
@@ -394,6 +467,18 @@ function PreflightRecord({ preflight }: { readonly preflight: ForecastPreflightR
               <dt>Firecrawl ceiling</dt>
               <dd>{preflight.firecrawl_credit_ceiling} credits</dd>
             </div>
+          </dl>
+          <dl className="experiment-retry-identity">
+            <FingerprintFact label="Config fingerprint" value={preflight.config_fingerprint} />
+            <FingerprintFact
+              label="Agent roster fingerprint"
+              value={preflight.agent_roster_fingerprint}
+            />
+            <FingerprintFact
+              label="Authorization fingerprint"
+              value={preflight.authorization_fingerprint}
+            />
+            <FingerprintFact label="Preflight hash" value={preflight.preflight_hash} />
           </dl>
         </aside>
       </div>
@@ -429,10 +514,34 @@ function PreflightRecord({ preflight }: { readonly preflight: ForecastPreflightR
   );
 }
 
+function FingerprintFact({
+  label,
+  value,
+}: {
+  readonly label: string;
+  readonly value: string | null;
+}) {
+  return (
+    <div>
+      <dt>{label}</dt>
+      <dd><code>{value ?? "Unavailable"}</code></dd>
+    </div>
+  );
+}
+
 function modelLabel(model: ForecastPreflightResponse["model"]): string {
   return model === "gemini-3.6-flash" ? "Gemini 3.6 Flash" : model;
 }
 
 function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
+}
+
+function isStaleAuthorizationConflict(error: unknown): error is ApiError {
+  return (
+    error instanceof ApiError &&
+    (error.status === 404 ||
+      (error.status === 409 &&
+        /changed|preflight|authorization|configuration|blocked|disagrees/i.test(error.message)))
+  );
 }

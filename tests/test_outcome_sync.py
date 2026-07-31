@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -146,7 +147,7 @@ async def test_accepted_evaluation_debt_uses_no_provider_call(tmp_path: Path) ->
         observation_id="accepted-observation",
     )
     with session_scope(factory) as session:
-        OutcomeRepository(session).accept_outcome(
+        OutcomeRepository(session, blob_store).accept_outcome(
             observation.observation_id,
             market_ticker=_TICKER,
             accepted_at=_NOW + timedelta(minutes=3),
@@ -171,6 +172,139 @@ async def test_accepted_evaluation_debt_uses_no_provider_call(tmp_path: Path) ->
     with session_scope(factory) as session:
         evaluation_count = session.scalar(select(func.count()).select_from(EvaluationRecordRow))
     assert evaluation_count == 6
+
+
+@pytest.mark.parametrize("damage", ("missing", "corrupt"))
+async def test_pending_acceptance_rejects_unverifiable_raw_evidence(
+    tmp_path: Path,
+    damage: str,
+) -> None:
+    factory = _factory()
+    blob_store = BlobStore(tmp_path / "blobs")
+    _seed_completed_runs(factory, _TICKER, ("run-one",))
+    _seed_operation(factory, "sync-observed")
+    observation = _append_accepted_observation(
+        factory,
+        blob_store,
+        operation_id="sync-observed",
+        observation_id="pending-observation",
+    )
+    digest = observation.payload_artifact_hash
+    assert digest is not None
+    path = blob_store.root / digest[:2] / digest[2:4] / digest
+    if damage == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"corrupt")
+    _seed_operation(factory, f"sync-{damage}")
+    provider = _NeverProvider()
+
+    with pytest.raises(OutcomeSyncPartialError) as raised:
+        await OutcomeSyncService(
+            session_factory=factory,
+            provider=provider,
+            blob_store=blob_store,
+            clock=lambda: _NOW + timedelta(minutes=3),
+        ).synchronize(operation_id=f"sync-{damage}")
+
+    summary = raised.value.summary
+    assert summary.provider_requests == 0
+    assert summary.outcomes_accepted == 0
+    assert summary.evaluated_runs == 0
+    assert summary.failures[0].step == "accept_and_evaluate"
+    assert summary.failures[0].error_type == "OutcomeEvidenceIntegrityError"
+    assert provider.calls == []
+    with session_scope(factory) as session:
+        assert session.scalar(select(func.count()).select_from(OutcomeRow)) == 0
+        assert session.scalar(select(func.count()).select_from(EvaluationRecordRow)) == 0
+
+
+async def test_evaluation_debt_rejects_accepted_observation_column_mismatch(
+    tmp_path: Path,
+) -> None:
+    factory = _factory()
+    blob_store = BlobStore(tmp_path / "blobs")
+    _seed_completed_runs(factory, _TICKER, ("run-one",))
+    _seed_operation(factory, "sync-observed")
+    observation = _append_accepted_observation(
+        factory,
+        blob_store,
+        operation_id="sync-observed",
+        observation_id="accepted-observation",
+        observed_outcome=False,
+    )
+    with session_scope(factory) as session:
+        session.add(
+            OutcomeRow(
+                market_ticker=_TICKER,
+                resolved_at=_NOW - timedelta(days=1),
+                outcome=0,
+                accepted_observation_id=observation.observation_id,
+                accepted_at=_NOW + timedelta(minutes=3),
+                settlement_payload={},
+            )
+        )
+    _seed_operation(factory, "sync-debt")
+    provider = _NeverProvider()
+
+    with pytest.raises(OutcomeSyncPartialError) as raised:
+        await OutcomeSyncService(
+            session_factory=factory,
+            provider=provider,
+            blob_store=blob_store,
+            clock=lambda: _NOW + timedelta(minutes=4),
+        ).synchronize(operation_id="sync-debt")
+
+    summary = raised.value.summary
+    assert summary.provider_requests == 0
+    assert summary.evaluated_runs == 0
+    assert summary.failures[0].step == "evaluate"
+    assert summary.failures[0].error_type == "OutcomeEvidenceIntegrityError"
+    assert provider.calls == []
+    with session_scope(factory) as session:
+        assert session.scalar(select(func.count()).select_from(EvaluationRecordRow)) == 0
+
+
+async def test_evaluation_debt_rejects_accepted_truth_mismatch(
+    tmp_path: Path,
+) -> None:
+    factory = _factory()
+    blob_store = BlobStore(tmp_path / "blobs")
+    _seed_completed_runs(factory, _TICKER, ("run-one",))
+    _seed_operation(factory, "sync-observed")
+    observation = _append_accepted_observation(
+        factory,
+        blob_store,
+        operation_id="sync-observed",
+        observation_id="accepted-observation",
+    )
+    with session_scope(factory) as session:
+        session.add(
+            OutcomeRow(
+                market_ticker=_TICKER,
+                resolved_at=_NOW - timedelta(days=1),
+                outcome=0,
+                accepted_observation_id=observation.observation_id,
+                accepted_at=_NOW + timedelta(minutes=3),
+                settlement_payload={},
+            )
+        )
+    _seed_operation(factory, "sync-debt")
+
+    with pytest.raises(OutcomeSyncPartialError) as raised:
+        await OutcomeSyncService(
+            session_factory=factory,
+            provider=_NeverProvider(),
+            blob_store=blob_store,
+            clock=lambda: _NOW + timedelta(minutes=4),
+        ).synchronize(operation_id="sync-debt")
+
+    summary = raised.value.summary
+    assert summary.evaluated_runs == 0
+    assert summary.failures[0].step == "evaluate"
+    assert summary.failures[0].error_type == "OutcomeEvidenceIntegrityError"
+    with session_scope(factory) as session:
+        assert session.scalar(select(func.count()).select_from(EvaluationRecordRow)) == 0
 
 
 async def test_two_run_evaluation_rolls_back_without_discarding_observation(
@@ -268,19 +402,17 @@ async def test_invalid_naive_settlement_time_is_retained_as_a_rejection(
     _seed_completed_runs(factory, _TICKER, ("run-one",))
     _seed_operation(factory, "sync-invalid-time")
     result = _accepted_result(_TICKER, OutcomeEndpointTier.LIVE)
-    invalid = OutcomeObservationResult(
-        requested_ticker=result.requested_ticker,
-        payload_ticker=result.payload_ticker,
-        provider=result.provider,
-        endpoint_tier=result.endpoint_tier,
-        attempted_at=result.attempted_at,
-        fetched_at=result.fetched_at,
-        http_status_code=result.http_status_code,
-        fetch_status=result.fetch_status,
-        provider_status=result.provider_status,
-        observed_result=result.observed_result,
+    invalid = replace(
+        result,
         resolved_at=datetime(2026, 7, 30, 12),
-        raw_payload=result.raw_payload,
+        raw_payload={
+            "market": {
+                "ticker": _TICKER,
+                "status": "finalized",
+                "result": "yes",
+                "settlement_ts": "2026-07-30T12:00:00",
+            }
+        },
         issue=OutcomeObservationIssue.INVALID_SETTLEMENT_TIME,
         disposition=OutcomeDisposition.REJECTED,
         outcome=None,
@@ -315,7 +447,7 @@ async def test_failing_local_debt_cannot_starve_provider_work_at_limit_one(
         observation_id="debt-observation",
     )
     with session_scope(factory) as session:
-        OutcomeRepository(session).accept_outcome(
+        OutcomeRepository(session, blob_store).accept_outcome(
             observation.observation_id,
             market_ticker=_TICKER,
             accepted_at=_NOW + timedelta(minutes=3),
@@ -393,6 +525,41 @@ async def test_provider_boundary_rejects_selected_work_mismatches(
     assert raised.value.summary.failures[0].error_type == "ValueError"
     with session_scope(factory) as session:
         assert OutcomeRepository(session).list_observations() == ()
+
+
+async def test_provider_boundary_rejects_raw_result_mismatch(tmp_path: Path) -> None:
+    factory = _factory()
+    _seed_completed_runs(factory, _TICKER, ("run-one",))
+    _seed_operation(factory, "sync-raw-mismatch")
+    result = _accepted_result(_TICKER, OutcomeEndpointTier.LIVE)
+    inconsistent = replace(
+        result,
+        raw_payload={
+            "market": {
+                "ticker": _TICKER,
+                "status": "finalized",
+                "result": "no",
+                "settlement_ts": (_NOW - timedelta(days=1)).isoformat(),
+            }
+        },
+    )
+
+    with pytest.raises(OutcomeSyncPartialError) as raised:
+        await _service(
+            factory,
+            _SequenceProvider((inconsistent,)),
+            tmp_path,
+        ).synchronize(operation_id="sync-raw-mismatch")
+
+    summary = raised.value.summary
+    assert summary.provider_requests == 1
+    assert summary.observations_persisted == 0
+    assert summary.outcomes_accepted == 0
+    assert summary.failures[0].step == "observe"
+    assert summary.failures[0].error_type == "OutcomeEvidenceIntegrityError"
+    with session_scope(factory) as session:
+        assert OutcomeRepository(session).list_observations() == ()
+        assert session.scalar(select(func.count()).select_from(ArtifactRow)) == 0
 
 
 class _SequenceProvider:
@@ -742,6 +909,7 @@ def _append_accepted_observation(
     *,
     operation_id: str,
     observation_id: str,
+    observed_outcome: bool = True,
 ) -> OutcomeObservationRecord:
     payload: dict[str, JsonValue] = {
         "market": {
@@ -771,7 +939,7 @@ def _append_accepted_observation(
                 http_status=200,
                 fetch_status=OutcomeFetchStatus.FETCHED,
                 provider_status="finalized",
-                observed_outcome=True,
+                observed_outcome=observed_outcome,
                 provider_resolved_at=_NOW - timedelta(days=1),
                 payload_artifact_hash=digest,
                 disposition=OutcomeDisposition.ACCEPTED,

@@ -20,20 +20,16 @@ from oracle.research.schemas import (
 )
 from oracle.research.source_cache import SourceCache, SourceDocument
 from oracle.tools.bootstrap import BootstrapResearchTool
-from oracle.tools.cache import LocalToolCache
-from oracle.tools.domain import (
-    ArxivSearchTool,
-    ESPNScoreboardTool,
-    FederalRegisterSearchTool,
-    GoogleNewsRssTool,
-    OpenMeteoForecastTool,
-    SECCompanyFactsTool,
-    WikipediaSummaryTool,
-)
+from oracle.tools.cache import LocalToolCache, ToolCacheIntegrityError
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolPermissionError, ToolRegistry, ToolSpec
-from oracle.tools.schemas import ToolRequest, ToolResultPayload
+from oracle.tools.schemas import (
+    ToolCacheEntry,
+    ToolCostCeilingError,
+    ToolRequest,
+    ToolResultPayload,
+)
 from oracle.tools.web import FirecrawlScrapeTool, FirecrawlSearchTool, WebToolError
 
 
@@ -88,6 +84,48 @@ async def test_tool_executor_caches_successful_results(tmp_path: Path) -> None:
     assert first.cache_key == second.cache_key
     assert first.artifact_hash == second.artifact_hash
     assert second.payload.documents[0].content == "tool result 1: What evidence matters?"
+
+
+async def test_cache_write_failure_preserves_safe_firecrawl_spend(tmp_path: Path) -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+    executor = ToolExecutor(
+        registry=ToolRegistry((spec,)),
+        tools=(FirecrawlPayloadTool(spec),),
+        cache=FailingLocalToolCache(
+            root=tmp_path / "tool-cache",
+            blob_store=BlobStore(tmp_path / "blobs"),
+        ),
+    )
+
+    result = await executor.execute(
+        ToolRequest(
+            request_id="cache-write-failure",
+            tool_id="web_search",
+            phase=ForecastPhase.BLIND,
+            query="current evidence",
+        )
+    )
+
+    assert not result.succeeded
+    assert result.error == "ToolCacheWriteError: tool result could not be durably cached"
+    assert result.payload.raw_output == {
+        "provider": "firecrawl",
+        "operation": "search",
+        "credits_used": 2,
+        "estimated_credits": 2,
+        "credit_cost_kind": "reported",
+        "error": "ToolCacheWriteError: tool result could not be durably cached",
+        "tool_id": "web_search",
+    }
+    assert "test-secret" not in result.payload.model_dump_json()
+    assert_price_blind(result.payload)
 
 
 async def test_tool_executor_rejects_blind_price_tool(tmp_path: Path) -> None:
@@ -152,8 +190,73 @@ async def test_tool_executor_records_failed_tool_results(tmp_path: Path) -> None
     assert not result.cached
     assert result.artifact_hash is None
     assert result.payload.documents == ()
-    assert result.error == "RuntimeError: search unavailable"
-    assert result.payload.raw_output["error"] == "RuntimeError: search unavailable"
+    assert result.error == "RuntimeError: tool execution failed"
+    assert result.payload.raw_output["error"] == "RuntimeError: tool execution failed"
+
+
+async def test_tool_executor_redacts_price_bearing_failure_details(tmp_path: Path) -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=0,
+    )
+    executor = ToolExecutor(
+        registry=ToolRegistry((spec,)),
+        tools=(PriceLeakingFailureTool(spec),),
+    )
+
+    result = await executor.execute(
+        ToolRequest(
+            request_id="request_failure_leak",
+            tool_id="web_search",
+            phase=ForecastPhase.BLIND,
+            query="current evidence",
+        )
+    )
+
+    assert result.error == "ValueError: tool execution failed"
+    assert "test-secret" not in result.payload.model_dump_json()
+    assert_price_blind(result.payload)
+
+
+async def test_tool_cache_rejects_a_substituted_index_entry(tmp_path: Path) -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+    cache_root = tmp_path / "tool-cache"
+    executor = ToolExecutor(
+        registry=ToolRegistry((spec,)),
+        tools=(FakeTool(spec),),
+        cache=LocalToolCache(
+            root=cache_root,
+            blob_store=BlobStore(tmp_path / "blobs"),
+        ),
+    )
+    first_request = ToolRequest(
+        request_id="request_a",
+        tool_id="web_search",
+        phase=ForecastPhase.BLIND,
+        query="evidence A",
+    )
+    second_request = first_request.model_copy(
+        update={"request_id": "request_b", "query": "evidence B"}
+    )
+    first = await executor.execute(first_request)
+    second = await executor.execute(second_request)
+    (cache_root / f"{first.cache_key}.json").write_bytes(
+        (cache_root / f"{second.cache_key}.json").read_bytes()
+    )
+
+    with pytest.raises(ToolCacheIntegrityError, match="stored integrity"):
+        await executor.execute(first_request)
 
 
 async def test_tool_executor_rejects_semantic_price_leaks_from_generic_tools(
@@ -264,7 +367,7 @@ async def test_research_engine_uses_tool_executor_cache(tmp_path: Path) -> None:
     second = await engine.gather(plan)
 
     assert first.claims[0].text == (
-        "Research task pending live tool integration: Find current evidence."
+        "Synthetic smoke-test evidence only; no live source was queried: Find current evidence."
     )
     assert first.fetches[0].metadata["tool_cache_hit"] is False
     assert second.fetches[0].metadata["tool_cache_hit"] is True
@@ -445,7 +548,59 @@ async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metada
     assert document.metadata["retrieval_kind"] == "page_content"
     assert document.metadata["provider_num_pages"] == 25
     assert "product" not in document.metadata
+    assert result.raw_output["credits_used"] is None
     assert result.raw_output["estimated_credits"] == 1
+    assert result.raw_output["credit_cost_kind"] == "estimate"
+
+
+@pytest.mark.parametrize(
+    ("response_credits", "data_credits", "error_type", "message"),
+    (
+        (2, None, ToolCostCeilingError, "2 > 1"),
+        (1, 0, WebToolError, "conflicting creditsUsed"),
+        ("1", None, WebToolError, "nonnegative integer"),
+    ),
+)
+async def test_firecrawl_scrape_fails_closed_on_invalid_reported_cost(
+    response_credits: object,
+    data_credits: object,
+    error_type: type[Exception],
+    message: str,
+) -> None:
+    spec = ToolSpec(
+        tool_id="web_fetch",
+        domain="retrieval",
+        aliases=("fetch",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=0,
+    )
+    data: dict[str, object] = {
+        "markdown": "Evidence text.",
+        "metadata": {"url": "https://example.test/report"},
+    }
+    if data_credits is not None:
+        data["creditsUsed"] = data_credits
+    response: dict[str, object] = {"success": True, "data": data}
+    if response_credits is not None:
+        response["creditsUsed"] = response_credits
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=response)
+        )
+    ) as client:
+        tool = FirecrawlScrapeTool(spec, api_key="test-key", client=client)
+        with pytest.raises(error_type, match=message):
+            await tool.run(
+                ToolRequest(
+                    request_id="fetch_cost",
+                    tool_id="web_fetch",
+                    phase=ForecastPhase.BLIND,
+                    query="Fetch evidence",
+                    parameters={"url": "https://example.test/report"},
+                )
+            )
 
 
 async def test_firecrawl_search_tool_maps_price_blind_results_and_costs() -> None:
@@ -579,6 +734,123 @@ async def test_firecrawl_search_tool_rejects_invalid_contracts() -> None:
             )
 
 
+@pytest.mark.parametrize("tool_id", ("web_search", "web_fetch"))
+async def test_firecrawl_executor_preserves_reported_spend_after_rejection(
+    tool_id: str,
+) -> None:
+    spec = ToolSpec(
+        tool_id=tool_id,
+        domain="general" if tool_id == "web_search" else "retrieval",
+        aliases=("web",) if tool_id == "web_search" else ("fetch",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=0,
+    )
+    if tool_id == "web_search":
+        response = {
+            "success": True,
+            "data": {
+                "web": [
+                    {
+                        "url": "https://example.test/source",
+                        "description": "Kalshi market price is 63 cents. test-secret",
+                    }
+                ]
+            },
+            "id": "search-rejected",
+            "creditsUsed": 2,
+        }
+    else:
+        response = {
+            "success": True,
+            "creditsUsed": 1,
+            "data": {
+                "markdown": "Kalshi market price is 63 cents. test-secret",
+                "metadata": {"url": "https://example.test/source"},
+            },
+        }
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=response)
+        )
+    ) as client:
+        tool = (
+            FirecrawlSearchTool(spec, api_key="test-key", client=client)
+            if tool_id == "web_search"
+            else FirecrawlScrapeTool(spec, api_key="test-key", client=client)
+        )
+        result = await ToolExecutor(
+            registry=ToolRegistry((spec,)),
+            tools=(tool,),
+        ).execute(
+            ToolRequest(
+                request_id=f"rejected-{tool_id}",
+                tool_id=tool_id,
+                phase=ForecastPhase.BLIND,
+                query="current evidence",
+                parameters=(
+                    {"url": "https://example.test/source"}
+                    if tool_id == "web_fetch"
+                    else {}
+                ),
+            )
+        )
+
+    assert not result.succeeded
+    assert result.payload.raw_output["credits_used"] == (2 if tool_id == "web_search" else 1)
+    serialized = result.payload.model_dump_json()
+    assert "63" not in serialized
+    assert "test-secret" not in serialized
+    assert_price_blind(result.payload)
+
+
+async def test_firecrawl_search_stops_on_reported_credit_overage() -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=0,
+    )
+    response = {
+        "success": True,
+        "data": {
+            "web": [
+                {
+                    "url": "https://example.test/source",
+                    "title": "Source",
+                    "description": "Evidence.",
+                }
+            ]
+        },
+        "id": "search-overage",
+        "creditsUsed": 99,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=response)
+        )
+    ) as client:
+        tool = FirecrawlSearchTool(spec, api_key="test-key", client=client)
+        executor = ToolExecutor(registry=ToolRegistry((spec,)), tools=(tool,))
+        with pytest.raises(ToolCostCeilingError, match="99 > 2") as raised:
+            await executor.execute(
+                ToolRequest(
+                    request_id="search_overage",
+                    tool_id="web_search",
+                    phase=ForecastPhase.BLIND,
+                    query="current evidence",
+                )
+            )
+
+    failed_result = raised.value.execution_result
+    assert failed_result is not None
+    assert not failed_result.succeeded
+    assert failed_result.payload.raw_output["credits_used"] == 99
+
+
 async def test_firecrawl_scrape_rejects_blocked_final_url() -> None:
     spec = ToolSpec(
         tool_id="web_fetch",
@@ -616,627 +888,6 @@ async def test_firecrawl_scrape_rejects_blocked_final_url() -> None:
             )
 
 
-async def test_wikipedia_summary_tool_maps_page_summary_to_document() -> None:
-    spec = ToolSpec(
-        tool_id="wikipedia_summary",
-        domain="general",
-        aliases=("wikipedia",),
-        blind_allowed=True,
-        market_visible_allowed=True,
-        cache_ttl_seconds=300,
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "en.wikipedia.org"
-        assert str(request.url).endswith("/Albert%20Einstein")
-        assert "oracle-forecasting" in request.headers["user-agent"]
-        return httpx.Response(
-            200,
-            json={
-                "title": "Albert Einstein",
-                "extract": "Albert Einstein was a theoretical physicist.",
-                "pageid": 736,
-                "wikibase_item": "Q937",
-                "content_urls": {
-                    "desktop": {"page": "https://en.wikipedia.org/wiki/Albert_Einstein"}
-                },
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await WikipediaSummaryTool(spec, client=client).run(
-            ToolRequest(
-                request_id="wiki_1",
-                tool_id="wikipedia_summary",
-                phase=ForecastPhase.BLIND,
-                query="Albert Einstein",
-            )
-        )
-
-    document = result.documents[0]
-    assert document.uri == "https://en.wikipedia.org/wiki/Albert_Einstein"
-    assert document.title == "Albert Einstein"
-    assert document.publisher == "wikipedia.org"
-    assert "theoretical physicist" in document.content
-    assert document.metadata["wikibase_item"] == "Q937"
-
-
-async def test_wikipedia_summary_tool_infers_person_title_from_query() -> None:
-    spec = ToolSpec(
-        tool_id="wikipedia_summary",
-        domain="general",
-        aliases=("wikipedia",),
-        blind_allowed=True,
-        market_visible_allowed=True,
-        cache_ttl_seconds=300,
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert str(request.url).endswith("/Gavin%20Newsom")
-        return httpx.Response(
-            200,
-            json={
-                "title": "Gavin Newsom",
-                "extract": "Gavin Newsom is an American politician.",
-                "pageid": 123,
-                "content_urls": {
-                    "desktop": {"page": "https://en.wikipedia.org/wiki/Gavin_Newsom"}
-                },
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await WikipediaSummaryTool(spec, client=client).run(
-            ToolRequest(
-                request_id="wiki_newsom",
-                tool_id="wikipedia_summary",
-                phase=ForecastPhase.BLIND,
-                query="Find background on Gavin Newsom as a 2028 presidential candidate.",
-            )
-        )
-
-    assert result.documents[0].title == "Gavin Newsom"
-
-
-async def test_wikipedia_summary_tool_routes_2028_election_queries() -> None:
-    spec = ToolSpec(
-        tool_id="wikipedia_summary",
-        domain="general",
-        aliases=("wikipedia",),
-        blind_allowed=True,
-        market_visible_allowed=True,
-        cache_ttl_seconds=300,
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert str(request.url).endswith("/2028%20United%20States%20presidential%20election")
-        return httpx.Response(
-            200,
-            json={
-                "title": "2028 United States presidential election",
-                "extract": "The 2028 United States presidential election is scheduled.",
-                "pageid": 456,
-                "content_urls": {
-                    "desktop": {
-                        "page": (
-                            "https://en.wikipedia.org/wiki/"
-                            "2028_United_States_presidential_election"
-                        )
-                    }
-                },
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await WikipediaSummaryTool(spec, client=client).run(
-            ToolRequest(
-                request_id="wiki_2028",
-                tool_id="wikipedia_summary",
-                phase=ForecastPhase.BLIND,
-                query="Find the 2028 presidential election candidate field.",
-            )
-        )
-
-    assert result.documents[0].title == "2028 United States presidential election"
-
-
-async def test_wikipedia_summary_tool_routes_democratic_primary_queries() -> None:
-    spec = ToolSpec(
-        tool_id="wikipedia_summary",
-        domain="general",
-        aliases=("wikipedia",),
-        blind_allowed=True,
-        market_visible_allowed=True,
-        cache_ttl_seconds=300,
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        title = str(request.url).rsplit("/", maxsplit=1)[-1]
-        payloads = {
-            "2028%20Democratic%20Party%20presidential%20primaries": {
-                "title": "2028 Democratic Party presidential primaries",
-                "extract": "The 2028 Democratic primaries will select delegates.",
-                "pageid": 789,
-                "content_urls": {
-                    "desktop": {
-                        "page": (
-                            "https://en.wikipedia.org/wiki/"
-                            "2028_Democratic_Party_presidential_primaries"
-                        )
-                    }
-                },
-            },
-            "Gavin%20Newsom": {
-                "title": "Gavin Newsom",
-                "extract": "Gavin Newsom is a Democratic politician.",
-                "pageid": 123,
-                "content_urls": {
-                    "desktop": {"page": "https://en.wikipedia.org/wiki/Gavin_Newsom"}
-                },
-            },
-        }
-        assert title in payloads
-        return httpx.Response(
-            200,
-            json=payloads[title],
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await WikipediaSummaryTool(spec, client=client).run(
-            ToolRequest(
-                request_id="wiki_primary",
-                tool_id="wikipedia_summary",
-                phase=ForecastPhase.BLIND,
-                query="Find Democratic primary nomination context for Gavin Newsom.",
-            )
-        )
-
-    assert [document.title for document in result.documents] == [
-        "2028 Democratic Party presidential primaries",
-        "Gavin Newsom",
-    ]
-
-
-async def test_google_news_rss_tool_fetches_news_and_filters_market_sources() -> None:
-    spec = ToolSpec(
-        tool_id="google_news_rss",
-        domain="news",
-        aliases=("news",),
-        blind_allowed=True,
-        market_visible_allowed=True,
-        cache_ttl_seconds=1800,
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "news.google.com"
-        assert request.url.params["q"].startswith("Gavin Newsom 2028")
-        assert "oracle-forecasting" in request.headers["user-agent"]
-        return httpx.Response(
-            200,
-            text="""
-            <rss>
-              <channel>
-                <item>
-                  <title>Newsom visits early primary state</title>
-                  <link>https://example.com/newsom-primary</link>
-                  <source url="https://example.com">Example News</source>
-                  <pubDate>Sun, 05 Jul 2026 12:00:00 GMT</pubDate>
-                  <description><![CDATA[Campaign travel increased this week.]]></description>
-                </item>
-                <item>
-                  <title>Kalshi odds move on Newsom</title>
-                  <link>https://kalshi.com/markets/example</link>
-                  <source url="https://kalshi.com">Kalshi</source>
-                  <description>Prediction market odds changed.</description>
-                </item>
-                <item>
-                  <title>2028 Democratic Primary Polls and Odds</title>
-                  <link>https://example.com/polls-odds</link>
-                  <source url="https://example.com">Example Odds</source>
-                  <description>Odds and betting context.</description>
-                </item>
-              </channel>
-            </rss>
-            """,
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await GoogleNewsRssTool(spec, client=client).run(
-            ToolRequest(
-                request_id="news_1",
-                tool_id="google_news_rss",
-                phase=ForecastPhase.BLIND,
-                query="Find current evidence about Gavin Newsom as a Democratic candidate.",
-            )
-        )
-
-    assert [document.title for document in result.documents] == [
-        "Newsom visits early primary state"
-    ]
-    assert result.documents[0].publisher == "Example News"
-    assert "Campaign travel increased" in result.documents[0].content
-    assert result.raw_output["query"] == (
-        "Gavin Newsom 2028 Democratic presidential primary -Kalshi -Polymarket"
-    )
-
-
-async def test_open_meteo_weather_tool_fetches_forecast_json() -> None:
-    spec = ToolSpec(
-        tool_id="open_meteo_weather",
-        domain="weather",
-        aliases=("weather",),
-        blind_allowed=True,
-        market_visible_allowed=True,
-        cache_ttl_seconds=300,
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "api.open-meteo.com"
-        assert request.url.params["latitude"] == "42.36"
-        assert request.url.params["longitude"] == "-71.09"
-        assert "temperature_2m_max" in request.url.params["daily"]
-        return httpx.Response(
-            200,
-            json={
-                "latitude": 42.36,
-                "longitude": -71.09,
-                "daily": {
-                    "time": ["2026-06-30"],
-                    "temperature_2m_max": [29.0],
-                },
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await OpenMeteoForecastTool(spec, client=client).run(
-            ToolRequest(
-                request_id="weather_1",
-                tool_id="open_meteo_weather",
-                phase=ForecastPhase.BLIND,
-                query="Cambridge weather",
-                parameters={
-                    "latitude": 42.36,
-                    "longitude": -71.09,
-                    "forecast_days": 3,
-                },
-            )
-        )
-
-    document = result.documents[0]
-    assert document.publisher == "open-meteo.com"
-    assert document.content_type == "application/json"
-    assert "temperature_2m_max" in document.content
-    assert result.raw_output["parameters"] == {
-        "latitude": 42.36,
-        "longitude": -71.09,
-        "timezone": "UTC",
-        "daily": (
-            "temperature_2m_max,temperature_2m_min,"
-            "precipitation_probability_max,wind_speed_10m_max"
-        ),
-        "forecast_days": 3,
-    }
-
-
-async def test_open_meteo_weather_tool_infers_kalshi_weather_location() -> None:
-    spec = ToolSpec(
-        tool_id="open_meteo_weather",
-        domain="weather",
-        aliases=("weather",),
-        blind_allowed=True,
-        market_visible_allowed=True,
-        cache_ttl_seconds=300,
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.params["latitude"] == "33.749"
-        assert request.url.params["longitude"] == "-84.388"
-        assert request.url.params["timezone"] == "America/New_York"
-        return httpx.Response(
-            200,
-            json={
-                "latitude": 33.749,
-                "longitude": -84.388,
-                "daily": {"time": ["2026-07-06"], "temperature_2m_min": [23.0]},
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await OpenMeteoForecastTool(spec, client=client).run(
-            ToolRequest(
-                request_id="weather_1",
-                tool_id="open_meteo_weather",
-                phase=ForecastPhase.BLIND,
-                query="Will Atlanta low temperature be below 73.5?",
-                parameters={"market_ticker": "KXLOWTATL-26JUL06-B73.5"},
-            )
-        )
-
-    assert result.documents
-    parameters = result.raw_output["parameters"]
-    assert isinstance(parameters, dict)
-    assert parameters["latitude"] == 33.749
-    assert parameters["longitude"] == -84.388
-
-
-async def test_federal_register_search_tool_maps_results_to_documents() -> None:
-    spec = ToolSpec(
-        tool_id="federal_register_search",
-        domain="government",
-        aliases=("government",),
-        blind_allowed=True,
-        market_visible_allowed=True,
-        cache_ttl_seconds=300,
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "www.federalregister.gov"
-        assert request.url.params["conditions[term]"] == "semiconductor export controls"
-        assert request.url.params["per_page"] == "1"
-        return httpx.Response(
-            200,
-            json={
-                "results": [
-                    {
-                        "title": "Export Administration Regulations",
-                        "abstract": "Rulemaking notice for advanced semiconductors.",
-                        "html_url": "https://www.federalregister.gov/documents/example",
-                        "publication_date": "2026-06-30",
-                        "document_number": "2026-12345",
-                    }
-                ]
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await FederalRegisterSearchTool(spec, client=client).run(
-            ToolRequest(
-                request_id="fr_1",
-                tool_id="federal_register_search",
-                phase=ForecastPhase.BLIND,
-                query="semiconductor export controls",
-                parameters={"max_results": 1},
-            )
-        )
-
-    document = result.documents[0]
-    assert document.uri == "https://www.federalregister.gov/documents/example"
-    assert document.publisher == "federalregister.gov"
-    assert "advanced semiconductors" in document.content
-    assert document.metadata["document_number"] == "2026-12345"
-
-
-async def test_arxiv_search_tool_maps_atom_entries_to_documents() -> None:
-    spec = ToolSpec(
-        tool_id="arxiv_search",
-        domain="academic",
-        aliases=("arxiv",),
-        blind_allowed=True,
-        market_visible_allowed=True,
-        cache_ttl_seconds=300,
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "export.arxiv.org"
-        assert request.url.params["search_query"] == "all:forecasting calibration"
-        assert request.url.params["max_results"] == "1"
-        return httpx.Response(
-            200,
-            text="""
-            <feed xmlns="http://www.w3.org/2005/Atom">
-              <entry>
-                <id>https://arxiv.org/abs/2601.00001</id>
-                <title> Forecasting Calibration </title>
-                <summary> A paper about calibration. </summary>
-                <published>2026-01-01T00:00:00Z</published>
-                <author><name>Ada Lovelace</name></author>
-              </entry>
-            </feed>
-            """,
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await ArxivSearchTool(spec, client=client).run(
-            ToolRequest(
-                request_id="arxiv_1",
-                tool_id="arxiv_search",
-                phase=ForecastPhase.BLIND,
-                query="forecasting calibration",
-                parameters={"max_results": 1},
-            )
-        )
-
-    document = result.documents[0]
-    assert document.uri == "https://arxiv.org/abs/2601.00001"
-    assert document.title == "Forecasting Calibration"
-    assert document.publisher == "arxiv.org"
-    assert document.published_at is not None
-    assert document.metadata["authors"] == ["Ada Lovelace"]
-
-
-async def test_sec_company_facts_tool_extracts_requested_concept() -> None:
-    spec = ToolSpec(
-        tool_id="sec_company_facts",
-        domain="finance",
-        aliases=("sec",),
-        blind_allowed=True,
-        market_visible_allowed=True,
-        cache_ttl_seconds=300,
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "data.sec.gov"
-        assert request.url.path.endswith("/CIK0000320193.json")
-        assert "oracle-forecasting" in request.headers["user-agent"]
-        return httpx.Response(
-            200,
-            json={
-                "cik": 320193,
-                "entityName": "Apple Inc.",
-                "facts": {
-                    "us-gaap": {
-                        "Revenues": {
-                            "label": "Revenues",
-                            "units": {"USD": [{"fy": 2025, "val": 100}]},
-                        }
-                    }
-                },
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await SECCompanyFactsTool(spec, client=client).run(
-            ToolRequest(
-                request_id="sec_1",
-                tool_id="sec_company_facts",
-                phase=ForecastPhase.BLIND,
-                query="Apple CIK 320193",
-                parameters={"concept": "Revenues"},
-            )
-        )
-
-    document = result.documents[0]
-    assert document.publisher == "sec.gov"
-    assert document.metadata["cik"] == "0000320193"
-    assert "Revenues" in document.content
-    assert result.raw_output["cik"] == "0000320193"
-
-
-async def test_espn_scoreboard_tool_summarizes_events() -> None:
-    spec = ToolSpec(
-        tool_id="espn_scoreboard",
-        domain="sports",
-        aliases=("espn",),
-        blind_allowed=True,
-        market_visible_allowed=True,
-        cache_ttl_seconds=300,
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "site.api.espn.com"
-        assert request.url.path.endswith("/football/nfl/scoreboard")
-        assert request.url.params["limit"] == "1"
-        assert request.url.params["dates"] == "20260910"
-        return httpx.Response(
-            200,
-            json={
-                "events": [
-                    {
-                        "id": "401",
-                        "name": "Example Team at Sample Team",
-                        "date": "2026-09-10T00:00Z",
-                        "status": {"type": {"description": "Scheduled"}},
-                        "competitions": [
-                            {
-                                "competitors": [
-                                    {
-                                        "homeAway": "away",
-                                        "score": "0",
-                                        "team": {"displayName": "Example Team"},
-                                    },
-                                    {
-                                        "homeAway": "home",
-                                        "score": "0",
-                                        "team": {"displayName": "Sample Team"},
-                                    },
-                                ]
-                            }
-                        ],
-                    }
-                ]
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await ESPNScoreboardTool(spec, client=client).run(
-            ToolRequest(
-                request_id="espn_1",
-                tool_id="espn_scoreboard",
-                phase=ForecastPhase.BLIND,
-                query="NFL opening game",
-                parameters={
-                    "sport": "football",
-                    "league": "nfl",
-                    "dates": "20260910",
-                    "max_events": 1,
-                },
-            )
-        )
-
-    document = result.documents[0]
-    assert document.publisher == "espn.com"
-    assert "Example Team" in document.content
-    assert "Scheduled" in document.content
-    assert result.raw_output["event_count"] == 1
-
-
-async def test_espn_scoreboard_tool_infers_soccer_fifa_for_world_cup_query() -> None:
-    spec = ToolSpec(
-        tool_id="espn_scoreboard",
-        domain="sports",
-        aliases=("espn",),
-        blind_allowed=True,
-        market_visible_allowed=True,
-        cache_ttl_seconds=300,
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "site.api.espn.com"
-        assert request.url.path.endswith("/soccer/fifa.world/scoreboard")
-        assert request.url.params["dates"] == "20260701-20260719"
-        return httpx.Response(
-            200,
-            json={
-                "events": [
-                    {
-                        "id": "760510",
-                        "name": "Morocco at France",
-                        "date": "2026-07-09T20:00Z",
-                        "altGameNote": "FIFA World Cup, Quarterfinals",
-                        "status": {"type": {"description": "Scheduled"}},
-                        "competitions": [
-                            {
-                                "competitors": [
-                                    {
-                                        "homeAway": "home",
-                                        "score": "0",
-                                        "winner": False,
-                                        "advance": True,
-                                        "team": {"displayName": "France"},
-                                    },
-                                    {
-                                        "homeAway": "away",
-                                        "score": "0",
-                                        "winner": False,
-                                        "advance": True,
-                                        "team": {"displayName": "Morocco"},
-                                    },
-                                ]
-                            }
-                        ],
-                    }
-                ]
-            },
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await ESPNScoreboardTool(spec, client=client).run(
-            ToolRequest(
-                request_id="espn_world_cup",
-                tool_id="espn_scoreboard",
-                phase=ForecastPhase.BLIND,
-                query="Find current FIFA World Cup evidence for France.",
-            )
-        )
-
-    document = result.documents[0]
-    assert document.title == "ESPN scoreboard for soccer/fifa.world"
-    assert "Quarterfinals" in document.content
-    assert "France" in document.content
-    assert document.metadata["sport"] == "soccer"
-    assert document.metadata["league"] == "fifa.world"
-
-
 async def test_kalshi_metadata_tool_redacts_price_fields() -> None:
     spec = ToolSpec(
         tool_id="kalshi_market_metadata",
@@ -1256,6 +907,8 @@ async def test_kalshi_metadata_tool_redacts_price_fields() -> None:
                     "ticker": "KXABC-26DEC31-T1",
                     "title": "Will the event happen?",
                     "rules_primary": "Resolves Yes if the event happens.",
+                    "status": "active",
+                    "close_time": "2099-12-31T00:00:00Z",
                     "yes_bid": 42,
                     "yes_ask": 44,
                     "volume": 1000,
@@ -1285,7 +938,58 @@ async def test_kalshi_metadata_tool_redacts_price_fields() -> None:
     assert "yes_bid" not in document.content
     assert "volume" not in document.content
     assert "Will the event happen?" in document.content
-    assert_price_blind(result.raw_output)
+    assert document.metadata["blind_safety_applied"] is True
+    assert_price_blind(result)
+
+
+async def test_kalshi_metadata_tool_rejects_resolved_market_truth() -> None:
+    spec = ToolSpec(
+        tool_id="kalshi_market_metadata",
+        domain="market",
+        aliases=("kalshi",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=0,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "market": {
+                    "ticker": "KXABC-26DEC31-T1",
+                    "title": "Will the event happen?",
+                    "status": "finalized",
+                    "result": "yes",
+                    "settlement_value_dollars": "1.0000",
+                }
+            },
+        )
+
+    executor = ToolExecutor(
+        registry=ToolRegistry((spec,)),
+        tools=(
+            KalshiMarketMetadataTool(
+                spec,
+                client=KalshiClient(
+                    base_url="https://kalshi.test/trade-api/v2",
+                    transport=httpx.MockTransport(handler),
+                ),
+            ),
+        ),
+    )
+    result = await executor.execute(
+        ToolRequest(
+            request_id="kalshi_finalized",
+            tool_id="kalshi_market_metadata",
+            phase=ForecastPhase.BLIND,
+            query="KXABC-26DEC31-T1",
+        )
+    )
+
+    assert not result.succeeded
+    assert "result" not in result.payload.model_dump_json()
+    assert "settlement" not in result.payload.model_dump_json()
 
 
 class FakeTool:
@@ -1319,6 +1023,48 @@ class FailingTool:
     async def run(self, request: ToolRequest) -> ToolResultPayload:
         del request
         raise RuntimeError("search unavailable")
+
+
+class FirecrawlPayloadTool:
+    def __init__(self, spec: ToolSpec) -> None:
+        self.spec = spec
+
+    async def run(self, request: ToolRequest) -> ToolResultPayload:
+        del request
+        return ToolResultPayload(
+            raw_output={
+                "provider": "firecrawl",
+                "operation": "search",
+                "credits_used": 2,
+                "estimated_credits": 2,
+                "provider_body": "test-secret",
+            }
+        )
+
+
+class FailingLocalToolCache(LocalToolCache):
+    def put(
+        self,
+        *,
+        key: str,
+        namespace: str,
+        visibility: VisibilityPhase,
+        payload: ToolResultPayload,
+        ttl_seconds: int,
+    ) -> ToolCacheEntry:
+        del key, namespace, visibility, payload, ttl_seconds
+        raise OSError("disk failure containing test-secret")
+
+
+class PriceLeakingFailureTool:
+    def __init__(self, spec: ToolSpec) -> None:
+        self.spec = spec
+
+    async def run(self, request: ToolRequest) -> ToolResultPayload:
+        del request
+        raise ValueError(
+            "provider returned a Kalshi market price of 63 cents; api_key=test-secret"
+        )
 
 
 class EmptyTool:

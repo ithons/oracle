@@ -109,6 +109,7 @@ async def test_evaluation_repository_scores_run_idempotently(tmp_path: Path) -> 
                 "ticker": "KXABC-26DEC31-T1",
                 "status": "finalized",
                 "result": "no",
+                "settlement_ts": (fetched_at - timedelta(days=1)).isoformat(),
             }
         }
         blob_store = BlobStore(tmp_path / "blobs")
@@ -124,7 +125,7 @@ async def test_evaluation_repository_scores_run_idempotently(tmp_path: Path) -> 
             content_type="application/json",
             created_at=fetched_at,
         )
-        outcome_repository = OutcomeRepository(session)
+        outcome_repository = OutcomeRepository(session, blob_store)
         observation = outcome_repository.append_observation(
             OutcomeObservationInput(
                 observation_id="evaluation-observation",

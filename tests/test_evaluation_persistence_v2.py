@@ -99,6 +99,7 @@ def _append_accepted_observation(
             "ticker": "KX-EVAL-V2",
             "status": "finalized",
             "result": "yes",
+            "settlement_ts": (fetched_at - timedelta(days=1)).isoformat(),
         }
     }
     artifact_hash = blob_store.put_json(payload)
@@ -114,7 +115,8 @@ def _append_accepted_observation(
         content_type="application/json",
         created_at=fetched_at,
     )
-    observation = OutcomeRepository(session).append_observation(
+    outcome_repository = OutcomeRepository(session, blob_store)
+    observation = outcome_repository.append_observation(
         OutcomeObservationInput(
             observation_id="observation-evaluation-v2",
             operation_id=operation_id,
@@ -135,7 +137,7 @@ def _append_accepted_observation(
         )
     )
     if accept:
-        OutcomeRepository(session).accept_outcome(
+        outcome_repository.accept_outcome(
             observation.observation_id,
             market_ticker=observation.market_ticker,
             accepted_at=fetched_at,
@@ -235,7 +237,7 @@ async def test_acceptance_and_all_run_evaluation_roll_back_together(
         pytest.raises(EvaluationProvenanceError),
         session_scope(factory) as session,
     ):
-        OutcomeRepository(session).accept_outcome(
+        OutcomeRepository(session, blob_store).accept_outcome(
             observation_id,
             market_ticker="KX-EVAL-V2",
             accepted_at=evaluated_at,

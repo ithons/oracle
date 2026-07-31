@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,8 +19,10 @@ from oracle.api.jobs import (
 from oracle.api.schemas import OperationEventPayload
 from oracle.api.security import BrowserSecurity
 from oracle.config import DatabaseSettings, Settings, load_settings
+from oracle.core.hashing import sha256_json
 from oracle.core.types import StageStatus
 from oracle.observability.telemetry import StageTelemetryEvent
+from oracle.orchestration.workflow import RunExecutionMode
 from oracle.persistence.models import OperationKind, OperationStatus
 from oracle.persistence.repositories import (
     OperationRecord,
@@ -29,57 +31,90 @@ from oracle.persistence.repositories import (
 )
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
 from oracle.services.execution import OperationBusyError
+from oracle.services.experiments import (
+    ExperimentIncompleteUsageReceipt,
+    ExperimentObservedUsage,
+)
+from oracle.services.forecasting import (
+    ForecastRequest,
+    ForecastRequestError,
+    ForecastService,
+)
+from oracle.services.preflight import (
+    ForecastPreflight,
+    forecast_authorization_fingerprint,
+    forecast_question_from_preflight,
+)
 from oracle.services.readiness import ReadinessService
 from oracle.services.runtime import ForecastEngineChoice, ResearchEngineChoice
+from oracle.tools.schemas import ToolCostCeilingError
 
 _CSRF_TOKEN = "jobs-test-csrf-token"
 _MARKET = "KXABC-26DEC31-T1"
 
 
-def test_manager_submission_is_idempotent_and_rejects_competing_work(
+@pytest.mark.asyncio
+async def test_manager_submission_is_idempotent_and_rejects_competing_work(
     monkeypatch: MonkeyPatch,
 ) -> None:
     factory = _sqlite_memory_factory()
-    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
-    monkeypatch.setattr(ReadinessService, "real_forecast_blockers", _no_blockers)
+    preflight_service = _StaticForecastPreflightService(_forecast_preflight())
+    manager = ForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+        forecast_preflight_service=preflight_service,
+    )
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
+    authorization = _manager_authorization(preflight_service.current)
 
-    with pytest.raises(OperationStateError, match="live cost confirmation"):
-        manager.submit_forecast(
+    with pytest.raises(OperationStateError, match="provider envelope confirmation"):
+        await manager.submit_forecast(
             market=_MARKET,
+            **authorization,
             idempotency_key="forecast-unconfirmed",
             confirm_live_cost=False,
         )
-    submitted = manager.submit_forecast(
+    submitted = await manager.submit_forecast(
         market=_MARKET,
+        **authorization,
         idempotency_key="forecast-request-one",
         confirm_live_cost=True,
     )
-    repeated = manager.submit_forecast(
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _blocked)
+    repeated = await manager.submit_forecast(
         market=_MARKET,
+        **authorization,
         idempotency_key="forecast-request-one",
         confirm_live_cost=True,
     )
 
     assert repeated.operation_id == submitted.operation_id
-    assert repeated.request == {
-        "market": _MARKET,
-        "model": "gemini-3.6-flash",
-        "thinking_level": "high",
-        "firecrawl_credit_ceiling": 14,
-        "live_cost_confirmation": (
-            "This run calls live Gemini and may use up to 14 Firecrawl credits before cache hits."
-        ),
-        "live_cost_confirmed": True,
-    }
+    assert repeated.request["market"] == _MARKET
+    assert repeated.request["config_fingerprint"] == "a" * 64
+    assert repeated.request["authorization_fingerprint"] == (
+        preflight_service.current.authorization_fingerprint
+    )
+    assert repeated.request["preflight_hash"] == sha256_json(
+        preflight_service.current.model_dump(mode="json")
+    )
+    assert repeated.request["gemini_call_ceiling"] == 10
+    assert repeated.request["gemini_provider_request_ceiling"] == 30
+    assert repeated.request["firecrawl_credit_ceiling"] == 14
+    assert repeated.request["authorized_preflight"] == (
+        preflight_service.current.model_dump(mode="json")
+    )
     with pytest.raises(OperationStateError, match="different operation"):
-        manager.submit_forecast(
+        await manager.submit_forecast(
             market="KXOTHER-26DEC31-T1",
+            **authorization,
             idempotency_key="forecast-request-one",
             confirm_live_cost=True,
         )
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
     with pytest.raises(OperationBusyError, match="already running work"):
-        manager.submit_forecast(
+        await manager.submit_forecast(
             market="KXOTHER-26DEC31-T1",
+            **authorization,
             idempotency_key="forecast-request-two",
             confirm_live_cost=True,
         )
@@ -88,6 +123,164 @@ def test_manager_submission_is_idempotent_and_rejects_competing_work(
         repository = OperationRepository(session)
         assert len(repository.list_operations()) == 1
         assert len(repository.list_events(submitted.operation_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_paid_service_derives_contract_validator_from_browser_operation(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    factory = _sqlite_memory_factory()
+    preflight = _forecast_preflight()
+    manager = ForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+        forecast_preflight_service=_StaticForecastPreflightService(preflight),
+    )
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
+    submitted = await manager.submit_forecast(
+        market=_MARKET,
+        **_manager_authorization(preflight),
+        idempotency_key="forecast-derived-validator",
+        confirm_live_cost=True,
+    )
+    with session_scope(factory) as session:
+        claimed = OperationRepository(session).claim_next()
+    assert claimed is not None
+
+    request = ForecastRequest(
+        market=_MARKET,
+        persist=True,
+        question_validator=lambda question: None,
+        expected_config_fingerprint=preflight.config_fingerprint,
+        operation_id=submitted.operation_id,
+    )
+    validator = ForecastService(
+        _settings(),
+        session_factory=factory,
+    )._validate_paid_operation(
+        request,
+        market_ticker=_MARKET,
+        execution_mode=RunExecutionMode.LIVE,
+        requested_run_id=f"run_{submitted.operation_id.removeprefix('op_')}",
+        require_link=False,
+    )
+    expected = forecast_question_from_preflight(preflight)
+    validator(expected)
+
+    with pytest.raises(ForecastRequestError, match="contract changed"):
+        validator(expected.model_copy(update={"title": "Substituted contract"}))
+
+
+@pytest.mark.asyncio
+async def test_manager_rejects_an_exact_preflight_change_before_queueing(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    factory = _sqlite_memory_factory()
+    displayed = _forecast_preflight()
+    preflight_service = _StaticForecastPreflightService(displayed)
+    manager = ForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+        forecast_preflight_service=preflight_service,
+    )
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
+    preflight_service.current = ForecastPreflight.model_validate(
+        {
+            **displayed.model_dump(mode="python"),
+            "confirmation_text": f"{displayed.confirmation_text} Changed.",
+        }
+    )
+
+    with pytest.raises(OperationStateError, match="exact preflight changed"):
+        await manager.submit_forecast(
+            market=_MARKET,
+            **_manager_authorization(displayed),
+            idempotency_key="forecast-stale-preflight",
+            confirm_live_cost=True,
+        )
+
+    with session_scope(factory) as session:
+        assert OperationRepository(session).list_operations() == ()
+
+
+@pytest.mark.asyncio
+async def test_forecast_execution_rechecks_preflight_before_provider_work(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    factory = _sqlite_memory_factory()
+    displayed = _forecast_preflight()
+    preflight_service = _StaticForecastPreflightService(displayed)
+    manager = ForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+        forecast_preflight_service=preflight_service,
+    )
+    provider_service = _UnexpectedForecastService()
+    monkeypatch.setattr(manager, "_service", provider_service)
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
+    submitted = await manager.submit_forecast(
+        market=_MARKET,
+        **_manager_authorization(displayed),
+        idempotency_key="forecast-execution-recheck",
+        confirm_live_cost=True,
+    )
+    preflight_service.current = ForecastPreflight.model_validate(
+        {
+            **displayed.model_dump(mode="python"),
+            "confirmation_text": f"{displayed.confirmation_text} Changed.",
+        }
+    )
+    with session_scope(factory) as session:
+        operation = OperationRepository(session).claim_next()
+    assert operation is not None
+
+    await manager._dispatch_operation(operation)
+
+    assert not provider_service.prepare_called
+    with session_scope(factory) as session:
+        terminal = OperationRepository(session).get(submitted.operation_id)
+    assert terminal is not None
+    assert terminal.status is OperationStatus.FAILED
+    assert terminal.error_type == "OperationStateError"
+    assert terminal.error_message == ("forecast exact preflight changed after confirmation")
+
+
+@pytest.mark.asyncio
+async def test_dead_worker_blocks_new_forecast_but_not_exact_idempotent_replay(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    factory = _sqlite_memory_factory()
+    preflight = _forecast_preflight()
+    manager = ForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+        forecast_preflight_service=_StaticForecastPreflightService(preflight),
+    )
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
+    authorization = _manager_authorization(preflight)
+    submitted = await manager.submit_forecast(
+        market=_MARKET,
+        **authorization,
+        idempotency_key="forecast-before-worker-failure",
+        confirm_live_cost=True,
+    )
+    manager._worker_started_once = True
+
+    repeated = await manager.submit_forecast(
+        market=_MARKET,
+        **authorization,
+        idempotency_key="forecast-before-worker-failure",
+        confirm_live_cost=True,
+    )
+    with pytest.raises(OperationStateError, match="operation worker is not running"):
+        await manager.submit_forecast(
+            market=_MARKET,
+            **authorization,
+            idempotency_key="forecast-after-worker-failure",
+            confirm_live_cost=True,
+        )
+
+    assert repeated.operation_id == submitted.operation_id
 
 
 def test_telemetry_sink_persists_stage_events_for_browser_consumers() -> None:
@@ -152,12 +345,19 @@ def test_telemetry_sink_persists_stage_events_for_browser_consumers() -> None:
     assert payload.message == "completed"
 
 
-def test_manager_retries_only_after_fresh_cost_confirmation(
+@pytest.mark.asyncio
+async def test_manager_retries_only_after_fresh_envelope_confirmation(
     monkeypatch: MonkeyPatch,
 ) -> None:
     factory = _sqlite_memory_factory()
-    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
-    monkeypatch.setattr(ReadinessService, "real_forecast_blockers", _no_blockers)
+    preflight_service = _StaticForecastPreflightService(_forecast_preflight())
+    manager = ForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+        forecast_preflight_service=preflight_service,
+    )
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
+    authorization = _manager_authorization(preflight_service.current)
     with session_scope(factory) as session:
         repository = OperationRepository(session)
         repository.submit(
@@ -173,28 +373,33 @@ def test_manager_retries_only_after_fresh_cost_confirmation(
             error_message="research failed",
         )
 
-    with pytest.raises(OperationStateError, match="new confirmation"):
-        manager.retry_operation(
+    with pytest.raises(OperationStateError, match="provider envelope confirmation"):
+        await manager.retry_forecast(
             "failed-forecast",
+            **authorization,
             idempotency_key="failed-forecast-retry",
             confirm_live_cost=False,
         )
     with session_scope(factory) as session:
         assert len(OperationRepository(session).list_operations()) == 1
 
-    retry = manager.retry_operation(
+    retry = await manager.retry_forecast(
         "failed-forecast",
+        **authorization,
         idempotency_key="failed-forecast-retry",
         confirm_live_cost=True,
     )
-    repeated = manager.retry_operation(
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _blocked)
+    repeated = await manager.retry_forecast(
         "failed-forecast",
+        **authorization,
         idempotency_key="failed-forecast-retry",
         confirm_live_cost=True,
     )
 
     assert retry.operation_id == repeated.operation_id
     assert retry.retry_of_operation_id == "failed-forecast"
+    assert retry.request["confirmation_generation"] == 1
     with session_scope(factory) as session:
         operations = OperationRepository(session).list_operations()
     assert len(operations) == 2
@@ -278,6 +483,211 @@ async def test_outcome_dispatch_terminalizes_malformed_persisted_request() -> No
 
 
 @pytest.mark.asyncio
+async def test_experiment_execution_rechecks_server_readiness_before_providers(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    factory = _sqlite_memory_factory()
+    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+    coordinator = _UnexpectedExperimentCoordinator()
+    monkeypatch.setattr(manager, "_experiment_operations", coordinator)
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _blocked)
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="blocked-experiment-execution",
+            kind=OperationKind.EXPERIMENT,
+            idempotency_key="blocked-experiment-key",
+            request={"catalog_id": "experiment-test"},
+        )
+        operation = repository.claim_next()
+    assert operation is not None
+
+    await manager._dispatch_operation(operation)
+
+    assert not coordinator.execute_called
+    with session_scope(factory) as session:
+        terminal = OperationRepository(session).get(operation.operation_id)
+    assert terminal is not None
+    assert terminal.status is OperationStatus.FAILED
+    assert terminal.error_type == "OperationStateError"
+    assert terminal.error_message == "Experiment execution blocked: credentials disappeared"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt_config", ("a" * 64, "c" * 64))
+async def test_fatal_experiment_operation_persists_sanitized_usage_receipt(
+    monkeypatch: MonkeyPatch,
+    receipt_config: str,
+) -> None:
+    factory = _sqlite_memory_factory()
+    receipt = ExperimentIncompleteUsageReceipt(
+        catalog_id="experiment-test",
+        config_fingerprint=receipt_config,
+        authorization_fingerprint="b" * 64,
+        requested_markets=1,
+        observed_usage=ExperimentObservedUsage(
+            complete=False,
+            gemini_calls=1,
+            gemini_provider_requests=1,
+            firecrawl_search_requests=1,
+            firecrawl_scrape_requests=0,
+            firecrawl_reported_or_estimated_credits=99,
+        ),
+    )
+    fatal = ToolCostCeilingError(
+        "Firecrawl search exceeded its authorized credit ceiling: 99 > 2",
+        provider="firecrawl",
+        operation="search",
+        credits_used=99,
+        estimated_credits=2,
+    )
+    fatal.__dict__["oracle_experiment_usage_receipt"] = receipt
+    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+    monkeypatch.setattr(
+        manager,
+        "_experiment_operations",
+        _IncompleteUsageExperimentCoordinator(fatal),
+    )
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="fatal-experiment",
+            kind=OperationKind.EXPERIMENT,
+            idempotency_key="fatal-experiment-key",
+            request={
+                "catalog_id": "experiment-test",
+                "config_fingerprint": "a" * 64,
+                "authorization_fingerprint": "b" * 64,
+                "market_count": 1,
+            },
+        )
+        operation = repository.claim_next()
+    assert operation is not None
+
+    await manager._dispatch_operation(operation)
+
+    with session_scope(factory) as session:
+        terminal = OperationRepository(session).get(operation.operation_id)
+    assert terminal is not None
+    assert terminal.status is OperationStatus.FAILED
+    assert terminal.error_type == "ToolCostCeilingError"
+    assert terminal.error_message == str(fatal)
+    assert terminal.result == (
+        receipt.model_dump(mode="json") if receipt_config == "a" * 64 else None
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancelled_experiment_operation_persists_sanitized_usage_receipt(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    factory = _sqlite_memory_factory()
+    receipt = ExperimentIncompleteUsageReceipt(
+        catalog_id="experiment-test",
+        config_fingerprint="a" * 64,
+        authorization_fingerprint="b" * 64,
+        requested_markets=2,
+        observed_usage=ExperimentObservedUsage(
+            complete=False,
+            gemini_calls=3,
+            gemini_provider_requests=4,
+            firecrawl_search_requests=1,
+            firecrawl_scrape_requests=2,
+            firecrawl_reported_or_estimated_credits=5,
+        ),
+    )
+    cancelled = asyncio.CancelledError()
+    cancelled.__dict__["oracle_experiment_usage_receipt"] = receipt
+    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+    monkeypatch.setattr(
+        manager,
+        "_experiment_operations",
+        _IncompleteUsageExperimentCoordinator(cancelled),
+    )
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="cancelled-experiment",
+            kind=OperationKind.EXPERIMENT,
+            idempotency_key="cancelled-experiment-key",
+            request={
+                "catalog_id": "experiment-test",
+                "config_fingerprint": "a" * 64,
+                "authorization_fingerprint": "b" * 64,
+                "market_count": 2,
+            },
+        )
+        operation = repository.claim_next()
+    assert operation is not None
+
+    await manager._dispatch_operation(operation)
+
+    with session_scope(factory) as session:
+        terminal = OperationRepository(session).get(operation.operation_id)
+    assert terminal is not None
+    assert terminal.status is OperationStatus.CANCELLED
+    assert terminal.result == receipt.model_dump(mode="json")
+
+
+@pytest.mark.asyncio
+async def test_manager_shutdown_interrupts_experiment_with_usage_receipt(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    factory = _sqlite_memory_factory()
+    receipt = ExperimentIncompleteUsageReceipt(
+        catalog_id="experiment-stop",
+        config_fingerprint="a" * 64,
+        authorization_fingerprint="b" * 64,
+        requested_markets=2,
+        observed_usage=ExperimentObservedUsage(
+            complete=False,
+            gemini_calls=3,
+            gemini_provider_requests=4,
+            firecrawl_search_requests=1,
+            firecrawl_scrape_requests=2,
+            firecrawl_reported_or_estimated_credits=5,
+        ),
+    )
+    coordinator = _ShutdownExperimentCoordinator(receipt)
+    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+    monkeypatch.setattr(manager, "_experiment_operations", coordinator)
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
+    await manager.start()
+    try:
+        with session_scope(factory) as session:
+            OperationRepository(session).submit(
+                operation_id="stopped-experiment",
+                kind=OperationKind.EXPERIMENT,
+                idempotency_key="stopped-experiment-key",
+                request={
+                    "catalog_id": receipt.catalog_id,
+                    "config_fingerprint": receipt.config_fingerprint,
+                    "authorization_fingerprint": receipt.authorization_fingerprint,
+                    "market_count": receipt.requested_markets,
+                },
+            )
+        manager._wake.set()
+        await asyncio.wait_for(coordinator.started.wait(), timeout=1.0)
+    finally:
+        await manager.stop()
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        terminal = repository.get("stopped-experiment")
+        events = repository.list_events("stopped-experiment", limit=None)
+
+    expected_result = receipt.model_dump(mode="json")
+    assert terminal is not None
+    assert terminal.status is OperationStatus.INTERRUPTED
+    assert terminal.error_type == "ProcessInterrupted"
+    assert terminal.result == expected_result
+    assert events[-1].operation_status is OperationStatus.INTERRUPTED
+    assert events[-1].payload["result_hash"] == sha256_json(expected_result)
+
+
+@pytest.mark.asyncio
 async def test_manager_start_marks_abandoned_work_interrupted() -> None:
     factory = _sqlite_memory_factory()
     with session_scope(factory) as session:
@@ -316,16 +726,22 @@ async def test_worker_recovers_an_unhandled_operation_failure(
     monkeypatch: MonkeyPatch,
 ) -> None:
     factory = _sqlite_memory_factory()
-    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
+    preflight_service = _StaticForecastPreflightService(_forecast_preflight())
+    manager = ForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+        forecast_preflight_service=preflight_service,
+    )
 
     async def fail_execution(_: OperationRecord) -> None:
         raise RuntimeError("terminal handler failed")
 
     monkeypatch.setattr(manager, "_execute_forecast", fail_execution)
-    monkeypatch.setattr(ReadinessService, "real_forecast_blockers", _no_blockers)
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
     await manager.start()
-    submitted = manager.submit_forecast(
+    submitted = await manager.submit_forecast(
         market=_MARKET,
+        **_manager_authorization(preflight_service.current),
         idempotency_key="worker-recovery-key",
         confirm_live_cost=True,
     )
@@ -363,6 +779,10 @@ def test_operation_history_remains_available_when_worker_lease_is_busy() -> None
 
     assert listed.status_code == 200
     assert listed.json()["operations"][0]["id"] == operation.operation_id
+    assert listed.json()["total"] == 1
+    assert listed.json()["limit"] == 100
+    assert listed.json()["offset"] == 0
+    assert datetime.fromisoformat(listed.json()["snapshot_at"]).tzinfo is not None
     assert detail.status_code == 200
     assert detail.json()["status"] == "queued"
     worker_check = next(
@@ -372,25 +792,121 @@ def test_operation_history_remains_available_when_worker_lease_is_busy() -> None
     assert "lease is already held" in worker_check["detail"]
 
 
-def test_forecast_api_matches_browser_contract_without_live_execution(
-    monkeypatch: MonkeyPatch,
-) -> None:
+def test_operation_history_reports_truthful_pagination() -> None:
     factory = _sqlite_memory_factory()
     manager = _DormantForecastOperationManager(
         settings=_settings(),
         session_factory=factory,
     )
-    monkeypatch.setattr(ReadinessService, "real_forecast_blockers", _no_blockers)
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        for index in range(4):
+            repository.submit(
+                operation_id=f"paginated-operation-{index}",
+                kind=OperationKind.REPLAY,
+                idempotency_key=f"paginated-operation-key-{index}",
+                request={"catalog_id": f"dataset-{index}"},
+                created_at=datetime(2026, 7, 30, 14, index, tzinfo=UTC),
+            )
+
+    with _client(factory, manager=manager) as client:
+        response = client.get("/api/v1/operations", params={"limit": 2, "offset": 1})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["total"] == 4
+    assert payload["limit"] == 2
+    assert payload["offset"] == 1
+    assert [operation["id"] for operation in payload["operations"]] == [
+        "paginated-operation-2",
+        "paginated-operation-1",
+    ]
+
+
+def test_operation_history_snapshot_excludes_later_insertions() -> None:
+    factory = _sqlite_memory_factory()
+    manager = _DormantForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+    )
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        for index in range(4):
+            repository.submit(
+                operation_id=f"snapshot-operation-{index}",
+                kind=OperationKind.REPLAY,
+                idempotency_key=f"snapshot-operation-key-{index}",
+                request={"catalog_id": f"dataset-{index}"},
+                created_at=datetime(2026, 7, 30, 14, index, tzinfo=UTC),
+            )
+
+    with _client(factory, manager=manager) as client:
+        first = client.get("/api/v1/operations", params={"limit": 2})
+        assert first.status_code == 200
+        snapshot_at = first.json()["snapshot_at"]
+        with session_scope(factory) as session:
+            OperationRepository(session).submit(
+                operation_id="operation-after-snapshot",
+                kind=OperationKind.REPLAY,
+                idempotency_key="operation-after-snapshot-key",
+                request={"catalog_id": "later-dataset"},
+                created_at=datetime.fromisoformat(snapshot_at) + timedelta(microseconds=1),
+            )
+        second = client.get(
+            "/api/v1/operations",
+            params={"limit": 2, "offset": 2, "snapshot_at": snapshot_at},
+        )
+
+    assert second.status_code == 200
+    payload = second.json()
+    assert payload["snapshot_at"] == snapshot_at
+    assert payload["total"] == 4
+    assert [operation["id"] for operation in payload["operations"]] == [
+        "snapshot-operation-1",
+        "snapshot-operation-0",
+    ]
+
+
+def test_operation_history_rejects_future_snapshot() -> None:
+    factory = _sqlite_memory_factory()
+    manager = _DormantForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+    )
+    future = datetime.now(UTC) + timedelta(days=1)
+
+    with _client(factory, manager=manager) as client:
+        response = client.get(
+            "/api/v1/operations",
+            params={"snapshot_at": future.isoformat()},
+        )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "snapshot_at cannot be in the future"
+
+
+def test_forecast_api_matches_browser_contract_without_live_execution(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    factory = _sqlite_memory_factory()
+    preflight_service = _StaticForecastPreflightService(_forecast_preflight())
+    manager = _DormantForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+        forecast_preflight_service=preflight_service,
+    )
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
     headers = _mutation_headers()
     body = {
         "market": _MARKET,
+        **_api_authorization(preflight_service.current),
         "idempotency_key": "browser-forecast-one",
         "confirm_live_cost": True,
     }
 
     with _client(factory, manager=manager) as client:
         submitted = client.post("/api/v1/forecasts", json=body, headers=headers)
-        monkeypatch.setattr(ReadinessService, "real_forecast_blockers", _blocked)
+        monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _blocked)
         repeated = client.post("/api/v1/forecasts", json=body, headers=headers)
         blocked_new = client.post(
             "/api/v1/forecasts",
@@ -424,9 +940,11 @@ def test_operation_detail_acknowledgement_and_retry_api(
     monkeypatch: MonkeyPatch,
 ) -> None:
     factory = _sqlite_memory_factory()
+    preflight_service = _StaticForecastPreflightService(_forecast_preflight())
     manager = _DormantForecastOperationManager(
         settings=_settings(),
         session_factory=factory,
+        forecast_preflight_service=preflight_service,
     )
     with session_scope(factory) as session:
         repository = OperationRepository(session)
@@ -453,9 +971,10 @@ def test_operation_detail_acknowledgement_and_retry_api(
             "terminal-for-browser",
             result={"run_id": "run-browser", "accessToken": "must-not-be-exposed"},
         )
-    monkeypatch.setattr(ReadinessService, "real_forecast_blockers", _no_blockers)
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
     headers = _mutation_headers()
     retry_body = {
+        **_api_authorization(preflight_service.current),
         "idempotency_key": "terminal-browser-retry",
         "confirm_live_cost": True,
     }
@@ -485,7 +1004,7 @@ def test_operation_detail_acknowledgement_and_retry_api(
             json=retry_body,
             headers=headers,
         )
-        monkeypatch.setattr(ReadinessService, "real_forecast_blockers", _blocked)
+        monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _blocked)
         repeated = client.post(
             "/api/v1/operations/terminal-for-browser/retry",
             json=retry_body,
@@ -547,7 +1066,8 @@ def test_operation_detail_acknowledgement_and_retry_api(
         "retried_by_operation_id": None,
         "attempt": 2,
     }
-    assert retry_detail.json()["request"]["api_key"] == "<redacted>"
+    assert "api_key" not in retry_detail.json()["request"]
+    assert retry_detail.json()["request"]["confirmation_generation"] == 1
 
 
 def test_terminal_operation_events_resume_after_last_event_id() -> None:
@@ -611,6 +1131,127 @@ class _DormantForecastOperationManager(ForecastOperationManager):
 class _BusyForecastOperationManager(ForecastOperationManager):
     async def start(self) -> None:
         raise OperationBusyError("lease is already held")
+
+
+class _StaticForecastPreflightService:
+    def __init__(self, preflight: ForecastPreflight) -> None:
+        self.current = preflight
+        self.calls: list[str] = []
+
+    async def inspect(self, market_input: str) -> ForecastPreflight:
+        self.calls.append(market_input)
+        return self.current
+
+
+class _UnexpectedForecastService:
+    def __init__(self) -> None:
+        self.prepare_called = False
+
+    def prepare(self, *args: object, **kwargs: object) -> None:
+        del args, kwargs
+        self.prepare_called = True
+        raise AssertionError("forecast provider preparation must remain unreachable")
+
+
+class _UnexpectedExperimentCoordinator:
+    def __init__(self) -> None:
+        self.execute_called = False
+
+    async def execute(self, *args: object, **kwargs: object) -> None:
+        del args, kwargs
+        self.execute_called = True
+        raise AssertionError("experiment providers must remain unreachable")
+
+
+class _IncompleteUsageExperimentCoordinator:
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    async def execute(self, *args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise self.error
+
+    def complete(self, *args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise AssertionError("incomplete experiment execution must not complete")
+
+
+class _ShutdownExperimentCoordinator:
+    def __init__(self, receipt: ExperimentIncompleteUsageReceipt) -> None:
+        self.receipt = receipt
+        self.started = asyncio.Event()
+
+    async def execute(self, *args: object, **kwargs: object) -> None:
+        del args, kwargs
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError as exc:
+            exc.__dict__["oracle_experiment_usage_receipt"] = self.receipt
+            raise
+
+    def complete(self, *args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise AssertionError("interrupted experiment execution must not complete")
+
+
+def _forecast_preflight() -> ForecastPreflight:
+    base = ForecastPreflight(
+        requested_market=_MARKET,
+        market_ticker=_MARKET,
+        event_ticker="KXABC-26DEC31",
+        title="Will the condition be met?",
+        proposition="The condition is met by December 31, 2026.",
+        resolution_criteria="Resolves Yes if the condition is met.",
+        settlement_sources=("Official source",),
+        close_time=datetime(2026, 12, 31, 23, 0, tzinfo=UTC),
+        expected_expiration_time=datetime(2027, 1, 1, tzinfo=UTC),
+        category="Economics",
+        domain_tags=("economics",),
+        sibling_markets=(),
+        ambiguity_notes=(),
+        config_fingerprint="a" * 64,
+        provider="vertex",
+        agent_count=2,
+        agent_roster_fingerprint="b" * 64,
+        max_retries=2,
+        gemini_call_ceiling=10,
+        gemini_provider_request_ceiling=30,
+        ready=False,
+        blockers=(),
+        confirmation_text=(
+            "This run can make 10 Gemini logical generation calls (30 provider HTTP "
+            "attempts including retries), 4 Firecrawl searches, and 6 Firecrawl "
+            "scrapes, using at most 14 Firecrawl credits before cache hits."
+        ),
+    )
+    return ForecastPreflight.model_validate(
+        {
+            **base.model_dump(mode="python"),
+            "ready": True,
+            "authorization_fingerprint": forecast_authorization_fingerprint(base),
+        }
+    )
+
+
+def _manager_authorization(preflight: ForecastPreflight) -> dict[str, str]:
+    assert preflight.config_fingerprint is not None
+    assert preflight.authorization_fingerprint is not None
+    return {
+        "expected_config_fingerprint": preflight.config_fingerprint,
+        "expected_authorization_fingerprint": preflight.authorization_fingerprint,
+        "expected_preflight_hash": sha256_json(preflight.model_dump(mode="json")),
+    }
+
+
+def _api_authorization(preflight: ForecastPreflight) -> dict[str, str]:
+    assert preflight.config_fingerprint is not None
+    assert preflight.authorization_fingerprint is not None
+    return {
+        "config_fingerprint": preflight.config_fingerprint,
+        "authorization_fingerprint": preflight.authorization_fingerprint,
+        "preflight_hash": sha256_json(preflight.model_dump(mode="json")),
+    }
 
 
 def _no_blockers(

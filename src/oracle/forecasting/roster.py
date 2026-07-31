@@ -11,14 +11,20 @@ class AgentRosterError(ValueError):
 
 
 def load_agent_roster(path: Path) -> tuple[AgentSpec, ...]:
-    with path.open("rb") as file:
-        raw = tomllib.load(file)
+    return parse_agent_roster(path.read_bytes(), source=path)
+
+
+def parse_agent_roster(content: bytes, *, source: Path) -> tuple[AgentSpec, ...]:
+    try:
+        raw = tomllib.loads(content.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise AgentRosterError(f"invalid agent config: {source}") from exc
     raw_agents = raw.get("agents")
     if not isinstance(raw_agents, list):
-        raise AgentRosterError(f"agent config must contain [[agents]] entries: {path}")
+        raise AgentRosterError(f"agent config must contain [[agents]] entries: {source}")
     agents = tuple(AgentSpec.model_validate(_agent_payload(raw_agent)) for raw_agent in raw_agents)
     if not agents:
-        raise AgentRosterError(f"agent config must contain at least one agent: {path}")
+        raise AgentRosterError(f"agent config must contain at least one agent: {source}")
     _assert_unique_agent_ids(agents)
     return agents
 

@@ -1,10 +1,17 @@
+import { useEffect, useState } from "react";
+
 import { getRun } from "../api/client";
-import type { Aggregation, MarketReveal } from "../api/contracts";
+import type {
+  Aggregation,
+  EvaluationRecordV2,
+  MarketReveal,
+  RunDetail,
+  RunStatus,
+} from "../api/contracts";
 import { BeliefTrace } from "../components/BeliefTrace";
 import { ErrorState, LoadingState } from "../components/AsyncState";
 import { StageTape } from "../components/StageTape";
 import { StatusPill } from "../components/StatusPill";
-import { useApi } from "../hooks/useApi";
 import {
   formatDate,
   formatDuration,
@@ -14,6 +21,23 @@ import {
   shortId,
 } from "../utils/format";
 import { AppLink } from "../utils/router";
+
+const ACTIVE_RUN_STATUSES = new Set<RunStatus>(["pending", "running"]);
+const RUN_POLL_INTERVAL_MS = 2_000;
+
+type RunLoadable =
+  | { readonly status: "loading" }
+  | { readonly status: "error"; readonly error: Error }
+  | {
+      readonly status: "ready";
+      readonly data: RunDetail;
+      readonly refreshError: string | null;
+    };
+
+interface KeyedRunLoadable {
+  readonly key: string;
+  readonly value: RunLoadable;
+}
 
 function aggregationFor(aggregations: readonly Aggregation[], phase: string): Aggregation | null {
   return aggregations.find((aggregation) => aggregation.phase === phase) ?? null;
@@ -37,8 +61,53 @@ function safeExternalUrl(value: string | null): string | null {
   }
 }
 
+function evaluationTargetLabel(evaluation: EvaluationRecordV2): string {
+  if (evaluation.target_kind === "agent") {
+    return evaluation.agent_id === null
+      ? "Agent forecast"
+      : `Agent: ${sentenceCase(evaluation.agent_id)}`;
+  }
+  const labels = {
+    blind_aggregate: "Blind aggregate",
+    final_price_exposed_aggregate: "Final price-exposed aggregate",
+    market_baseline: "Market baseline",
+  } as const;
+  return labels[evaluation.target_kind];
+}
+
+function EvaluationRow({ evaluation }: { readonly evaluation: EvaluationRecordV2 }) {
+  const targetLabel = evaluationTargetLabel(evaluation);
+  const phaseLabel = evaluation.phase === null ? "Not applicable" : sentenceCase(evaluation.phase);
+  return (
+    <tr>
+      <th scope="row">{targetLabel}</th>
+      <td>{phaseLabel}</td>
+      <td><StatusPill status={evaluation.status} /></td>
+      {evaluation.status === "scored" ? (
+        <>
+          <td className="number">{evaluation.brier_score.toFixed(3)}</td>
+          <td className="number">{evaluation.log_loss.toFixed(3)}</td>
+          <td className="number">{evaluation.calibration_bucket}</td>
+          <td>Scored against the accepted {evaluation.outcome ? "Yes" : "No"} outcome.</td>
+        </>
+      ) : (
+        <>
+          <td className="number">Not scored</td>
+          <td className="number">Not scored</td>
+          <td className="number">Not scored</td>
+          <td>
+            <strong>{sentenceCase(evaluation.reason)}</strong>
+            <br />
+            {evaluation.detail}
+          </td>
+        </>
+      )}
+    </tr>
+  );
+}
+
 export function RunPage({ runId }: { readonly runId: string }) {
-  const run = useApi((signal) => getRun(runId, signal), runId);
+  const run = useRunDetail(runId);
   if (run.status === "loading") return <LoadingState label={`Loading run ${shortId(runId)}`} />;
   if (run.status === "error") {
     return <ErrorState title="This run is unavailable" error={run.error} />;
@@ -47,7 +116,9 @@ export function RunPage({ runId }: { readonly runId: string }) {
   const detail = run.data;
   const ticker = detail.market_ticker ?? detail.requested_market;
   const blind = aggregationFor(detail.aggregations, "blind_revision");
-  const final = aggregationFor(detail.aggregations, "market_aware") ?? detail.aggregations.at(-1) ?? null;
+  const final =
+    aggregationFor(detail.aggregations, "market_aware") ??
+    aggregationFor(detail.aggregations, "final");
   const forecastReveal = detail.market_reveals.find((reveal) => reveal.purpose === "forecast")
     ?? detail.market_reveals[0];
   const revealedMarket = marketProbability(forecastReveal);
@@ -70,6 +141,12 @@ export function RunPage({ runId }: { readonly runId: string }) {
           {detail.error_message !== null && <p>{detail.error_message}</p>}
         </div>
       </header>
+
+      {run.refreshError !== null && (
+        <p className="inline-warning run-refresh-warning" role="status">
+          Live run refresh failed: {run.refreshError} Oracle will retry while this run is active.
+        </p>
+      )}
 
       <nav className="section-nav" aria-label="Run sections">
         <a href="#conclusion">Conclusion</a>
@@ -129,22 +206,21 @@ export function RunPage({ runId }: { readonly runId: string }) {
             <h3>Resolved forecast scores</h3>
             <div className="table-shell">
               <table className="data-table">
+                <caption className="sr-only">Resolved forecast evaluations</caption>
                 <thead>
                   <tr>
+                    <th scope="col">Target</th>
                     <th scope="col">Phase</th>
+                    <th scope="col">Status</th>
                     <th scope="col">Brier</th>
                     <th scope="col">Log loss</th>
                     <th scope="col">Calibration bucket</th>
+                    <th scope="col">Evaluation note</th>
                   </tr>
                 </thead>
                 <tbody>
                   {detail.evaluations.map((evaluation) => (
-                    <tr key={evaluation.phase}>
-                      <th scope="row">{sentenceCase(evaluation.phase)}</th>
-                      <td className="number">{evaluation.brier_score.toFixed(3)}</td>
-                      <td className="number">{evaluation.log_loss.toFixed(3)}</td>
-                      <td className="number">{evaluation.calibration_bucket}</td>
-                    </tr>
+                    <EvaluationRow key={evaluation.evaluation_id} evaluation={evaluation} />
                   ))}
                 </tbody>
               </table>
@@ -310,4 +386,93 @@ export function RunPage({ runId }: { readonly runId: string }) {
       </div>
     </>
   );
+}
+
+function useRunDetail(runId: string): RunLoadable {
+  const [state, setState] = useState<KeyedRunLoadable>({
+    key: runId,
+    value: { status: "loading" },
+  });
+  const visible = state.key === runId ? state.value : { status: "loading" as const };
+  const activeStatus =
+    visible.status === "ready" && ACTIVE_RUN_STATUSES.has(visible.data.status)
+      ? visible.data.status
+      : null;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setState({ key: runId, value: { status: "loading" } });
+    void getRun(runId, controller.signal)
+      .then((data) => {
+        setState((current) =>
+          current.key === runId
+            ? { key: runId, value: { status: "ready", data, refreshError: null } }
+            : current,
+        );
+      })
+      .catch((error: unknown) => {
+        if (!isAbortError(error)) {
+          setState((current) =>
+            current.key === runId
+              ? {
+                  key: runId,
+                  value: {
+                    status: "error",
+                    error:
+                      error instanceof Error
+                        ? error
+                        : new Error("Unknown local service error."),
+                  },
+                }
+              : current,
+          );
+        }
+      });
+    return () => controller.abort();
+  }, [runId]);
+
+  useEffect(() => {
+    if (activeStatus === null) return;
+    const controller = new AbortController();
+    let inFlight = false;
+
+    async function refresh() {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const data = await getRun(runId, controller.signal);
+        setState((current) =>
+          current.key === runId
+            ? { key: runId, value: { status: "ready", data, refreshError: null } }
+            : current,
+        );
+      } catch (error: unknown) {
+        if (!isAbortError(error)) {
+          const message =
+            error instanceof Error ? error.message : "Unknown local service error.";
+          setState((current) => {
+            if (current.key !== runId || current.value.status !== "ready") return current;
+            return {
+              key: runId,
+              value: { ...current.value, refreshError: message },
+            };
+          });
+        }
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    const timer = window.setInterval(() => void refresh(), RUN_POLL_INTERVAL_MS);
+    return () => {
+      window.clearInterval(timer);
+      controller.abort();
+    };
+  }, [activeStatus, runId]);
+
+  return visible;
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
 }

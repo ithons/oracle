@@ -173,6 +173,7 @@ h3 {
   display: flex;
   min-width: 0;
   justify-content: flex-end;
+  overflow-x: auto;
 }
 
 .instrument-link {
@@ -1225,6 +1226,18 @@ h3 {
   text-align: right;
 }
 
+.operation-ledger-section {
+  max-width: 78rem;
+}
+
+.operation-ledger-list {
+  border-top: 1px solid var(--line-dark);
+}
+
+.operation-ledger-section .pagination {
+  border-top: 1px solid var(--line);
+}
+
 .attention-list li,
 .check-list li {
   display: grid;
@@ -1241,6 +1254,14 @@ h3 {
 
 .readiness-section {
   max-width: 64rem;
+}
+
+.readiness-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.65rem 1rem;
 }
 
 .attention-list p,
@@ -1335,6 +1356,17 @@ h3 {
   white-space: nowrap;
 }
 
+.run-state-cell {
+  display: grid;
+  justify-items: start;
+  gap: 0.35rem;
+}
+
+.data-table .run-cell-fault {
+  color: var(--color-fault);
+  white-space: normal;
+}
+
 .pagination {
   display: flex;
   align-items: center;
@@ -1357,6 +1389,10 @@ h3 {
   overflow-x: auto;
   background: color-mix(in srgb, var(--color-canvas) 94%, transparent);
   border-bottom: 1px solid var(--line-dark);
+}
+
+.run-refresh-warning {
+  margin: -1.5rem 0 2rem;
 }
 
 .section-nav a {
@@ -3236,6 +3272,10 @@ h3 {
   text-transform: uppercase;
 }
 
+.execution-envelope .experiment-retry-identity dt {
+  color: #b8c7c0;
+}
+
 .experiment-retry-costs dd,
 .experiment-retry-identity dd {
   margin: 0.15rem 0 0;
@@ -3576,6 +3616,7 @@ h3 {
   .check-meta,
   .result-count,
   .section-note { text-align: left; }
+  .readiness-actions { justify-content: flex-start; }
   .operation-row { grid-template-columns: 1fr auto; }
   .operation-stage { grid-column: 1 / -1; }
   .operation-actions { grid-column: 1 / -1; justify-content: flex-start; }

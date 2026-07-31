@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ExperimentPreflight,
   ExperimentSummaryResponse,
+  ForecastPreflightResponse,
   OperationDetail,
   OperationKind,
   OperationSummary,
@@ -16,6 +17,8 @@ import { OperationPage } from "./OperationPage";
 
 const CONFIRMATION =
   "This stored run called live Gemini under its recorded Firecrawl ceiling.";
+const FORECAST_CONFIRMATION =
+  "Authorize this request and credit envelope: up to 26 Gemini logical calls, 28 provider HTTP attempts, and 14 Firecrawl credits.";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -56,7 +59,7 @@ describe("OperationPage", () => {
     expect(screen.getByText(/"run_id": "run-result"/)).toBeVisible();
   });
 
-  it("requires explicit forecast authorization, acknowledges, and creates a fresh retry", async () => {
+  it("requires fresh forecast authorization, acknowledges, and creates a bound retry", async () => {
     const detail = operationDetail();
     const acknowledged: OperationDetail = {
       ...detail,
@@ -67,10 +70,12 @@ describe("OperationPage", () => {
       },
     };
     const retry = operationSummary({ id: "retry-operation", retry_of_operation_id: detail.id });
-    const fetchMock = operationFetch(detail, { acknowledged, retry });
+    const fetchMock = operationFetch(detail, {
+      acknowledged,
+      retry,
+      forecastPreflight: forecastPreflight(),
+    });
     vi.stubGlobal("fetch", fetchMock);
-    vi.spyOn(crypto, "randomUUID").mockReturnValue("fresh-idempotency-key" as `${string}-${string}-${string}-${string}-${string}`);
-
     renderOperation(detail.id);
     const user = userEvent.setup();
 
@@ -83,8 +88,24 @@ describe("OperationPage", () => {
     expect(screen.getByText(/Acknowledged/)).toBeVisible();
 
     const retryButton = screen.getByRole("button", { name: "Retry operation" });
-    const confirmation = screen.getByRole("checkbox", { name: CONFIRMATION });
     expect(retryButton).toBeDisabled();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Refresh forecast authorization" }));
+
+    const confirmation = await screen.findByRole("checkbox", { name: FORECAST_CONFIRMATION });
+    const authorization = screen.getByRole("region", { name: "Fresh forecast authorization" });
+    expect(within(authorization).getByText("KXTEST-YES")).toBeVisible();
+    expect(within(authorization).getByText("Gemini logical calls").parentElement)
+      .toHaveTextContent("26");
+    expect(within(authorization).getByText("Provider HTTP attempts").parentElement)
+      .toHaveTextContent("28");
+    expect(within(authorization).getByText("a".repeat(64))).toBeVisible();
+    expect(within(authorization).getByText("b".repeat(64))).toBeVisible();
+    expect(within(authorization).getByText("c".repeat(64))).toBeVisible();
+    const preflightCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).endsWith("/forecasts/preflight"),
+    );
+    expect(JSON.parse(String(preflightCall?.[1]?.body))).toEqual({ market: "KXTEST-YES" });
     await user.click(confirmation);
     expect(retryButton).toBeEnabled();
     await user.click(retryButton);
@@ -101,8 +122,11 @@ describe("OperationPage", () => {
       String(input).endsWith(`/${detail.id}/retry`),
     );
     expect(JSON.parse(String(retryCall?.[1]?.body))).toEqual({
-      idempotency_key: "fresh-idempotency-key",
+      idempotency_key: expect.stringMatching(/^oracle-[0-9a-f]{64}$/),
       confirm_live_cost: true,
+      config_fingerprint: "a".repeat(64),
+      authorization_fingerprint: "b".repeat(64),
+      preflight_hash: "c".repeat(64),
     });
     expect(new Headers(retryCall?.[1]?.headers).get("X-CSRF-Token")).toBe("csrf-test");
   });
@@ -130,8 +154,6 @@ describe("OperationPage", () => {
       }),
     });
     vi.stubGlobal("fetch", fetchMock);
-    vi.spyOn(crypto, "randomUUID").mockReturnValue("replay-idempotency-key" as `${string}-${string}-${string}-${string}-${string}`);
-
     renderOperation(detail.id);
     const user = userEvent.setup();
     const retryButton = await screen.findByRole("button", { name: "Retry operation" });
@@ -154,7 +176,7 @@ describe("OperationPage", () => {
       String(input).endsWith(`/${detail.id}/retry`),
     );
     expect(JSON.parse(String(retryCall?.[1]?.body))).toEqual({
-      idempotency_key: "replay-idempotency-key",
+      idempotency_key: expect.stringMatching(/^oracle-[0-9a-f]{64}$/),
       confirm_live_cost: false,
     });
     expect(
@@ -163,6 +185,40 @@ describe("OperationPage", () => {
           String(input).includes("/replays/") && String(input).endsWith("/summary"),
       ),
     ).toBe(false);
+  });
+
+  it("reuses the exact retry request after an ambiguous failure", async () => {
+    const detail = operationDetail({ kind: "replay" });
+    const fetchMock = operationFetch(detail, {
+      retry: operationSummary({ id: "replay-retry", kind: "replay" }),
+      retryResponse: (attempt) =>
+        attempt === 0
+          ? jsonResponse({ detail: "The gateway response was lost." }, 503)
+          : jsonResponse(
+              { operation: operationSummary({ id: "replay-retry", kind: "replay" }) },
+              202,
+            ),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderOperation(detail.id);
+    const user = userEvent.setup();
+    const retryButton = await screen.findByRole("button", { name: "Retry operation" });
+    await waitFor(() => expect(retryButton).toBeEnabled());
+    await user.click(retryButton);
+    expect(await screen.findByRole("alert")).toHaveTextContent("gateway response was lost");
+    await user.click(retryButton);
+
+    expect(await screen.findByRole("link", { name: "Open retry" })).toBeVisible();
+    const retryCalls = fetchMock.mock.calls.filter(([input]) =>
+      String(input).endsWith(`/${detail.id}/retry`),
+    );
+    expect(retryCalls).toHaveLength(2);
+    const retryBodies = retryCalls.map(([, request]) => JSON.parse(String(request?.body)));
+    expect(retryBodies[1]).toEqual(retryBodies[0]);
+    expect(retryBodies[0]).toEqual({
+      idempotency_key: expect.stringMatching(/^oracle-[0-9a-f]{64}$/),
+      confirm_live_cost: false,
+    });
   });
 
   it("loads a verified summary only for a successful replay operation", async () => {
@@ -208,9 +264,6 @@ describe("OperationPage", () => {
       experimentPreflight: experimentPreflight(),
     });
     vi.stubGlobal("fetch", fetchMock);
-    vi.spyOn(crypto, "randomUUID").mockReturnValue(
-      "experiment-retry-key" as ReturnType<typeof crypto.randomUUID>,
-    );
     renderOperation(detail.id);
     const user = userEvent.setup();
 
@@ -222,7 +275,7 @@ describe("OperationPage", () => {
     );
 
     const confirmation = await screen.findByRole("checkbox", {
-      name: /This basket can make 26 Gemini generation calls/,
+      name: /This basket can make 26 Gemini logical generation calls/,
     });
     const authorization = screen.getByRole("region", {
       name: "Fresh experiment authorization",
@@ -231,7 +284,9 @@ describe("OperationPage", () => {
     expect(within(authorization).getByText("KXRATE-26DEC-T4.5")).toBeVisible();
     expect(within(authorization).getByText("c".repeat(64))).toBeVisible();
     expect(within(authorization).getByText("b".repeat(64))).toBeVisible();
-    expect(within(authorization).getByText("28")).toBeVisible();
+    expect(within(authorization).getByText("9".repeat(64))).toBeVisible();
+    expect(within(authorization).getByText(/Contract e{64}/)).toBeVisible();
+    expect(within(authorization).getByText("14")).toBeVisible();
     await user.click(confirmation);
     expect(retryButton).toBeEnabled();
     await user.click(retryButton);
@@ -246,12 +301,55 @@ describe("OperationPage", () => {
       String(input).endsWith(`/${detail.id}/retry`),
     );
     expect(JSON.parse(String(retryCall?.[1]?.body))).toEqual({
-      idempotency_key: "experiment-retry-key",
+      idempotency_key: expect.stringMatching(/^oracle-[0-9a-f]{64}$/),
       confirm_live_cost: true,
       config_fingerprint: "a".repeat(64),
       authorization_fingerprint: "b".repeat(64),
       preflight_hash: "c".repeat(64),
     });
+  });
+
+  it("invalidates stale forecast authorization before another retry", async () => {
+    const detail = operationDetail();
+    const fetchMock = operationFetch(detail, {
+      forecastPreflight: forecastPreflight(),
+      retryResponse: (attempt) =>
+        attempt === 0
+          ? jsonResponse({ detail: "Forecast configuration changed." }, 409)
+          : jsonResponse(
+              { operation: operationSummary({ id: "forecast-retry" }) },
+              202,
+            ),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderOperation(detail.id);
+    const user = userEvent.setup();
+    const refresh = await screen.findByRole("button", {
+      name: "Refresh forecast authorization",
+    });
+    await user.click(refresh);
+    await user.click(await screen.findByRole("checkbox", { name: FORECAST_CONFIRMATION }));
+    await user.click(screen.getByRole("button", { name: "Retry operation" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Refresh forecast authorization before retrying.",
+    );
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    await user.click(refresh);
+    await user.click(await screen.findByRole("checkbox", { name: FORECAST_CONFIRMATION }));
+    await user.click(screen.getByRole("button", { name: "Retry operation" }));
+
+    expect(await screen.findByRole("link", { name: "Open retry" })).toBeVisible();
+    const retryCalls = fetchMock.mock.calls.filter(([input]) =>
+      String(input).endsWith(`/${detail.id}/retry`),
+    );
+    const retryKeys = retryCalls.map(
+      ([, request]) => JSON.parse(String(request?.body)).idempotency_key as string,
+    );
+    expect(retryKeys).toHaveLength(2);
+    expect(retryKeys[0]).toMatch(/^oracle-[0-9a-f]{64}$/);
+    expect(retryKeys[1]).toMatch(/^oracle-[0-9a-f]{64}$/);
+    expect(retryKeys[1]).not.toBe(retryKeys[0]);
   });
 
   it("loads verified usage and records only for a successful experiment", async () => {
@@ -284,18 +382,74 @@ describe("OperationPage", () => {
       .getByRole("heading", { name: "Observed usage against authorization" })
       .closest("section");
     expect(usage).not.toBeNull();
-    expect(within(usage as HTMLElement).getByText("Gemini calls").parentElement)
+    expect(within(usage as HTMLElement).getByText("Gemini logical calls").parentElement)
       .toHaveTextContent("3 / 26 ceiling");
     expect(screen.getByRole("table", { name: "Experiment result records by market" }))
       .toHaveTextContent("KXRATE-26DEC-T4.5");
     await user.click(screen.getByText("Verified authorization identity"));
-    expect(screen.getByText("e".repeat(64))).toBeVisible();
+    expect(screen.getByText("KXRATE-26DEC-T4.5 contract").parentElement).toHaveTextContent(
+      "e".repeat(64),
+    );
+    expect(screen.getByText("7".repeat(64))).toBeVisible();
     expect(
       fetchMock.mock.calls.some(([input]) =>
         String(input).endsWith(`/experiments/${detail.id}/summary`),
       ),
     ).toBe(true);
   });
+
+  it.each(["failed", "cancelled", "interrupted"] as const)(
+    "labels %s experiment usage as verified lower bounds",
+    async (status) => {
+    const base = operationDetail({ kind: "experiment" });
+    const detail: OperationDetail = {
+      ...base,
+      status,
+      result: {
+        schema_version: "oracle.experiment.incomplete-usage.v1",
+        catalog_id: "experiment_edge_audit",
+        config_fingerprint: "a".repeat(64),
+        authorization_fingerprint: "b".repeat(64),
+        requested_markets: 4,
+        observed_usage: {
+          complete: false,
+          gemini_calls: 7,
+          gemini_provider_requests: 9,
+          firecrawl_search_requests: 2,
+          firecrawl_scrape_requests: 3,
+          firecrawl_reported_or_estimated_credits: 8,
+        },
+      },
+    };
+    const fetchMock = operationFetch(detail);
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderOperation(detail.id);
+
+    expect(
+      await screen.findByRole("heading", {
+        name: `Verified provider usage before ${
+          status === "cancelled"
+            ? "cancellation"
+            : status === "interrupted"
+              ? "interruption"
+              : "failure"
+        }`,
+      }),
+    ).toBeVisible();
+    expect(screen.getByText(/verified lower bounds/i)).toBeVisible();
+    const usage = screen.getByLabelText("Incomplete experiment provider usage");
+    expect(within(usage).getByText("Gemini logical calls").parentElement)
+      .toHaveTextContent("7");
+    expect(within(usage).getByText("Firecrawl credits").parentElement)
+      .toHaveTextContent("8");
+    expect(
+      fetchMock.mock.calls.some(([input]) =>
+        String(input).endsWith(`/experiments/${detail.id}/summary`),
+      ),
+    ).toBe(false);
+    },
+  );
 
   it.each(["forecast", "replay"] as const)(
     "disables %s retry when the operation worker is blocked",
@@ -363,6 +517,126 @@ describe("OperationPage", () => {
       .toBeVisible();
     expect(screen.queryByRole("button", { name: "Request cancellation" }))
       .not.toBeInTheDocument();
+    const detailCalls = fetchMock.mock.calls.filter(
+      ([input, init]) =>
+        String(input).endsWith(`/operations/${detail.id}`) && init?.method === undefined,
+    );
+    expect(detailCalls).toHaveLength(1);
+  });
+
+  it("refetches terminal detail when queued cancellation completes immediately", async () => {
+    const queued = queuedOperationDetail();
+    const cancelled = cancelledOperationDetail(queued);
+    const fetchMock = operationFetch(queued, {
+      cancelResponse: Promise.resolve(
+        jsonResponse(
+          operationSummary({
+            status: "cancelled",
+            current_stage: null,
+            run_id: null,
+            started_at: null,
+            completed_at: cancelled.completed_at,
+          }),
+        ),
+      ),
+      refreshed: cancelled,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("EventSource", QuietEventSource);
+
+    renderOperation(queued.id);
+    const user = userEvent.setup();
+    const cancel = await screen.findByRole("button", { name: "Request cancellation" });
+    await waitFor(() => expect(cancel).toBeEnabled());
+    await user.click(cancel);
+
+    expect(await screen.findByText("Operation cancelled before execution began.")).toBeVisible();
+    expect(screen.queryByText(/Cancellation is pending/)).not.toBeInTheDocument();
+    const timeline = screen.getByRole("list", { name: "Persisted operation events" });
+    expect(within(timeline).getAllByRole("listitem")).toHaveLength(2);
+    expect(within(timeline).getAllByRole("listitem")[1]).toHaveTextContent("Cancelled");
+    const detailCalls = fetchMock.mock.calls.filter(
+      ([input, init]) =>
+        String(input).endsWith(`/operations/${queued.id}`) && init?.method === undefined,
+    );
+    expect(detailCalls).toHaveLength(2);
+  });
+
+  it("reports safe-boundary cancellation for an operation that already started", async () => {
+    const running = activeOperationDetail();
+    const cancelled = cancelledOperationDetail(running);
+    const fetchMock = operationFetch(running, {
+      cancelResponse: Promise.resolve(
+        jsonResponse(
+          operationSummary({
+            status: "cancelled",
+            completed_at: cancelled.completed_at,
+          }),
+        ),
+      ),
+      refreshed: cancelled,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("EventSource", QuietEventSource);
+
+    renderOperation(running.id);
+    const user = userEvent.setup();
+    const cancel = await screen.findByRole("button", { name: "Request cancellation" });
+    await waitFor(() => expect(cancel).toBeEnabled());
+    await user.click(cancel);
+
+    expect(
+      await screen.findByText("Operation cancelled at a safe boundary after execution began."),
+    ).toBeVisible();
+    expect(screen.queryByText("Operation cancelled before execution began."))
+      .not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Request cancellation" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("preserves terminal cancellation truth when the detail refresh fails", async () => {
+    const queued = queuedOperationDetail();
+    const refresh = deferred<Response>();
+    const fetchMock = operationFetch(queued, {
+      cancelResponse: Promise.resolve(
+        jsonResponse(
+          operationSummary({
+            status: "cancelled",
+            current_stage: null,
+            run_id: null,
+            started_at: null,
+            completed_at: "2026-07-30T20:00:10Z",
+          }),
+        ),
+      ),
+      refreshResponse: refresh.promise,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("EventSource", QuietEventSource);
+
+    renderOperation(queued.id);
+    const user = userEvent.setup();
+    const cancel = await screen.findByRole("button", { name: "Request cancellation" });
+    await waitFor(() => expect(cancel).toBeEnabled());
+    await user.click(cancel);
+
+    expect(await screen.findByText("Operation cancelled before execution began."))
+      .toBeVisible();
+    expect(screen.queryByRole("button", { name: "Request cancellation" }))
+      .not.toBeInTheDocument();
+
+    await act(async () => {
+      refresh.resolve(
+        jsonResponse({ detail: "The terminal record is temporarily unavailable." }, 503),
+      );
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The operation is terminal, but Oracle could not refresh its complete persisted record: The terminal record is temporarily unavailable.",
+    );
+    expect(screen.getByText("Operation cancelled before execution began.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Request cancellation" }))
+      .not.toBeInTheDocument();
   });
 
   it("keeps active cancellation available after a request error", async () => {
@@ -392,23 +666,23 @@ describe("OperationPage", () => {
     expect(screen.getByRole("button", { name: "Request cancellation" })).toBeEnabled();
   });
 
-  it("fails closed when a forecast has no stored cost confirmation", async () => {
+  it("fails closed when a forecast has no stored market identity", async () => {
     const base = operationDetail();
     const detail: OperationDetail = {
       ...base,
-      request: { market: "KXTEST-YES", api_key: "<redacted>" },
+      request: { api_key: "<redacted>" },
     };
     vi.stubGlobal("fetch", operationFetch(detail));
 
     renderOperation(detail.id);
+    const user = userEvent.setup();
 
     const retryButton = await screen.findByRole("button", { name: "Retry operation" });
     expect(retryButton).toBeDisabled();
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Refresh forecast authorization" }));
     expect(
-      screen.getByText(
-        /historical cost record is incomplete because its stored confirmation is missing/i,
-      ),
+      screen.getByText(/stored market identity is missing/i),
     ).toBeVisible();
   });
 });
@@ -426,13 +700,19 @@ function operationFetch(
   actions: {
     readonly acknowledged?: OperationDetail;
     readonly cancelResponse?: Promise<Response>;
+    readonly refreshed?: OperationDetail;
+    readonly refreshResponse?: Promise<Response>;
     readonly readiness?: ReadinessResponse;
     readonly experimentPreflight?: ExperimentPreflight;
+    readonly forecastPreflight?: ForecastPreflightResponse;
     readonly experimentSummary?: ExperimentSummaryResponse;
     readonly replaySummary?: ReplaySummaryResponse;
     readonly retry?: OperationSummary;
+    readonly retryResponse?: (attempt: number) => Response;
   } = {},
 ) {
+  let retryAttempt = 0;
+  let detailAttempt = 0;
   return vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
     const url = String(input);
     if (url.endsWith("/system/readiness")) {
@@ -442,6 +722,9 @@ function operationFetch(
       return jsonResponse(actions.acknowledged ?? detail);
     }
     if (url.endsWith(`/${detail.id}/retry`) && init?.method === "POST") {
+      const response = actions.retryResponse?.(retryAttempt);
+      retryAttempt += 1;
+      if (response !== undefined) return response;
       return jsonResponse({ operation: actions.retry ?? operationSummary() }, 202);
     }
     if (url.endsWith(`/${detail.id}/cancel`) && init?.method === "POST") {
@@ -456,12 +739,23 @@ function operationFetch(
         preflight_hash: "c".repeat(64),
       });
     }
+    if (url.endsWith("/forecasts/preflight") && init?.method === "POST") {
+      return jsonResponse(actions.forecastPreflight ?? forecastPreflight());
+    }
     if (url.endsWith(`/experiments/${detail.id}/summary`)) {
       return jsonResponse(
         actions.experimentSummary ?? experimentSummaryResponse(detail.id),
       );
     }
-    if (url.endsWith(`/operations/${detail.id}`)) return jsonResponse(detail);
+    if (url.endsWith(`/operations/${detail.id}`)) {
+      if (detailAttempt === 0) {
+        detailAttempt += 1;
+        return jsonResponse(detail);
+      }
+      detailAttempt += 1;
+      if (actions.refreshResponse !== undefined) return actions.refreshResponse;
+      return jsonResponse(actions.refreshed ?? detail);
+    }
     return new Response(JSON.stringify({ detail: "unknown test request" }), {
       status: 404,
       headers: { "Content-Type": "application/json" },
@@ -510,6 +804,48 @@ function replaySummaryResponse(operationId: string): ReplaySummaryResponse {
   };
 }
 
+function forecastPreflight(
+  overrides: Partial<ForecastPreflightResponse> = {},
+): ForecastPreflightResponse {
+  return {
+    requested_market: "KXTEST-YES",
+    market_ticker: "KXTEST-YES",
+    event_ticker: "KXTEST",
+    title: "Test market",
+    proposition: "Will the test condition be met?",
+    resolution_criteria: "Resolves Yes when the condition is met.",
+    settlement_sources: ["Official source"],
+    close_time: "2026-12-31T23:00:00Z",
+    expected_expiration_time: "2027-01-01T00:00:00Z",
+    category: "Test",
+    domain_tags: ["test"],
+    sibling_markets: [],
+    ambiguity_notes: [],
+    execution_mode: "live",
+    config_fingerprint: "a".repeat(64),
+    authorization_fingerprint: "b".repeat(64),
+    provider: "vertex",
+    model: "gemini-3.6-flash",
+    thinking_level: "high",
+    agent_count: 2,
+    agent_roster_fingerprint: "d".repeat(64),
+    max_retries: 1,
+    gemini_call_ceiling: 26,
+    gemini_provider_request_ceiling: 28,
+    ready: true,
+    blockers: [],
+    firecrawl_search_request_ceiling: 4,
+    firecrawl_scrape_request_ceiling: 6,
+    firecrawl_credit_ceiling: 14,
+    uses_live_gemini: true,
+    uses_firecrawl: true,
+    uses_network: true,
+    confirmation_text: FORECAST_CONFIRMATION,
+    preflight_hash: "c".repeat(64),
+    ...overrides,
+  };
+}
+
 function experimentPreflight(): ExperimentPreflight {
   const experiment = {
     catalog_id: "experiment_edge_audit",
@@ -534,12 +870,18 @@ function experimentPreflight(): ExperimentPreflight {
     ],
     availability_checked: true,
     market_availability: [
-      { ticker: "KXRATE-26DEC-T4.5", available: true, blocker: null },
+      {
+        ticker: "KXRATE-26DEC-T4.5",
+        available: true,
+        blocker: null,
+        contract_fingerprint: "e".repeat(64),
+      },
     ],
     verified_market_count: 1,
     ready: true,
     blockers: [],
     authorization_fingerprint: "b".repeat(64),
+    runtime_config_fingerprint: "9".repeat(64),
     provider: "vertex",
     model: "gemini-3.6-flash",
     thinking_level: "high",
@@ -547,12 +889,12 @@ function experimentPreflight(): ExperimentPreflight {
     agent_roster_fingerprint: "d".repeat(64),
     gemini_calls_per_market: 26,
     gemini_call_ceiling: 26,
-    gemini_provider_request_ceiling: 52,
+    gemini_provider_request_ceiling: 78,
     firecrawl_search_request_ceiling: 4,
-    firecrawl_scrape_request_ceiling: 12,
-    firecrawl_credit_ceiling: 28,
+    firecrawl_scrape_request_ceiling: 6,
+    firecrawl_credit_ceiling: 14,
     confirmation_text:
-      "This basket can make 26 Gemini generation calls and use at most 28 Firecrawl credits.",
+      "This basket can make 26 Gemini logical generation calls (78 provider HTTP attempts including retries), 4 Firecrawl searches, and 6 Firecrawl scrapes, using at most 14 Firecrawl credits before cache hits.",
   };
 }
 
@@ -561,7 +903,7 @@ function experimentSummaryResponse(operationId: string): ExperimentSummaryRespon
   const basket = preflight.markets;
   return {
     operation_id: operationId,
-    summary_artifact_hash: "e".repeat(64),
+    summary_artifact_hash: "7".repeat(64),
     summary: {
       schema_version: "oracle.edge_audit.summary.v1",
       catalog_id: preflight.experiment.catalog_id,
@@ -621,6 +963,62 @@ function activeOperationDetail(): OperationDetail {
     completed_at: null,
     error_type: null,
     error_message: null,
+  };
+}
+
+function queuedOperationDetail(): OperationDetail {
+  const detail = operationDetail();
+  return {
+    ...detail,
+    ...operationSummary({
+      status: "queued",
+      current_stage: null,
+      run_id: null,
+      started_at: null,
+      completed_at: null,
+    }),
+    error_type: null,
+    error_message: null,
+    result: null,
+    events: [
+      {
+        sequence: 1,
+        operation_id: detail.id,
+        kind: "operation.status",
+        status: "queued",
+        stage: null,
+        stage_status: null,
+        payload: {},
+        message: "queued",
+        created_at: "2026-07-30T20:00:00Z",
+      },
+    ],
+  };
+}
+
+function cancelledOperationDetail(detail: OperationDetail): OperationDetail {
+  const completedAt = "2026-07-30T20:00:10Z";
+  const sequence = Math.max(0, ...detail.events.map((event) => event.sequence)) + 1;
+  return {
+    ...detail,
+    status: "cancelled",
+    completed_at: completedAt,
+    error_type: null,
+    error_message: null,
+    events: [
+      ...detail.events,
+      {
+        sequence,
+        operation_id: detail.id,
+        kind: "operation.status",
+        status: "cancelled",
+        stage: null,
+        stage_status: null,
+        payload: { result_hash: null },
+        message: "cancelled",
+        created_at: completedAt,
+      },
+    ],
   };
 }
 

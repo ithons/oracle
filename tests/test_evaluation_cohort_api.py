@@ -242,7 +242,7 @@ def _persist_evaluations(
             blob_store,
             fetched_at=evaluated_at,
         )
-        OutcomeRepository(session).accept_outcome(
+        OutcomeRepository(session, blob_store).accept_outcome(
             observation_id,
             market_ticker=_MARKET,
             accepted_at=evaluated_at,
@@ -260,7 +260,12 @@ def _append_observation(
     fetched_at: datetime,
 ) -> str:
     payload: dict[str, JsonValue] = {
-        "market": {"ticker": _MARKET, "status": "finalized", "result": "yes"}
+        "market": {
+            "ticker": _MARKET,
+            "status": "finalized",
+            "result": "yes",
+            "settlement_ts": (fetched_at - timedelta(days=1)).isoformat(),
+        }
     }
     artifact_hash = blob_store.put_json(payload)
     OperationRepository(session).submit(

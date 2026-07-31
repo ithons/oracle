@@ -15,6 +15,7 @@ from oracle.forecasting.schemas import Critique, ForecastEstimate
 from oracle.llm.provider import LLMCallRecord, LLMTraceProvider
 from oracle.market.compiler import MarketCompiler
 from oracle.market.live_client import RecommendationMarketRefresher
+from oracle.market.liveness import require_active_market
 from oracle.market.schemas import ForecastQuestion, KalshiMarket
 from oracle.market.urls import parse_market_identifier
 from oracle.observability.telemetry import StageTelemetryEvent, TelemetrySink
@@ -173,6 +174,7 @@ class OracleWorkflow:
         llm_trace_provider: LLMTraceProvider | None = None,
         execution_mode: RunExecutionMode = RunExecutionMode.UNSPECIFIED,
         research_quality_evaluator: ResearchQualityEvaluator | None = None,
+        question_validator: Callable[[ForecastQuestion], None] | None = None,
     ) -> None:
         self._market_client = market_client
         self._research_engine = research_engine
@@ -186,6 +188,7 @@ class OracleWorkflow:
         self._research_quality_evaluator = (
             research_quality_evaluator or DeterministicResearchQualityEvaluator()
         )
+        self._question_validator = question_validator
         self._stage_events: list[StageTelemetryEvent] = []
         self._checkpoint = ForecastRunCheckpoint(execution_mode=execution_mode)
         self._llm_call_offset = 0
@@ -219,11 +222,27 @@ class OracleWorkflow:
             ticker,
             lambda: self._market_client.get_market(ticker),
         )
+        if self._execution_mode in {
+            RunExecutionMode.LIVE,
+            RunExecutionMode.EXPERIMENT,
+        }:
+            self._run_sync_stage(
+                "market_liveness",
+                ticker,
+                lambda: require_active_market(market),
+            )
         question = self._run_sync_stage(
             "question_compilation",
             ticker,
             lambda: self._compiler.compile_question(market),
         )
+        question_validator = self._question_validator
+        if question_validator is not None:
+            self._run_sync_stage(
+                "question_authorization",
+                ticker,
+                lambda: question_validator(question),
+            )
         self._update_checkpoint(question=question)
         research_plan = await self._run_async_stage(
             "research_planning",

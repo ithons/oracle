@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { matchRoute } from "./router";
+import { matchRoute, routeLabel } from "./router";
 
 describe("matchRoute", () => {
   it("matches every workbench route", () => {
     expect(matchRoute("/")).toEqual({ page: "control" });
     expect(matchRoute("/ledger")).toEqual({ page: "ledger" });
+    expect(matchRoute("/operations")).toEqual({ page: "operations" });
     expect(matchRoute("/outcomes")).toEqual({ page: "outcomes" });
     expect(matchRoute("/lab")).toEqual({ page: "lab" });
     expect(matchRoute("/evaluation")).toEqual({ page: "evaluation" });
@@ -24,5 +25,20 @@ describe("matchRoute", () => {
 
   it("does not silently redirect an unknown path", () => {
     expect(matchRoute("/missing")).toEqual({ page: "not-found" });
+  });
+
+  it.each([
+    "/runs/%",
+    "/operations/%E0%A4%A",
+    "/markets/%ZZ",
+  ])("treats a malformed encoded segment as not found", (pathname) => {
+    expect(matchRoute(pathname)).toEqual({ page: "not-found" });
+  });
+
+  it("provides a specific accessible label for static and record routes", () => {
+    expect(routeLabel({ page: "operations" })).toBe("Operation ledger");
+    expect(routeLabel({ page: "operation", operationId: "operation-one" })).toBe(
+      "Operation operation-one",
+    );
   });
 });

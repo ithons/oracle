@@ -6,6 +6,7 @@ import { LedgerPage } from "./pages/LedgerPage";
 import { MarketPage } from "./pages/MarketPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { OperationPage } from "./pages/OperationPage";
+import { OperationsPage } from "./pages/OperationsPage";
 import { OutcomesPage } from "./pages/OutcomesPage";
 import { ReplayLabPage } from "./pages/ReplayLabPage";
 import { RunPage } from "./pages/RunPage";
@@ -23,6 +24,9 @@ export default function App() {
       break;
     case "ledger":
       page = <LedgerPage />;
+      break;
+    case "operations":
+      page = <OperationsPage />;
       break;
     case "outcomes":
       page = <OutcomesPage />;

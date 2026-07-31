@@ -222,17 +222,12 @@ async def test_paid_degraded_quality_forces_no_edge_but_keeps_shadow_action(
     assert result.recommendation.action is RecommendationAction.NO_EDGE
     assert result.recommendation.executable_price is None
     audit = cast(dict[str, object], result.recommendation.diagnostics["edge_audit"])
-    assert (
-        audit["primary_rejection_reason"]
-        == EdgeAuditRejectionReason.DATA_QUALITY_BLOCKED
-    )
+    assert audit["primary_rejection_reason"] == EdgeAuditRejectionReason.DATA_QUALITY_BLOCKED
     counterfactual = cast(
         dict[str, object], result.recommendation.diagnostics["counterfactual_production"]
     )
     assert counterfactual["action"] == RecommendationAction.BUY_YES.value
-    shadows = cast(
-        list[dict[str, object]], result.recommendation.diagnostics["shadow_policies"]
-    )
+    shadows = cast(list[dict[str, object]], result.recommendation.diagnostics["shadow_policies"])
     assert shadows[0]["action"] == RecommendationAction.BUY_YES.value
 
 
@@ -378,6 +373,7 @@ def _market() -> KalshiMarket:
         title="Will the event happen?",
         rules_primary="Resolves Yes if the event happens.",
         settlement_sources=("Official source",),
+        status=MarketStatus.ACTIVE,
     )
 
 

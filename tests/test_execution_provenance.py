@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import TypeVar, cast
 
@@ -9,6 +10,7 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy import create_engine, inspect, select
 
+import oracle.persistence.manifest as manifest_module
 from oracle.config import (
     DatabaseSettings,
     ForecastingSettings,
@@ -17,6 +19,7 @@ from oracle.config import (
     Settings,
     StorageSettings,
     ToolSettings,
+    load_settings,
 )
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
@@ -31,6 +34,7 @@ from oracle.forecasting.schemas import (
     ForecastEstimate,
     GenerationMode,
 )
+from oracle.llm.gemini import ADCCredentialBinding
 from oracle.llm.prompts import PromptRegistry
 from oracle.llm.provider import LLMCallRecord
 from oracle.market.schemas import ForecastQuestion, KalshiMarket, PriceSnapshot
@@ -41,9 +45,13 @@ from oracle.orchestration.local import (
 )
 from oracle.orchestration.workflow import OracleWorkflow, RunExecutionMode
 from oracle.persistence.blob_store import BlobStore
-from oracle.persistence.manifest import build_run_config_snapshot
+from oracle.persistence.manifest import (
+    build_run_config_snapshot,
+    check_implementation_identity,
+)
 from oracle.persistence.models import (
     AgentRunRow,
+    Base,
     CritiqueRow,
     EvidenceClaimRow,
     ForecastRow,
@@ -54,6 +62,7 @@ from oracle.persistence.models import (
 )
 from oracle.persistence.repositories import ForecastRunRepository, build_config_hash
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
+from oracle.runtime_inputs import capture_runtime_inputs
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -80,20 +89,18 @@ def test_provenance_migration_removes_legacy_guesses() -> None:
             "model VARCHAR(128), latency_ms INTEGER)"
         )
         connection.exec_driver_sql("CREATE TABLE critiques (id VARCHAR(64) PRIMARY KEY)")
+        connection.exec_driver_sql("CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)")
         connection.exec_driver_sql(
-            "CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)"
+            "CREATE TABLE tool_calls (id VARCHAR(64) PRIMARY KEY, error TEXT)"
         )
-        connection.exec_driver_sql(
-            "CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)"
-        )
+        Base.metadata.tables["operations"].create(connection)
+        connection.exec_driver_sql("CREATE TABLE markets (ticker VARCHAR(128) PRIMARY KEY)")
         connection.exec_driver_sql(
             "CREATE TABLE outcomes (market_ticker VARCHAR(128) PRIMARY KEY, "
             "resolved_at DATETIME NOT NULL, outcome INTEGER NOT NULL, "
             "settlement_payload JSON NOT NULL)"
         )
-        connection.exec_driver_sql(
-            "INSERT INTO agents VALUES ('base_rate', 'deterministic-v1')"
-        )
+        connection.exec_driver_sql("INSERT INTO agents VALUES ('base_rate', 'deterministic-v1')")
         connection.exec_driver_sql(
             "INSERT INTO agent_runs VALUES ('run-1', 'agent-run-1', 'deterministic', 0)"
         )
@@ -110,9 +117,7 @@ def test_provenance_migration_removes_legacy_guesses() -> None:
         migration = connection.exec_driver_sql(
             "SELECT name FROM schema_migrations WHERE version = 4"
         ).scalar_one()
-        columns = {
-            column["name"] for column in inspect(connection).get_columns("llm_calls")
-        }
+        columns = {column["name"] for column in inspect(connection).get_columns("llm_calls")}
 
     assert tuple(agent_run) == ("unknown", None, None)
     assert agent_version == "unknown"
@@ -233,9 +238,7 @@ async def test_deterministic_checkpoint_survives_later_stage_failure() -> None:
 
 
 async def test_deterministic_replay_is_explicitly_labeled(tmp_path: Path) -> None:
-    raw_market = json.loads(
-        Path("tests/fixtures/kalshi_market.json").read_text(encoding="utf-8")
-    )
+    raw_market = json.loads(Path("tests/fixtures/kalshi_market.json").read_text(encoding="utf-8"))
     assert isinstance(raw_market, dict)
     result = await DeterministicPipelineReplayRunner().run(
         BacktestInputRecord(raw_market=raw_market),
@@ -249,7 +252,71 @@ async def test_deterministic_replay_is_explicitly_labeled(tmp_path: Path) -> Non
     )
 
 
-def test_run_manifest_hashes_executable_inputs(tmp_path: Path) -> None:
+def test_default_implementation_identity_is_frozen_and_reports_drift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    implementation = tmp_path / "oracle"
+    implementation.mkdir()
+    implementation_file = implementation / "pipeline.py"
+    first_secret = "source-credential-before-restart"
+    implementation_file.write_text(
+        f'API_KEY = "{first_secret}"\n',
+        encoding="utf-8",
+    )
+    frozen = manifest_module._capture_implementation_identity(implementation)
+    monkeypatch.setattr(manifest_module, "_DEFAULT_IMPLEMENTATION_ROOT", implementation)
+    monkeypatch.setattr(manifest_module, "_FROZEN_IMPLEMENTATION_IDENTITY", frozen)
+
+    settings = load_settings()
+    frozen_snapshot = build_run_config_snapshot(
+        settings,
+        execution_mode=RunExecutionMode.SMOKE,
+    )
+    frozen_run_manifest = cast(dict[str, JsonValue], frozen_snapshot["run_manifest"])
+    frozen_manifest = cast(dict[str, JsonValue], frozen_run_manifest["implementation"])
+    initial_check = check_implementation_identity()
+
+    second_secret = "source-credential-after-edit"
+    implementation_file.write_text(
+        f'API_KEY = "{second_secret}"\n',
+        encoding="utf-8",
+    )
+    unchanged_snapshot = build_run_config_snapshot(
+        settings,
+        execution_mode=RunExecutionMode.SMOKE,
+    )
+    unchanged_run_manifest = cast(
+        dict[str, JsonValue],
+        unchanged_snapshot["run_manifest"],
+    )
+    unchanged_manifest = cast(
+        dict[str, JsonValue],
+        unchanged_run_manifest["implementation"],
+    )
+    drift_check = check_implementation_identity()
+
+    assert frozen_manifest == unchanged_manifest
+    assert initial_check.matches_frozen_snapshot
+    assert initial_check.frozen_source_hash == initial_check.current_source_hash
+    assert not drift_check.matches_frozen_snapshot
+    assert drift_check.frozen_source_hash == initial_check.frozen_source_hash
+    assert drift_check.current_source_hash != drift_check.frozen_source_hash
+    assert drift_check.frozen_python_file_count == 1
+    assert drift_check.current_python_file_count == 1
+    rendered = json.dumps(frozen_manifest, sort_keys=True) + repr(drift_check)
+    assert first_secret not in rendered
+    assert second_secret not in rendered
+    assert "pipeline.py" not in rendered
+    assert str(implementation) not in rendered
+
+
+def test_run_manifest_hashes_executable_inputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_VERTEX_PROJECT", "provider-project-a")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "test-firecrawl-credential")
     prompt_dir = tmp_path / "prompts"
     prompt_dir.mkdir()
     prompt = prompt_dir / "forecast.md"
@@ -259,12 +326,23 @@ def test_run_manifest_hashes_executable_inputs(tmp_path: Path) -> None:
     )
     roster = tmp_path / "agents.toml"
     roster.write_text(
-        "[[agents]]\nid = \"base_rate\"\nname = \"Base rate\"\n"
-        "role = \"base_rate\"\nweight = 1.0\n",
+        '[[agents]]\nid = "base_rate"\nname = "Base rate"\nrole = "base_rate"\nweight = 1.0\n',
         encoding="utf-8",
     )
     tools = tmp_path / "tools.toml"
-    tools.write_text("[[tools]]\nid = \"search\"\n", encoding="utf-8")
+    tools.write_text(
+        "[[tools]]\n"
+        'id = "search"\n'
+        'domain = "general"\n'
+        "blind_allowed = true\n"
+        "market_visible_allowed = true\n"
+        "cache_ttl_seconds = 0\n",
+        encoding="utf-8",
+    )
+    implementation = tmp_path / "oracle"
+    implementation.mkdir()
+    implementation_file = implementation / "pipeline.py"
+    implementation_file.write_text("PROVIDER_CALLS = 1\n", encoding="utf-8")
     settings = Settings(
         database=DatabaseSettings(url="sqlite+pysqlite:///private.sqlite3"),
         storage=StorageSettings(blob_dir=tmp_path / "blobs"),
@@ -277,20 +355,39 @@ def test_run_manifest_hashes_executable_inputs(tmp_path: Path) -> None:
         forecasting=ForecastingSettings(agent_registry_path=roster),
     )
 
-    first = build_run_config_snapshot(
-        settings,
-        execution_mode=RunExecutionMode.LIVE,
-        prompt_dir=prompt_dir,
-    )
+    def snapshot() -> dict[str, JsonValue]:
+        inputs = capture_runtime_inputs(settings, prompt_dir=prompt_dir)
+        binding = ADCCredentialBinding(
+            gcloud_path=implementation_file,
+            gcloud_content_hash="a" * 64,
+            adc_locator_kind="environment",
+            adc_path=implementation_file,
+            adc_source_fingerprint="b" * 64,
+            routing_environment=(),
+            routing_environment_fingerprint="c" * 64,
+            principal_fingerprint="d" * 64,
+            initial_access_token="manifest-secret-token",
+            initial_cache_seconds=3000.0,
+        )
+        return build_run_config_snapshot(
+            settings,
+            execution_mode=RunExecutionMode.LIVE,
+            implementation_root=implementation,
+            runtime_inputs=replace(
+                inputs,
+                provider_routing=replace(
+                    inputs.provider_routing,
+                    vertex_adc_binding=binding,
+                ),
+            ),
+        )
+
+    first = snapshot()
     prompt.write_text(
         "---\nname: forecast\nversion: 1\n---\nChanged prompt.\n",
         encoding="utf-8",
     )
-    second = build_run_config_snapshot(
-        settings,
-        execution_mode=RunExecutionMode.LIVE,
-        prompt_dir=prompt_dir,
-    )
+    second = snapshot()
 
     assert build_config_hash(first) != build_config_hash(second)
     assert first["database"] == {"url": "<redacted>"}
@@ -299,6 +396,23 @@ def test_run_manifest_hashes_executable_inputs(tmp_path: Path) -> None:
     assert manifest["agent_roster"]
     assert manifest["tool_registry"]
     assert manifest["recommendation_policy"]
+    assert manifest["implementation"]
+    routing = cast(dict[str, JsonValue], manifest["provider_routing"])
+    assert routing["vertex_project"] == "provider-project-a"
+    assert routing["vertex_credential_binding"]
+    assert routing["firecrawl_credential_fingerprint"] != "test-firecrawl-credential"
+    serialized = json.dumps(first, sort_keys=True)
+    assert "test-firecrawl-credential" not in serialized
+    assert "manifest-secret-token" not in serialized
+    assert "PROVIDER_CALLS = 1" not in serialized
+
+    implementation_file.write_text("PROVIDER_CALLS = 2\n", encoding="utf-8")
+    third = snapshot()
+    assert build_config_hash(second) != build_config_hash(third)
+
+    monkeypatch.setenv("GOOGLE_VERTEX_PROJECT", "provider-project-b")
+    fourth = snapshot()
+    assert build_config_hash(third) != build_config_hash(fourth)
 
 
 class TracingForecastClient:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from math import isfinite
 from typing import cast
@@ -17,9 +17,11 @@ from oracle.core.types import ForecastPhase, JsonValue, RecommendationAction, Ru
 from oracle.evaluation.outcome_observations import (
     OutcomeDisposition,
     OutcomeEndpointTier,
+    OutcomeEvidenceIntegrityError,
     OutcomeFetchStatus,
     OutcomeObservationIssue,
     OutcomeProvider,
+    canonical_outcome_observation,
 )
 from oracle.evaluation.policy import (
     PRODUCTION_POLICY_ID,
@@ -60,6 +62,7 @@ from oracle.orchestration.workflow import (
     RunExecutionMode,
 )
 from oracle.persistence.blob_store import BlobStore
+from oracle.persistence.integrity import build_operation_event_hash
 from oracle.persistence.models import (
     AgentRow,
     AgentRunRow,
@@ -208,6 +211,8 @@ class OperationEventRecord:
     stage_status: StageStatus | None
     payload: dict[str, JsonValue]
     created_at: datetime
+    previous_hash: str | None
+    event_hash: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,8 +230,45 @@ class OperationDetailRecord:
     lineage: OperationLineageRecord
 
 
+@dataclass(frozen=True, slots=True)
+class _OperationProjection:
+    kind: OperationKind
+    idempotency_key: str
+    request_hash: str
+    result_hash: str | None
+    status: OperationStatus
+    run_id: str | None
+    current_stage: str | None
+    created_at: datetime
+    started_at: datetime | None
+    completed_at: datetime | None
+    cancel_requested_at: datetime | None
+    error_type: str | None
+    error_message: str | None
+    acknowledged_at: datetime | None
+    retry_of_operation_id: str | None
+    retried_by_operation_id: str | None
+
+
 class OperationStateError(ValueError):
     pass
+
+
+_OPERATION_INTEGRITY_ERROR_TYPE = "OperationIntegrityError"
+_OPERATION_INTEGRITY_ERROR_MESSAGE = (
+    "Stored operation request failed its integrity check and was not executed."
+)
+_OPERATION_RESULT_INTEGRITY_ERROR_MESSAGE = (
+    "Stored operation result failed its integrity check and was quarantined."
+)
+_OPERATION_PROJECTION_INTEGRITY_ERROR_MESSAGE = (
+    "Stored operation projection disagrees with its hash-chained event history."
+)
+_PROJECTION_SNAPSHOT_ACTION = "projection_snapshot"
+_RUN_LINKED_ACTION = "run_linked"
+_ACKNOWLEDGED_ACTION = "acknowledged"
+_RETRIED_ACTION = "retried"
+_INTEGRITY_QUARANTINE_ACTION = "integrity_quarantine"
 
 
 class OutcomeConflictError(ValueError):
@@ -331,7 +373,14 @@ class ConfigSnapshotRepository:
 
     def save(self, payload: dict[str, JsonValue]) -> str:
         digest = build_config_hash(payload)
-        if self._session.get(ConfigSnapshotRow, digest) is None:
+        existing = self._session.get(ConfigSnapshotRow, digest)
+        if existing is not None:
+            stored_payload = _verified_config_snapshot_payload(existing)
+            if stored_payload != payload:
+                raise ValueError(
+                    f"config snapshot {digest!r} failed its stored integrity check"
+                )
+        else:
             self._session.add(
                 ConfigSnapshotRow(
                     hash=digest,
@@ -340,6 +389,10 @@ class ConfigSnapshotRepository:
                 )
             )
         return digest
+
+    def get(self, digest: str) -> dict[str, JsonValue] | None:
+        row = self._session.get(ConfigSnapshotRow, digest)
+        return _verified_config_snapshot_payload(row) if row is not None else None
 
 
 class OperationRepository:
@@ -366,7 +419,7 @@ class OperationRepository:
         _require_nonempty("idempotency key", idempotency_key)
         request_payload = dict(request)
         request_hash = sha256_json(request_payload)
-        existing = self._operation_for_idempotency_key(idempotency_key)
+        existing = self._verified_operation_for_idempotency_key(idempotency_key)
         if existing is not None:
             if (
                 existing.kind != kind.value
@@ -377,7 +430,7 @@ class OperationRepository:
                     f"idempotency key {idempotency_key!r} was already used for "
                     "a different operation"
                 )
-            return _operation_record(existing)
+            return self._record(existing)
         if self._operation_for_id(operation_id) is not None:
             raise OperationStateError(f"operation {operation_id!r} already exists")
         if run_id is not None and self._session.get(ForecastRunRow, run_id) is None:
@@ -391,6 +444,7 @@ class OperationRepository:
             idempotency_key=idempotency_key,
             request_hash=request_hash,
             request_payload=_json_object(request_payload),
+            result_hash=None,
             result_payload=None,
             run_id=run_id,
             current_stage=None,
@@ -409,9 +463,10 @@ class OperationRepository:
             row,
             event_kind=OperationEventKind.STATUS,
             operation_status=OperationStatus.QUEUED,
+            payload=_operation_projection_snapshot_payload(row),
             created_at=timestamp,
         )
-        return _operation_record(row)
+        return self._record(row)
 
     def retry_terminal(
         self,
@@ -425,6 +480,14 @@ class OperationRepository:
         _require_nonempty("operation ID", new_operation_id)
         _require_nonempty("idempotency key", idempotency_key)
         source = self._require_operation(operation_id)
+        integrity_issue = _operation_integrity_issue(source)
+        if (
+            source.error_type == _OPERATION_INTEGRITY_ERROR_TYPE
+            or integrity_issue is not None
+        ):
+            raise OperationStateError(
+                f"operation {operation_id!r} failed an integrity check and cannot be retried"
+            )
         if not OperationStatus(source.status).is_terminal:
             raise OperationStateError(
                 f"operation {operation_id!r} must be terminal before it can be retried"
@@ -438,7 +501,7 @@ class OperationRepository:
             else _json_diagnostics(source.request_payload)
         )
         request_hash = sha256_json(request_payload)
-        existing = self._operation_for_idempotency_key(idempotency_key)
+        existing = self._verified_operation_for_idempotency_key(idempotency_key)
         if existing is not None:
             if (
                 existing.retry_of_operation_id != source.id
@@ -448,7 +511,7 @@ class OperationRepository:
                     f"idempotency key {idempotency_key!r} was already used for "
                     "a different operation"
                 )
-            return _operation_record(existing)
+            return self._record(existing)
 
         successor = self._retry_for_operation_id(source.id)
         if successor is not None:
@@ -466,6 +529,7 @@ class OperationRepository:
             idempotency_key=idempotency_key,
             request_hash=request_hash,
             request_payload=_json_object(request_payload),
+            result_hash=None,
             result_payload=None,
             run_id=None,
             current_stage=None,
@@ -484,7 +548,7 @@ class OperationRepository:
             row,
             event_kind=OperationEventKind.STATUS,
             operation_status=OperationStatus.QUEUED,
-            payload={"retry_of_operation_id": source.id},
+            payload=_operation_projection_snapshot_payload(row),
             created_at=timestamp,
         )
         self._append_event(
@@ -492,28 +556,30 @@ class OperationRepository:
             event_kind=OperationEventKind.STATUS,
             operation_status=OperationStatus(source.status),
             payload={
-                "action": "retried",
+                "action": _RETRIED_ACTION,
                 "retried_by_operation_id": row.id,
             },
             created_at=timestamp,
         )
-        return _operation_record(row)
+        return self._record(row)
 
     def get(self, operation_id: str) -> OperationRecord | None:
         row = self._operation_for_id(operation_id)
-        return _operation_record(row) if row is not None else None
+        return self._record(row) if row is not None else None
 
     def get_by_idempotency_key(self, idempotency_key: str) -> OperationRecord | None:
-        row = self._operation_for_idempotency_key(idempotency_key)
-        return _operation_record(row) if row is not None else None
+        row = self._verified_operation_for_idempotency_key(idempotency_key)
+        return self._record(row) if row is not None else None
 
     def get_detail(self, operation_id: str) -> OperationDetailRecord | None:
         row = self._operation_for_id(operation_id)
         if row is None:
             return None
+        operation = self._record(row)
+        events = self.list_events(operation_id, limit=None)
         return OperationDetailRecord(
-            operation=_operation_record(row),
-            events=self.list_events(operation_id, limit=None),
+            operation=operation,
+            events=events,
             lineage=self._lineage_record(row),
         )
 
@@ -522,27 +588,48 @@ class OperationRepository:
         *,
         statuses: tuple[OperationStatus, ...] | None = None,
         kinds: tuple[OperationKind, ...] | None = None,
+        created_at_or_before: datetime | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[OperationRecord, ...]:
         _validate_page(limit=limit, offset=offset)
-        statement = select(OperationRow)
-        if statuses is not None:
-            if not statuses:
-                return ()
-            statement = statement.where(
-                OperationRow.status.in_(status.value for status in statuses)
-            )
-        if kinds is not None:
-            if not kinds:
-                return ()
-            statement = statement.where(OperationRow.kind.in_(kind.value for kind in kinds))
-        rows = self._session.scalars(
-            statement.order_by(OperationRow.created_at.desc(), OperationRow.id.desc())
-            .limit(limit)
-            .offset(offset)
+        snapshot = (
+            _require_aware_utc("operation snapshot", created_at_or_before)
+            if created_at_or_before is not None
+            else None
         )
-        return tuple(_operation_record(row) for row in rows)
+        status_filter = set(statuses) if statuses is not None else None
+        kind_filter = set(kinds) if kinds is not None else None
+        records = tuple(
+            self._record(row)
+            for row in self._session.scalars(select(OperationRow)).all()
+        )
+        selected = (
+            record
+            for record in records
+            if (snapshot is None or record.created_at <= snapshot)
+            and (status_filter is None or record.status in status_filter)
+            and (kind_filter is None or record.kind in kind_filter)
+        )
+        ordered = sorted(
+            selected,
+            key=lambda record: (record.created_at, record.operation_id),
+            reverse=True,
+        )
+        return tuple(ordered[offset : offset + limit])
+
+    def count_operations(self, *, created_at_or_before: datetime | None = None) -> int:
+        snapshot = (
+            _require_aware_utc("operation snapshot", created_at_or_before)
+            if created_at_or_before is not None
+            else None
+        )
+        rows = self._session.scalars(select(OperationRow)).all()
+        records = tuple(self._record(row) for row in rows)
+        return sum(
+            snapshot is None or record.created_at <= snapshot
+            for record in records
+        )
 
     def list_active_operations(
         self,
@@ -561,40 +648,56 @@ class OperationRepository:
         )
 
     def claim_next(self, *, started_at: datetime | None = None) -> OperationRecord | None:
-        executing = self._session.scalar(
-            select(OperationRow.id)
-            .where(
-                OperationRow.status.in_(
-                    (
-                        OperationStatus.RUNNING.value,
-                        OperationStatus.CANCEL_REQUESTED.value,
+        while True:
+            rows = self._session.scalars(select(OperationRow)).all()
+            timestamp = started_at or utc_now()
+            for candidate in rows:
+                projection = self._projection(candidate)
+                integrity_issue = self._integrity_issue(candidate, projection)
+                if integrity_issue is not None:
+                    self._quarantine_integrity_failure(
+                        candidate,
+                        projection=projection,
+                        message=integrity_issue,
+                        failed_at=timestamp,
                     )
-                )
+            ordered = sorted(
+                rows,
+                key=lambda candidate: (_stored_utc(candidate.created_at), candidate.id),
             )
-            .limit(1)
-        )
-        if executing is not None:
-            return None
-        row = self._session.scalar(
-            select(OperationRow)
-            .where(OperationRow.status == OperationStatus.QUEUED.value)
-            .order_by(OperationRow.created_at, OperationRow.id)
-            .limit(1)
-        )
-        if row is None:
-            return None
-        timestamp = started_at or utc_now()
-        row.status = OperationStatus.RUNNING.value
-        row.started_at = timestamp
-        self._append_event(
-            row,
-            event_kind=OperationEventKind.STATUS,
-            operation_status=OperationStatus.RUNNING,
-            created_at=timestamp,
-        )
-        return _operation_record(row)
+            if any(
+                OperationStatus(candidate.status)
+                in {OperationStatus.RUNNING, OperationStatus.CANCEL_REQUESTED}
+                for candidate in ordered
+            ):
+                return None
+            row = next(
+                (
+                    candidate
+                    for candidate in ordered
+                    if OperationStatus(candidate.status) is OperationStatus.QUEUED
+                ),
+                None,
+            )
+            if row is None:
+                return None
+            row.status = OperationStatus.RUNNING.value
+            row.started_at = timestamp
+            self._append_event(
+                row,
+                event_kind=OperationEventKind.STATUS,
+                operation_status=OperationStatus.RUNNING,
+                created_at=timestamp,
+            )
+            return self._record(row)
 
-    def link_run(self, operation_id: str, run_id: str) -> OperationRecord:
+    def link_run(
+        self,
+        operation_id: str,
+        run_id: str,
+        *,
+        linked_at: datetime | None = None,
+    ) -> OperationRecord:
         row = self._require_operation(operation_id)
         if self._session.get(ForecastRunRow, run_id) is None:
             raise OperationStateError(f"unknown forecast run: {run_id}")
@@ -602,9 +705,25 @@ class OperationRepository:
             raise OperationStateError(
                 f"operation {operation_id!r} is already linked to run {row.run_id!r}"
             )
+        if row.run_id == run_id:
+            return self._record(row)
+        status = OperationStatus(row.status)
+        if status not in {
+            OperationStatus.RUNNING,
+            OperationStatus.CANCEL_REQUESTED,
+        }:
+            raise OperationStateError(
+                f"operation {operation_id!r} cannot link a run while {row.status}"
+            )
         row.run_id = run_id
-        self._session.flush()
-        return _operation_record(row)
+        self._append_event(
+            row,
+            event_kind=OperationEventKind.STATUS,
+            operation_status=status,
+            payload={"action": _RUN_LINKED_ACTION, "run_id": run_id},
+            created_at=linked_at or utc_now(),
+        )
+        return self._record(row)
 
     def record_stage(
         self,
@@ -645,7 +764,7 @@ class OperationRepository:
         row = self._require_operation(operation_id)
         status = OperationStatus(row.status)
         if status.is_terminal or status is OperationStatus.CANCEL_REQUESTED:
-            return _operation_record(row)
+            return self._record(row)
 
         timestamp = requested_at or utc_now()
         row.cancel_requested_at = timestamp
@@ -664,9 +783,14 @@ class OperationRepository:
             row,
             event_kind=OperationEventKind.STATUS,
             operation_status=next_status,
+            payload=(
+                {"result_hash": row.result_hash}
+                if next_status is OperationStatus.CANCELLED
+                else None
+            ),
             created_at=timestamp,
         )
-        return _operation_record(row)
+        return self._record(row)
 
     def acknowledge_terminal(
         self,
@@ -686,10 +810,10 @@ class OperationRepository:
                 row,
                 event_kind=OperationEventKind.STATUS,
                 operation_status=OperationStatus(row.status),
-                payload={"action": "acknowledged"},
+                payload={"action": _ACKNOWLEDGED_ACTION},
                 created_at=timestamp,
             )
-        return _operation_record(row)
+        return self._record(row)
 
     def mark_succeeded(
         self,
@@ -702,6 +826,11 @@ class OperationRepository:
         timestamp = completed_at or utc_now()
         row.status = OperationStatus.SUCCEEDED.value
         row.result_payload = _json_object(dict(result)) if result is not None else None
+        row.result_hash = (
+            sha256_json(cast(dict[str, JsonValue], row.result_payload))
+            if row.result_payload is not None
+            else None
+        )
         row.completed_at = timestamp
         row.error_type = None
         row.error_message = None
@@ -710,9 +839,10 @@ class OperationRepository:
             row,
             event_kind=OperationEventKind.STATUS,
             operation_status=OperationStatus.SUCCEEDED,
+            payload={"result_hash": row.result_hash},
             created_at=timestamp,
         )
-        return _operation_record(row)
+        return self._record(row)
 
     def mark_failed(
         self,
@@ -732,6 +862,11 @@ class OperationRepository:
         timestamp = failed_at or utc_now()
         row.status = OperationStatus.FAILED.value
         row.result_payload = _json_object(dict(result)) if result is not None else None
+        row.result_hash = (
+            sha256_json(cast(dict[str, JsonValue], row.result_payload))
+            if row.result_payload is not None
+            else None
+        )
         row.completed_at = timestamp
         row.error_type = error_type
         row.error_message = error_message
@@ -745,26 +880,37 @@ class OperationRepository:
             row,
             event_kind=OperationEventKind.STATUS,
             operation_status=OperationStatus.FAILED,
-            payload={"error_type": error_type, "error_message": error_message},
+            payload={
+                "error_type": error_type,
+                "error_message": error_message,
+                "result_hash": row.result_hash,
+            },
             created_at=timestamp,
         )
-        return _operation_record(row)
+        return self._record(row)
 
     def mark_cancelled(
         self,
         operation_id: str,
         *,
+        result: Mapping[str, JsonValue] | None = None,
         cancelled_at: datetime | None = None,
     ) -> OperationRecord:
         row = self._require_operation(operation_id)
         if OperationStatus(row.status) is OperationStatus.CANCELLED:
-            return _operation_record(row)
+            return self._record(row)
         row = self._require_status(
             operation_id,
             {OperationStatus.RUNNING, OperationStatus.CANCEL_REQUESTED},
         )
         timestamp = cancelled_at or utc_now()
         row.status = OperationStatus.CANCELLED.value
+        row.result_payload = _json_object(dict(result)) if result is not None else None
+        row.result_hash = (
+            sha256_json(cast(dict[str, JsonValue], row.result_payload))
+            if row.result_payload is not None
+            else None
+        )
         row.completed_at = timestamp
         self._fail_linked_run(
             row,
@@ -776,9 +922,38 @@ class OperationRepository:
             row,
             event_kind=OperationEventKind.STATUS,
             operation_status=OperationStatus.CANCELLED,
+            payload={"result_hash": row.result_hash},
             created_at=timestamp,
         )
-        return _operation_record(row)
+        return self._record(row)
+
+    def mark_interrupted(
+        self,
+        operation_id: str,
+        *,
+        result: Mapping[str, JsonValue] | None = None,
+        interrupted_at: datetime | None = None,
+    ) -> OperationRecord:
+        row = self._require_operation(operation_id)
+        if OperationStatus(row.status) is OperationStatus.INTERRUPTED:
+            if result is not None and row.result_payload != _json_object(dict(result)):
+                raise OperationStateError(
+                    f"operation {operation_id!r} already has a different interrupted result"
+                )
+            return self._record(row)
+        row = self._require_status(
+            operation_id,
+            {
+                OperationStatus.QUEUED,
+                OperationStatus.RUNNING,
+                OperationStatus.CANCEL_REQUESTED,
+            },
+        )
+        return self._interrupt_operation(
+            row,
+            result=result,
+            interrupted_at=interrupted_at or utc_now(),
+        )
 
     def reconcile_interrupted(
         self,
@@ -788,41 +963,71 @@ class OperationRepository:
         timestamp = interrupted_at or utc_now()
         rows = self._session.scalars(
             select(OperationRow)
-            .where(
-                OperationRow.status.in_(
-                    (
-                        OperationStatus.QUEUED.value,
-                        OperationStatus.RUNNING.value,
-                        OperationStatus.CANCEL_REQUESTED.value,
-                    )
-                )
-            )
             .order_by(OperationRow.created_at, OperationRow.id)
         ).all()
         reconciled: list[OperationRecord] = []
         for row in rows:
-            row.status = OperationStatus.INTERRUPTED.value
-            row.completed_at = timestamp
-            row.error_type = "ProcessInterrupted"
-            row.error_message = "The local Oracle process stopped before this work completed."
-            self._append_event(
-                row,
-                event_kind=OperationEventKind.STATUS,
-                operation_status=OperationStatus.INTERRUPTED,
-                payload={
-                    "error_type": row.error_type,
-                    "error_message": row.error_message,
-                },
-                created_at=timestamp,
+            projection = self._projection(row)
+            integrity_issue = self._integrity_issue(row, projection)
+            if integrity_issue is not None:
+                self._quarantine_integrity_failure(
+                    row,
+                    projection=projection,
+                    message=integrity_issue,
+                    failed_at=timestamp,
+                )
+                reconciled.append(self._record(row))
+                continue
+            if OperationStatus(row.status) not in {
+                OperationStatus.QUEUED,
+                OperationStatus.RUNNING,
+                OperationStatus.CANCEL_REQUESTED,
+            }:
+                continue
+            reconciled.append(
+                self._interrupt_operation(
+                    row,
+                    result=None,
+                    interrupted_at=timestamp,
+                )
             )
-            self._fail_linked_run(
-                row,
-                failed_at=timestamp,
-                error_type="ProcessInterrupted",
-                error_message=row.error_message,
-            )
-            reconciled.append(_operation_record(row))
         return tuple(reconciled)
+
+    def _interrupt_operation(
+        self,
+        row: OperationRow,
+        *,
+        result: Mapping[str, JsonValue] | None,
+        interrupted_at: datetime,
+    ) -> OperationRecord:
+        row.status = OperationStatus.INTERRUPTED.value
+        row.result_payload = _json_object(dict(result)) if result is not None else None
+        row.result_hash = (
+            sha256_json(cast(dict[str, JsonValue], row.result_payload))
+            if row.result_payload is not None
+            else None
+        )
+        row.completed_at = interrupted_at
+        row.error_type = "ProcessInterrupted"
+        row.error_message = "The local Oracle process stopped before this work completed."
+        self._append_event(
+            row,
+            event_kind=OperationEventKind.STATUS,
+            operation_status=OperationStatus.INTERRUPTED,
+            payload={
+                "error_type": row.error_type,
+                "error_message": row.error_message,
+                "result_hash": row.result_hash,
+            },
+            created_at=interrupted_at,
+        )
+        self._fail_linked_run(
+            row,
+            failed_at=interrupted_at,
+            error_type=row.error_type,
+            error_message=row.error_message,
+        )
+        return self._record(row)
 
     def list_events(
         self,
@@ -837,18 +1042,86 @@ class OperationRepository:
             raise ValueError("limit must be positive")
         if self._operation_for_id(operation_id) is None:
             raise OperationStateError(f"unknown operation: {operation_id}")
-        statement = (
+        rows = self._session.scalars(
             select(OperationEventRow)
-            .where(
-                OperationEventRow.operation_id == operation_id,
-                OperationEventRow.sequence > after_sequence,
-            )
+            .where(OperationEventRow.operation_id == operation_id)
             .order_by(OperationEventRow.sequence)
-        )
+        ).all()
+        _verify_operation_event_chain(operation_id, rows)
+        selected = [row for row in rows if row.sequence > after_sequence]
         if limit is not None:
-            statement = statement.limit(limit)
-        rows = self._session.scalars(statement)
-        return tuple(_operation_event_record(row) for row in rows)
+            selected = selected[:limit]
+        return tuple(_operation_event_record(row) for row in selected)
+
+    def _event_rows(self, operation_id: str) -> tuple[OperationEventRow, ...]:
+        rows = self._session.scalars(
+            select(OperationEventRow)
+            .where(OperationEventRow.operation_id == operation_id)
+            .order_by(OperationEventRow.sequence)
+        ).all()
+        _verify_operation_event_chain(operation_id, rows)
+        return tuple(rows)
+
+    def _projection(self, row: OperationRow) -> _OperationProjection:
+        return _derive_operation_projection(row.id, self._event_rows(row.id))
+
+    def _integrity_issue(
+        self,
+        row: OperationRow,
+        projection: _OperationProjection,
+    ) -> str | None:
+        issue = _operation_integrity_issue(row) or _operation_projection_issue(
+            row,
+            projection,
+        )
+        if issue is not None or _projection_is_integrity_quarantined(projection):
+            return issue
+        return self._retry_linkage_issue(row, projection)
+
+    def _record(self, row: OperationRow) -> OperationRecord:
+        projection = self._projection(row)
+        projection_issue = _operation_projection_issue(
+            row,
+            projection,
+        )
+        if (
+            projection_issue is None
+            and not _projection_is_integrity_quarantined(projection)
+        ):
+            projection_issue = self._retry_linkage_issue(row, projection)
+        if projection_issue is not None:
+            raise OperationStateError(
+                f"operation {row.id!r} failed its stored integrity check: "
+                f"{projection_issue}"
+            )
+        return _operation_record(row)
+
+    def _retry_linkage_issue(
+        self,
+        row: OperationRow,
+        projection: _OperationProjection,
+    ) -> str | None:
+        if projection.retry_of_operation_id is not None:
+            parent = self._operation_for_id(projection.retry_of_operation_id)
+            if parent is None:
+                return _OPERATION_PROJECTION_INTEGRITY_ERROR_MESSAGE
+            parent_projection = self._projection(parent)
+            if (
+                _operation_projection_issue(parent, parent_projection) is not None
+                or parent_projection.retried_by_operation_id != row.id
+            ):
+                return _OPERATION_PROJECTION_INTEGRITY_ERROR_MESSAGE
+        if projection.retried_by_operation_id is not None:
+            successor = self._operation_for_id(projection.retried_by_operation_id)
+            if successor is None:
+                return _OPERATION_PROJECTION_INTEGRITY_ERROR_MESSAGE
+            successor_projection = self._projection(successor)
+            if (
+                _operation_projection_issue(successor, successor_projection) is not None
+                or successor_projection.retry_of_operation_id != row.id
+            ):
+                return _OPERATION_PROJECTION_INTEGRITY_ERROR_MESSAGE
+        return None
 
     def _operation_for_id(self, operation_id: str) -> OperationRow | None:
         pending = next(
@@ -861,33 +1134,36 @@ class OperationRepository:
         )
         return pending or self._session.get(OperationRow, operation_id)
 
-    def _operation_for_idempotency_key(self, key: str) -> OperationRow | None:
-        pending = next(
-            (
-                row
-                for row in self._session.new
-                if isinstance(row, OperationRow) and row.idempotency_key == key
-            ),
-            None,
-        )
-        if pending is not None:
-            return pending
-        return self._session.scalar(select(OperationRow).where(OperationRow.idempotency_key == key))
+    def _verified_operation_for_idempotency_key(self, key: str) -> OperationRow | None:
+        rows = self._session.scalars(select(OperationRow)).all()
+        for row in rows:
+            record = self._record(row)
+            if record.idempotency_key == key:
+                return row
+        return None
 
     def _retry_for_operation_id(self, operation_id: str) -> OperationRow | None:
-        pending = next(
-            (
-                row
-                for row in self._session.new
-                if isinstance(row, OperationRow) and row.retry_of_operation_id == operation_id
-            ),
-            None,
-        )
-        if pending is not None:
-            return pending
-        return self._session.scalar(
-            select(OperationRow).where(OperationRow.retry_of_operation_id == operation_id)
-        )
+        source = self._operation_for_id(operation_id)
+        if source is None:
+            return None
+        projection = self._projection(source)
+        projection_issue = _operation_projection_issue(
+            source,
+            projection,
+        ) or self._retry_linkage_issue(source, projection)
+        if projection_issue is not None:
+            raise OperationStateError(
+                f"operation {source.id!r} failed its stored integrity check: "
+                f"{projection_issue}"
+            )
+        if projection.retried_by_operation_id is None:
+            return None
+        successor = self._operation_for_id(projection.retried_by_operation_id)
+        if successor is None:
+            raise OperationStateError(
+                f"operation {source.id!r} has a missing retry successor"
+            )
+        return successor
 
     def _lineage_record(self, operation: OperationRow) -> OperationLineageRecord:
         root = operation
@@ -901,6 +1177,7 @@ class OperationRepository:
                 )
             if parent.id in visited:
                 raise OperationStateError("operation retry lineage contains a cycle")
+            self._record(parent)
             visited.add(parent.id)
             root = parent
             attempt += 1
@@ -916,6 +1193,7 @@ class OperationRepository:
         row = self._operation_for_id(operation_id)
         if row is None:
             raise OperationStateError(f"unknown operation: {operation_id}")
+        self._record(row)
         return row
 
     def _require_status(
@@ -931,6 +1209,37 @@ class OperationRepository:
             )
         return row
 
+    def _quarantine_integrity_failure(
+        self,
+        operation: OperationRow,
+        *,
+        projection: _OperationProjection,
+        message: str,
+        failed_at: datetime,
+    ) -> None:
+        _restore_operation_projection(operation, projection)
+        operation.status = OperationStatus.FAILED.value
+        operation.completed_at = failed_at
+        operation.error_type = _OPERATION_INTEGRITY_ERROR_TYPE
+        operation.error_message = message
+        self._fail_linked_run(
+            operation,
+            failed_at=failed_at,
+            error_type=_OPERATION_INTEGRITY_ERROR_TYPE,
+            error_message=message,
+        )
+        self._append_event(
+            operation,
+            event_kind=OperationEventKind.STATUS,
+            operation_status=OperationStatus.FAILED,
+            payload={
+                "action": _INTEGRITY_QUARANTINE_ACTION,
+                "error_type": _OPERATION_INTEGRITY_ERROR_TYPE,
+                "error_message": message,
+            },
+            created_at=failed_at,
+        )
+
     def _append_event(
         self,
         operation: OperationRow,
@@ -942,20 +1251,40 @@ class OperationRepository:
         stage_status: StageStatus | None = None,
         payload: Mapping[str, JsonValue] | None = None,
     ) -> OperationEventRecord:
-        latest = self._session.scalar(
-            select(func.max(OperationEventRow.sequence)).where(
-                OperationEventRow.operation_id == operation.id
-            )
+        existing = self._session.scalars(
+            select(OperationEventRow)
+            .where(OperationEventRow.operation_id == operation.id)
+            .order_by(OperationEventRow.sequence)
+        ).all()
+        _verify_operation_event_chain(operation.id, existing)
+        previous = existing[-1] if existing else None
+        sequence = previous.sequence + 1 if previous is not None else 1
+        previous_hash = previous.event_hash if previous is not None else None
+        event_payload = dict(payload or {})
+        event_hash = build_operation_event_hash(
+            operation_id=operation.id,
+            sequence=sequence,
+            event_kind=event_kind.value,
+            operation_status=(
+                operation_status.value if operation_status is not None else None
+            ),
+            stage_name=stage_name,
+            stage_status=stage_status.value if stage_status is not None else None,
+            payload=event_payload,
+            created_at=created_at,
+            previous_hash=previous_hash,
         )
         row = OperationEventRow(
             operation_id=operation.id,
-            sequence=int(latest or 0) + 1,
+            sequence=sequence,
             event_kind=event_kind.value,
             operation_status=(operation_status.value if operation_status is not None else None),
             stage_name=stage_name,
             stage_status=stage_status.value if stage_status is not None else None,
-            payload=_json_object(dict(payload or {})),
+            payload=_json_object(event_payload),
             created_at=created_at,
+            previous_hash=previous_hash,
+            event_hash=event_hash,
         )
         self._session.add(row)
         self._session.flush()
@@ -1154,6 +1483,7 @@ class ForecastRunRepository:
                     input_tokens=call.token_input,
                     output_tokens=call.token_output,
                     retry_count=call.retry_count,
+                    provider_request_count=call.provider_request_count,
                     status=call.status,
                     error_type=call.error_type,
                     error_message=call.error_message,
@@ -1409,9 +1739,17 @@ class ForecastRunRepository:
     ) -> None:
         if not results:
             return
+        if self._blob_store is None:
+            raise ValueError("tool result persistence requires a blob store")
         for result in results:
             output_payload = result.payload.model_dump(mode="json")
-            output_hash = sha256_json(_json_value(output_payload))
+            json_payload = _json_value(output_payload)
+            output_hash = self._blob_store.put_json(json_payload)
+            if output_hash != sha256_json(json_payload):
+                raise ValueError("tool result payload hash is inconsistent")
+            self._save_artifact_if_available(output_hash, "application/json")
+            if result.artifact_hash is not None and result.artifact_hash != output_hash:
+                raise ValueError("tool result cache artifact does not match its payload")
             self._session.add(
                 ToolCallRow(
                     id=_tool_call_id(run_id, result),
@@ -1420,6 +1758,8 @@ class ForecastRunRepository:
                     phase=result.request.phase.value,
                     input_hash=sha256_json(_json_value(result.request.model_dump(mode="json"))),
                     output_hash=output_hash,
+                    cached=result.cached,
+                    succeeded=result.succeeded,
                     error=result.error,
                     latency_ms=result.latency_ms,
                 )
@@ -1633,15 +1973,10 @@ class ForecastRunRepository:
     def _save_artifact_if_available(self, digest: str, content_type: str) -> None:
         if self._blob_store is None:
             return
-        if self._session.get(ArtifactRow, digest) is not None:
-            return
-        self._session.add(
-            ArtifactRow(
-                sha256=digest,
-                content_type=content_type,
-                byte_count=self._blob_store.byte_count(digest),
-                created_at=utc_now(),
-            )
+        ArtifactRepository(self._session, self._blob_store).register_blob(
+            digest,
+            content_type=content_type,
+            created_at=utc_now(),
         )
 
     def _save_aggregation(self, run_id: str, aggregation: AggregationResult) -> None:
@@ -1758,8 +2093,9 @@ class MarketSnapshotRepository:
 
 
 class OutcomeRepository:
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, blob_store: BlobStore | None = None) -> None:
         self._session = session
+        self._blob_store = blob_store
 
     def append_observation(
         self,
@@ -1839,10 +2175,7 @@ class OutcomeRepository:
         accepted_at: datetime,
     ) -> AcceptedOutcomeRecord:
         accepted_at_utc = _require_aware_utc("accepted_at", accepted_at)
-        row = self._observation_for_id(observation_id)
-        if row is None:
-            raise ValueError(f"unknown outcome observation: {observation_id}")
-        observation = _outcome_observation_record(row)
+        observation = self.verify_observation_evidence(observation_id)
         if observation.market_ticker != market_ticker:
             raise OutcomeConflictError(
                 f"observation {observation_id!r} belongs to "
@@ -1899,6 +2232,80 @@ class OutcomeRepository:
         self._session.add(outcome)
         self._session.flush()
         return _accepted_outcome_record(outcome)
+
+    def verify_observation_evidence(
+        self,
+        observation_id: str,
+    ) -> OutcomeObservationRecord:
+        row = self._observation_for_id(observation_id)
+        if row is None:
+            raise ValueError(f"unknown outcome observation: {observation_id}")
+        observation = _outcome_observation_record(row)
+        blob_store = self._blob_store
+        if blob_store is None:
+            raise OutcomeEvidenceIntegrityError(
+                "outcome acceptance requires a BlobStore evidence verifier"
+            )
+        artifact_hash = observation.payload_artifact_hash
+        if artifact_hash is None:
+            raise OutcomeEvidenceIntegrityError(
+                "outcome observation has no raw evidence artifact"
+            )
+        artifact = self._session.get(ArtifactRow, artifact_hash)
+        if artifact is None or artifact.content_type != "application/json":
+            raise OutcomeEvidenceIntegrityError(
+                "outcome observation has no registered JSON evidence artifact"
+            )
+        if (
+            observation.provider is None
+            or observation.endpoint_tier is None
+            or observation.fetch_status is None
+        ):
+            raise OutcomeEvidenceIntegrityError(
+                "outcome observation has incomplete provider provenance"
+            )
+        try:
+            raw_payload = blob_store.get_json(artifact_hash)
+            byte_count = blob_store.byte_count(artifact_hash)
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise OutcomeEvidenceIntegrityError(
+                "outcome observation raw evidence is missing or corrupt"
+            ) from exc
+        if artifact.byte_count != byte_count:
+            raise OutcomeEvidenceIntegrityError(
+                "outcome observation artifact metadata disagrees with its blob"
+            )
+        canonical = canonical_outcome_observation(
+            requested_ticker=observation.market_ticker,
+            provider=observation.provider,
+            endpoint_tier=observation.endpoint_tier,
+            attempted_at=observation.attempted_at,
+            fetched_at=observation.fetched_at,
+            http_status_code=observation.http_status,
+            fetch_status=observation.fetch_status,
+            raw_payload=raw_payload,
+        )
+        stored = (
+            observation.payload_ticker,
+            observation.provider_status,
+            observation.observed_outcome,
+            observation.provider_resolved_at,
+            observation.disposition,
+            observation.issue,
+        )
+        derived = (
+            canonical.payload_ticker,
+            canonical.provider_status,
+            canonical.outcome,
+            canonical.resolved_at,
+            canonical.disposition,
+            canonical.issue,
+        )
+        if stored != derived:
+            raise OutcomeEvidenceIntegrityError(
+                "persisted outcome columns disagree with raw evidence"
+            )
+        return observation
 
     def append_and_accept_outcome(
         self,
@@ -3533,6 +3940,17 @@ class InspectionRepository:
         )
         return tuple(self._run_summary_payload(run) for run in rows)
 
+    def count_market_runs(self, market_ticker: str) -> int:
+        count = self._session.scalar(
+            select(func.count(ForecastRunRow.id)).where(
+                or_(
+                    ForecastRunRow.market_ticker == market_ticker,
+                    ForecastRunRow.requested_market == market_ticker,
+                )
+            )
+        )
+        return int(count or 0)
+
     def market_exists(self, market_ticker: str) -> bool:
         if self._session.get(MarketRow, market_ticker) is not None:
             return True
@@ -4264,14 +4682,522 @@ def _policy_evaluation_from_row(row: PolicyEvaluationRow) -> PolicyDecisionEvalu
     )
 
 
+def _operation_projection_snapshot_payload(row: OperationRow) -> dict[str, JsonValue]:
+    return {
+        "action": _PROJECTION_SNAPSHOT_ACTION,
+        "projection": {
+            "kind": row.kind,
+            "idempotency_key": row.idempotency_key,
+            "request_hash": row.request_hash,
+            "result_hash": row.result_hash,
+            "status": row.status,
+            "run_id": row.run_id,
+            "current_stage": row.current_stage,
+            "created_at": utc_iso_or_none(row.created_at),
+            "started_at": utc_iso_or_none(row.started_at),
+            "completed_at": utc_iso_or_none(row.completed_at),
+            "cancel_requested_at": utc_iso_or_none(row.cancel_requested_at),
+            "error_type": row.error_type,
+            "error_message": row.error_message,
+            "acknowledged_at": utc_iso_or_none(row.acknowledged_at),
+            "retry_of_operation_id": row.retry_of_operation_id,
+            "retried_by_operation_id": None,
+        },
+    }
+
+
+def _derive_operation_projection(
+    operation_id: str,
+    rows: Sequence[OperationEventRow],
+) -> _OperationProjection:
+    snapshots = tuple(
+        (index, row)
+        for index, row in enumerate(rows)
+        if isinstance(row.payload, dict)
+        and row.payload.get("action") == _PROJECTION_SNAPSHOT_ACTION
+    )
+    if len(snapshots) != 1:
+        raise OperationStateError(
+            f"operation {operation_id!r} must have exactly one canonical projection snapshot"
+        )
+    snapshot_index, snapshot_event = snapshots[0]
+    projection = _projection_from_snapshot(operation_id, snapshot_event)
+    for event in rows[snapshot_index + 1 :]:
+        projection = _apply_projection_event(operation_id, projection, event)
+    return projection
+
+
+def _projection_from_snapshot(
+    operation_id: str,
+    event: OperationEventRow,
+) -> _OperationProjection:
+    if event.event_kind != OperationEventKind.STATUS.value:
+        raise OperationStateError(
+            f"operation {operation_id!r} projection snapshot is not a status event"
+        )
+    raw_projection = event.payload.get("projection")
+    if not isinstance(raw_projection, dict):
+        raise OperationStateError(
+            f"operation {operation_id!r} projection snapshot payload is invalid"
+        )
+    projection = cast(dict[str, object], raw_projection)
+    try:
+        kind = OperationKind(_projection_string(projection, "kind"))
+        status = OperationStatus(_projection_string(projection, "status"))
+    except ValueError as exc:
+        raise OperationStateError(
+            f"operation {operation_id!r} projection snapshot identity is invalid"
+        ) from exc
+    if event.operation_status != status.value:
+        raise OperationStateError(
+            f"operation {operation_id!r} projection snapshot status is inconsistent"
+        )
+    request_hash = _projection_hash(projection, "request_hash", required=True)
+    if request_hash is None:
+        raise OperationStateError(
+            f"operation {operation_id!r} projection snapshot request hash is invalid"
+        )
+    created_at = _projection_datetime(projection, "created_at", required=True)
+    if created_at is None:
+        raise OperationStateError(
+            f"operation {operation_id!r} projection snapshot creation time is invalid"
+        )
+    result = _OperationProjection(
+        kind=kind,
+        idempotency_key=_projection_string(projection, "idempotency_key"),
+        request_hash=request_hash,
+        result_hash=_projection_hash(projection, "result_hash"),
+        status=status,
+        run_id=_projection_optional_string(projection, "run_id"),
+        current_stage=_projection_optional_string(projection, "current_stage"),
+        created_at=created_at,
+        started_at=_projection_datetime(projection, "started_at"),
+        completed_at=_projection_datetime(projection, "completed_at"),
+        cancel_requested_at=_projection_datetime(projection, "cancel_requested_at"),
+        error_type=_projection_optional_string(projection, "error_type"),
+        error_message=_projection_optional_string(projection, "error_message"),
+        acknowledged_at=_projection_datetime(projection, "acknowledged_at"),
+        retry_of_operation_id=_projection_optional_string(
+            projection,
+            "retry_of_operation_id",
+        ),
+        retried_by_operation_id=_projection_optional_string(
+            projection,
+            "retried_by_operation_id",
+        ),
+    )
+    _validate_projection_shape(operation_id, result)
+    return result
+
+
+def _apply_projection_event(
+    operation_id: str,
+    projection: _OperationProjection,
+    event: OperationEventRow,
+) -> _OperationProjection:
+    try:
+        event_kind = OperationEventKind(event.event_kind)
+        event_status = (
+            OperationStatus(event.operation_status)
+            if event.operation_status is not None
+            else None
+        )
+    except ValueError as exc:
+        raise OperationStateError(
+            f"operation {operation_id!r} event {event.sequence} projection is invalid"
+        ) from exc
+    if event_status is None:
+        raise OperationStateError(
+            f"operation {operation_id!r} event {event.sequence} has no operation status"
+        )
+    if event_kind is OperationEventKind.STAGE:
+        if (
+            event_status is not projection.status
+            or not event.stage_name
+            or event.stage_status is None
+        ):
+            raise OperationStateError(
+                f"operation {operation_id!r} event {event.sequence} stage is inconsistent"
+            )
+        try:
+            StageStatus(event.stage_status)
+        except ValueError as exc:
+            raise OperationStateError(
+                f"operation {operation_id!r} event {event.sequence} stage status is invalid"
+            ) from exc
+        return replace(projection, current_stage=event.stage_name)
+
+    action = event.payload.get("action")
+    if action == _RUN_LINKED_ACTION:
+        run_id = event.payload.get("run_id")
+        if (
+            event_status is not projection.status
+            or projection.status
+            not in {OperationStatus.RUNNING, OperationStatus.CANCEL_REQUESTED}
+            or not isinstance(run_id, str)
+            or not run_id
+            or (projection.run_id is not None and projection.run_id != run_id)
+        ):
+            raise OperationStateError(
+                f"operation {operation_id!r} event {event.sequence} run link is invalid"
+            )
+        return replace(projection, run_id=run_id)
+    if action == _ACKNOWLEDGED_ACTION:
+        if (
+            event_status is not projection.status
+            or not projection.status.is_terminal
+            or projection.acknowledged_at is not None
+        ):
+            raise OperationStateError(
+                f"operation {operation_id!r} event {event.sequence} acknowledgement is invalid"
+            )
+        return replace(projection, acknowledged_at=_stored_utc(event.created_at))
+    if action == _RETRIED_ACTION:
+        retried_by = event.payload.get("retried_by_operation_id")
+        if (
+            event_status is not projection.status
+            or not projection.status.is_terminal
+            or not isinstance(retried_by, str)
+            or not retried_by
+            or projection.retried_by_operation_id is not None
+        ):
+            raise OperationStateError(
+                f"operation {operation_id!r} event {event.sequence} retry marker is invalid"
+            )
+        return replace(projection, retried_by_operation_id=retried_by)
+    if action == _INTEGRITY_QUARANTINE_ACTION:
+        return _apply_integrity_quarantine_event(operation_id, projection, event)
+    if action is not None:
+        raise OperationStateError(
+            f"operation {operation_id!r} event {event.sequence} action is unknown"
+        )
+    return _apply_lifecycle_event(operation_id, projection, event_status, event)
+
+
+def _apply_lifecycle_event(
+    operation_id: str,
+    projection: _OperationProjection,
+    next_status: OperationStatus,
+    event: OperationEventRow,
+) -> _OperationProjection:
+    allowed = {
+        OperationStatus.QUEUED: {
+            OperationStatus.RUNNING,
+            OperationStatus.CANCELLED,
+            OperationStatus.INTERRUPTED,
+        },
+        OperationStatus.RUNNING: {
+            OperationStatus.CANCEL_REQUESTED,
+            OperationStatus.SUCCEEDED,
+            OperationStatus.FAILED,
+            OperationStatus.CANCELLED,
+            OperationStatus.INTERRUPTED,
+        },
+        OperationStatus.CANCEL_REQUESTED: {
+            OperationStatus.FAILED,
+            OperationStatus.CANCELLED,
+            OperationStatus.INTERRUPTED,
+        },
+    }
+    if next_status not in allowed.get(projection.status, set()):
+        raise OperationStateError(
+            f"operation {operation_id!r} event {event.sequence} lifecycle transition is invalid"
+        )
+    timestamp = _stored_utc(event.created_at)
+    started_at = projection.started_at
+    completed_at = projection.completed_at
+    cancel_requested_at = projection.cancel_requested_at
+    error_type = projection.error_type
+    error_message = projection.error_message
+    result_hash = projection.result_hash
+    if next_status is OperationStatus.RUNNING:
+        started_at = timestamp
+    if next_status is OperationStatus.CANCEL_REQUESTED:
+        cancel_requested_at = timestamp
+    if next_status is OperationStatus.CANCELLED and projection.status is OperationStatus.QUEUED:
+        cancel_requested_at = timestamp
+    if next_status.is_terminal:
+        completed_at = timestamp
+        error_type = None
+        error_message = None
+        result_hash = None
+    if next_status in {
+        OperationStatus.SUCCEEDED,
+        OperationStatus.FAILED,
+        OperationStatus.CANCELLED,
+        OperationStatus.INTERRUPTED,
+    }:
+        result_hash = _event_result_hash(operation_id, event)
+    if next_status in {OperationStatus.FAILED, OperationStatus.INTERRUPTED}:
+        error_type, error_message = _event_error(operation_id, event)
+    result = replace(
+        projection,
+        status=next_status,
+        result_hash=result_hash,
+        started_at=started_at,
+        completed_at=completed_at,
+        cancel_requested_at=cancel_requested_at,
+        error_type=error_type,
+        error_message=error_message,
+    )
+    _validate_projection_shape(operation_id, result)
+    return result
+
+
+def _apply_integrity_quarantine_event(
+    operation_id: str,
+    projection: _OperationProjection,
+    event: OperationEventRow,
+) -> _OperationProjection:
+    error_type, error_message = _event_error(operation_id, event)
+    if (
+        event.operation_status != OperationStatus.FAILED.value
+        or error_type != _OPERATION_INTEGRITY_ERROR_TYPE
+    ):
+        raise OperationStateError(
+            f"operation {operation_id!r} event {event.sequence} quarantine is invalid"
+        )
+    return replace(
+        projection,
+        status=OperationStatus.FAILED,
+        completed_at=_stored_utc(event.created_at),
+        error_type=error_type,
+        error_message=error_message,
+    )
+
+
+def _event_error(operation_id: str, event: OperationEventRow) -> tuple[str, str]:
+    error_type = event.payload.get("error_type")
+    error_message = event.payload.get("error_message")
+    if (
+        not isinstance(error_type, str)
+        or not error_type
+        or not isinstance(error_message, str)
+        or not error_message
+    ):
+        raise OperationStateError(
+            f"operation {operation_id!r} event {event.sequence} error payload is invalid"
+        )
+    return error_type, error_message
+
+
+def _event_result_hash(operation_id: str, event: OperationEventRow) -> str | None:
+    if "result_hash" not in event.payload:
+        raise OperationStateError(
+            f"operation {operation_id!r} event {event.sequence} has no result hash"
+        )
+    result_hash = event.payload["result_hash"]
+    if result_hash is None:
+        return None
+    if not isinstance(result_hash, str) or not _is_sha256(result_hash):
+        raise OperationStateError(
+            f"operation {operation_id!r} event {event.sequence} result hash is invalid"
+        )
+    return result_hash
+
+
+def _validate_projection_shape(
+    operation_id: str,
+    projection: _OperationProjection,
+) -> None:
+    if projection.status is OperationStatus.QUEUED:
+        valid = (
+            projection.result_hash is None
+            and projection.started_at is None
+            and projection.completed_at is None
+            and projection.cancel_requested_at is None
+            and projection.acknowledged_at is None
+            and projection.error_type is None
+            and projection.error_message is None
+        )
+    elif projection.status is OperationStatus.RUNNING:
+        valid = (
+            projection.result_hash is None
+            and projection.started_at is not None
+            and projection.completed_at is None
+            and projection.cancel_requested_at is None
+            and projection.acknowledged_at is None
+            and projection.error_type is None
+            and projection.error_message is None
+        )
+    elif projection.status is OperationStatus.CANCEL_REQUESTED:
+        valid = (
+            projection.result_hash is None
+            and projection.started_at is not None
+            and projection.completed_at is None
+            and projection.cancel_requested_at is not None
+            and projection.acknowledged_at is None
+            and projection.error_type is None
+            and projection.error_message is None
+        )
+    else:
+        has_failure = projection.status in {
+            OperationStatus.FAILED,
+            OperationStatus.INTERRUPTED,
+        }
+        valid = (
+            projection.completed_at is not None
+            and (
+                projection.status
+                in {
+                    OperationStatus.SUCCEEDED,
+                    OperationStatus.FAILED,
+                    OperationStatus.CANCELLED,
+                    OperationStatus.INTERRUPTED,
+                }
+                or projection.result_hash is None
+            )
+            and ((projection.error_type is not None) == has_failure)
+            and ((projection.error_message is not None) == has_failure)
+        )
+    if not valid:
+        raise OperationStateError(
+            f"operation {operation_id!r} canonical projection lifecycle is invalid"
+        )
+
+
+def _projection_string(payload: Mapping[str, object], key: str) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"projection {key} must be a nonempty string")
+    return value
+
+
+def _projection_optional_string(
+    payload: Mapping[str, object],
+    key: str,
+) -> str | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise OperationStateError(f"projection {key} must be null or a nonempty string")
+    return value
+
+
+def _projection_hash(
+    payload: Mapping[str, object],
+    key: str,
+    *,
+    required: bool = False,
+) -> str | None:
+    value = payload.get(key)
+    if value is None and not required:
+        return None
+    if not isinstance(value, str) or not _is_sha256(value):
+        raise OperationStateError(f"projection {key} must be a SHA-256 hash")
+    return value
+
+
+def _is_sha256(value: str) -> bool:
+    return len(value) == 64 and all(
+        character in "0123456789abcdef" for character in value
+    )
+
+
+def _projection_datetime(
+    payload: Mapping[str, object],
+    key: str,
+    *,
+    required: bool = False,
+) -> datetime | None:
+    value = payload.get(key)
+    if value is None and not required:
+        return None
+    if not isinstance(value, str):
+        raise OperationStateError(f"projection {key} must be an ISO timestamp")
+    normalized = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise OperationStateError(f"projection {key} must be an ISO timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise OperationStateError(f"projection {key} must include a UTC offset")
+    return parsed.astimezone(UTC)
+
+
+def _operation_projection_issue(
+    row: OperationRow,
+    projection: _OperationProjection,
+) -> str | None:
+    try:
+        stored = _OperationProjection(
+            kind=OperationKind(row.kind),
+            idempotency_key=row.idempotency_key,
+            request_hash=row.request_hash,
+            result_hash=row.result_hash,
+            status=OperationStatus(row.status),
+            run_id=row.run_id,
+            current_stage=row.current_stage,
+            created_at=_stored_utc(row.created_at),
+            started_at=_optional_stored_utc(row.started_at),
+            completed_at=_optional_stored_utc(row.completed_at),
+            cancel_requested_at=_optional_stored_utc(row.cancel_requested_at),
+            error_type=row.error_type,
+            error_message=row.error_message,
+            acknowledged_at=_optional_stored_utc(row.acknowledged_at),
+            retry_of_operation_id=row.retry_of_operation_id,
+            retried_by_operation_id=projection.retried_by_operation_id,
+        )
+    except ValueError:
+        return _OPERATION_PROJECTION_INTEGRITY_ERROR_MESSAGE
+    return None if stored == projection else _OPERATION_PROJECTION_INTEGRITY_ERROR_MESSAGE
+
+
+def _projection_is_integrity_quarantined(projection: _OperationProjection) -> bool:
+    return (
+        projection.status is OperationStatus.FAILED
+        and projection.error_type == _OPERATION_INTEGRITY_ERROR_TYPE
+    )
+
+
+def _restore_operation_projection(
+    row: OperationRow,
+    projection: _OperationProjection,
+) -> None:
+    row.kind = projection.kind.value
+    row.idempotency_key = projection.idempotency_key
+    row.request_hash = projection.request_hash
+    row.result_hash = projection.result_hash
+    row.status = projection.status.value
+    row.run_id = projection.run_id
+    row.current_stage = projection.current_stage
+    row.created_at = projection.created_at
+    row.started_at = projection.started_at
+    row.completed_at = projection.completed_at
+    row.cancel_requested_at = projection.cancel_requested_at
+    row.error_type = projection.error_type
+    row.error_message = projection.error_message
+    row.acknowledged_at = projection.acknowledged_at
+    row.retry_of_operation_id = projection.retry_of_operation_id
+
+
 def _operation_record(row: OperationRow) -> OperationRecord:
+    request_hash_matches = _operation_request_hash_matches(row)
+    quarantined = (
+        row.status == OperationStatus.FAILED.value
+        and row.error_type == _OPERATION_INTEGRITY_ERROR_TYPE
+    )
+    integrity_issue = _operation_integrity_issue(row)
+    if integrity_issue is not None and not quarantined:
+        raise OperationStateError(
+            f"operation {row.id!r} failed its stored integrity check: {integrity_issue}"
+        )
     return OperationRecord(
         operation_id=row.id,
         kind=OperationKind(row.kind),
         status=OperationStatus(row.status),
         idempotency_key=row.idempotency_key,
-        request=_json_diagnostics(row.request_payload),
-        result=(_json_diagnostics(row.result_payload) if row.result_payload is not None else None),
+        request=(
+            _json_diagnostics(row.request_payload) if request_hash_matches else {}
+        ),
+        result=(
+            None
+            if quarantined
+            else _json_diagnostics(row.result_payload)
+            if row.result_payload is not None
+            else None
+        ),
         run_id=row.run_id,
         current_stage=row.current_stage,
         created_at=normalize_utc(row.created_at),
@@ -4283,6 +5209,71 @@ def _operation_record(row: OperationRow) -> OperationRecord:
         acknowledged_at=_optional_stored_utc(row.acknowledged_at),
         retry_of_operation_id=row.retry_of_operation_id,
     )
+
+
+def _operation_request_hash_matches(row: OperationRow) -> bool:
+    raw_payload: object = row.request_payload
+    if not isinstance(raw_payload, dict):
+        return False
+    payload = cast(dict[str, JsonValue], raw_payload)
+    return sha256_json(payload) == row.request_hash
+
+
+def _operation_result_hash_matches(row: OperationRow) -> bool:
+    if row.result_payload is None:
+        return row.result_hash is None
+    raw_payload: object = row.result_payload
+    if not isinstance(raw_payload, dict):
+        return False
+    payload = cast(dict[str, JsonValue], raw_payload)
+    return sha256_json(payload) == row.result_hash
+
+
+def _operation_integrity_issue(row: OperationRow) -> str | None:
+    if not _operation_request_hash_matches(row):
+        return _OPERATION_INTEGRITY_ERROR_MESSAGE
+    if not OperationStatus(row.status).is_terminal and (
+        row.result_payload is not None or row.result_hash is not None
+    ):
+        return _OPERATION_RESULT_INTEGRITY_ERROR_MESSAGE
+    if not _operation_result_hash_matches(row):
+        return _OPERATION_RESULT_INTEGRITY_ERROR_MESSAGE
+    return None
+
+
+def _verify_operation_event_chain(
+    operation_id: str,
+    rows: Sequence[OperationEventRow],
+) -> None:
+    previous_hash: str | None = None
+    expected_sequence = 1
+    for row in rows:
+        if row.operation_id != operation_id or row.sequence != expected_sequence:
+            raise OperationStateError(
+                f"operation {operation_id!r} event sequence failed its integrity check"
+            )
+        if not isinstance(row.payload, dict):
+            raise OperationStateError(
+                f"operation {operation_id!r} event {row.sequence} payload is invalid"
+            )
+        payload = cast(dict[str, JsonValue], row.payload)
+        expected_hash = build_operation_event_hash(
+            operation_id=row.operation_id,
+            sequence=row.sequence,
+            event_kind=row.event_kind,
+            operation_status=row.operation_status,
+            stage_name=row.stage_name,
+            stage_status=row.stage_status,
+            payload=payload,
+            created_at=row.created_at,
+            previous_hash=previous_hash,
+        )
+        if row.previous_hash != previous_hash or row.event_hash != expected_hash:
+            raise OperationStateError(
+                f"operation {operation_id!r} event {row.sequence} failed its integrity check"
+            )
+        previous_hash = row.event_hash
+        expected_sequence += 1
 
 
 def _operation_event_record(row: OperationEventRow) -> OperationEventRecord:
@@ -4297,6 +5288,8 @@ def _operation_event_record(row: OperationEventRow) -> OperationEventRecord:
         stage_status=StageStatus(row.stage_status) if row.stage_status is not None else None,
         payload=_json_diagnostics(row.payload),
         created_at=normalize_utc(row.created_at),
+        previous_hash=row.previous_hash,
+        event_hash=row.event_hash,
     )
 
 
@@ -4447,6 +5440,8 @@ def _tool_call_row_payload(row: ToolCallRow) -> dict[str, JsonValue]:
         "phase": row.phase,
         "input_hash": row.input_hash,
         "output_hash": row.output_hash,
+        "cached": row.cached,
+        "succeeded": row.succeeded,
         "error": row.error,
         "latency_ms": row.latency_ms,
     }
@@ -4465,6 +5460,7 @@ def _llm_call_row_payload(row: LLMCallRow) -> dict[str, JsonValue]:
         "input_tokens": row.input_tokens,
         "output_tokens": row.output_tokens,
         "retry_count": row.retry_count,
+        "provider_request_count": row.provider_request_count,
         "status": row.status,
         "error_type": row.error_type,
         "error_message": row.error_message,
@@ -5017,9 +6013,24 @@ def _verify_existing_evaluation_record(
 def _config_snapshot_row_payload(row: ConfigSnapshotRow) -> dict[str, JsonValue]:
     return {
         "hash": row.hash,
-        "payload": _json_value(row.payload),
+        "payload": _verified_config_snapshot_payload(row),
         "created_at": _iso_or_none(row.created_at),
     }
+
+
+def _verified_config_snapshot_payload(
+    row: ConfigSnapshotRow,
+) -> dict[str, JsonValue]:
+    if not isinstance(row.payload, dict):
+        raise ValueError(
+            f"config snapshot {row.hash!r} failed its stored integrity check"
+        )
+    payload = cast(dict[str, JsonValue], row.payload)
+    if build_config_hash(payload) != row.hash:
+        raise ValueError(
+            f"config snapshot {row.hash!r} failed its stored integrity check"
+        )
+    return payload
 
 
 def _iso_or_none(value: datetime | None) -> str | None:

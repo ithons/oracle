@@ -87,8 +87,13 @@ def test_api_v1_inspects_persisted_run_evaluations_and_outcome(
     assert market_response.status_code == 200
     assert market_response.json()["market_ticker"] == _MARKET_TICKER
     assert [row["id"] for row in market_response.json()["runs"]] == [run_id]
+    assert market_response.json()["total"] == 1
+    assert market_response.json()["limit"] == 100
+    assert market_response.json()["offset"] == 0
     assert empty_market_page.status_code == 200
     assert empty_market_page.json()["runs"] == []
+    assert empty_market_page.json()["total"] == 1
+    assert empty_market_page.json()["offset"] == 100
 
     assert run_response.status_code == 200
     run_payload = run_response.json()
@@ -153,7 +158,7 @@ def test_api_does_not_create_or_migrate_a_missing_database(
         response = client.get("/api/v1/health")
 
     assert response.status_code == 503
-    assert "uv run oracle init-db" in response.json()["detail"]
+    assert "oracle init-db" in response.json()["detail"]
     assert not database_path.exists()
 
 
@@ -238,6 +243,7 @@ async def _persist_run(
                 "ticker": _MARKET_TICKER,
                 "status": "finalized",
                 "result": "no",
+                "settlement_ts": (fetched_at - timedelta(days=1)).isoformat(),
             }
         }
         blob_store = BlobStore(tmp_path / "blobs")
@@ -253,7 +259,7 @@ async def _persist_run(
             content_type="application/json",
             created_at=fetched_at,
         )
-        outcome_repository = OutcomeRepository(session)
+        outcome_repository = OutcomeRepository(session, blob_store)
         observation = outcome_repository.append_observation(
             OutcomeObservationInput(
                 observation_id="api-outcome-observation",

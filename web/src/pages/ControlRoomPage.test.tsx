@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -7,20 +7,20 @@ import { RouterProvider } from "../utils/router";
 import { ControlRoomPage } from "./ControlRoomPage";
 
 const CONFIRMATION =
-  "This run calls live Gemini and may use up to 14 Firecrawl credits before cache hits.";
+  "Authorize this request and credit envelope: up to 26 Gemini logical calls, 28 provider HTTP attempts, and 14 Firecrawl credits.";
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
 describe("ControlRoomPage", () => {
-  it("shows the complete preflight and submits its normalized market", async () => {
+  it("shows the complete preflight and submits its exact authorization", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.endsWith("/system/readiness")) {
         return jsonResponse(readinessResponse("degraded"));
       }
-      if (url.endsWith("/operations")) {
+      if (url.includes("/operations?")) {
         return jsonResponse({ operations: [] });
       }
       if (url.endsWith("/forecasts/preflight") && init?.method === "POST") {
@@ -46,7 +46,6 @@ describe("ControlRoomPage", () => {
       return new Response(null, { status: 404 });
     });
     vi.stubGlobal("fetch", fetchMock);
-
     render(
       <RouterProvider>
         <ControlRoomPage />
@@ -56,7 +55,7 @@ describe("ControlRoomPage", () => {
     const start = await screen.findByRole("button", { name: "Start forecast" });
     const preflightButton = screen.getByRole("button", { name: "Run preflight" });
     const pendingConfirmation = screen.getByRole("checkbox", {
-      name: "Run preflight to reveal the live provider cost ceiling.",
+      name: "Run preflight to reveal the request and credit envelope.",
     });
     expect(start).toBeDisabled();
     expect(pendingConfirmation).toBeDisabled();
@@ -77,6 +76,21 @@ describe("ControlRoomPage", () => {
     expect(screen.getByText("The source may revise preliminary values.")).toBeVisible();
     expect(screen.getByText("Gemini 3.6 Flash")).toBeVisible();
     expect(screen.getByText("High thinking")).toBeVisible();
+    const envelope = screen.getByRole("heading", { name: "Execution envelope" }).parentElement;
+    expect(envelope).not.toBeNull();
+    expect(within(envelope as HTMLElement).getByText("Agents").parentElement).toHaveTextContent("2");
+    expect(within(envelope as HTMLElement).getByText("Gemini logical calls").parentElement)
+      .toHaveTextContent("26");
+    expect(within(envelope as HTMLElement).getByText("Provider HTTP attempts").parentElement)
+      .toHaveTextContent("28");
+    expect(within(envelope as HTMLElement).getByText("Config fingerprint").parentElement)
+      .toHaveTextContent("a".repeat(64));
+    expect(within(envelope as HTMLElement).getByText("Agent roster fingerprint").parentElement)
+      .toHaveTextContent("d".repeat(64));
+    expect(within(envelope as HTMLElement).getByText("Authorization fingerprint").parentElement)
+      .toHaveTextContent("b".repeat(64));
+    expect(within(envelope as HTMLElement).getByText("Preflight hash").parentElement)
+      .toHaveTextContent("c".repeat(64));
     expect(screen.getByText("4 requests")).toBeVisible();
     expect(screen.getByText("6 requests")).toBeVisible();
     expect(screen.getByText("14 credits")).toBeVisible();
@@ -100,14 +114,70 @@ describe("ControlRoomPage", () => {
       expect(startCall).toBeDefined();
       const [, startRequest] = startCall ?? [];
       const body: unknown = JSON.parse(String(startRequest?.body));
-      expect(body).toMatchObject({
-        market: "KXTEST-26DEC31-T1",
+      expect(body).toEqual({
+        market: "kx-test-url",
+        config_fingerprint: "a".repeat(64),
+        authorization_fingerprint: "b".repeat(64),
+        preflight_hash: "c".repeat(64),
+        idempotency_key: expect.stringMatching(/^oracle-[0-9a-f]{64}$/),
         confirm_live_cost: true,
       });
-      expect(body).not.toHaveProperty("mode");
       expect(new Headers(startRequest?.headers).get("X-CSRF-Token")).toBe("csrf-test");
     });
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/markets/parse"))).toBe(false);
+  });
+
+  it("resends the exact forecast request after an ambiguous failure", async () => {
+    let startAttempt = 0;
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/system/readiness")) {
+        return jsonResponse(readinessResponse("degraded"));
+      }
+      if (url.includes("/operations?")) {
+        return jsonResponse({ operations: [] });
+      }
+      if (url.endsWith("/forecasts/preflight") && init?.method === "POST") {
+        return jsonResponse(preflightResponse());
+      }
+      if (url.endsWith("/forecasts") && init?.method === "POST") {
+        startAttempt += 1;
+        return startAttempt === 1
+          ? new Response(JSON.stringify({ detail: "The gateway response was lost." }), {
+              status: 503,
+              headers: { "Content-Type": "application/json" },
+            })
+          : jsonResponse({ operation: { run_id: null } });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <RouterProvider>
+        <ControlRoomPage />
+      </RouterProvider>,
+    );
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Kalshi ticker or URL"), "kx-test-url");
+    const preflightButton = await screen.findByRole("button", { name: "Run preflight" });
+    await waitFor(() => expect(preflightButton).toBeEnabled());
+    await user.click(preflightButton);
+    await user.click(await screen.findByRole("checkbox", { name: CONFIRMATION }));
+    const start = screen.getByRole("button", { name: "Start forecast" });
+    await user.click(start);
+    expect(await screen.findByRole("alert")).toHaveTextContent("gateway response was lost");
+    await user.click(start);
+
+    await waitFor(() => {
+      const startCalls = fetchMock.mock.calls.filter(([input]) =>
+        String(input).endsWith("/forecasts"),
+      );
+      expect(startCalls).toHaveLength(2);
+      expect(startCalls[0]?.[1]?.body).toBe(startCalls[1]?.[1]?.body);
+      expect(JSON.parse(String(startCalls[0]?.[1]?.body)).idempotency_key).toMatch(
+        /^oracle-[0-9a-f]{64}$/,
+      );
+    });
   });
 
   it("shows preflight blockers and keeps live controls disabled", async () => {
@@ -119,7 +189,7 @@ describe("ControlRoomPage", () => {
         if (url.endsWith("/system/readiness")) {
           return jsonResponse(readinessResponse("blocked"));
         }
-        if (url.endsWith("/operations")) {
+        if (url.includes("/operations?")) {
           return jsonResponse({
             operations: [
               {
@@ -164,7 +234,7 @@ describe("ControlRoomPage", () => {
     expect(await screen.findByText("Vertex AI project is not configured.")).toBeVisible();
     expect(screen.getByRole("checkbox", { name: CONFIRMATION })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Start forecast" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Request cancel" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Request cancel" })).toBeEnabled();
   });
 
   it("ignores a stale preflight response after the market changes", async () => {
@@ -175,7 +245,7 @@ describe("ControlRoomPage", () => {
       if (url.endsWith("/system/readiness")) {
         return Promise.resolve(jsonResponse(readinessResponse("degraded")));
       }
-      if (url.endsWith("/operations")) {
+      if (url.includes("/operations?")) {
         return Promise.resolve(jsonResponse({ operations: [] }));
       }
       if (url.endsWith("/forecasts/preflight") && init?.method === "POST") {
@@ -236,7 +306,7 @@ describe("ControlRoomPage", () => {
         if (url.endsWith("/system/readiness")) {
           return jsonResponse(readinessResponse("degraded"));
         }
-        if (url.endsWith("/operations")) {
+        if (url.includes("/operations?")) {
           return jsonResponse({ operations: [] });
         }
         if (url.endsWith("/forecasts/preflight") && init?.method === "POST") {
@@ -290,22 +360,38 @@ function preflightResponse(
   return {
     requested_market: "kx-test-url",
     market_ticker: "KXTEST-26DEC31-T1",
+    event_ticker: "KXTEST-26DEC31",
     title: "Official condition market",
     proposition: "Will the official condition be met by December 31, 2026?",
     resolution_criteria: "Resolves Yes only if the official condition is met.",
     settlement_sources: ["Official publication"],
     close_time: "2026-12-31T23:00:00Z",
     expected_expiration_time: "2027-01-01T00:00:00Z",
+    category: "Economics",
+    domain_tags: ["economics"],
+    sibling_markets: [],
     ambiguity_notes: ["The source may revise preliminary values."],
     execution_mode: "live",
+    config_fingerprint: "a".repeat(64),
+    authorization_fingerprint: "b".repeat(64),
+    provider: "vertex",
     model: "gemini-3.6-flash",
     thinking_level: "high",
+    agent_count: 2,
+    agent_roster_fingerprint: "d".repeat(64),
+    max_retries: 1,
+    gemini_call_ceiling: 26,
+    gemini_provider_request_ceiling: 28,
     ready: true,
     blockers: [],
     firecrawl_search_request_ceiling: 4,
     firecrawl_scrape_request_ceiling: 6,
     firecrawl_credit_ceiling: 14,
+    uses_live_gemini: true,
+    uses_firecrawl: true,
+    uses_network: true,
     confirmation_text: CONFIRMATION,
+    preflight_hash: "c".repeat(64),
     ...overrides,
   };
 }

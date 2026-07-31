@@ -14,9 +14,11 @@ from oracle.core.types import JsonValue, OracleModel, StageStatus
 from oracle.evaluation.outcome_observations import (
     OutcomeDisposition,
     OutcomeEndpointTier,
+    OutcomeEvidenceIntegrityError,
     OutcomeFetchStatus,
     OutcomeObservationProvider,
     OutcomeObservationResult,
+    validate_outcome_evidence,
 )
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.repositories import (
@@ -201,7 +203,7 @@ class OutcomeSyncService:
 
     def _select_work(self, limit: int) -> tuple[_SelectedWork, ...]:
         with session_scope(self._session_factory) as session:
-            repository = OutcomeRepository(session)
+            repository = OutcomeRepository(session, self._blob_store)
             pending = repository.list_pending_acceptance_observations(limit=limit)
             debt = repository.list_evaluation_debt_markets(limit=limit)
             candidates = repository.list_sync_candidates(limit=limit)
@@ -390,34 +392,35 @@ class OutcomeSyncService:
         operation_id: str,
         observation: OutcomeObservationResult,
     ) -> OutcomeObservationRecord:
+        canonical = validate_outcome_evidence(observation)
         artifact_hash: str | None = None
-        if observation.fetch_status is not OutcomeFetchStatus.FETCH_ERROR:
-            artifact_hash = self._blob_store.put_json(observation.raw_payload)
+        if canonical.fetch_status is not OutcomeFetchStatus.FETCH_ERROR:
+            artifact_hash = self._blob_store.put_json(canonical.raw_payload)
 
         observation_input = OutcomeObservationInput(
-            observation_id=_observation_id(operation_id, observation.requested_ticker),
+            observation_id=_observation_id(operation_id, canonical.requested_ticker),
             operation_id=operation_id,
-            market_ticker=observation.requested_ticker,
-            payload_ticker=observation.payload_ticker,
-            provider=observation.provider,
-            endpoint_tier=observation.endpoint_tier,
-            attempted_at=observation.attempted_at,
-            fetched_at=observation.fetched_at,
-            http_status=observation.http_status_code,
-            fetch_status=observation.fetch_status,
-            provider_status=observation.provider_status,
-            observed_outcome=observation.outcome,
-            provider_resolved_at=_aware_or_none(observation.resolved_at),
+            market_ticker=canonical.requested_ticker,
+            payload_ticker=canonical.payload_ticker,
+            provider=canonical.provider,
+            endpoint_tier=canonical.endpoint_tier,
+            attempted_at=canonical.attempted_at,
+            fetched_at=canonical.fetched_at,
+            http_status=canonical.http_status_code,
+            fetch_status=canonical.fetch_status,
+            provider_status=canonical.provider_status,
+            observed_outcome=canonical.outcome,
+            provider_resolved_at=_aware_or_none(canonical.resolved_at),
             payload_artifact_hash=artifact_hash,
-            disposition=observation.disposition,
-            issue=observation.issue,
+            disposition=canonical.disposition,
+            issue=canonical.issue,
         )
         with session_scope(self._session_factory) as session:
             if artifact_hash is not None:
                 ArtifactRepository(session, self._blob_store).register_blob(
                     artifact_hash,
                     content_type="application/json",
-                    created_at=observation.fetched_at or observation.attempted_at,
+                    created_at=canonical.fetched_at or canonical.attempted_at,
                 )
             return OutcomeRepository(session).append_observation(observation_input)
 
@@ -427,29 +430,53 @@ class OutcomeSyncService:
     ) -> tuple[int, int, int]:
         with session_scope(self._session_factory) as session:
             evaluated_at = self._clock()
-            repository = OutcomeRepository(session)
+            repository = OutcomeRepository(session, self._blob_store)
+            current = repository.get_observation(observation.observation_id)
+            if current is None:
+                raise OutcomeEvidenceIntegrityError(
+                    f"outcome observation {observation.observation_id!r} no longer exists"
+                )
+            if current.market_ticker != observation.market_ticker:
+                raise OutcomeEvidenceIntegrityError(
+                    "selected outcome observation changed markets before acceptance"
+                )
+            repository.verify_observation_evidence(current.observation_id)
             repository.accept_outcome(
-                observation.observation_id,
-                market_ticker=observation.market_ticker,
+                current.observation_id,
+                market_ticker=current.market_ticker,
                 accepted_at=evaluated_at,
             )
             return _evaluate_market(
                 session,
-                observation.market_ticker,
+                current.market_ticker,
                 evaluated_at=evaluated_at,
             )
 
     def _evaluate_accepted_market(self, market_ticker: str) -> tuple[int, int, int]:
         with session_scope(self._session_factory) as session:
-            repository = OutcomeRepository(session)
-            if repository.get_accepted_outcome(market_ticker) is None:
+            repository = OutcomeRepository(session, self._blob_store)
+            accepted = repository.get_accepted_outcome(market_ticker)
+            if accepted is None:
                 raise ValueError(f"market {market_ticker!r} has no accepted outcome")
+            observation = repository.get_observation(accepted.accepted_observation_id)
+            if observation is None:
+                raise OutcomeEvidenceIntegrityError(
+                    "accepted outcome refers to a missing observation"
+                )
+            repository.verify_observation_evidence(observation.observation_id)
+            if (
+                observation.market_ticker != accepted.market_ticker
+                or observation.observed_outcome != accepted.outcome
+                or observation.provider_resolved_at != accepted.resolved_at
+            ):
+                raise OutcomeEvidenceIntegrityError(
+                    "accepted outcome disagrees with its verified observation"
+                )
             return _evaluate_market(
                 session,
                 market_ticker,
                 evaluated_at=self._clock(),
             )
-
 
 def _evaluate_market(
     session: Session,

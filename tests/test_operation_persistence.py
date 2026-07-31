@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import DatabaseError
 from sqlalchemy.orm import Session, sessionmaker
 
+from oracle.core.hashing import sha256_json
 from oracle.core.types import (
     ForecastPhase,
     JsonValue,
@@ -20,19 +23,22 @@ from oracle.evaluation.outcome_observations import (
     OutcomeProvider,
 )
 from oracle.evidence.schemas import ResearchTaskStatus
+from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.models import (
     AggregationRow,
-    ArtifactRow,
     ForecastRunRow,
     MarketRow,
     OperationEventKind,
+    OperationEventRow,
     OperationKind,
+    OperationRow,
     OperationStatus,
     OutcomeRow,
     RecommendationRow,
     ResearchTaskRow,
 )
 from oracle.persistence.repositories import (
+    ArtifactRepository,
     ForecastRunRepository,
     InspectionRepository,
     OperationRepository,
@@ -121,6 +127,603 @@ def test_operation_submission_is_idempotent_and_events_are_sequenced() -> None:
             )
 
 
+def test_operation_events_are_hash_chained_and_append_only() -> None:
+    factory = _session_factory()
+    created_at = datetime(2026, 1, 2, tzinfo=UTC)
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="event-chain",
+            kind=OperationKind.REPLAY,
+            idempotency_key="event-chain-key",
+            request={"catalog_id": "dataset"},
+            created_at=created_at,
+        )
+        repository.claim_next(started_at=created_at + timedelta(seconds=1))
+        events = repository.list_events("event-chain")
+
+    assert len(events) == 2
+    assert events[0].previous_hash is None
+    assert events[1].previous_hash == events[0].event_hash
+    assert all(len(event.event_hash) == 64 for event in events)
+
+    with factory() as session:
+        first = session.get(OperationEventRow, ("event-chain", 1))
+        assert first is not None
+        first.payload = {"tampered": True}
+        with pytest.raises(DatabaseError, match="append-only"):
+            session.flush()
+        session.rollback()
+
+    with factory() as session:
+        first = session.get(OperationEventRow, ("event-chain", 1))
+        assert first is not None
+        session.delete(first)
+        with pytest.raises(DatabaseError, match="append-only"):
+            session.flush()
+        session.rollback()
+
+
+def test_operation_event_reads_reject_an_invalid_chain_extension() -> None:
+    factory = _session_factory()
+    created_at = datetime(2026, 1, 2, tzinfo=UTC)
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="invalid-event-chain",
+            kind=OperationKind.REPLAY,
+            idempotency_key="invalid-event-chain-key",
+            request={"catalog_id": "dataset"},
+            created_at=created_at,
+        )
+        first = repository.list_events("invalid-event-chain")[0]
+        session.add(
+            OperationEventRow(
+                operation_id="invalid-event-chain",
+                sequence=2,
+                event_kind=OperationEventKind.STATUS.value,
+                operation_status=OperationStatus.RUNNING.value,
+                stage_name=None,
+                stage_status=None,
+                payload={},
+                created_at=created_at + timedelta(seconds=1),
+                previous_hash=first.event_hash,
+                event_hash="0" * 64,
+            )
+        )
+        session.flush()
+
+        with pytest.raises(OperationStateError, match="event 2 failed"):
+            repository.list_events("invalid-event-chain")
+
+
+def test_claim_terminalizes_a_tampered_request_before_selecting_valid_work() -> None:
+    factory = _session_factory()
+    created_at = datetime(2026, 1, 2, tzinfo=UTC)
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="tampered-operation",
+            kind=OperationKind.FORECAST,
+            idempotency_key="tampered-operation-key",
+            request={"market": "KXORIGINAL"},
+            created_at=created_at,
+        )
+        repository.submit(
+            operation_id="valid-operation",
+            kind=OperationKind.REPLAY,
+            idempotency_key="valid-operation-key",
+            request={"catalog_id": "example"},
+            created_at=created_at + timedelta(seconds=1),
+        )
+        row = session.get(OperationRow, "tampered-operation")
+        assert row is not None
+        row.request_payload = {"market": "KXTAMPERED"}
+
+        with pytest.raises(OperationStateError, match="stored integrity check"):
+            repository.get("tampered-operation")
+        claimed = repository.claim_next(started_at=created_at + timedelta(seconds=2))
+        failed = repository.get("tampered-operation")
+        with pytest.raises(OperationStateError, match="cannot be retried"):
+            repository.retry_terminal(
+                "tampered-operation",
+                new_operation_id="laundered-operation",
+                idempotency_key="laundered-operation-key",
+                request={"market": "KXCLEAN"},
+            )
+
+    assert claimed is not None
+    assert claimed.operation_id == "valid-operation"
+    assert claimed.status is OperationStatus.RUNNING
+    assert failed is not None
+    assert failed.status is OperationStatus.FAILED
+    assert failed.error_type == "OperationIntegrityError"
+    assert failed.request == {}
+    assert failed.error_message == (
+        "Stored operation request failed its integrity check and was not executed."
+    )
+
+
+def test_claim_quarantines_result_state_on_nonterminal_operations() -> None:
+    factory = _session_factory()
+    created_at = datetime(2026, 1, 2, tzinfo=UTC)
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="poisoned-running",
+            kind=OperationKind.REPLAY,
+            idempotency_key="poisoned-running-key",
+            request={"catalog_id": "first"},
+            created_at=created_at,
+        )
+        running = repository.claim_next(started_at=created_at + timedelta(seconds=1))
+        assert running is not None
+        repository.submit(
+            operation_id="valid-after-poison",
+            kind=OperationKind.REPLAY,
+            idempotency_key="valid-after-poison-key",
+            request={"catalog_id": "second"},
+            created_at=created_at + timedelta(seconds=2),
+        )
+        running_row = session.get(OperationRow, "poisoned-running")
+        assert running_row is not None
+        running_row.result_payload = {"untrusted": True}
+        running_row.result_hash = sha256_json({"untrusted": True})
+
+        claimed = repository.claim_next(started_at=created_at + timedelta(seconds=3))
+        poisoned = repository.get("poisoned-running")
+
+    assert claimed is not None
+    assert claimed.operation_id == "valid-after-poison"
+    assert poisoned is not None
+    assert poisoned.status is OperationStatus.FAILED
+    assert poisoned.error_type == "OperationIntegrityError"
+    assert poisoned.result is None
+
+
+def test_reconcile_quarantines_nonterminal_result_payloads() -> None:
+    factory = _session_factory()
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="poisoned-at-restart",
+            kind=OperationKind.REPLAY,
+            idempotency_key="poisoned-at-restart-key",
+            request={"catalog_id": "dataset"},
+        )
+        row = session.get(OperationRow, "poisoned-at-restart")
+        assert row is not None
+        row.result_payload = {"forged": "receipt"}
+        row.result_hash = "f" * 64
+
+        reconciled = repository.reconcile_interrupted()
+        stored = repository.get("poisoned-at-restart")
+
+    assert len(reconciled) == 1
+    assert reconciled[0].status is OperationStatus.FAILED
+    assert reconciled[0].result is None
+    assert stored is not None
+    assert stored.error_type == "OperationIntegrityError"
+
+
+def test_restart_reconciliation_quarantines_a_tampered_request() -> None:
+    factory = _session_factory()
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="tampered-at-restart",
+            kind=OperationKind.REPLAY,
+            idempotency_key="tampered-at-restart-key",
+            request={"catalog_id": "original"},
+        )
+        row = session.get(OperationRow, "tampered-at-restart")
+        assert row is not None
+        row.request_payload = {"catalog_id": "substituted"}
+        reconciled = repository.reconcile_interrupted()
+        stored = repository.get("tampered-at-restart")
+
+    assert len(reconciled) == 1
+    assert reconciled[0].status is OperationStatus.FAILED
+    assert reconciled[0].error_type == "OperationIntegrityError"
+    assert stored is not None
+    assert stored.status is OperationStatus.FAILED
+
+
+def test_operation_repository_rejects_a_tampered_terminal_result() -> None:
+    factory = _session_factory()
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="tampered-result",
+            kind=OperationKind.REPLAY,
+            idempotency_key="tampered-result-key",
+            request={"catalog_id": "dataset"},
+        )
+        repository.claim_next()
+        repository.mark_succeeded(
+            "tampered-result",
+            result={"scored_records": 1},
+        )
+        row = session.get(OperationRow, "tampered-result")
+        assert row is not None
+        row.result_payload = {"scored_records": 999_999}
+
+        with pytest.raises(OperationStateError, match="result failed"):
+            repository.get("tampered-result")
+
+
+def test_restart_quarantines_terminal_corruption_without_poisoning_history() -> None:
+    factory = _session_factory()
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="tampered-terminal-history",
+            kind=OperationKind.REPLAY,
+            idempotency_key="tampered-terminal-history-key",
+            request={"catalog_id": "dataset"},
+        )
+        repository.claim_next()
+        repository.mark_succeeded(
+            "tampered-terminal-history",
+            result={"scored_records": 1},
+        )
+        row = session.get(OperationRow, "tampered-terminal-history")
+        assert row is not None
+        row.result_payload = {"scored_records": 999_999}
+
+        reconciled = repository.reconcile_interrupted()
+        stored = repository.get("tampered-terminal-history")
+        history = repository.list_operations()
+
+    assert len(reconciled) == 1
+    assert stored is not None
+    assert stored.status is OperationStatus.FAILED
+    assert stored.error_type == "OperationIntegrityError"
+    assert stored.result is None
+    assert history == (stored,)
+
+
+@pytest.mark.parametrize(
+    "projection_field",
+    (
+        "kind",
+        "idempotency_key",
+        "request_hash",
+        "result_hash",
+        "status",
+        "run_id",
+        "current_stage",
+        "created_at",
+        "started_at",
+        "completed_at",
+        "cancel_requested_at",
+        "error_type",
+        "error_message",
+        "acknowledged_at",
+        "retry_of_operation_id",
+    ),
+)
+def test_operation_reads_reject_projection_drift(projection_field: str) -> None:
+    factory = _session_factory()
+    created_at = datetime(2026, 1, 2, tzinfo=UTC)
+
+    with session_scope(factory) as session:
+        ForecastRunRepository(session).start_run(
+            run_id="projection-run",
+            requested_market="KXTEST",
+            config_hash="c" * 64,
+            started_at=created_at,
+        )
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="projection-source",
+            kind=OperationKind.FORECAST,
+            idempotency_key="projection-source-key",
+            request={"market": "KXTEST"},
+            created_at=created_at,
+        )
+        repository.claim_next(started_at=created_at + timedelta(seconds=1))
+        repository.mark_failed(
+            "projection-source",
+            error_type="SourceFailure",
+            error_message="retry this attempt",
+            failed_at=created_at + timedelta(seconds=2),
+        )
+        repository.retry_terminal(
+            "projection-source",
+            new_operation_id="projection-target",
+            idempotency_key="projection-target-key",
+            created_at=created_at + timedelta(seconds=3),
+        )
+        repository.claim_next(started_at=created_at + timedelta(seconds=4))
+        repository.link_run(
+            "projection-target",
+            "projection-run",
+            linked_at=created_at + timedelta(seconds=5),
+        )
+        repository.record_stage(
+            "projection-target",
+            stage_name="research",
+            status=StageStatus.COMPLETED,
+            created_at=created_at + timedelta(seconds=6),
+        )
+        repository.request_cancellation(
+            "projection-target",
+            requested_at=created_at + timedelta(seconds=7),
+        )
+        repository.mark_failed(
+            "projection-target",
+            error_type="ProviderFailure",
+            error_message="provider receipt was incomplete",
+            result={"provider_calls": 2},
+            failed_at=created_at + timedelta(seconds=8),
+        )
+        repository.acknowledge_terminal(
+            "projection-target",
+            acknowledged_at=created_at + timedelta(seconds=9),
+        )
+
+        row = session.get(OperationRow, "projection-target")
+        assert row is not None
+        if projection_field == "kind":
+            row.kind = OperationKind.REPLAY.value
+        elif projection_field == "idempotency_key":
+            row.idempotency_key = "forged-idempotency-key"
+        elif projection_field == "request_hash":
+            row.request_payload = {"market": "KXFORGED"}
+            row.request_hash = sha256_json({"market": "KXFORGED"})
+        elif projection_field == "result_hash":
+            row.result_payload = {"provider_calls": 999}
+            row.result_hash = sha256_json({"provider_calls": 999})
+        elif projection_field == "status":
+            row.status = OperationStatus.SUCCEEDED.value
+        elif projection_field == "run_id":
+            row.run_id = None
+        elif projection_field == "current_stage":
+            row.current_stage = "forged_stage"
+        elif projection_field == "created_at":
+            row.created_at += timedelta(days=1)
+        elif projection_field == "started_at":
+            assert row.started_at is not None
+            row.started_at += timedelta(days=1)
+        elif projection_field == "completed_at":
+            assert row.completed_at is not None
+            row.completed_at += timedelta(days=1)
+        elif projection_field == "cancel_requested_at":
+            assert row.cancel_requested_at is not None
+            row.cancel_requested_at += timedelta(days=1)
+        elif projection_field == "error_type":
+            row.error_type = "ForgedFailure"
+        elif projection_field == "error_message":
+            row.error_message = "forged failure details"
+        elif projection_field == "acknowledged_at":
+            assert row.acknowledged_at is not None
+            row.acknowledged_at += timedelta(days=1)
+        elif projection_field == "retry_of_operation_id":
+            row.retry_of_operation_id = None
+        else:
+            raise AssertionError(f"unhandled projection field: {projection_field}")
+
+        with pytest.raises(OperationStateError, match="projection disagrees"):
+            repository.get("projection-target")
+
+
+def test_restart_quarantines_a_forged_terminal_projection() -> None:
+    factory = _session_factory()
+    created_at = datetime(2026, 1, 2, tzinfo=UTC)
+    restarted_at = created_at + timedelta(minutes=1)
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="forged-terminal",
+            kind=OperationKind.REPLAY,
+            idempotency_key="forged-terminal-key",
+            request={"catalog_id": "dataset"},
+            created_at=created_at,
+        )
+        original_event = repository.list_events("forged-terminal")[0]
+        row = session.get(OperationRow, "forged-terminal")
+        assert row is not None
+        row.status = OperationStatus.SUCCEEDED.value
+        row.completed_at = created_at + timedelta(seconds=1)
+
+        reconciled = repository.reconcile_interrupted(interrupted_at=restarted_at)
+        stored = repository.get("forged-terminal")
+        events = repository.list_events("forged-terminal")
+
+    assert [operation.operation_id for operation in reconciled] == ["forged-terminal"]
+    assert stored is not None
+    assert stored.status is OperationStatus.FAILED
+    assert stored.error_type == "OperationIntegrityError"
+    assert stored.completed_at == restarted_at
+    assert events[0] == original_event
+    assert events[-1].previous_hash == original_event.event_hash
+    assert events[-1].payload["action"] == "integrity_quarantine"
+
+
+def test_claim_quarantines_forged_terminal_rows_before_selecting_work() -> None:
+    factory = _session_factory()
+    created_at = datetime(2026, 1, 2, tzinfo=UTC)
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="hidden-forgery",
+            kind=OperationKind.REPLAY,
+            idempotency_key="hidden-forgery-key",
+            request={"catalog_id": "forged"},
+            created_at=created_at,
+        )
+        repository.submit(
+            operation_id="claimable-work",
+            kind=OperationKind.REPLAY,
+            idempotency_key="claimable-work-key",
+            request={"catalog_id": "valid"},
+            created_at=created_at + timedelta(seconds=1),
+        )
+        row = session.get(OperationRow, "hidden-forgery")
+        assert row is not None
+        row.status = OperationStatus.SUCCEEDED.value
+        row.completed_at = created_at + timedelta(milliseconds=500)
+
+        claimed = repository.claim_next(started_at=created_at + timedelta(seconds=2))
+        quarantined = repository.get("hidden-forgery")
+
+    assert claimed is not None
+    assert claimed.operation_id == "claimable-work"
+    assert quarantined is not None
+    assert quarantined.status is OperationStatus.FAILED
+    assert quarantined.error_type == "OperationIntegrityError"
+
+
+def test_run_linkage_is_event_bound_and_cannot_be_added_after_completion() -> None:
+    factory = _session_factory()
+    created_at = datetime(2026, 1, 2, tzinfo=UTC)
+
+    with session_scope(factory) as session:
+        run_repository = ForecastRunRepository(session)
+        run_repository.start_run(
+            run_id="linked-run",
+            requested_market="KXTEST",
+            config_hash="c" * 64,
+            started_at=created_at,
+        )
+        run_repository.start_run(
+            run_id="late-run",
+            requested_market="KXLATE",
+            config_hash="d" * 64,
+            started_at=created_at,
+        )
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="linked-operation",
+            kind=OperationKind.FORECAST,
+            idempotency_key="linked-operation-key",
+            request={"market": "KXTEST"},
+            created_at=created_at,
+        )
+        repository.claim_next(started_at=created_at + timedelta(seconds=1))
+        linked = repository.link_run(
+            "linked-operation",
+            "linked-run",
+            linked_at=created_at + timedelta(seconds=2),
+        )
+        link_event = repository.list_events("linked-operation")[-1]
+        repository.mark_failed(
+            "linked-operation",
+            error_type="ExpectedFailure",
+            error_message="finish the linked operation",
+            failed_at=created_at + timedelta(seconds=3),
+        )
+        assert repository.link_run("linked-operation", "linked-run") == repository.get(
+            "linked-operation"
+        )
+
+        repository.submit(
+            operation_id="completed-without-run",
+            kind=OperationKind.REPLAY,
+            idempotency_key="completed-without-run-key",
+            request={"catalog_id": "dataset"},
+            created_at=created_at + timedelta(seconds=4),
+        )
+        repository.claim_next(started_at=created_at + timedelta(seconds=5))
+        repository.mark_succeeded(
+            "completed-without-run",
+            completed_at=created_at + timedelta(seconds=6),
+        )
+        with pytest.raises(OperationStateError, match="cannot link a run while succeeded"):
+            repository.link_run("completed-without-run", "late-run")
+
+    assert linked.run_id == "linked-run"
+    assert link_event.payload == {"action": "run_linked", "run_id": "linked-run"}
+
+
+def test_submit_time_run_linkage_is_bound_by_the_initial_snapshot() -> None:
+    factory = _session_factory()
+
+    with session_scope(factory) as session:
+        ForecastRunRepository(session).start_run(
+            run_id="submit-time-run",
+            requested_market="KXTEST",
+            config_hash="c" * 64,
+            started_at=datetime(2026, 1, 2, tzinfo=UTC),
+        )
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="submit-time-link",
+            kind=OperationKind.FORECAST,
+            idempotency_key="submit-time-link-key",
+            request={"market": "KXTEST"},
+            run_id="submit-time-run",
+        )
+        row = session.get(OperationRow, "submit-time-link")
+        assert row is not None
+        row.run_id = None
+
+        with pytest.raises(OperationStateError, match="projection disagrees"):
+            repository.get("submit-time-link")
+
+
+def test_retry_marker_rejects_a_missing_successor() -> None:
+    factory = _session_factory()
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="retry-source",
+            kind=OperationKind.REPLAY,
+            idempotency_key="retry-source-key",
+            request={"catalog_id": "dataset"},
+        )
+        repository.claim_next()
+        repository.mark_failed(
+            "retry-source",
+            error_type="RetryableFailure",
+            error_message="retry this operation",
+        )
+        repository.retry_terminal(
+            "retry-source",
+            new_operation_id="deleted-successor",
+            idempotency_key="deleted-successor-key",
+        )
+
+    with session_scope(factory) as session:
+        session.execute(text("DROP TRIGGER trg_operation_events_no_delete"))
+        session.execute(
+            text("DELETE FROM operation_events WHERE operation_id = :operation_id"),
+            {"operation_id": "deleted-successor"},
+        )
+        session.execute(
+            text("DELETE FROM operations WHERE id = :operation_id"),
+            {"operation_id": "deleted-successor"},
+        )
+        repository = OperationRepository(session)
+
+        with pytest.raises(OperationStateError, match="projection disagrees"):
+            repository.get("retry-source")
+        reconciled = repository.reconcile_interrupted()
+        quarantined = repository.get("retry-source")
+        with pytest.raises(OperationStateError, match="cannot be retried"):
+            repository.retry_terminal(
+                "retry-source",
+                new_operation_id="branching-successor",
+                idempotency_key="branching-successor-key",
+            )
+
+    assert [operation.operation_id for operation in reconciled] == ["retry-source"]
+    assert quarantined is not None
+    assert quarantined.error_type == "OperationIntegrityError"
+
+
 def test_persisted_timestamps_round_trip_as_utc_instants() -> None:
     factory = _session_factory()
     local_time = datetime(
@@ -189,6 +792,34 @@ def test_operation_cancellation_is_truthful_for_queued_and_running_work() -> Non
         next_claim = repository.claim_next()
         assert next_claim is not None
         assert next_claim.operation_id == "waiting-operation"
+
+
+def test_cancelled_operation_preserves_an_event_bound_usage_receipt() -> None:
+    factory = _session_factory()
+    receipt: dict[str, JsonValue] = {
+        "provider_calls": 2,
+        "provider_usage_complete": False,
+    }
+
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id="cancelled-with-receipt",
+            kind=OperationKind.EXPERIMENT,
+            idempotency_key="cancelled-with-receipt-key",
+            request={"experiment": "paid-provider"},
+        )
+        repository.claim_next()
+        repository.request_cancellation("cancelled-with-receipt")
+        cancelled = repository.mark_cancelled(
+            "cancelled-with-receipt",
+            result=receipt,
+        )
+        terminal_event = repository.list_events("cancelled-with-receipt")[-1]
+
+    assert cancelled.status is OperationStatus.CANCELLED
+    assert cancelled.result == receipt
+    assert terminal_event.payload["result_hash"] == sha256_json(receipt)
 
 
 def test_terminal_acknowledgement_and_manual_retry_are_durable() -> None:
@@ -283,9 +914,11 @@ def test_terminal_acknowledgement_and_manual_retry_are_durable() -> None:
     assert retry_detail.lineage.retry_of_operation_id == "failed-operation"
     assert retry_detail.lineage.retried_by_operation_id is None
     assert [event.sequence for event in retry_detail.events] == [1]
-    assert retry_detail.events[0].payload == {
-        "retry_of_operation_id": "failed-operation"
-    }
+    retry_snapshot = retry_detail.events[0].payload
+    assert retry_snapshot["action"] == "projection_snapshot"
+    retry_projection = retry_snapshot["projection"]
+    assert isinstance(retry_projection, dict)
+    assert retry_projection["retry_of_operation_id"] == "failed-operation"
 
 
 def test_restart_reconciliation_interrupts_active_work_and_linked_run() -> None:
@@ -378,40 +1011,41 @@ def test_terminal_operation_failure_also_terminalizes_its_linked_run() -> None:
     assert run.error_type == "PersistenceFailure"
 
 
-def test_outcomes_are_idempotent_but_conflicts_are_rejected() -> None:
+def test_outcomes_are_idempotent_but_conflicts_are_rejected(tmp_path: Path) -> None:
     factory = _session_factory()
+    blob_store = BlobStore(tmp_path / "blobs")
     resolved_at = datetime(2026, 1, 2, tzinfo=UTC)
     first = _accepted_outcome_observation(
+        blob_store=blob_store,
         observation_id="outcome-observation-first",
         operation_id="outcome-sync-first",
         market_ticker="KXTEST",
         resolved_at=resolved_at,
         outcome=True,
-        artifact_hash="1" * 64,
     )
     duplicate = _accepted_outcome_observation(
+        blob_store=blob_store,
         observation_id="outcome-observation-duplicate",
         operation_id="outcome-sync-duplicate",
         market_ticker="KXTEST",
         resolved_at=resolved_at,
         outcome=True,
-        artifact_hash="2" * 64,
     )
     conflicting = _accepted_outcome_observation(
+        blob_store=blob_store,
         observation_id="outcome-observation-conflict",
         operation_id="outcome-sync-conflict",
         market_ticker="KXTEST",
         resolved_at=resolved_at,
         outcome=False,
-        artifact_hash="3" * 64,
     )
     accepted_at = resolved_at + timedelta(hours=2)
 
     with session_scope(factory) as session:
         session.add(_market("KXTEST", "Target market"))
         for observation in (first, duplicate, conflicting):
-            _seed_outcome_provenance(session, observation)
-        outcome_repository = OutcomeRepository(session)
+            _seed_outcome_provenance(session, observation, blob_store)
+        outcome_repository = OutcomeRepository(session, blob_store)
         stored_first = outcome_repository.append_observation(first)
         accepted_first = outcome_repository.accept_outcome(
             stored_first.observation_id,
@@ -453,16 +1087,17 @@ def test_outcomes_are_idempotent_but_conflicts_are_rejected() -> None:
     assert stored.settlement_payload == {}
 
 
-def test_inspection_filters_before_paginating() -> None:
+def test_inspection_filters_before_paginating(tmp_path: Path) -> None:
     factory = _session_factory()
+    blob_store = BlobStore(tmp_path / "blobs")
     base_time = datetime(2026, 1, 2, tzinfo=UTC)
     observation = _accepted_outcome_observation(
+        blob_store=blob_store,
         observation_id="target-outcome-observation",
         operation_id="target-outcome-sync",
         market_ticker="KXTARGET",
         resolved_at=base_time,
         outcome=False,
-        artifact_hash="4" * 64,
     )
 
     with session_scope(factory) as session:
@@ -485,8 +1120,8 @@ def test_inspection_filters_before_paginating() -> None:
                 ),
             )
         )
-        _seed_outcome_provenance(session, observation)
-        outcome_repository = OutcomeRepository(session)
+        _seed_outcome_provenance(session, observation, blob_store)
+        outcome_repository = OutcomeRepository(session, blob_store)
         stored = outcome_repository.append_observation(observation)
         outcome_repository.accept_outcome(
             stored.observation_id,
@@ -580,14 +1215,22 @@ def _market(ticker: str, title: str) -> MarketRow:
 
 def _accepted_outcome_observation(
     *,
+    blob_store: BlobStore,
     observation_id: str,
     operation_id: str,
     market_ticker: str,
     resolved_at: datetime,
     outcome: bool,
-    artifact_hash: str,
 ) -> OutcomeObservationInput:
     attempted_at = resolved_at + timedelta(hours=1)
+    raw_payload: dict[str, JsonValue] = {
+        "market": {
+            "ticker": market_ticker,
+            "status": "finalized",
+            "result": "yes" if outcome else "no",
+            "settlement_ts": resolved_at.isoformat(),
+        }
+    }
     return OutcomeObservationInput(
         observation_id=observation_id,
         operation_id=operation_id,
@@ -602,7 +1245,7 @@ def _accepted_outcome_observation(
         provider_status="finalized",
         observed_outcome=outcome,
         provider_resolved_at=resolved_at,
-        payload_artifact_hash=artifact_hash,
+        payload_artifact_hash=blob_store.put_json(raw_payload),
         disposition=OutcomeDisposition.ACCEPTED,
         issue=None,
     )
@@ -611,15 +1254,13 @@ def _accepted_outcome_observation(
 def _seed_outcome_provenance(
     session: Session,
     observation: OutcomeObservationInput,
+    blob_store: BlobStore,
 ) -> None:
     assert observation.payload_artifact_hash is not None
-    session.add(
-        ArtifactRow(
-            sha256=observation.payload_artifact_hash,
-            content_type="application/json",
-            byte_count=2,
-            created_at=observation.attempted_at,
-        )
+    ArtifactRepository(session, blob_store).register_blob(
+        observation.payload_artifact_hash,
+        content_type="application/json",
+        created_at=observation.attempted_at,
     )
     OperationRepository(session).submit(
         operation_id=observation.operation_id,

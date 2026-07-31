@@ -156,7 +156,7 @@ def expand_tool_domains_for_text(
     text: str,
 ) -> tuple[str, ...]:
     existing = tuple(dict.fromkeys(domain.strip().lower() for domain in tool_domains if domain))
-    base = existing or BASE_TOOL_DOMAINS
+    base = tuple(dict.fromkeys((*BASE_TOOL_DOMAINS, *existing)))
     inferred = _domains_for_text(text.lower())
     return (*base, *tuple(sorted(inferred - set(base))))
 

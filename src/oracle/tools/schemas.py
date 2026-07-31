@@ -8,6 +8,53 @@ from oracle.core.types import ForecastPhase, JsonValue, OracleModel, VisibilityP
 from oracle.research.source_cache import SourceDocument
 
 
+class ToolProviderResponseError(RuntimeError):
+    """Carries safe spend metadata from a rejected provider response."""
+
+    fatal = False
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str,
+        operation: str,
+        credits_used: int | None,
+        estimated_credits: int,
+    ) -> None:
+        super().__init__(message)
+        if not provider or not operation:
+            raise ValueError("tool provider failure metadata must identify its source")
+        if credits_used is not None and (
+            type(credits_used) is not int or credits_used < 0
+        ):
+            raise ValueError("reported tool credits must be a nonnegative integer")
+        if type(estimated_credits) is not int or estimated_credits < 0:
+            raise ValueError("estimated tool credits must be a nonnegative integer")
+        self.provider = provider
+        self.operation = operation
+        self.credits_used = credits_used
+        self.estimated_credits = estimated_credits
+        self.execution_result: ToolExecutionResult | None = None
+
+    def spend_payload(self) -> dict[str, JsonValue]:
+        return {
+            "provider": self.provider,
+            "operation": self.operation,
+            "credits_used": self.credits_used,
+            "estimated_credits": self.estimated_credits,
+            "credit_cost_kind": (
+                "reported" if self.credits_used is not None else "estimate"
+            ),
+        }
+
+
+class ToolCostCeilingError(ToolProviderResponseError):
+    """Raised when a provider reports spend above an authorized tool ceiling."""
+
+    fatal = True
+
+
 class ToolRequest(OracleModel):
     request_id: str
     tool_id: str
@@ -45,3 +92,4 @@ class ToolCacheEntry(OracleModel):
     artifact_hash: str
     created_at: datetime
     expires_at: datetime | None = None
+    integrity_hash: str = Field(pattern=r"^[0-9a-f]{64}$")

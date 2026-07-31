@@ -252,7 +252,7 @@ async def test_gatherer_preserves_failed_fetch_and_reports_failed_coverage() -> 
     assert coverage.status is ResearchTaskStatus.FAILED
     assert coverage.attempted_tool_ids == ("web_search", "web_fetch")
     assert coverage.successful_tool_ids == ("web_search",)
-    assert coverage.errors == ("web_fetch failed with RuntimeError: scrape unavailable",)
+    assert coverage.errors == ("web_fetch failed with RuntimeError: tool execution failed",)
 
 
 async def test_gatherer_caps_scraped_content_at_eighty_thousand_characters() -> None:

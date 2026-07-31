@@ -1,4 +1,4 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 
 import { getRuns } from "../api/client";
 import type { RunView } from "../api/contracts";
@@ -31,6 +31,11 @@ export function LedgerPage() {
     (signal) => getRuns({ query, view, limit: PAGE_SIZE, offset }, signal),
     search,
   );
+
+  useEffect(() => {
+    setDraftQuery(query);
+    setDraftView(view);
+  }, [query, view]);
 
   function applyFilters(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();

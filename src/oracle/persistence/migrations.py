@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import cast
 
 from sqlalchemy import (
     Column,
@@ -11,13 +12,22 @@ from sqlalchemy import (
     MetaData,
     String,
     Table,
+    func,
     inspect,
     select,
 )
 
-from oracle.core.time import utc_now
+from oracle.core.hashing import sha256_json
+from oracle.core.time import utc_iso_or_none, utc_now
+from oracle.core.types import JsonValue, StageStatus
 from oracle.persistence.datetime_type import UTCDateTime
-from oracle.persistence.models import Base
+from oracle.persistence.integrity import build_operation_event_hash
+from oracle.persistence.models import (
+    Base,
+    OperationEventKind,
+    OperationKind,
+    OperationStatus,
+)
 
 _MIGRATION_METADATA = MetaData()
 _SCHEMA_MIGRATIONS = Table(
@@ -38,6 +48,25 @@ class Migration:
     version: int
     name: str
     upgrade: Callable[[Connection], None]
+
+
+@dataclass(slots=True)
+class _LegacyOperationReplay:
+    status: OperationStatus
+    created_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    cancel_requested_at: datetime | None = None
+    acknowledged_at: datetime | None = None
+    error_type: str | None = None
+    error_message: str | None = None
+    current_stage: str | None = None
+    retry_of_operation_id: str | None = None
+    retried_by_operation_id: str | None = None
+    run_id: str | None = None
+    run_id_bound: bool = False
+    result_hash: str | None = None
+    result_hash_bound: bool = False
 
 
 def _create_initial_schema(connection: Connection) -> None:
@@ -350,6 +379,1175 @@ def _add_append_only_evaluation_records(connection: Connection) -> None:
             )
 
 
+def _add_operation_result_integrity(connection: Connection) -> None:
+    inspector = inspect(connection)
+    if "operations" not in inspector.get_table_names():
+        raise SchemaMigrationError("operations is missing from a version 8 database")
+    columns = {str(column["name"]) for column in inspector.get_columns("operations")}
+    if "result_hash" not in columns:
+        connection.exec_driver_sql("ALTER TABLE operations ADD COLUMN result_hash VARCHAR(64)")
+    if "result_payload" not in columns:
+        return
+    operations = Base.metadata.tables["operations"]
+    rows = connection.execute(
+        select(operations.c.id, operations.c.result_payload).where(
+            operations.c.result_payload.is_not(None)
+        )
+    )
+    for operation_id, result_payload in rows:
+        if not isinstance(result_payload, dict):
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} has a non-object result payload"
+            )
+        connection.execute(
+            operations.update()
+            .where(operations.c.id == operation_id)
+            .values(result_hash=sha256_json(result_payload))
+        )
+
+
+def _add_hash_chained_operation_events(connection: Connection) -> None:
+    inspector = inspect(connection)
+    table_names = set(inspector.get_table_names())
+    if "operations" not in table_names:
+        raise SchemaMigrationError("operations is missing from a version 9 database")
+    if "operation_events" not in table_names:
+        operations = Base.metadata.tables["operations"]
+        operation_count = connection.execute(
+            select(func.count()).select_from(operations)
+        ).scalar_one()
+        if operation_count:
+            raise SchemaMigrationError(
+                "operation_events is missing from a non-empty version 9 database"
+            )
+        Base.metadata.tables["operation_events"].create(connection)
+        inspector = inspect(connection)
+    columns = {str(column["name"]) for column in inspector.get_columns("operation_events")}
+    if "previous_hash" not in columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE operation_events ADD COLUMN previous_hash VARCHAR(64)"
+        )
+    if "event_hash" not in columns:
+        connection.exec_driver_sql("ALTER TABLE operation_events ADD COLUMN event_hash VARCHAR(64)")
+
+    events = Base.metadata.tables["operation_events"]
+    rows = connection.execute(
+        select(
+            events.c.operation_id,
+            events.c.sequence,
+            events.c.event_kind,
+            events.c.operation_status,
+            events.c.stage_name,
+            events.c.stage_status,
+            events.c.payload,
+            events.c.created_at,
+        ).order_by(events.c.operation_id, events.c.sequence)
+    ).all()
+    previous_operation_id: str | None = None
+    previous_hash: str | None = None
+    expected_sequence = 1
+    for row in rows:
+        operation_id = str(row.operation_id)
+        sequence = int(row.sequence)
+        if operation_id != previous_operation_id:
+            previous_operation_id = operation_id
+            previous_hash = None
+            expected_sequence = 1
+        if sequence != expected_sequence:
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event history has a sequence gap"
+            )
+        if not isinstance(row.payload, dict):
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} has a non-object payload"
+            )
+        if not isinstance(row.created_at, datetime):
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} has an invalid timestamp"
+            )
+        event_hash = build_operation_event_hash(
+            operation_id=operation_id,
+            sequence=sequence,
+            event_kind=str(row.event_kind),
+            operation_status=(
+                str(row.operation_status) if row.operation_status is not None else None
+            ),
+            stage_name=str(row.stage_name) if row.stage_name is not None else None,
+            stage_status=str(row.stage_status) if row.stage_status is not None else None,
+            payload={str(key): value for key, value in row.payload.items()},
+            created_at=row.created_at,
+            previous_hash=previous_hash,
+        )
+        connection.execute(
+            events.update()
+            .where(
+                events.c.operation_id == operation_id,
+                events.c.sequence == sequence,
+            )
+            .values(previous_hash=previous_hash, event_hash=event_hash)
+        )
+        previous_hash = event_hash
+        expected_sequence += 1
+
+    if connection.dialect.name != "sqlite":
+        return
+    connection.exec_driver_sql(
+        "CREATE TRIGGER IF NOT EXISTS trg_operation_events_no_update "
+        "BEFORE UPDATE ON operation_events BEGIN "
+        "SELECT RAISE(ABORT, 'operation_events is append-only'); END"
+    )
+    connection.exec_driver_sql(
+        "CREATE TRIGGER IF NOT EXISTS trg_operation_events_no_delete "
+        "BEFORE DELETE ON operation_events BEGIN "
+        "SELECT RAISE(ABORT, 'operation_events is append-only'); END"
+    )
+    connection.exec_driver_sql(
+        "CREATE TRIGGER IF NOT EXISTS trg_operation_events_linear_insert "
+        "BEFORE INSERT ON operation_events WHEN "
+        "NEW.sequence != COALESCE((SELECT MAX(sequence) + 1 FROM operation_events "
+        "WHERE operation_id = NEW.operation_id), 1) OR "
+        "NEW.previous_hash IS NOT (SELECT event_hash FROM operation_events "
+        "WHERE operation_id = NEW.operation_id AND sequence = NEW.sequence - 1) OR "
+        "NEW.event_hash IS NULL OR length(NEW.event_hash) != 64 "
+        "BEGIN SELECT RAISE(ABORT, 'operation event chain is invalid'); END"
+    )
+
+
+def _add_durable_tool_call_payloads(connection: Connection) -> None:
+    inspector = inspect(connection)
+    table_names = set(inspector.get_table_names())
+    if "tool_calls" not in table_names:
+        raise SchemaMigrationError("tool_calls is missing from a version 10 database")
+    if "llm_calls" not in table_names:
+        raise SchemaMigrationError("llm_calls is missing from a version 10 database")
+    legacy_tool_calls = connection.exec_driver_sql("SELECT COUNT(*) FROM tool_calls").scalar_one()
+    if legacy_tool_calls:
+        raise SchemaMigrationError(
+            "version 10 tool-call hashes have no guaranteed durable payloads; "
+            "initialize a fresh database before upgrading"
+        )
+    tool_columns = {str(column["name"]) for column in inspector.get_columns("tool_calls")}
+    if "cached" not in tool_columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE tool_calls ADD COLUMN cached INTEGER NOT NULL DEFAULT 0"
+        )
+    if "succeeded" not in tool_columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE tool_calls ADD COLUMN succeeded INTEGER NOT NULL DEFAULT 1"
+        )
+    llm_columns = {str(column["name"]) for column in inspector.get_columns("llm_calls")}
+    if "provider_request_count" not in llm_columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE llm_calls ADD COLUMN provider_request_count INTEGER "
+            "CHECK (provider_request_count IS NULL OR provider_request_count >= 0)"
+        )
+
+
+def _revalidate_legacy_outcomes(connection: Connection) -> None:
+    table_names = set(inspect(connection).get_table_names())
+    required_tables = {"outcome_observations", "outcomes"}
+    missing_tables = required_tables - table_names
+    if missing_tables:
+        missing = ", ".join(sorted(missing_tables))
+        raise SchemaMigrationError(f"version 11 database is missing outcome tables: {missing}")
+
+    sqlite = connection.dialect.name == "sqlite"
+    if sqlite:
+        for table in ("outcome_observations", "outcomes"):
+            connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS trg_{table}_no_update")
+            connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS trg_{table}_no_delete")
+        for table in ("evaluation_records", "policy_evaluations", "evaluations"):
+            if table in table_names:
+                connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS trg_{table}_no_delete")
+
+    legacy_filter = (
+        "id = 'legacy:' || market_ticker "
+        "AND operation_id IS NULL "
+        "AND payload_ticker = market_ticker "
+        "AND provider IS NULL "
+        "AND endpoint_tier IS NULL "
+        "AND http_status IS NULL "
+        "AND fetch_status IS NULL "
+        "AND provider_status = 'legacy_import' "
+        "AND payload_artifact_hash IS NULL "
+        "AND disposition = 'accepted' "
+        "AND issue IS NULL"
+    )
+    legacy_observation_ids = f"SELECT id FROM outcome_observations WHERE {legacy_filter}"
+    legacy_market_tickers = f"SELECT market_ticker FROM outcome_observations WHERE {legacy_filter}"
+    if "evaluation_records" in table_names:
+        evaluation_count = connection.exec_driver_sql(
+            "SELECT COUNT(*) FROM evaluation_records WHERE outcome_observation_id IN ("
+            f"{legacy_observation_ids})"
+        ).scalar_one()
+        if evaluation_count:
+            connection.exec_driver_sql(
+                "DELETE FROM evaluation_records WHERE outcome_observation_id IN ("
+                f"{legacy_observation_ids})"
+            )
+    if "policy_evaluations" in table_names:
+        policy_count = connection.exec_driver_sql(
+            "SELECT COUNT(*) FROM policy_evaluations WHERE market_ticker IN ("
+            f"{legacy_market_tickers})"
+        ).scalar_one()
+        if policy_count:
+            connection.exec_driver_sql(
+                f"DELETE FROM policy_evaluations WHERE market_ticker IN ({legacy_market_tickers})"
+            )
+    if "evaluations" in table_names and "forecast_runs" in table_names:
+        legacy_evaluation_count = connection.exec_driver_sql(
+            "SELECT COUNT(*) FROM evaluations WHERE run_id IN ("
+            "SELECT id FROM forecast_runs WHERE market_ticker IN ("
+            f"{legacy_market_tickers}))"
+        ).scalar_one()
+        if legacy_evaluation_count:
+            connection.exec_driver_sql(
+                "DELETE FROM evaluations WHERE run_id IN ("
+                "SELECT id FROM forecast_runs WHERE market_ticker IN ("
+                f"{legacy_market_tickers}))"
+            )
+    connection.exec_driver_sql(
+        f"DELETE FROM outcomes WHERE accepted_observation_id IN ({legacy_observation_ids})"
+    )
+    connection.exec_driver_sql(
+        "UPDATE outcome_observations SET "
+        "payload_ticker = NULL, fetched_at = NULL, observed_outcome = NULL, "
+        "provider_resolved_at = NULL, disposition = 'rejected', "
+        "issue = 'invalid_payload' WHERE "
+        f"{legacy_filter}"
+    )
+
+    if sqlite:
+        for table in ("outcome_observations", "outcomes"):
+            connection.exec_driver_sql(
+                f"CREATE TRIGGER IF NOT EXISTS trg_{table}_no_update "
+                f"BEFORE UPDATE ON {table} BEGIN "
+                f"SELECT RAISE(ABORT, '{table} is append-only'); END"
+            )
+            connection.exec_driver_sql(
+                f"CREATE TRIGGER IF NOT EXISTS trg_{table}_no_delete "
+                f"BEFORE DELETE ON {table} BEGIN "
+                f"SELECT RAISE(ABORT, '{table} is append-only'); END"
+            )
+        for table in ("evaluation_records", "policy_evaluations"):
+            if table in table_names:
+                connection.exec_driver_sql(
+                    f"CREATE TRIGGER IF NOT EXISTS trg_{table}_no_delete "
+                    f"BEFORE DELETE ON {table} BEGIN "
+                    f"SELECT RAISE(ABORT, '{table} is append-only'); END"
+                )
+        if "evaluations" in table_names:
+            connection.exec_driver_sql(
+                "CREATE TRIGGER IF NOT EXISTS trg_evaluations_no_delete "
+                "BEFORE DELETE ON evaluations BEGIN "
+                "SELECT RAISE(ABORT, 'legacy evaluations are read-only'); END"
+            )
+
+
+def _add_canonical_operation_projections(connection: Connection) -> None:
+    inspector = inspect(connection)
+    table_names = set(inspector.get_table_names())
+    required_tables = {"operations", "operation_events"}
+    missing_tables = required_tables - table_names
+    if missing_tables:
+        missing = ", ".join(sorted(missing_tables))
+        raise SchemaMigrationError(f"version 12 database is missing operation tables: {missing}")
+
+    required_operation_columns = {
+        "id",
+        "kind",
+        "status",
+        "idempotency_key",
+        "request_hash",
+        "request_payload",
+        "result_hash",
+        "result_payload",
+        "run_id",
+        "current_stage",
+        "created_at",
+        "started_at",
+        "completed_at",
+        "cancel_requested_at",
+        "error_type",
+        "error_message",
+        "acknowledged_at",
+        "retry_of_operation_id",
+    }
+    operation_columns = {str(column["name"]) for column in inspector.get_columns("operations")}
+    missing_operation_columns = required_operation_columns - operation_columns
+    if missing_operation_columns:
+        missing = ", ".join(sorted(missing_operation_columns))
+        raise SchemaMigrationError(f"version 12 operations table is missing columns: {missing}")
+
+    required_event_columns = {
+        "operation_id",
+        "sequence",
+        "event_kind",
+        "operation_status",
+        "stage_name",
+        "stage_status",
+        "payload",
+        "created_at",
+        "previous_hash",
+        "event_hash",
+    }
+    event_columns = {str(column["name"]) for column in inspector.get_columns("operation_events")}
+    missing_event_columns = required_event_columns - event_columns
+    if missing_event_columns:
+        missing = ", ".join(sorted(missing_event_columns))
+        raise SchemaMigrationError(
+            f"version 12 operation_events table is missing columns: {missing}"
+        )
+
+    operations = Base.metadata.tables["operations"]
+    events = Base.metadata.tables["operation_events"]
+    operation_rows = (
+        connection.execute(select(operations).order_by(operations.c.id)).mappings().all()
+    )
+    operation_by_id: dict[str, dict[str, object]] = {
+        str(row["id"]): dict(row) for row in operation_rows
+    }
+
+    children_by_parent: dict[str, list[str]] = {}
+    for operation_id, row in operation_by_id.items():
+        retry_parent = _migration_optional_string(
+            row,
+            "retry_of_operation_id",
+            operation_id=operation_id,
+        )
+        if retry_parent is None:
+            continue
+        if retry_parent == operation_id or retry_parent not in operation_by_id:
+            raise SchemaMigrationError(f"operation {operation_id!r} has an invalid retry parent")
+        children_by_parent.setdefault(retry_parent, []).append(operation_id)
+    for operation_id, children in children_by_parent.items():
+        if len(children) != 1:
+            raise SchemaMigrationError(f"operation {operation_id!r} has multiple retry successors")
+    _validate_retry_ancestry(operation_by_id)
+
+    event_tails: dict[str, tuple[int, str]] = {}
+    retry_markers: dict[str, list[str]] = {}
+    legacy_replays: dict[str, _LegacyOperationReplay] = {}
+    previous_operation_id: str | None = None
+    previous_hash: str | None = None
+    expected_sequence = 1
+    event_rows = connection.execute(
+        select(events).order_by(events.c.operation_id, events.c.sequence)
+    ).mappings()
+    for event_row in event_rows:
+        operation_id = str(event_row["operation_id"])
+        if operation_id not in operation_by_id:
+            raise SchemaMigrationError(
+                f"operation event history references unknown operation {operation_id!r}"
+            )
+        if operation_id != previous_operation_id:
+            previous_operation_id = operation_id
+            previous_hash = None
+            expected_sequence = 1
+        sequence = event_row["sequence"]
+        if not isinstance(sequence, int) or sequence != expected_sequence:
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event history has a sequence gap"
+            )
+        payload = event_row["payload"]
+        if not isinstance(payload, dict):
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} has a non-object payload"
+            )
+        event_payload = cast(dict[str, JsonValue], payload)
+        if event_payload.get("action") == "projection_snapshot":
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} already has a projection snapshot"
+            )
+        created_at = event_row["created_at"]
+        if not isinstance(created_at, datetime):
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} has an invalid timestamp"
+            )
+        stored_previous_hash = event_row["previous_hash"]
+        stored_event_hash = event_row["event_hash"]
+        if stored_previous_hash != previous_hash or not isinstance(
+            stored_event_hash,
+            str,
+        ):
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} failed its hash chain"
+            )
+        expected_hash = build_operation_event_hash(
+            operation_id=operation_id,
+            sequence=sequence,
+            event_kind=str(event_row["event_kind"]),
+            operation_status=(
+                str(event_row["operation_status"])
+                if event_row["operation_status"] is not None
+                else None
+            ),
+            stage_name=(
+                str(event_row["stage_name"]) if event_row["stage_name"] is not None else None
+            ),
+            stage_status=(
+                str(event_row["stage_status"]) if event_row["stage_status"] is not None else None
+            ),
+            payload=event_payload,
+            created_at=created_at,
+            previous_hash=previous_hash,
+        )
+        if stored_event_hash != expected_hash:
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} failed its hash chain"
+            )
+        legacy_replays[operation_id] = _replay_legacy_operation_event(
+            operation_id=operation_id,
+            prior=legacy_replays.get(operation_id),
+            event_row=dict(event_row),
+            payload=event_payload,
+        )
+        if event_payload.get("action") == "retried":
+            successor_id = event_payload.get("retried_by_operation_id")
+            if not isinstance(successor_id, str) or not successor_id:
+                raise SchemaMigrationError(
+                    f"operation {operation_id!r} has an invalid historical retry marker"
+                )
+            retry_markers.setdefault(operation_id, []).append(successor_id)
+        previous_hash = stored_event_hash
+        event_tails[operation_id] = (sequence, stored_event_hash)
+        expected_sequence += 1
+
+    for operation_id in operation_by_id:
+        if operation_id not in event_tails:
+            raise SchemaMigrationError(f"operation {operation_id!r} has no event history")
+        _validate_legacy_operation_replay(
+            operation_id=operation_id,
+            row=operation_by_id[operation_id],
+            replay=legacy_replays[operation_id],
+        )
+        children = children_by_parent.get(operation_id, [])
+        markers = retry_markers.get(operation_id, [])
+        if markers != children:
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} historical retry marker disagrees "
+                "with its retry successor"
+            )
+
+    snapshot_at = utc_now()
+    for operation_id, row in operation_by_id.items():
+        children = children_by_parent.get(operation_id, [])
+        successor_id = children[0] if children else None
+        payload = _migration_operation_projection_payload(
+            row,
+            retried_by_operation_id=successor_id,
+        )
+        previous_sequence, previous_event_hash = event_tails[operation_id]
+        sequence = previous_sequence + 1
+        operation_status = str(row["status"])
+        event_hash = build_operation_event_hash(
+            operation_id=operation_id,
+            sequence=sequence,
+            event_kind="status",
+            operation_status=operation_status,
+            stage_name=None,
+            stage_status=None,
+            payload=payload,
+            created_at=snapshot_at,
+            previous_hash=previous_event_hash,
+        )
+        connection.execute(
+            events.insert().values(
+                operation_id=operation_id,
+                sequence=sequence,
+                event_kind="status",
+                operation_status=operation_status,
+                stage_name=None,
+                stage_status=None,
+                payload=payload,
+                created_at=snapshot_at,
+                previous_hash=previous_event_hash,
+                event_hash=event_hash,
+            )
+        )
+
+
+def _replay_legacy_operation_event(
+    *,
+    operation_id: str,
+    prior: _LegacyOperationReplay | None,
+    event_row: Mapping[str, object],
+    payload: Mapping[str, JsonValue],
+) -> _LegacyOperationReplay:
+    sequence = event_row["sequence"]
+    raw_event_kind = event_row["event_kind"]
+    raw_event_status = event_row["operation_status"]
+    if not isinstance(raw_event_kind, str) or not isinstance(raw_event_status, str):
+        raise SchemaMigrationError(
+            f"operation {operation_id!r} event {sequence} has an invalid event identity"
+        )
+    try:
+        event_kind = OperationEventKind(raw_event_kind)
+        event_status = OperationStatus(raw_event_status)
+    except ValueError as exc:
+        raise SchemaMigrationError(
+            f"operation {operation_id!r} event {sequence} has an invalid event identity"
+        ) from exc
+    created_at = _legacy_event_datetime(
+        event_row["created_at"],
+        operation_id=operation_id,
+        sequence=sequence,
+    )
+
+    if event_kind is OperationEventKind.STAGE:
+        if prior is None:
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event history does not begin queued"
+            )
+        stage_name = event_row["stage_name"]
+        stage_status = event_row["stage_status"]
+        if not isinstance(stage_status, str):
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} has an invalid stage status"
+            )
+        try:
+            parsed_stage_status = StageStatus(stage_status)
+        except ValueError as exc:
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} has an invalid stage status"
+            ) from exc
+        if (
+            not isinstance(stage_name, str)
+            or not stage_name
+            or event_status is not prior.status
+            or prior.status
+            not in {OperationStatus.RUNNING, OperationStatus.CANCEL_REQUESTED}
+        ):
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} has an invalid stage shape"
+            )
+        del parsed_stage_status
+        prior.current_stage = stage_name
+        return prior
+
+    if event_row["stage_name"] is not None or event_row["stage_status"] is not None:
+        raise SchemaMigrationError(
+            f"operation {operation_id!r} event {sequence} has an invalid status shape"
+        )
+    if prior is None:
+        if event_status is not OperationStatus.QUEUED:
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event history does not begin queued"
+            )
+        _validate_legacy_event_keys(
+            operation_id=operation_id,
+            sequence=sequence,
+            payload=payload,
+            allowed={"retry_of_operation_id"},
+        )
+        retry_parent: str | None = None
+        if "retry_of_operation_id" in payload:
+            raw_retry_parent = payload["retry_of_operation_id"]
+            if not isinstance(raw_retry_parent, str) or not raw_retry_parent:
+                raise SchemaMigrationError(
+                    f"operation {operation_id!r} has an invalid historical retry parent"
+                )
+            retry_parent = raw_retry_parent
+        return _LegacyOperationReplay(
+            status=OperationStatus.QUEUED,
+            created_at=created_at,
+            retry_of_operation_id=retry_parent,
+        )
+
+    action = payload.get("action")
+    if action == "run_linked":
+        _validate_legacy_event_keys(
+            operation_id=operation_id,
+            sequence=sequence,
+            payload=payload,
+            allowed={"action", "run_id"},
+            required={"action", "run_id"},
+        )
+        run_id = payload["run_id"]
+        if (
+            event_status is not prior.status
+            or prior.status
+            not in {OperationStatus.RUNNING, OperationStatus.CANCEL_REQUESTED}
+            or not isinstance(run_id, str)
+            or not run_id
+            or prior.run_id_bound
+        ):
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} has an invalid run link"
+            )
+        prior.run_id = run_id
+        prior.run_id_bound = True
+        return prior
+    if action == "acknowledged":
+        _validate_legacy_event_keys(
+            operation_id=operation_id,
+            sequence=sequence,
+            payload=payload,
+            allowed={"action"},
+            required={"action"},
+        )
+        if (
+            event_status is not prior.status
+            or not prior.status.is_terminal
+            or prior.acknowledged_at is not None
+        ):
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} has an invalid acknowledgement"
+            )
+        prior.acknowledged_at = created_at
+        return prior
+    if action == "retried":
+        _validate_legacy_event_keys(
+            operation_id=operation_id,
+            sequence=sequence,
+            payload=payload,
+            allowed={"action", "retried_by_operation_id"},
+            required={"action", "retried_by_operation_id"},
+        )
+        successor_id = payload["retried_by_operation_id"]
+        if (
+            event_status is not prior.status
+            or not prior.status.is_terminal
+            or not isinstance(successor_id, str)
+            or not successor_id
+            or prior.retried_by_operation_id is not None
+        ):
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} has an invalid retry marker"
+            )
+        prior.retried_by_operation_id = successor_id
+        return prior
+    if action is not None:
+        raise SchemaMigrationError(
+            f"operation {operation_id!r} event {sequence} has an unknown historical action"
+        )
+    return _replay_legacy_lifecycle_event(
+        operation_id=operation_id,
+        sequence=sequence,
+        prior=prior,
+        next_status=event_status,
+        created_at=created_at,
+        payload=payload,
+    )
+
+
+def _replay_legacy_lifecycle_event(
+    *,
+    operation_id: str,
+    sequence: object,
+    prior: _LegacyOperationReplay,
+    next_status: OperationStatus,
+    created_at: datetime,
+    payload: Mapping[str, JsonValue],
+) -> _LegacyOperationReplay:
+    allowed_transitions = {
+        OperationStatus.QUEUED: {
+            OperationStatus.RUNNING,
+            OperationStatus.CANCELLED,
+            OperationStatus.INTERRUPTED,
+        },
+        OperationStatus.RUNNING: {
+            OperationStatus.CANCEL_REQUESTED,
+            OperationStatus.SUCCEEDED,
+            OperationStatus.FAILED,
+            OperationStatus.CANCELLED,
+            OperationStatus.INTERRUPTED,
+        },
+        OperationStatus.CANCEL_REQUESTED: {
+            OperationStatus.FAILED,
+            OperationStatus.CANCELLED,
+            OperationStatus.INTERRUPTED,
+        },
+    }
+    if next_status not in allowed_transitions.get(prior.status, set()):
+        raise SchemaMigrationError(
+            f"operation {operation_id!r} event {sequence} has an invalid lifecycle transition"
+        )
+
+    allowed_keys: set[str] = set()
+    required_keys: set[str] = set()
+    if next_status in {
+        OperationStatus.SUCCEEDED,
+        OperationStatus.FAILED,
+        OperationStatus.CANCELLED,
+    }:
+        allowed_keys.add("result_hash")
+    if next_status in {OperationStatus.FAILED, OperationStatus.INTERRUPTED}:
+        allowed_keys.update({"error_type", "error_message"})
+        required_keys.update({"error_type", "error_message"})
+    _validate_legacy_event_keys(
+        operation_id=operation_id,
+        sequence=sequence,
+        payload=payload,
+        allowed=allowed_keys,
+        required=required_keys,
+    )
+
+    if next_status is OperationStatus.RUNNING:
+        prior.started_at = created_at
+    elif next_status is OperationStatus.CANCEL_REQUESTED or (
+        next_status is OperationStatus.CANCELLED
+        and prior.status is OperationStatus.QUEUED
+    ):
+        prior.cancel_requested_at = created_at
+
+    if next_status.is_terminal:
+        prior.completed_at = created_at
+        prior.error_type = None
+        prior.error_message = None
+    if next_status in {OperationStatus.FAILED, OperationStatus.INTERRUPTED}:
+        error_type = payload["error_type"]
+        error_message = payload["error_message"]
+        if (
+            not isinstance(error_type, str)
+            or not error_type
+            or not isinstance(error_message, str)
+            or not error_message
+        ):
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} has an invalid failure payload"
+            )
+        prior.error_type = error_type
+        prior.error_message = error_message
+    if "result_hash" in payload:
+        if prior.result_hash_bound:
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} event {sequence} repeats its result binding"
+            )
+        prior.result_hash = _migration_hash(
+            payload["result_hash"],
+            operation_id=operation_id,
+            label="historical result hash",
+            required=False,
+        )
+        prior.result_hash_bound = True
+    prior.status = next_status
+    return prior
+
+
+def _validate_legacy_event_keys(
+    *,
+    operation_id: str,
+    sequence: object,
+    payload: Mapping[str, JsonValue],
+    allowed: set[str],
+    required: set[str] | None = None,
+) -> None:
+    keys = set(payload)
+    if not keys <= allowed or not (required or set()) <= keys:
+        raise SchemaMigrationError(
+            f"operation {operation_id!r} event {sequence} has an invalid payload shape"
+        )
+
+
+def _legacy_event_datetime(
+    value: object,
+    *,
+    operation_id: str,
+    sequence: object,
+) -> datetime:
+    if (
+        not isinstance(value, datetime)
+        or value.tzinfo is None
+        or value.utcoffset() is None
+    ):
+        raise SchemaMigrationError(
+            f"operation {operation_id!r} event {sequence} has an invalid timestamp"
+        )
+    return value.astimezone(UTC)
+
+
+def _validate_legacy_operation_replay(
+    *,
+    operation_id: str,
+    row: Mapping[str, object],
+    replay: _LegacyOperationReplay,
+) -> None:
+    try:
+        stored_status = OperationStatus(
+            _migration_required_string(row, "status", operation_id=operation_id)
+        )
+    except ValueError as exc:
+        raise SchemaMigrationError(
+            f"operation {operation_id!r} has an invalid stored lifecycle status"
+        ) from exc
+    created_at = _projection_migration_datetime(
+        row,
+        "created_at",
+        operation_id=operation_id,
+        required=True,
+    )
+    assert created_at is not None
+    stored_lifecycle = (
+        stored_status,
+        _migration_utc_datetime(created_at, operation_id=operation_id, label="created_at"),
+        _migration_optional_utc_datetime(row, "started_at", operation_id=operation_id),
+        _migration_optional_utc_datetime(row, "completed_at", operation_id=operation_id),
+        _migration_optional_utc_datetime(
+            row,
+            "cancel_requested_at",
+            operation_id=operation_id,
+        ),
+        _migration_optional_utc_datetime(
+            row,
+            "acknowledged_at",
+            operation_id=operation_id,
+        ),
+        _migration_optional_string(row, "error_type", operation_id=operation_id),
+        _migration_optional_string(row, "error_message", operation_id=operation_id),
+        _migration_optional_string(row, "current_stage", operation_id=operation_id),
+        _migration_optional_string(
+            row,
+            "retry_of_operation_id",
+            operation_id=operation_id,
+        ),
+    )
+    replayed_lifecycle = (
+        replay.status,
+        replay.created_at,
+        replay.started_at,
+        replay.completed_at,
+        replay.cancel_requested_at,
+        replay.acknowledged_at,
+        replay.error_type,
+        replay.error_message,
+        replay.current_stage,
+        replay.retry_of_operation_id,
+    )
+    if stored_lifecycle != replayed_lifecycle:
+        raise SchemaMigrationError(
+            f"operation {operation_id!r} lifecycle history disagrees with its stored projection"
+        )
+    if replay.run_id_bound and _migration_optional_string(
+        row,
+        "run_id",
+        operation_id=operation_id,
+    ) != replay.run_id:
+        raise SchemaMigrationError(
+            f"operation {operation_id!r} run-link history disagrees with its stored projection"
+        )
+    if replay.result_hash_bound and _migration_hash(
+        row["result_hash"],
+        operation_id=operation_id,
+        label="result hash",
+        required=False,
+    ) != replay.result_hash:
+        raise SchemaMigrationError(
+            f"operation {operation_id!r} result history disagrees with its stored projection"
+        )
+
+
+def _migration_optional_utc_datetime(
+    row: Mapping[str, object],
+    key: str,
+    *,
+    operation_id: str,
+) -> datetime | None:
+    value = _projection_migration_datetime(
+        row,
+        key,
+        operation_id=operation_id,
+    )
+    return (
+        _migration_utc_datetime(value, operation_id=operation_id, label=key)
+        if value is not None
+        else None
+    )
+
+
+def _migration_utc_datetime(
+    value: datetime,
+    *,
+    operation_id: str,
+    label: str,
+) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise SchemaMigrationError(f"operation {operation_id!r} has an invalid {label}")
+    return value.astimezone(UTC)
+
+
+def _validate_retry_ancestry(
+    operation_by_id: Mapping[str, Mapping[str, object]],
+) -> None:
+    for operation_id in operation_by_id:
+        visited = {operation_id}
+        current_id = operation_id
+        while True:
+            parent_id = _migration_optional_string(
+                operation_by_id[current_id],
+                "retry_of_operation_id",
+                operation_id=current_id,
+            )
+            if parent_id is None:
+                break
+            if parent_id in visited or parent_id not in operation_by_id:
+                raise SchemaMigrationError("operation retry lineage is invalid")
+            visited.add(parent_id)
+            current_id = parent_id
+
+
+def _migration_operation_projection_payload(
+    row: Mapping[str, object],
+    *,
+    retried_by_operation_id: str | None,
+) -> dict[str, JsonValue]:
+    operation_id = _migration_required_string(row, "id", operation_id="unknown")
+    try:
+        kind = OperationKind(_migration_required_string(row, "kind", operation_id=operation_id))
+        status = OperationStatus(
+            _migration_required_string(row, "status", operation_id=operation_id)
+        )
+    except ValueError as exc:
+        raise SchemaMigrationError(
+            f"operation {operation_id!r} has an invalid projection identity"
+        ) from exc
+    idempotency_key = _migration_required_string(
+        row,
+        "idempotency_key",
+        operation_id=operation_id,
+    )
+    request_hash = _migration_hash(
+        row["request_hash"],
+        operation_id=operation_id,
+        label="request hash",
+        required=True,
+    )
+    assert request_hash is not None
+    result_hash = _migration_hash(
+        row["result_hash"],
+        operation_id=operation_id,
+        label="result hash",
+        required=False,
+    )
+    request_payload = row["request_payload"]
+    result_payload = row["result_payload"]
+    if not isinstance(request_payload, dict) or (
+        result_payload is not None and not isinstance(result_payload, dict)
+    ):
+        raise SchemaMigrationError(f"operation {operation_id!r} has a non-object stored payload")
+    error_type = _migration_optional_string(
+        row,
+        "error_type",
+        operation_id=operation_id,
+    )
+    error_message = _migration_optional_string(
+        row,
+        "error_message",
+        operation_id=operation_id,
+    )
+    quarantined = status is OperationStatus.FAILED and error_type == "OperationIntegrityError"
+    if not quarantined:
+        typed_request = cast(dict[str, JsonValue], request_payload)
+        typed_result = cast(dict[str, JsonValue] | None, result_payload)
+        if sha256_json(typed_request) != request_hash:
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} request payload failed its integrity check"
+            )
+        if typed_result is None:
+            result_matches = result_hash is None
+        else:
+            result_matches = sha256_json(typed_result) == result_hash
+        if not result_matches:
+            raise SchemaMigrationError(
+                f"operation {operation_id!r} result payload failed its integrity check"
+            )
+
+    run_id = _migration_optional_string(row, "run_id", operation_id=operation_id)
+    current_stage = _migration_optional_string(
+        row,
+        "current_stage",
+        operation_id=operation_id,
+    )
+    retry_parent = _migration_optional_string(
+        row,
+        "retry_of_operation_id",
+        operation_id=operation_id,
+    )
+    created_at = _projection_migration_datetime(
+        row,
+        "created_at",
+        operation_id=operation_id,
+        required=True,
+    )
+    assert created_at is not None
+    started_at = _projection_migration_datetime(
+        row,
+        "started_at",
+        operation_id=operation_id,
+    )
+    completed_at = _projection_migration_datetime(
+        row,
+        "completed_at",
+        operation_id=operation_id,
+    )
+    cancel_requested_at = _projection_migration_datetime(
+        row,
+        "cancel_requested_at",
+        operation_id=operation_id,
+    )
+    acknowledged_at = _projection_migration_datetime(
+        row,
+        "acknowledged_at",
+        operation_id=operation_id,
+    )
+    _validate_migration_projection_lifecycle(
+        operation_id=operation_id,
+        status=status,
+        result_hash=result_hash,
+        started_at=started_at,
+        completed_at=completed_at,
+        cancel_requested_at=cancel_requested_at,
+        acknowledged_at=acknowledged_at,
+        error_type=error_type,
+        error_message=error_message,
+    )
+    projection: dict[str, JsonValue] = {
+        "kind": kind.value,
+        "idempotency_key": idempotency_key,
+        "request_hash": request_hash,
+        "result_hash": result_hash,
+        "status": status.value,
+        "run_id": run_id,
+        "current_stage": current_stage,
+        "created_at": utc_iso_or_none(created_at),
+        "started_at": utc_iso_or_none(started_at),
+        "completed_at": utc_iso_or_none(completed_at),
+        "cancel_requested_at": utc_iso_or_none(cancel_requested_at),
+        "error_type": error_type,
+        "error_message": error_message,
+        "acknowledged_at": utc_iso_or_none(acknowledged_at),
+        "retry_of_operation_id": retry_parent,
+        "retried_by_operation_id": retried_by_operation_id,
+    }
+    return {"action": "projection_snapshot", "projection": projection}
+
+
+def _validate_migration_projection_lifecycle(
+    *,
+    operation_id: str,
+    status: OperationStatus,
+    result_hash: str | None,
+    started_at: datetime | None,
+    completed_at: datetime | None,
+    cancel_requested_at: datetime | None,
+    acknowledged_at: datetime | None,
+    error_type: str | None,
+    error_message: str | None,
+) -> None:
+    if status is OperationStatus.QUEUED:
+        valid = (
+            result_hash is None
+            and started_at is None
+            and completed_at is None
+            and cancel_requested_at is None
+            and acknowledged_at is None
+            and error_type is None
+            and error_message is None
+        )
+    elif status is OperationStatus.RUNNING:
+        valid = (
+            result_hash is None
+            and started_at is not None
+            and completed_at is None
+            and cancel_requested_at is None
+            and acknowledged_at is None
+            and error_type is None
+            and error_message is None
+        )
+    elif status is OperationStatus.CANCEL_REQUESTED:
+        valid = (
+            result_hash is None
+            and started_at is not None
+            and completed_at is None
+            and cancel_requested_at is not None
+            and acknowledged_at is None
+            and error_type is None
+            and error_message is None
+        )
+    else:
+        has_failure = status in {
+            OperationStatus.FAILED,
+            OperationStatus.INTERRUPTED,
+        }
+        valid = (
+            completed_at is not None
+            and (
+                status
+                in {
+                    OperationStatus.SUCCEEDED,
+                    OperationStatus.FAILED,
+                    OperationStatus.CANCELLED,
+                }
+                or result_hash is None
+            )
+            and ((error_type is not None) == has_failure)
+            and ((error_message is not None) == has_failure)
+        )
+    if not valid:
+        raise SchemaMigrationError(
+            f"operation {operation_id!r} has an invalid lifecycle projection"
+        )
+
+
+def _migration_required_string(
+    row: Mapping[str, object],
+    key: str,
+    *,
+    operation_id: str,
+) -> str:
+    value = row[key]
+    if not isinstance(value, str) or not value:
+        raise SchemaMigrationError(f"operation {operation_id!r} has an invalid {key}")
+    return value
+
+
+def _migration_optional_string(
+    row: Mapping[str, object],
+    key: str,
+    *,
+    operation_id: str,
+) -> str | None:
+    value = row[key]
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise SchemaMigrationError(f"operation {operation_id!r} has an invalid {key}")
+    return value
+
+
+def _migration_hash(
+    value: object,
+    *,
+    operation_id: str,
+    label: str,
+    required: bool,
+) -> str | None:
+    if value is None and not required:
+        return None
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise SchemaMigrationError(f"operation {operation_id!r} has an invalid {label}")
+    return value
+
+
+def _projection_migration_datetime(
+    row: Mapping[str, object],
+    key: str,
+    *,
+    operation_id: str,
+    required: bool = False,
+) -> datetime | None:
+    value = row[key]
+    if value is None and not required:
+        return None
+    if not isinstance(value, datetime):
+        raise SchemaMigrationError(f"operation {operation_id!r} has an invalid {key}")
+    return value
+
+
 MIGRATIONS = (
     Migration(1, "initial_runtime_schema", _create_initial_schema),
     Migration(2, "market_reveal_purpose", _add_market_reveal_purpose),
@@ -363,6 +1561,15 @@ MIGRATIONS = (
     Migration(6, "durable_operation_lifecycle", _add_operation_lifecycle),
     Migration(7, "immutable_outcome_observations", _add_outcome_observation_history),
     Migration(8, "append_only_evaluation_records", _add_append_only_evaluation_records),
+    Migration(9, "operation_result_integrity", _add_operation_result_integrity),
+    Migration(10, "hash_chained_operation_events", _add_hash_chained_operation_events),
+    Migration(11, "durable_tool_call_payloads", _add_durable_tool_call_payloads),
+    Migration(12, "revalidate_legacy_outcomes", _revalidate_legacy_outcomes),
+    Migration(
+        13,
+        "canonical_operation_projections",
+        _add_canonical_operation_projections,
+    ),
 )
 
 

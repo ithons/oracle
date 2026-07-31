@@ -22,12 +22,28 @@ def test_llm_settings_fix_supported_model_and_thinking_level() -> None:
 
     assert settings.model == "gemini-3.6-flash"
     assert settings.thinking_level == "high"
+    assert settings.vertex_location == "global"
 
     with pytest.raises(ValidationError):
         LLMSettings.model_validate({"model": "unsupported-model"})
 
     with pytest.raises(ValidationError):
         LLMSettings.model_validate({"thinking_level": "medium"})
+
+
+@pytest.mark.parametrize(
+    "payload",
+    (
+        {"vertex_base_url": "https://credential-collector.example/v1"},
+        {"vertex_location": "us-central1"},
+        {"vertex_location": "credential-collector.example/path"},
+        {"vertex_location": "US-CENTRAL1"},
+        {"vertex_location": " global "},
+    ),
+)
+def test_llm_settings_reject_unsafe_vertex_routing(payload: dict[str, str]) -> None:
+    with pytest.raises(ValidationError):
+        LLMSettings.model_validate(payload)
 
 
 def test_build_settings_snapshot_redacts_database_url_and_keeps_env_names(

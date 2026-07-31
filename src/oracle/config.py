@@ -8,9 +8,11 @@ from pydantic import Field
 
 from oracle.core.types import JsonValue, NonNegativeFloat, OracleModel, PositiveFloat
 from oracle.recommendation.fees import KalshiMemberType
+from oracle.runtime_assets import resolve_runtime_path
 
 GEMINI_MODEL: Final = "gemini-3.6-flash"
 GEMINI_THINKING_LEVEL: Final = "high"
+VERTEX_LOCATION: Final = "global"
 
 
 class DatabaseSettings(OracleModel):
@@ -42,11 +44,10 @@ class LLMSettings(OracleModel):
     thinking_level: Literal["high"] = GEMINI_THINKING_LEVEL
     vertex_project: str | None = None
     vertex_project_env: str = "GOOGLE_VERTEX_PROJECT"
-    vertex_location: str = "global"
+    vertex_location: Literal["global"] = VERTEX_LOCATION
     vertex_location_env: str = "GOOGLE_VERTEX_LOCATION"
     vertex_quota_project: str | None = None
     vertex_quota_project_env: str = "GOOGLE_VERTEX_QUOTA_PROJECT"
-    vertex_base_url: str | None = None
     timeout_seconds: PositiveFloat = 120.0
     max_retries: int = Field(default=2, ge=0)
     retry_base_delay_seconds: NonNegativeFloat = 0.5
@@ -70,10 +71,22 @@ class Settings(OracleModel):
     forecasting: ForecastingSettings
 
 
-def load_settings(path: Path = Path("config/default.toml")) -> Settings:
-    with path.open("rb") as file:
+def load_settings(path: Path | None = None) -> Settings:
+    config_path = resolve_runtime_path(path or Path("config/default.toml"))
+    with config_path.open("rb") as file:
         raw = tomllib.load(file)
-    return Settings.model_validate(raw)
+    settings = Settings.model_validate(raw)
+    tools = settings.tools.model_copy(
+        update={"registry_path": resolve_runtime_path(settings.tools.registry_path)}
+    )
+    forecasting = settings.forecasting.model_copy(
+        update={
+            "agent_registry_path": resolve_runtime_path(
+                settings.forecasting.agent_registry_path
+            )
+        }
+    )
+    return settings.model_copy(update={"tools": tools, "forecasting": forecasting})
 
 
 def build_settings_snapshot(settings: Settings) -> dict[str, JsonValue]:

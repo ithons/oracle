@@ -95,6 +95,7 @@ export function AppLink({
 export type RouteMatch =
   | { readonly page: "control" }
   | { readonly page: "ledger" }
+  | { readonly page: "operations" }
   | { readonly page: "outcomes" }
   | { readonly page: "lab" }
   | { readonly page: "evaluation" }
@@ -111,6 +112,9 @@ export function matchRoute(pathname: string): RouteMatch {
   }
   if (pathname === "/ledger") {
     return { page: "ledger" };
+  }
+  if (pathname === "/operations") {
+    return { page: "operations" };
   }
   if (pathname === "/outcomes") {
     return { page: "outcomes" };
@@ -129,15 +133,57 @@ export function matchRoute(pathname: string): RouteMatch {
   }
   const market = pathname.match(/^\/markets\/([^/]+)$/);
   if (market?.[1] !== undefined) {
-    return { page: "market", ticker: decodeURIComponent(market[1]) };
+    const ticker = decodeRouteSegment(market[1]);
+    return ticker === null ? { page: "not-found" } : { page: "market", ticker };
   }
   const run = pathname.match(/^\/runs\/([^/]+)$/);
   if (run?.[1] !== undefined) {
-    return { page: "run", runId: decodeURIComponent(run[1]) };
+    const runId = decodeRouteSegment(run[1]);
+    return runId === null ? { page: "not-found" } : { page: "run", runId };
   }
   const operation = pathname.match(/^\/operations\/([^/]+)$/);
   if (operation?.[1] !== undefined) {
-    return { page: "operation", operationId: decodeURIComponent(operation[1]) };
+    const operationId = decodeRouteSegment(operation[1]);
+    return operationId === null
+      ? { page: "not-found" }
+      : { page: "operation", operationId };
   }
   return { page: "not-found" };
+}
+
+export function routeLabel(route: RouteMatch): string {
+  switch (route.page) {
+    case "control":
+      return "Forecast desk";
+    case "ledger":
+      return "Run ledger";
+    case "operations":
+      return "Operation ledger";
+    case "outcomes":
+      return "Outcome register";
+    case "lab":
+      return "Replay lab";
+    case "evaluation":
+      return "Evaluation evidence";
+    case "experiments":
+      return "Experiment workbench";
+    case "market":
+      return `Market ${route.ticker}`;
+    case "run":
+      return `Run ${route.runId}`;
+    case "operation":
+      return `Operation ${route.operationId}`;
+    case "system":
+      return "System readiness";
+    case "not-found":
+      return "Page not found";
+  }
+}
+
+function decodeRouteSegment(segment: string): string | null {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
 }

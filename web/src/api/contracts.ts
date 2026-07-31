@@ -56,6 +56,10 @@ export interface OperationSummary {
 
 export interface OperationListResponse {
   readonly operations: readonly OperationSummary[];
+  readonly total: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly snapshot_at: string;
 }
 
 export interface OperationEvent {
@@ -104,6 +108,9 @@ export interface OperationRetryResponse {
 
 export interface ForecastStartRequest {
   readonly market: string;
+  readonly config_fingerprint: string;
+  readonly authorization_fingerprint: string;
+  readonly preflight_hash: string;
   readonly idempotency_key: string;
   readonly confirm_live_cost: true;
 }
@@ -451,6 +458,7 @@ export interface ExperimentMarketAvailability {
   readonly ticker: string;
   readonly available: boolean;
   readonly blocker: string | null;
+  readonly contract_fingerprint: string | null;
 }
 
 export interface ExperimentPreflight {
@@ -462,6 +470,7 @@ export interface ExperimentPreflight {
   readonly ready: boolean;
   readonly blockers: readonly string[];
   readonly authorization_fingerprint: string | null;
+  readonly runtime_config_fingerprint: string;
   readonly provider: "vertex";
   readonly model: "gemini-3.6-flash";
   readonly thinking_level: "high";
@@ -614,25 +623,47 @@ export interface ForecastPreflightRequest {
   readonly market: string;
 }
 
+export interface ForecastSiblingMarket {
+  readonly ticker: string;
+  readonly title: string;
+  readonly close_time: string | null;
+}
+
 export interface ForecastPreflightResponse {
   readonly requested_market: string;
   readonly market_ticker: string;
+  readonly event_ticker: string | null;
   readonly title: string;
   readonly proposition: string;
   readonly resolution_criteria: string;
   readonly settlement_sources: readonly string[];
   readonly close_time: string | null;
   readonly expected_expiration_time: string | null;
+  readonly category: string | null;
+  readonly domain_tags: readonly string[];
+  readonly sibling_markets: readonly ForecastSiblingMarket[];
   readonly ambiguity_notes: readonly string[];
   readonly execution_mode: "live";
+  readonly config_fingerprint: string | null;
+  readonly authorization_fingerprint: string | null;
+  readonly provider: string;
   readonly model: "gemini-3.6-flash";
   readonly thinking_level: "high";
+  readonly agent_count: number;
+  readonly agent_roster_fingerprint: string | null;
+  readonly max_retries: number;
+  readonly gemini_call_ceiling: number;
+  readonly gemini_provider_request_ceiling: number;
   readonly ready: boolean;
   readonly blockers: readonly string[];
   readonly firecrawl_search_request_ceiling: number;
   readonly firecrawl_scrape_request_ceiling: number;
   readonly firecrawl_credit_ceiling: number;
+  readonly uses_live_gemini: boolean;
+  readonly uses_firecrawl: boolean;
+  readonly uses_network: boolean;
   readonly confirmation_text: string;
+  readonly preflight_hash: string;
 }
 
 export interface RunSummary {
@@ -672,6 +703,9 @@ export interface RunListResponse {
 export interface MarketRunsResponse {
   readonly market_ticker: string;
   readonly runs: readonly RunSummary[];
+  readonly total: number;
+  readonly limit: number;
+  readonly offset: number;
 }
 
 export interface MarketDetail {
@@ -814,13 +848,42 @@ export interface Outcome {
   readonly settlement_payload: Readonly<Record<string, unknown>>;
 }
 
-export interface Evaluation {
-  readonly phase: string;
+export interface EvaluationSubjectV2 {
+  readonly evaluator_version: 2;
+  readonly evaluation_id: string;
+  readonly run_id: string;
+  readonly market_ticker: string;
+  readonly target_kind: EvaluationTargetKind;
+  readonly target_id: string;
+  readonly agent_id: string | null;
+  readonly phase: ForecastPhase | null;
+  readonly outcome_observation_id: string | null;
+  readonly evaluated_at: string;
+  readonly cohort: EvaluationCohortIdentity;
+}
+
+export interface ScoredEvaluationV2 extends EvaluationSubjectV2 {
+  readonly status: "scored";
+  readonly probability: number;
+  readonly outcome: boolean;
+  readonly target_timestamp: string;
+  readonly resolved_at: string;
   readonly brier_score: number;
   readonly log_loss: number;
   readonly calibration_bucket: number;
-  readonly payload: Readonly<Record<string, unknown>>;
 }
+
+export interface ExcludedEvaluationV2 extends EvaluationSubjectV2 {
+  readonly status: "excluded";
+  readonly probability: number | null;
+  readonly outcome: boolean | null;
+  readonly target_timestamp: string | null;
+  readonly resolved_at: string | null;
+  readonly reason: EvaluationExclusionReason;
+  readonly detail: string;
+}
+
+export type EvaluationRecordV2 = ScoredEvaluationV2 | ExcludedEvaluationV2;
 
 export interface ConfigSnapshot {
   readonly hash: string;
@@ -851,6 +914,6 @@ export interface RunDetail {
   readonly llm_calls: readonly LlmCall[];
   readonly policy_decisions: readonly Readonly<Record<string, unknown>>[];
   readonly outcome: Outcome | null;
-  readonly evaluations: readonly Evaluation[];
+  readonly evaluations: readonly EvaluationRecordV2[];
   readonly counts: RunCounts;
 }

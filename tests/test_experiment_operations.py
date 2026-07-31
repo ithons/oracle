@@ -14,8 +14,10 @@ from sqlalchemy.pool import StaticPool
 
 from oracle.api.app import create_app
 from oracle.api.experiment_operations import (
+    ExperimentOperationCoordinator,
     ExperimentOperationService,
     ExperimentServiceFactory,
+    _validate_cost_boundary,
     _validate_execution_result,
     _validate_summary_identity,
 )
@@ -57,11 +59,13 @@ from oracle.services.experiments import (
     ExperimentConfigChangedError,
     ExperimentExecutionReceipt,
     ExperimentExecutionResult,
+    ExperimentIncompleteUsageReceipt,
     ExperimentMarketAvailability,
     ExperimentObservedUsage,
     ExperimentPreflight,
     ExperimentProviderContractError,
     derive_observed_usage,
+    experiment_incomplete_usage_receipt,
     experiment_run_id,
 )
 from oracle.services.readiness import ReadinessService
@@ -70,10 +74,16 @@ from oracle.services.runtime import ForecastEngineChoice, ResearchEngineChoice
 _CSRF_TOKEN = "experiment-operation-csrf-token"
 _CATALOG_ID = "experiment_test_catalog"
 _CONFIG_FINGERPRINT = "a" * 64
+_RUNTIME_CONFIG_FINGERPRINT = "e" * 64
+_MARKET_CONTRACT_FINGERPRINT = "c" * 64
 _TICKER = "KXTEST-26DEC31-T1"
 
 
-def _authorization_fingerprint(config_fingerprint: str) -> str:
+def _authorization_fingerprint(
+    config_fingerprint: str,
+    *,
+    runtime_config_fingerprint: str = _RUNTIME_CONFIG_FINGERPRINT,
+) -> str:
     return sha256_json(
         {
             "catalog_id": _CATALOG_ID,
@@ -84,6 +94,8 @@ def _authorization_fingerprint(config_fingerprint: str) -> str:
             "thinking_level": "high",
             "agent_count": 1,
             "agent_roster_fingerprint": "f" * 64,
+            "runtime_config_fingerprint": runtime_config_fingerprint,
+            "market_contract_fingerprints": [_MARKET_CONTRACT_FINGERPRINT],
             "max_retries": 2,
             "gemini_calls_per_market": 6,
             "gemini_call_ceiling": 6,
@@ -186,9 +198,7 @@ def test_experiment_api_requires_exact_preflight_and_explicit_confirmation(
     assert preflight.json()["preflight"]["authorization_fingerprint"] == (
         _AUTHORIZATION_FINGERPRINT
     )
-    assert preflight.json()["preflight_hash"] == sha256_json(
-        preflight.json()["preflight"]
-    )
+    assert preflight.json()["preflight_hash"] == sha256_json(preflight.json()["preflight"])
     assert unconfirmed.status_code == 422
     assert stale.status_code == 409
     assert "changed after preflight" in stale.json()["detail"]
@@ -201,14 +211,27 @@ def test_experiment_api_requires_exact_preflight_and_explicit_confirmation(
     assert repeated.json()["operation"]["id"] == operation_id
     operation_request = detail.json()["request"]
     assert operation_request["config_fingerprint"] == _CONFIG_FINGERPRINT
-    assert operation_request["authorization_fingerprint"] == (
-        _AUTHORIZATION_FINGERPRINT
-    )
-    assert operation_request["preflight_hash"] == sha256_json(
-        _preflight().model_dump(mode="json")
-    )
+    assert operation_request["authorization_fingerprint"] == (_AUTHORIZATION_FINGERPRINT)
+    assert operation_request["runtime_config_fingerprint"] == (_RUNTIME_CONFIG_FINGERPRINT)
+    assert operation_request["market_contract_fingerprints"] == [_MARKET_CONTRACT_FINGERPRINT]
+    assert operation_request["preflight_hash"] == sha256_json(_preflight().model_dump(mode="json"))
     assert operation_request["live_cost_confirmed"] is True
     assert operation_request["confirmation_generation"] == 1
+    _validate_cost_boundary(operation_request)
+    with pytest.raises(OperationStateError, match="inconsistent cost authorization"):
+        _validate_cost_boundary(
+            {
+                **operation_request,
+                "runtime_config_fingerprint": "d" * 64,
+            }
+        )
+    with pytest.raises(OperationStateError, match="inconsistent cost authorization"):
+        _validate_cost_boundary(
+            {
+                **operation_request,
+                "market_contract_fingerprints": ["d" * 64],
+            }
+        )
 
 
 def test_experiment_retry_maps_provider_contract_failures(
@@ -302,9 +325,7 @@ async def test_experiment_operation_persists_progress_and_verified_summary(
     assert "summary" not in result
     assert len(artifacts) == 1
     assert artifacts[0].sha256 == result["summary_artifact_hash"]
-    progress = [
-        event for event in detail.events if event.stage_name == "experiment_markets"
-    ]
+    progress = [event for event in detail.events if event.stage_name == "experiment_markets"]
     assert [event.payload["market_stage"] for event in progress] == [
         "started",
         "failed",
@@ -338,9 +359,7 @@ async def test_experiment_execution_fails_closed_on_stale_authorization(
     if stale_field == "authorization":
         services.preflight = _preflight(authorization_fingerprint="c" * 64)
     else:
-        services.preflight = _preflight(
-            confirmation_text="The exact provider ceiling changed."
-        )
+        services.preflight = _preflight(confirmation_text="The exact provider ceiling changed.")
     with session_scope(factory) as session:
         claimed = OperationRepository(session).claim_next()
     assert claimed is not None
@@ -384,6 +403,96 @@ async def test_experiment_operation_honors_durable_cancellation(tmp_path: Path) 
     assert operation is not None
     assert operation.status is OperationStatus.CANCELLED
     assert artifacts == ()
+
+
+async def test_experiment_operation_preserves_usage_when_cancelled_after_execution(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    factory = _session_factory()
+    blob_store = BlobStore(settings.storage.blob_dir)
+    services = FakeExperimentServiceFactory(
+        preflight=_preflight(),
+        blob_store=blob_store,
+    )
+    manager = ForecastOperationManager(
+        settings=settings,
+        session_factory=factory,
+        experiment_service_factory=services,
+        repository_root=tmp_path,
+    )
+    submitted = await _submit(manager)
+    with session_scope(factory) as session:
+        claimed = OperationRepository(session).claim_next()
+    assert claimed is not None
+    coordinator = ExperimentOperationCoordinator(
+        session_factory=factory,
+        blob_store=blob_store,
+        service_factory=services,
+    )
+    cancellation_checks = 0
+
+    def cancel_after_execution() -> bool:
+        nonlocal cancellation_checks
+        cancellation_checks += 1
+        return cancellation_checks == 2
+
+    with pytest.raises(asyncio.CancelledError) as raised:
+        await coordinator.execute(
+            claimed,
+            on_progress=lambda event: None,
+            is_cancelled=cancel_after_execution,
+        )
+
+    receipt = experiment_incomplete_usage_receipt(raised.value)
+    assert isinstance(receipt, ExperimentIncompleteUsageReceipt)
+    assert receipt.catalog_id == submitted.request["catalog_id"]
+    assert receipt.requested_markets == submitted.request["market_count"]
+    assert not receipt.observed_usage.complete
+
+
+async def test_experiment_operation_preserves_usage_when_cancelled_before_commit(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    factory = _session_factory()
+    blob_store = BlobStore(settings.storage.blob_dir)
+    services = FakeExperimentServiceFactory(
+        preflight=_preflight(),
+        blob_store=blob_store,
+    )
+    manager = ForecastOperationManager(
+        settings=settings,
+        session_factory=factory,
+        experiment_service_factory=services,
+        repository_root=tmp_path,
+    )
+    submitted = await _submit(manager)
+    with session_scope(factory) as session:
+        repository = OperationRepository(session)
+        claimed = repository.claim_next()
+    assert claimed is not None
+    coordinator = ExperimentOperationCoordinator(
+        session_factory=factory,
+        blob_store=blob_store,
+        service_factory=services,
+    )
+    result = await coordinator.execute(
+        claimed,
+        on_progress=lambda event: None,
+        is_cancelled=lambda: False,
+    )
+    with session_scope(factory) as session:
+        OperationRepository(session).request_cancellation(submitted.operation_id)
+
+    with pytest.raises(asyncio.CancelledError) as raised:
+        coordinator.complete(claimed, result)
+
+    receipt = experiment_incomplete_usage_receipt(raised.value)
+    assert isinstance(receipt, ExperimentIncompleteUsageReceipt)
+    assert receipt.observed_usage == result.receipt.observed_usage.model_copy(
+        update={"complete": False}
+    )
 
 
 async def test_experiment_retry_requires_fresh_bound_confirmation(
@@ -461,9 +570,7 @@ async def test_experiment_retry_requires_fresh_bound_confirmation(
     assert retried.request["config_fingerprint"] == "d" * 64
     assert retried.request["authorization_fingerprint"] == refreshed_authorization
     assert retried.request["confirmation_generation"] == 2
-    assert retried.request["live_cost_confirmation"] == (
-        "Fresh exact live-cost confirmation."
-    )
+    assert retried.request["live_cost_confirmation"] == ("Fresh exact live-cost confirmation.")
 
 
 async def test_experiment_operation_rejects_a_corrupt_artifact_receipt(
@@ -495,9 +602,10 @@ async def test_experiment_operation_rejects_a_corrupt_artifact_receipt(
     assert operation is not None
     assert operation.status is OperationStatus.FAILED
     assert operation.error_type == "OperationStateError"
-    assert operation.error_message == (
-        "experiment summary artifact failed integrity validation"
-    )
+    assert operation.error_message == ("experiment summary artifact failed integrity validation")
+    assert operation.result is not None
+    incomplete_usage = ExperimentIncompleteUsageReceipt.model_validate(operation.result)
+    assert not incomplete_usage.observed_usage.complete
     assert artifacts == ()
 
 
@@ -600,6 +708,33 @@ async def test_experiment_summary_requires_an_exact_market_partition(
     )
     _validate_summary_identity(operation, receipt, valid_artifact)
 
+    runtime_drift_artifact = valid_artifact.model_copy(
+        update={
+            "authorized_preflight": preflight.model_copy(
+                update={"runtime_config_fingerprint": "d" * 64}
+            )
+        }
+    )
+    with pytest.raises(OperationStateError, match="submitted request"):
+        _validate_summary_identity(operation, receipt, runtime_drift_artifact)
+
+    contract_drift_artifact = valid_artifact.model_copy(
+        update={
+            "authorized_preflight": preflight.model_copy(
+                update={
+                    "market_availability": (
+                        preflight.market_availability[0].model_copy(
+                            update={"contract_fingerprint": "d" * 64}
+                        ),
+                        preflight.market_availability[1],
+                    )
+                }
+            )
+        }
+    )
+    with pytest.raises(OperationStateError, match="submitted request"):
+        _validate_summary_identity(operation, receipt, contract_drift_artifact)
+
     fabricated_summary = valid_summary.model_copy(
         update={
             "production_action_counts": {"FABRICATED": 999_999},
@@ -613,9 +748,7 @@ async def test_experiment_summary_requires_an_exact_market_partition(
             valid_artifact.model_copy(update={"summary": fabricated_summary}),
         )
 
-    excessive_usage = usage.model_copy(
-        update={"gemini_calls": preflight.gemini_call_ceiling + 1}
-    )
+    excessive_usage = usage.model_copy(update={"gemini_calls": preflight.gemini_call_ceiling + 1})
     with pytest.raises(OperationStateError, match="provider ceiling"):
         _validate_summary_identity(
             operation,
@@ -674,6 +807,7 @@ async def test_experiment_completion_rebuilds_records_and_observed_usage(
             output_hash="b" * 64,
             latency_ms=1,
             retry_count=0,
+            provider_request_count=1,
             status="completed",
             metadata={"provider_thinking_level": "high"},
         )
@@ -781,9 +915,7 @@ class FakeExperimentService(ExperimentOperationService):
         if self._factory.preflight_error is not None:
             raise self._factory.preflight_error
         if catalog_id != _CATALOG_ID:
-            raise ExperimentCatalogError(
-                f"unknown experiment catalog ID: {catalog_id}"
-            )
+            raise ExperimentCatalogError(f"unknown experiment catalog ID: {catalog_id}")
         return self._factory.preflight
 
     async def execute(
@@ -798,17 +930,14 @@ class FakeExperimentService(ExperimentOperationService):
     ) -> ExperimentExecutionResult:
         preflight = self._factory.preflight
         if preflight.experiment.config_fingerprint != expected_config_fingerprint:
-            raise ExperimentConfigChangedError(
-                f"experiment {catalog_id!r} changed after preflight"
-            )
+            raise ExperimentConfigChangedError(f"experiment {catalog_id!r} changed after preflight")
         if preflight.authorization_fingerprint != expected_authorization_fingerprint:
             raise ExperimentAuthorizationChangedError(
                 f"experiment {catalog_id!r} cost authorization changed after preflight"
             )
         if (
             expected_preflight_hash is not None
-            and sha256_json(preflight.model_dump(mode="json"))
-            != expected_preflight_hash
+            and sha256_json(preflight.model_dump(mode="json")) != expected_preflight_hash
         ):
             raise ExperimentAuthorizationChangedError(
                 f"experiment {catalog_id!r} exact preflight changed after confirmation"
@@ -851,9 +980,7 @@ class FakeExperimentService(ExperimentOperationService):
             summary=summary,
             observed_usage=usage,
         )
-        artifact_hash = self._factory.blob_store.put_json(
-            artifact.model_dump(mode="json")
-        )
+        artifact_hash = self._factory.blob_store.put_json(artifact.model_dump(mode="json"))
         byte_count = self._factory.blob_store.byte_count(artifact_hash)
         receipt = ExperimentExecutionReceipt(
             catalog_id=_CATALOG_ID,
@@ -899,6 +1026,7 @@ async def _submit(manager: ForecastOperationManager) -> OperationRecord:
 def _preflight(
     *,
     config_fingerprint: str = _CONFIG_FINGERPRINT,
+    runtime_config_fingerprint: str = _RUNTIME_CONFIG_FINGERPRINT,
     authorization_fingerprint: str | None = None,
     confirmation_text: str = "This exact basket uses paid providers.",
 ) -> ExperimentPreflight:
@@ -923,7 +1051,11 @@ def _preflight(
         markets=(market,),
         availability_checked=True,
         market_availability=(
-            ExperimentMarketAvailability(ticker=_TICKER, available=True),
+            ExperimentMarketAvailability(
+                ticker=_TICKER,
+                available=True,
+                contract_fingerprint=_MARKET_CONTRACT_FINGERPRINT,
+            ),
         ),
         verified_market_count=1,
         ready=True,
@@ -931,13 +1063,17 @@ def _preflight(
         authorization_fingerprint=(
             authorization_fingerprint
             if authorization_fingerprint is not None
-            else _authorization_fingerprint(config_fingerprint)
+            else _authorization_fingerprint(
+                config_fingerprint,
+                runtime_config_fingerprint=runtime_config_fingerprint,
+            )
         ),
         provider="vertex",
         model="gemini-3.6-flash",
         thinking_level="high",
         agent_count=1,
         agent_roster_fingerprint="f" * 64,
+        runtime_config_fingerprint=runtime_config_fingerprint,
         gemini_calls_per_market=6,
         gemini_call_ceiling=6,
         gemini_provider_request_ceiling=18,
@@ -1016,7 +1152,11 @@ def _two_market_preflight() -> ExperimentPreflight:
             "markets": (*base.markets, second),
             "market_availability": (
                 *base.market_availability,
-                ExperimentMarketAvailability(ticker=second.ticker, available=True),
+                ExperimentMarketAvailability(
+                    ticker=second.ticker,
+                    available=True,
+                    contract_fingerprint="d" * 64,
+                ),
             ),
             "verified_market_count": 2,
             "gemini_call_ceiling": 12,

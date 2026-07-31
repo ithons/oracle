@@ -11,7 +11,7 @@ the market.
 
 ## Setup
 
-Provision the repository environment and initialize schema 8 explicitly:
+Provision the repository environment and initialize schema 13 explicitly:
 
 ```bash
 uv sync --all-groups
@@ -44,21 +44,33 @@ The launcher builds the React client, binds a single durable worker to `127.0.0.
 browser. Use `--no-open` when needed. The server refuses a missing or stale database instead of
 creating or migrating state implicitly.
 
+Installed wheels include the default configuration, prompts, experiment and replay catalogs, and
+frontend sources. `oracle gui` copies the frontend into a fingerprinted directory under the user
+cache before running `npm ci` and building it, so the installed package remains read-only.
+Packaged replay examples remain available under `examples:*`; the workbench also discovers local
+datasets in `./data/replays` as `replays:*` and local experiment configs in
+`./config/experiments`. A local experiment cannot shadow a packaged catalog ID.
+
 The workbench provides:
 
-- a forecast desk with exact Gemini and Firecrawl ceilings plus explicit live-cost confirmation;
+- a forecast desk with a hash-bound market contract, exact Gemini request counts, Firecrawl
+  request and credit ceilings, and explicit fresh confirmation;
 - a durable operation view with progress, cancellation, sanitized failures, and restart recovery;
 - a truth ledger that preserves blind, revealed, evidence, model, and configuration provenance;
 - an outcome register backed only by immutable Kalshi observations and content-addressed payloads;
 - deterministic replay with exact dataset fingerprints and zero Gemini, Firecrawl, or network use;
-- cost-bounded experiments that refuse stale configs, substituted tickers, or changed authorization;
+- request-bounded experiments that refuse stale configs, substituted tickers, or changed
+  authorization;
 - evaluation cohorts separated by manifest, configuration, observed model, research quality, mode,
   and domain, with honest exclusions and paired market comparisons.
 
-Only a confirmed live forecast or experiment can spend provider resources. A standard forecast
-can use up to eight Firecrawl searches and six selected-page scrapes, a 14-credit pre-cache
-ceiling under the configured estimates. Experiment preflight computes a separate exact basket
-ceiling before confirmation.
+Only a confirmed live forecast or experiment can spend provider resources. Forecast preflight
+computes Gemini generation calls and maximum HTTP attempts from the current roster and retry
+configuration. A standard forecast can use up to four Firecrawl searches and six selected-page
+scrapes, with a hard 14-credit pre-cache ceiling. PDF parsing is disabled and the basic proxy is
+required so one scrape cannot expand into per-page or enhanced-proxy charges. Experiment
+preflight computes a separate exact basket envelope before confirmation. Gemini ceilings bound
+calls and attempts, not input/output tokens or dollar spend.
 
 ## Advanced Local Utilities
 
@@ -85,9 +97,9 @@ Price-bearing tools and payloads are forbidden during blind phases. Oracle check
 capabilities, nested keys, semantic price language, cached sources, assembled context, and model
 output. Evidence citations must resolve through the persisted run graph.
 
-Runs, accepted outcomes, outcome observations, and v2 evaluations are append-only. Raw provider
-payloads and generated SQLite state live under the ignored `data/` tree. The loopback API enforces
-Host, origin, CSRF, and content-security boundaries.
+Terminal run graphs, accepted outcomes, outcome observations, and v2 evaluations are immutable.
+Raw provider payloads and generated SQLite state live under the ignored `data/` tree. The loopback
+API enforces Host, origin, CSRF, and content-security boundaries.
 
 ## Verification
 

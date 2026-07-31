@@ -1,5 +1,6 @@
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { OperationSummary } from "../api/contracts";
 import { RouterProvider } from "../utils/router";
@@ -18,7 +19,49 @@ describe("OperationRow", () => {
       "/operations/operation%2Fone",
     );
   });
+
+  it("announces cancellation failures and keeps the action available", async () => {
+    vi.stubGlobal("EventSource", QuietEventSource);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockResolvedValue(
+        new Response(JSON.stringify({ detail: "Cancellation reached a terminal operation." }), {
+          status: 409,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    );
+    render(
+      <RouterProvider>
+        <OperationRow
+          operation={{ ...operation, status: "running", completed_at: null }}
+          csrfToken="csrf-token"
+          onChanged={vi.fn()}
+        />
+      </RouterProvider>,
+    );
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Request cancel" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Cancellation reached a terminal operation.",
+    );
+    expect(screen.getByRole("button", { name: "Request cancel" })).toBeEnabled();
+  });
 });
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+class QuietEventSource {
+  onopen: (() => void) | null = null;
+  onmessage: ((event: MessageEvent<string>) => void) | null = null;
+  onerror: (() => void) | null = null;
+
+  close() {}
+}
 
 const operation: OperationSummary = {
   id: "operation/one",

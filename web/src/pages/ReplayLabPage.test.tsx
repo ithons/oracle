@@ -29,10 +29,6 @@ describe("ReplayLabPage", () => {
       start: jsonResponse({ operation: replayOperation() }, 202),
     });
     vi.stubGlobal("fetch", fetchMock);
-    vi.spyOn(crypto, "randomUUID").mockReturnValue(
-      "replay-idempotency-key" as ReturnType<typeof crypto.randomUUID>,
-    );
-
     render(
       <RouterProvider>
         <ReplayLabPage />
@@ -74,7 +70,7 @@ describe("ReplayLabPage", () => {
     expect(JSON.parse(String(startCall?.[1]?.body))).toEqual({
       catalog_id: entry.catalog_id,
       content_hash: CONTENT_HASH,
-      idempotency_key: "replay-idempotency-key",
+      idempotency_key: expect.stringMatching(/^oracle-[0-9a-f]{64}$/),
     });
     expect(new Headers(startCall?.[1]?.headers).get("X-CSRF-Token")).toBe("csrf-replay");
   });

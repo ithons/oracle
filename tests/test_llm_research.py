@@ -130,7 +130,7 @@ class FakeResearchLLMClient:
                             source_id=source_id,
                             fetch_id=fetch_id,
                             supporting_excerpt=(
-                                "Research task pending live tool integration:"
+                                "Synthetic smoke-test evidence only; no live source was queried:"
                             ),
                             stance=EvidenceStance.SUPPORTS,
                             confidence=0.74,

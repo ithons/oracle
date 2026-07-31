@@ -37,9 +37,7 @@ def test_security_rejects_untrusted_host() -> None:
         )
 
     assert response.status_code == 400
-    assert response.json()["detail"] == (
-        "This Oracle server accepts loopback browser hosts only."
-    )
+    assert response.json()["detail"] == ("This Oracle server accepts loopback browser hosts only.")
 
 
 def test_security_rejects_invalid_mutation_contexts() -> None:
@@ -101,6 +99,9 @@ def test_forecast_requires_cost_confirmation_and_readiness() -> None:
     }
     request = {
         "market": "KXABC-26DEC31-T1",
+        "config_fingerprint": "a" * 64,
+        "authorization_fingerprint": "b" * 64,
+        "preflight_hash": "c" * 64,
         "idempotency_key": "forecast-request-one",
     }
 
@@ -117,7 +118,7 @@ def test_forecast_requires_cost_confirmation_and_readiness() -> None:
         )
 
     assert unconfirmed.status_code == 422
-    assert "Confirm the live Gemini forecast cost" in unconfirmed.json()["detail"]
+    assert "Confirm the live provider envelope" in unconfirmed.json()["detail"]
     assert blocked.status_code == 409
     assert blocked.json()["detail"].startswith("Forecast blocked:")
 

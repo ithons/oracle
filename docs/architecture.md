@@ -10,7 +10,8 @@ the blind aggregate is locked.
 - `market` parses identifiers, fetches exact Kalshi records, compiles price-blind questions, and
   enforces quarantine.
 - `research` plans evidence needs, gathers Firecrawl documents, verifies excerpts, and records
-  source coverage and quality. Firecrawl is the only general web provider.
+  source coverage and quality. Firecrawl is the only external research provider; Kalshi supplies
+  exact market metadata through the market boundary.
 - `forecasting` runs the configured six-agent roster through blind forecast, critique, blind
   revision, and market-aware revision using Vertex Gemini 3.6 Flash with high thinking.
 - `aggregation` pools locked forecasts on log odds with trimming, roster priors, source-overlap
@@ -30,15 +31,17 @@ the blind aggregate is locked.
 ## Durable Operation Boundary
 
 Forecasts, outcome synchronization, replays, and experiments enter one persisted queue. Each
-operation records a canonical request hash, append-only status and stage events, cancellation,
-lineage, and a compact result receipt. One file lease prevents concurrent workers. Startup marks
-abandoned work interrupted instead of pretending it completed.
+operation records a canonical request hash, hash-chained append-only status and stage events,
+cancellation, lineage, and a compact result receipt. One file lease prevents concurrent workers.
+Startup marks abandoned work interrupted instead of pretending it completed.
 
-Paid operations require an explicit confirmation. Forecast requests bind model and Firecrawl
-ceilings. Experiment requests additionally bind the exact basket, config fingerprint, agent
-roster, retry ceiling, authorization fingerprint, and full preflight hash. Execution rechecks these
-facts before the first paid call. Exact idempotent replays return the original operation even if
-readiness later changes; new work remains blocked.
+Paid operations require an explicit fresh confirmation. Forecast requests bind the exact market
+contract, prompt and tool configuration, agent roster, model, retry count, Gemini call and HTTP
+attempt ceilings, Firecrawl request and credit ceilings, authorization fingerprint, and full
+preflight hash. Experiment requests additionally bind the exact basket. Execution rechecks these
+facts before the first paid call. Gemini ceilings do not claim a token or dollar limit. Exact
+idempotent replays return the original operation even if readiness later changes; new work remains
+blocked.
 
 ## Truth and Evaluation
 
@@ -54,14 +57,16 @@ deltas are defined as target minus contemporaneous market baseline, so a negativ
 
 ## Replay and Experiments
 
-Replay accepts only repository-bounded catalog entries. Preflight validates temporal provenance,
-record and byte limits, and an exact content hash. Execution performs no live Gemini, Firecrawl,
-or network calls and verifies the summary artifact before display.
+Replay accepts only catalog entries below the packaged `examples/backtests` root or the explicit
+workspace `data/replays` root. Preflight validates temporal provenance, record and byte limits,
+and an exact content hash. Execution performs no live Gemini, Firecrawl, or network calls and
+verifies the summary artifact before display.
 
-Experiments accept only repository-bounded TOML configs and exact configured tickers. Preflight
-checks every market and computes worst-case Gemini requests and Firecrawl credits. Any unavailable
-market, stale config, changed roster, or changed cost authorization blocks execution. Each market
-is persisted immediately. Before success, Oracle rebuilds every record and observed provider usage
+Experiments accept TOML configs only from packaged or explicit workspace `config/experiments`
+roots and reject cross-root catalog ID collisions. Preflight checks every exact configured ticker
+and computes worst-case Gemini calls, HTTP attempts, and Firecrawl credits. Any unavailable
+market, stale config, changed roster, or changed authorization blocks execution. Each market is
+persisted immediately. Before success, Oracle rebuilds every record and observed provider usage
 from the forecast traces, verifies the exact basket partition and ceilings, and registers only a
 content-addressed summary. Partial failures remain explicit.
 

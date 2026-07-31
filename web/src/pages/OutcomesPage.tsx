@@ -15,6 +15,7 @@ import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
 import { StatusPill } from "../components/StatusPill";
 import { useApi } from "../hooks/useApi";
 import { formatDate, sentenceCase, shortId } from "../utils/format";
+import { reserveIdempotencyKey } from "../utils/idempotency";
 import { AppLink, useRouter } from "../utils/router";
 
 const STATUS_PAGE_SIZE = 20;
@@ -86,9 +87,12 @@ export function OutcomesPage() {
     setSyncing(true);
     setSyncError(null);
     setCreatedOperation(null);
+    const identity = JSON.stringify({ limit: parsedSyncLimit });
+    let idempotencyKey: string | undefined;
     try {
+      idempotencyKey = await reserveIdempotencyKey("outcome-sync", identity);
       const response = await startOutcomeSync(
-        { idempotency_key: crypto.randomUUID(), limit: parsedSyncLimit },
+        { idempotency_key: idempotencyKey, limit: parsedSyncLimit },
         csrfToken,
       );
       setCreatedOperation(response.operation);
@@ -161,6 +165,7 @@ export function OutcomesPage() {
               step="1"
               inputMode="numeric"
               value={syncLimit}
+              disabled={syncing}
               onChange={(event) => {
                 setSyncLimit(event.target.value);
                 setSyncError(null);
@@ -198,10 +203,10 @@ export function OutcomesPage() {
         {syncError !== null && <p className="inline-error" role="alert">{syncError}</p>}
         {createdOperation !== null && (
           <p className="action-feedback" role="status">
-            Outcome sync queued.{" "}
+            Operation available ({sentenceCase(createdOperation.status)}).{" "}
             <AppLink to={`/operations/${encodeURIComponent(createdOperation.id)}`}>
               Open operation {shortId(createdOperation.id)}
-            </AppLink>
+            </AppLink>. Use Retry there to start another sync with the same ceiling.
           </p>
         )}
       </section>
@@ -228,24 +233,32 @@ export function OutcomesPage() {
         )}
         {statuses.status === "ready" && statuses.data.markets.length === 0 && (
           <EmptyState
-            title="No outcome observations yet"
+            title={
+              statusOffset > 0
+                ? "This outcome status page is empty"
+                : "No outcome observations yet"
+            }
             detail={
-              "Start a sync to observe unresolved markets. " +
-              "Oracle does not create manual truth records."
+              statusOffset > 0
+                ? "Return to the previous page. No fallback or repeated records are shown."
+                : "Start a sync to observe unresolved markets. " +
+                  "Oracle does not create manual truth records."
             }
           />
         )}
         {statuses.status === "ready" && statuses.data.markets.length > 0 && (
-          <>
-            <ul className="outcome-register" aria-label="Tracked market outcomes">
-              {statuses.data.markets.map((market) => (
-                <OutcomeMarketRecord
-                  key={market.market_ticker}
-                  market={market}
-                  onShowHistory={showMarketHistory}
-                />
-              ))}
-            </ul>
+          <ul className="outcome-register" aria-label="Tracked market outcomes">
+            {statuses.data.markets.map((market) => (
+              <OutcomeMarketRecord
+                key={market.market_ticker}
+                market={market}
+                onShowHistory={showMarketHistory}
+              />
+            ))}
+          </ul>
+        )}
+        {statuses.status === "ready" &&
+          (statuses.data.markets.length > 0 || statusOffset > 0) && (
             <Pagination
               label="Outcome status pages"
               offset={statusOffset}
@@ -253,8 +266,7 @@ export function OutcomesPage() {
               limit={STATUS_PAGE_SIZE}
               onMove={(next) => updateQuery({ status_offset: next })}
             />
-          </>
-        )}
+          )}
       </section>
 
       <section
@@ -325,24 +337,30 @@ export function OutcomesPage() {
         {history.status === "ready" && history.data.observations.length === 0 && (
           <EmptyState
             title={
-              marketFilter !== undefined || operationFilter !== undefined
+              historyOffset > 0
+                ? "This observation history page is empty"
+                : marketFilter !== undefined || operationFilter !== undefined
                 ? "No observations match"
                 : "No observations yet"
             }
             detail={
-              marketFilter !== undefined || operationFilter !== undefined
+              historyOffset > 0
+                ? "Return to the previous page. No fallback or repeated records are shown."
+                : marketFilter !== undefined || operationFilter !== undefined
                 ? "Clear or change the exact filters. No fallback records are shown."
                 : "Provider observations will appear after an outcome sync reaches a market."
             }
           />
         )}
         {history.status === "ready" && history.data.observations.length > 0 && (
-          <>
-            <ol className="observation-history-list" aria-label="Outcome observation history">
-              {history.data.observations.map((observation) => (
-                <ObservationRecord key={observation.id} observation={observation} />
-              ))}
-            </ol>
+          <ol className="observation-history-list" aria-label="Outcome observation history">
+            {history.data.observations.map((observation) => (
+              <ObservationRecord key={observation.id} observation={observation} />
+            ))}
+          </ol>
+        )}
+        {history.status === "ready" &&
+          (history.data.observations.length > 0 || historyOffset > 0) && (
             <Pagination
               label="Outcome history pages"
               offset={historyOffset}
@@ -350,8 +368,7 @@ export function OutcomesPage() {
               limit={HISTORY_PAGE_SIZE}
               onMove={(next) => updateQuery({ history_offset: next })}
             />
-          </>
-        )}
+          )}
       </section>
     </>
   );
@@ -526,7 +543,7 @@ function Pagination({
       >
         Previous
       </button>
-      <span>{offset + 1} to {offset + count}</span>
+      <span>{count === 0 ? "No records on this page" : `${offset + 1} to ${offset + count}`}</span>
       <button
         type="button"
         className="button button-quiet"

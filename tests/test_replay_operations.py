@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
@@ -14,6 +15,7 @@ from oracle.api.app import create_app
 from oracle.api.jobs import ForecastOperationManager
 from oracle.api.security import BrowserSecurity
 from oracle.config import DatabaseSettings, Settings, StorageSettings, load_settings
+from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
 from oracle.evaluation.backtest import BacktestProgress
 from oracle.persistence.blob_store import BlobStore
@@ -374,10 +376,22 @@ async def test_replay_summary_rejects_an_unregistered_artifact_swap(
         repository_root=repository_root,
     )
     with TestClient(app, base_url="http://testserver") as client:
+        integrity_response = client.get(
+            f"/api/v1/replays/{submitted.operation_id}/summary"
+        )
+        with session_scope(factory) as session:
+            operation = session.get(OperationRow, submitted.operation_id)
+            assert operation is not None
+            assert operation.result_payload is not None
+            operation.result_hash = sha256_json(
+                cast(dict[str, JsonValue], operation.result_payload)
+            )
         response = client.get(f"/api/v1/replays/{submitted.operation_id}/summary")
 
+    assert integrity_response.status_code == 409
+    assert "stored integrity check" in integrity_response.json()["detail"]
     assert response.status_code == 409
-    assert "invalid summary artifact" in response.json()["detail"]
+    assert "projection disagrees" in response.json()["detail"]
 
 
 class _DormantOperationManager(ForecastOperationManager):

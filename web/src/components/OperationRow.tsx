@@ -95,7 +95,11 @@ export function OperationRow({
             {cancelling ? "Requesting" : "Request cancel"}
           </button>
         )}
-        {cancelError !== null && <p className="inline-error">{cancelError}</p>}
+        {cancelError !== null && (
+          <p className="inline-error" role="alert">
+            {cancelError}
+          </p>
+        )}
       </div>
     </li>
   );

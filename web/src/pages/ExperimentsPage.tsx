@@ -15,7 +15,8 @@ import type {
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
 import { StatusPill } from "../components/StatusPill";
 import { useApi } from "../hooks/useApi";
-import { shortId } from "../utils/format";
+import { sentenceCase, shortId } from "../utils/format";
+import { releaseIdempotencyKey, reserveIdempotencyKey } from "../utils/idempotency";
 import { AppLink } from "../utils/router";
 
 type ExperimentInspection =
@@ -175,14 +176,22 @@ export function ExperimentsPage() {
     setLaunching(true);
     setLaunchError(null);
     setCreatedOperation(null);
+    const identity = JSON.stringify({
+      catalog_id: completeInspection.preflight.experiment.catalog_id,
+      config_fingerprint: configFingerprint,
+      authorization_fingerprint: authorizationFingerprint,
+      preflight_hash: completeInspection.preflightHash,
+    });
+    let idempotencyKey: string | undefined;
     try {
+      idempotencyKey = await reserveIdempotencyKey("experiment-start", identity);
       const response = await startExperiment(
         {
           catalog_id: completeInspection.preflight.experiment.catalog_id,
           config_fingerprint: configFingerprint,
           authorization_fingerprint: authorizationFingerprint,
           preflight_hash: completeInspection.preflightHash,
-          idempotency_key: crypto.randomUUID(),
+          idempotency_key: idempotencyKey,
           confirm_live_cost: true,
         },
         csrfToken,
@@ -191,6 +200,9 @@ export function ExperimentsPage() {
       setConfirmed(false);
     } catch (error: unknown) {
       if (isStaleExperimentError(error)) {
+        if (idempotencyKey !== undefined) {
+          releaseIdempotencyKey("experiment-start", identity, idempotencyKey);
+        }
         setInspection({
           status: "stale",
           data: completeInspection,
@@ -234,7 +246,12 @@ export function ExperimentsPage() {
                 interface cannot add markets or alter weights.
               </p>
             </div>
-            <button type="button" className="text-button" onClick={refreshCatalog}>
+            <button
+              type="button"
+              className="text-button"
+              disabled={launching}
+              onClick={refreshCatalog}
+            >
               Refresh
             </button>
           </div>
@@ -256,6 +273,7 @@ export function ExperimentsPage() {
                   key={experiment.catalog_id}
                   experiment={experiment}
                   selected={experiment.catalog_id === selectedId}
+                  disabled={launching}
                   onSelect={() => selectExperiment(experiment.catalog_id)}
                 />
               ))}
@@ -284,7 +302,12 @@ export function ExperimentsPage() {
             />
           )}
           {selected !== null && (
-            <ExperimentSpecimen experiment={selected} onInspect={inspectExperiment} checking={inspection.status === "checking"} />
+            <ExperimentSpecimen
+              experiment={selected}
+              onInspect={inspectExperiment}
+              checking={inspection.status === "checking"}
+              disabled={launching}
+            />
           )}
           {inspection.status === "checking" && <LoadingState label="Verifying live experiment basket" />}
           {inspection.status === "error" && (
@@ -329,7 +352,7 @@ export function ExperimentsPage() {
         {launchError !== null && <p className="inline-error" role="alert">{launchError}</p>}
         {createdOperation !== null && (
           <p className="experiment-created" role="status">
-            Experiment queued. {" "}
+            Operation available ({sentenceCase(createdOperation.status)}).{" "}
             <AppLink to={`/operations/${encodeURIComponent(createdOperation.id)}`}>
               Open operation {shortId(createdOperation.id)}
             </AppLink>
@@ -343,10 +366,12 @@ export function ExperimentsPage() {
 function ExperimentOption({
   experiment,
   selected,
+  disabled,
   onSelect,
 }: {
   readonly experiment: ExperimentCatalogEntry;
   readonly selected: boolean;
+  readonly disabled: boolean;
   readonly onSelect: () => void;
 }) {
   return (
@@ -356,6 +381,7 @@ function ExperimentOption({
         name="experiment-catalog"
         value={experiment.catalog_id}
         checked={selected}
+        disabled={disabled}
         onChange={onSelect}
       />
       <span className="experiment-option-copy">
@@ -372,10 +398,12 @@ function ExperimentSpecimen({
   experiment,
   onInspect,
   checking,
+  disabled,
 }: {
   readonly experiment: ExperimentCatalogEntry;
   readonly onInspect: () => void;
   readonly checking: boolean;
+  readonly disabled: boolean;
 }) {
   return (
     <article className="experiment-specimen">
@@ -404,7 +432,12 @@ function ExperimentSpecimen({
         </div>
       )}
       <div className="experiment-inspection-action">
-        <button type="button" className="button button-secondary" onClick={onInspect} disabled={checking}>
+        <button
+          type="button"
+          className="button button-secondary"
+          onClick={onInspect}
+          disabled={checking || disabled}
+        >
           {checking ? "Verifying basket" : "Run live preflight"}
         </button>
         <p>Preflight reads market availability but does not call Gemini or Firecrawl.</p>
@@ -449,8 +482,8 @@ function ExperimentAuthorization({
         </header>
         <dl className="cost-ledger">
           <Fact label="Markets verified" value={`${preflight.verified_market_count}/${preflight.markets.length}`} />
-          <Fact label="Gemini calls" value={String(preflight.gemini_call_ceiling)} />
-          <Fact label="Provider requests" value={String(preflight.gemini_provider_request_ceiling)} />
+          <Fact label="Gemini logical calls" value={String(preflight.gemini_call_ceiling)} />
+          <Fact label="Provider HTTP attempts" value={String(preflight.gemini_provider_request_ceiling)} />
           <Fact label="Firecrawl searches" value={String(preflight.firecrawl_search_request_ceiling)} />
           <Fact label="Firecrawl scrapes" value={String(preflight.firecrawl_scrape_request_ceiling)} />
           <Fact label="Firecrawl credits" value={String(preflight.firecrawl_credit_ceiling)} />
@@ -461,6 +494,7 @@ function ExperimentAuthorization({
           <Fact label="Agents" value={String(preflight.agent_count)} />
           <Fact label="Calls per market" value={String(preflight.gemini_calls_per_market)} />
           <Fact label="Agent roster" value={preflight.agent_roster_fingerprint} code />
+          <Fact label="Runtime config" value={preflight.runtime_config_fingerprint} code />
           <Fact label="Authorization" value={preflight.authorization_fingerprint ?? "Unavailable"} code />
           <Fact label="Preflight hash" value={preflightHash} code />
         </dl>
@@ -495,6 +529,10 @@ function ExperimentAuthorization({
                 <div>
                   <strong>{market.ticker}</strong>
                   <span>{market.label ?? "No label"}{market.domain === null ? "" : ` · ${market.domain}`}</span>
+                  {availability?.contract_fingerprint !== null &&
+                    availability?.contract_fingerprint !== undefined && (
+                      <small>Contract <code>{availability.contract_fingerprint}</code></small>
+                    )}
                   {availability?.blocker !== null && availability?.blocker !== undefined && <small>{availability.blocker}</small>}
                 </div>
                 <StatusPill status={available ? "verified" : "blocked"} />
@@ -544,7 +582,8 @@ function isAbortError(error: unknown): boolean {
 function isStaleExperimentError(error: unknown): error is ApiError {
   return (
     error instanceof ApiError &&
-    error.status === 409 &&
-    /changed after preflight|preflight changed|cost authorization changed|experiment .* is not available/i.test(error.message)
+    (error.status === 404 ||
+      (error.status === 409 &&
+        /changed after preflight|preflight changed|cost authorization changed|experiment .* is not available/i.test(error.message)))
   );
 }

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from pytest import MonkeyPatch
 from typer.testing import CliRunner
 
@@ -14,28 +16,26 @@ from oracle.config import (
     Settings,
     StorageSettings,
     ToolSettings,
+    load_settings,
 )
+from oracle.core.types import ForecastPhase
 from oracle.evidence.schemas import EvidenceGraph
 from oracle.market.schemas import ForecastQuestion
 from oracle.persistence.blob_store import BlobStore
 from oracle.recommendation.fees import KalshiMemberType
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
+from oracle.runtime_inputs import capture_runtime_inputs
 from oracle.services.readiness import real_forecast_mode_blockers
 from oracle.services.runtime import (
     ForecastEngineChoice,
     ResearchEngineChoice,
+    RuntimeConfigurationError,
     build_forecasting_engine,
+    build_llm_client,
     build_recommendation_config,
     build_research_engine,
     build_research_tools,
-)
-from oracle.tools.domain import (
-    ArxivSearchTool,
-    ESPNScoreboardTool,
-    FederalRegisterSearchTool,
-    OpenMeteoForecastTool,
-    SECCompanyFactsTool,
-    WikipediaSummaryTool,
+    paid_runtime_input_blockers,
 )
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolSpec
@@ -165,7 +165,7 @@ def test_init_db_is_explicit_and_idempotent(
 
     assert first.exit_code == 0
     assert second.exit_code == 0
-    assert "schema 8" in first.output
+    assert "schema 13" in first.output
     assert database_path.is_file()
 
 
@@ -185,7 +185,7 @@ def test_live_forecast_cli_redirects_to_the_durable_workbench(
 
     assert result.exit_code == 2
     assert "Live forecasts must use the durable browser workbench" in result.output
-    assert "uv run oracle gui" in result.output
+    assert "oracle gui" in result.output
 
 
 def test_real_forecast_mode_blocks_smoke_test_components(
@@ -250,6 +250,14 @@ def test_real_forecast_mode_accepts_an_instantiated_live_tool(
 id = "web_search"
 domain = "general"
 aliases = ["web", "search"]
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 300
+
+[[tools]]
+id = "web_fetch"
+domain = "retrieval"
+aliases = ["fetch", "document"]
 blind_allowed = true
 market_visible_allowed = true
 cache_ttl_seconds = 300
@@ -345,54 +353,6 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(
             market_visible_allowed=True,
             cache_ttl_seconds=300,
         ),
-        ToolSpec(
-            tool_id="wikipedia_summary",
-            domain="general",
-            aliases=("wikipedia",),
-            blind_allowed=True,
-            market_visible_allowed=True,
-            cache_ttl_seconds=300,
-        ),
-        ToolSpec(
-            tool_id="open_meteo_weather",
-            domain="weather",
-            aliases=("weather",),
-            blind_allowed=True,
-            market_visible_allowed=True,
-            cache_ttl_seconds=300,
-        ),
-        ToolSpec(
-            tool_id="federal_register_search",
-            domain="government",
-            aliases=("government",),
-            blind_allowed=True,
-            market_visible_allowed=True,
-            cache_ttl_seconds=300,
-        ),
-        ToolSpec(
-            tool_id="arxiv_search",
-            domain="academic",
-            aliases=("arxiv",),
-            blind_allowed=True,
-            market_visible_allowed=True,
-            cache_ttl_seconds=300,
-        ),
-        ToolSpec(
-            tool_id="sec_company_facts",
-            domain="finance",
-            aliases=("sec",),
-            blind_allowed=True,
-            market_visible_allowed=True,
-            cache_ttl_seconds=300,
-        ),
-        ToolSpec(
-            tool_id="espn_scoreboard",
-            domain="sports",
-            aliases=("espn",),
-            blind_allowed=True,
-            market_visible_allowed=True,
-            cache_ttl_seconds=300,
-        ),
     )
 
     tools = build_research_tools(settings, specs)
@@ -401,13 +361,100 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(
         KalshiMarketMetadataTool,
         FirecrawlSearchTool,
         FirecrawlScrapeTool,
-        WikipediaSummaryTool,
-        OpenMeteoForecastTool,
-        FederalRegisterSearchTool,
-        ArxivSearchTool,
-        SECCompanyFactsTool,
-        ESPNScoreboardTool,
     ]
+
+
+def test_default_paid_runtime_exposes_exact_blind_tool_set(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "test-firecrawl-key")
+    settings = load_settings()
+    runtime_inputs = capture_runtime_inputs(settings)
+
+    tools = build_research_tools(
+        settings,
+        runtime_inputs.tool_registry.allowed_for_phase(ForecastPhase.BLIND),
+        runtime_inputs=runtime_inputs,
+    )
+
+    assert {tool.spec.tool_id for tool in tools} == {
+        "kalshi_market_metadata",
+        "web_fetch",
+        "web_search",
+    }
+
+
+def test_paid_runtime_rejects_regional_location_before_credential_provider(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    settings = load_settings()
+    runtime_inputs = capture_runtime_inputs(settings)
+    regional_inputs = replace(
+        runtime_inputs,
+        provider_routing=replace(
+            runtime_inputs.provider_routing,
+            vertex_project="test-project",
+            vertex_location="us-central1",
+        ),
+    )
+    provider_calls = 0
+
+    def build_credential_provider(**kwargs: object) -> object:
+        nonlocal provider_calls
+        del kwargs
+        provider_calls += 1
+        return object()
+
+    monkeypatch.setattr(
+        "oracle.services.runtime.GCloudADCAccessTokenProvider",
+        build_credential_provider,
+    )
+
+    blockers = paid_runtime_input_blockers(settings, regional_inputs)
+
+    assert "captured runtime does not use Vertex location 'global'" in blockers
+    with pytest.raises(
+        RuntimeConfigurationError,
+        match=r"gemini-3\.6-flash requires Vertex location 'global'",
+    ):
+        build_llm_client(settings, runtime_inputs=regional_inputs)
+    assert provider_calls == 0
+
+
+def test_paid_runtime_rejects_extra_configured_direct_tool(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "test-firecrawl-key")
+    registry_path = tmp_path / "tools.toml"
+    registry_path.write_bytes(
+        Path("config/tools.toml").read_bytes()
+        + b"""
+
+[[tools]]
+id = "wikipedia_summary"
+domain = "general"
+aliases = ["wikipedia"]
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 300
+"""
+    )
+    settings = load_settings()
+    settings = settings.model_copy(
+        update={
+            "tools": settings.tools.model_copy(update={"registry_path": registry_path})
+        }
+    )
+    runtime_inputs = capture_runtime_inputs(settings)
+
+    blockers = paid_runtime_input_blockers(settings, runtime_inputs)
+
+    assert (
+        "captured runtime has extra configured blind tools: wikipedia_summary"
+        in blockers
+    )
+    assert not any("extra runnable blind tools" in blocker for blocker in blockers)
 
 
 def _settings(

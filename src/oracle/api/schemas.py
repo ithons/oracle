@@ -21,6 +21,7 @@ from oracle.persistence.repositories import (
     OutcomeObservationRecord,
     OutcomeStatusRecord,
 )
+from oracle.services.preflight import ForecastPreflight
 from oracle.services.replay import ReplayCatalogEntry, ReplayPreflight
 
 
@@ -42,12 +43,19 @@ class ReadinessPayload(OracleModel):
 
 class ForecastStartRequest(OracleModel):
     market: str = Field(min_length=1, max_length=512)
+    config_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    authorization_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    preflight_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     idempotency_key: str = Field(min_length=8, max_length=128)
     confirm_live_cost: bool
 
 
 class ForecastPreflightRequest(OracleModel):
     market: str = Field(min_length=1, max_length=512)
+
+
+class ForecastPreflightPayload(ForecastPreflight):
+    preflight_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class OperationRetryRequest(OracleModel):
@@ -119,6 +127,10 @@ class OperationPayload(OracleModel):
 
 class OperationListPayload(OracleModel):
     operations: tuple[OperationPayload, ...]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=500)
+    offset: int = Field(ge=0)
+    snapshot_at: AwareDatetime
 
 
 class OperationEventPayload(OracleModel):

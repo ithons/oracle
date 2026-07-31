@@ -7,6 +7,8 @@ import {
   getEvaluationCohorts,
   getExperimentCatalog,
   getExperimentSummary,
+  getMarketRuns,
+  getOperations,
   getOutcomeHistory,
   getOutcomeStatuses,
   getReplayCatalog,
@@ -16,6 +18,7 @@ import {
   preflightExperiment,
   preflightForecast,
   retryOperation,
+  startForecast,
   startOutcomeSync,
   startExperiment,
   startReplay,
@@ -51,6 +54,41 @@ describe("API client", () => {
     );
   });
 
+  it("sends the complete forecast authorization contract", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ operation: { id: "forecast-operation" } }), {
+        status: 202,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await startForecast(
+      {
+        market: "https://kalshi.com/markets/test",
+        config_fingerprint: "a".repeat(64),
+        authorization_fingerprint: "b".repeat(64),
+        preflight_hash: "c".repeat(64),
+        idempotency_key: "forecast-start-key",
+        confirm_live_cost: true,
+      },
+      "forecast-token",
+    );
+
+    const [url, request] = fetchMock.mock.calls[0] ?? [];
+    expect(url).toBe("/api/v1/forecasts");
+    expect(request?.method).toBe("POST");
+    expect(JSON.parse(String(request?.body))).toEqual({
+      market: "https://kalshi.com/markets/test",
+      config_fingerprint: "a".repeat(64),
+      authorization_fingerprint: "b".repeat(64),
+      preflight_hash: "c".repeat(64),
+      idempotency_key: "forecast-start-key",
+      confirm_live_cost: true,
+    });
+    expect(new Headers(request?.headers).get("X-CSRF-Token")).toBe("forecast-token");
+  });
+
   it("encodes ledger filters in the request URL", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(JSON.stringify({ runs: [], total: 0, limit: 25, offset: 0 }), {
@@ -66,6 +104,61 @@ describe("API client", () => {
     const [url] = fetchMock.mock.calls[0] ?? [];
     expect(url).toBe(
       "/api/v1/runs?query=inflation+%3E+3%25&view=attention&limit=25&offset=0",
+    );
+  });
+
+  it("requests an exact market cohort page", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          market_ticker: "KX RATE/YES",
+          runs: [],
+          total: 0,
+          limit: 25,
+          offset: 50,
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await getMarketRuns("KX RATE/YES", { limit: 25, offset: 50 });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "/api/v1/markets/KX%20RATE%2FYES/runs?limit=25&offset=50",
+    );
+  });
+
+  it("requests an exact operation history page", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          operations: [],
+          total: 0,
+          limit: 25,
+          offset: 50,
+          snapshot_at: "2026-07-31T05:00:00Z",
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await getOperations({
+      limit: 25,
+      offset: 50,
+      snapshotAt: "2026-07-31T05:00:00Z",
+    });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "/api/v1/operations?limit=25&offset=50&snapshot_at=2026-07-31T05%3A00%3A00Z",
     );
   });
 

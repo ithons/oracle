@@ -12,8 +12,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from oracle.config import Settings
 from oracle.core.types import ForecastPhase
 from oracle.llm.gemini import vertex_project_from_settings
+from oracle.persistence.manifest import check_implementation_identity
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.session import create_db_engine
+from oracle.runtime_assets import resolve_runtime_path
 from oracle.services.runtime import (
     ForecastEngineChoice,
     ResearchEngineChoice,
@@ -62,6 +64,23 @@ class ReadinessService:
             research_engine_choice=research_engine,
             settings=self._settings,
         )
+
+    def paid_forecast_blockers(
+        self,
+        *,
+        forecast_engine: ForecastEngineChoice,
+        research_engine: ResearchEngineChoice,
+    ) -> tuple[str, ...]:
+        mode_blockers = self.real_forecast_blockers(
+            forecast_engine=forecast_engine,
+            research_engine=research_engine,
+        )
+        readiness_blockers = tuple(
+            f"{check.name}: {check.detail}"
+            for check in self.inspect().checks
+            if check.status == "fail"
+        )
+        return tuple(dict.fromkeys((*mode_blockers, *readiness_blockers)))
 
 
 def validate_real_forecast_mode(
@@ -114,26 +133,46 @@ def real_forecast_mode_blockers(
 
 def readiness_checks(settings: Settings) -> tuple[ReadinessCheck, ...]:
     checks = list(_llm_checks(settings))
+    checks.append(_implementation_check())
     checks.append(_credentials_check())
     checks.extend(_tool_checks(settings))
     checks.append(_database_check(settings))
-    checks.append(_file_check("prompts", Path("prompts"), expect_directory=True))
+    checks.append(
+        _file_check(
+            "prompts",
+            resolve_runtime_path(Path("prompts")),
+            expect_directory=True,
+        )
+    )
     checks.append(
         _file_check(
             "agent roster",
-            settings.forecasting.agent_registry_path,
+            resolve_runtime_path(settings.forecasting.agent_registry_path),
             expect_directory=False,
         )
     )
     return tuple(checks)
 
 
+def _implementation_check() -> ReadinessCheck:
+    identity = check_implementation_identity()
+    if not identity.matches_frozen_snapshot:
+        return ReadinessCheck(
+            "implementation",
+            "fail",
+            "Oracle source changed after process start; restart Oracle before paid work",
+        )
+    return ReadinessCheck(
+        "implementation",
+        "ok",
+        f"loaded source snapshot matches {identity.frozen_python_file_count} Python files",
+    )
+
+
 def _llm_checks(settings: Settings) -> tuple[ReadinessCheck, ...]:
     project = vertex_project_from_settings(settings.llm)
     if settings.llm.provider != "vertex":
-        return (
-            ReadinessCheck("llm", "fail", f"unsupported provider {settings.llm.provider}"),
-        )
+        return (ReadinessCheck("llm", "fail", f"unsupported provider {settings.llm.provider}"),)
     if project is None:
         return (ReadinessCheck("llm", "fail", "Vertex project is not configured"),)
     return (
@@ -157,33 +196,37 @@ def _credentials_check() -> ReadinessCheck:
 
 def _has_live_research_tool(settings: Settings) -> bool:
     try:
-        registry = ToolRegistry.from_toml(settings.tools.registry_path)
+        registry = ToolRegistry.from_toml(
+            resolve_runtime_path(settings.tools.registry_path)
+        )
         specs = registry.allowed_for_phase(ForecastPhase.BLIND)
         tool_ids = {tool.spec.tool_id for tool in build_research_tools(settings, specs)}
-        return "web_search" in tool_ids
+        return {"web_search", "web_fetch"} <= tool_ids
     except (OSError, ValueError):
         return False
 
 
 def _tool_checks(settings: Settings) -> tuple[ReadinessCheck, ...]:
     try:
-        registry = ToolRegistry.from_toml(settings.tools.registry_path)
+        registry = ToolRegistry.from_toml(
+            resolve_runtime_path(settings.tools.registry_path)
+        )
         specs = registry.allowed_for_phase(ForecastPhase.BLIND)
         tools = build_research_tools(settings, specs)
     except (OSError, ValueError) as exc:
         return (ReadinessCheck("research tools", "fail", str(exc)),)
     if not tools:
-        return (
-            ReadinessCheck("research tools", "fail", "no blind-safe tools are runnable"),
-        )
+        return (ReadinessCheck("research tools", "fail", "no blind-safe tools are runnable"),)
     tool_ids = tuple(sorted(tool.spec.tool_id for tool in tools))
     checks = [ReadinessCheck("research tools", "ok", ", ".join(tool_ids))]
-    if "web_search" not in tool_ids:
+    missing_web_tools = sorted({"web_search", "web_fetch"} - set(tool_ids))
+    if missing_web_tools:
         checks.append(
             ReadinessCheck(
                 "web search",
                 "fail",
-                "Firecrawl search is unavailable; set FIRECRAWL_API_KEY",
+                "Firecrawl search and fetch are required; unavailable: "
+                f"{', '.join(missing_web_tools)}",
             )
         )
     return tuple(checks)
@@ -195,26 +238,20 @@ def _database_check(settings: Settings) -> ReadinessCheck:
     except ValueError as exc:
         return ReadinessCheck("database", "fail", str(exc))
     if not url.drivername.startswith("sqlite"):
-        return ReadinessCheck(
-            "database", "warn", f"connectivity not tested for {url.drivername}"
-        )
+        return ReadinessCheck("database", "warn", f"connectivity not tested for {url.drivername}")
     if not url.database or url.database == ":memory:":
         return ReadinessCheck("database", "ok", "in-memory SQLite")
     database_path = Path(url.database)
     parent = database_path.parent
     if not parent.exists():
-        return ReadinessCheck(
-            "database", "fail", f"parent directory does not exist: {parent}"
-        )
+        return ReadinessCheck("database", "fail", f"parent directory does not exist: {parent}")
     if not os.access(parent, os.W_OK):
-        return ReadinessCheck(
-            "database", "fail", f"parent directory is not writable: {parent}"
-        )
+        return ReadinessCheck("database", "fail", f"parent directory is not writable: {parent}")
     if not database_path.is_file():
         return ReadinessCheck(
             "database",
             "fail",
-            f"database does not exist: {database_path}; run `uv run oracle init-db`",
+            f"database does not exist: {database_path}; run `oracle init-db`",
         )
     try:
         engine = create_db_engine(settings.database.url)
@@ -235,7 +272,7 @@ def _database_check(settings: Settings) -> ReadinessCheck:
             "database",
             "fail",
             f"database schema is version {actual_version}, expected {expected_version}; "
-            "run `uv run oracle init-db`",
+            "run `oracle init-db`",
         )
     return ReadinessCheck(
         "database",

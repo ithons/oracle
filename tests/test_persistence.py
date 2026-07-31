@@ -1,15 +1,22 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
 import pytest
 from sqlalchemy import create_engine, func, inspect, select, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DatabaseError
 
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
-from oracle.core.types import JsonValue, RecommendationAction
+from oracle.core.types import (
+    ForecastPhase,
+    JsonValue,
+    RecommendationAction,
+    VisibilityPhase,
+)
 from oracle.evaluation.outcome_observations import (
     OutcomeDisposition,
     OutcomeEndpointTier,
@@ -30,10 +37,12 @@ from oracle.orchestration.workflow import (
     OracleWorkflow,
     RunExecutionMode,
 )
-from oracle.persistence.blob_store import BlobStore
-from oracle.persistence.migrations import SchemaMigrationError
+from oracle.persistence.blob_store import BlobIntegrityError, BlobStore
+from oracle.persistence.migrations import MIGRATIONS, SchemaMigrationError
 from oracle.persistence.models import (
     AggregationRow,
+    ArtifactRow,
+    Base,
     CacheEntryRow,
     ConfigSnapshotRow,
     CritiqueRow,
@@ -84,6 +93,7 @@ from oracle.tools.bootstrap import BootstrapResearchTool
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.registry import ToolRegistry, ToolSpec
+from oracle.tools.schemas import ToolExecutionResult, ToolRequest, ToolResultPayload
 
 
 def test_create_db_engine_creates_sqlite_parent_directory(tmp_path: Path) -> None:
@@ -94,6 +104,32 @@ def test_create_db_engine_creates_sqlite_parent_directory(tmp_path: Path) -> Non
     engine.dispose()
 
     assert db_path.exists()
+
+
+def test_forecast_persistence_rechecks_pre_registered_artifact_bytes(
+    tmp_path: Path,
+) -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    blob_store = BlobStore(tmp_path / "blobs")
+    digest = blob_store.put_json({"trusted": True})
+    with session_scope(factory) as session:
+        ArtifactRepository(session, blob_store).register_blob(
+            digest,
+            content_type="application/json",
+            created_at=utc_now(),
+        )
+    blob_store._path_for(digest).write_text('{"trusted": false}', encoding="utf-8")
+
+    with (
+        session_scope(factory) as session,
+        pytest.raises(BlobIntegrityError, match="content integrity"),
+    ):
+        ForecastRunRepository(session, blob_store)._save_artifact_if_available(
+            digest,
+            "application/json",
+        )
 
 
 def test_create_schema_records_version_and_is_idempotent() -> None:
@@ -120,6 +156,11 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (6, "durable_operation_lifecycle"),
         (7, "immutable_outcome_observations"),
         (8, "append_only_evaluation_records"),
+        (9, "operation_result_integrity"),
+        (10, "hash_chained_operation_events"),
+        (11, "durable_tool_call_payloads"),
+        (12, "revalidate_legacy_outcomes"),
+        (13, "canonical_operation_projections"),
     ]
     assert [row.version for row in first] == list(range(1, len(first) + 1))
 
@@ -156,6 +197,11 @@ def test_create_schema_migrates_existing_market_reveals_to_forecast_purpose() ->
         )
         connection.exec_driver_sql("CREATE TABLE critiques (id VARCHAR(64) PRIMARY KEY)")
         connection.exec_driver_sql("CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)")
+        connection.exec_driver_sql(
+            "CREATE TABLE tool_calls ("
+            "id VARCHAR(64) PRIMARY KEY, error TEXT)"
+        )
+        connection.exec_driver_sql("CREATE TABLE markets (ticker VARCHAR(128) PRIMARY KEY)")
         connection.exec_driver_sql(
             "CREATE TABLE outcomes (market_ticker VARCHAR(128) PRIMARY KEY, "
             "resolved_at DATETIME NOT NULL, outcome INTEGER NOT NULL, "
@@ -208,11 +254,35 @@ def test_create_schema_adds_research_quality_truth_columns_to_version_four() -> 
         connection.exec_driver_sql(
             "INSERT INTO evidence_claims VALUES ('run-1', 'claim-1', 'legacy claim')"
         )
-        connection.exec_driver_sql("CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)")
+        connection.exec_driver_sql(
+            "CREATE TABLE operations ("
+            "id VARCHAR(64) PRIMARY KEY, kind VARCHAR(32) NOT NULL, "
+            "status VARCHAR(32) NOT NULL, idempotency_key VARCHAR(128) NOT NULL UNIQUE, "
+            "request_hash VARCHAR(64) NOT NULL, request_payload JSON NOT NULL, "
+            "result_payload JSON, run_id VARCHAR(64), current_stage VARCHAR(128), "
+            "created_at DATETIME NOT NULL, started_at DATETIME, completed_at DATETIME, "
+            "cancel_requested_at DATETIME, error_type VARCHAR(256), error_message TEXT)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE operation_events ("
+            "operation_id VARCHAR(64) NOT NULL, sequence INTEGER NOT NULL, "
+            "event_kind VARCHAR(32) NOT NULL, operation_status VARCHAR(32), "
+            "stage_name VARCHAR(128), stage_status VARCHAR(32), payload JSON NOT NULL, "
+                "created_at DATETIME NOT NULL, PRIMARY KEY (operation_id, sequence))"
+        )
+        connection.exec_driver_sql("CREATE TABLE markets (ticker VARCHAR(128) PRIMARY KEY)")
         connection.exec_driver_sql(
             "CREATE TABLE outcomes (market_ticker VARCHAR(128) PRIMARY KEY, "
             "resolved_at DATETIME NOT NULL, outcome INTEGER NOT NULL, "
             "settlement_payload JSON NOT NULL)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE tool_calls ("
+            "id VARCHAR(64) PRIMARY KEY, error TEXT)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE llm_calls ("
+            "run_id VARCHAR(64), sequence INTEGER)"
         )
 
     create_schema(engine)
@@ -267,16 +337,40 @@ def test_create_schema_adds_operation_lifecycle_to_version_five() -> None:
             "cancel_requested_at DATETIME, error_type VARCHAR(256), error_message TEXT)"
         )
         connection.exec_driver_sql(
-            "INSERT INTO operations ("
-            "id, kind, status, idempotency_key, request_hash, request_payload, created_at"
-            ") VALUES ("
-            "'legacy-operation', 'forecast', 'failed', 'legacy-key', 'legacy-hash', "
-            "'{\"market\":\"KXLEGACY\"}', '2026-01-01')"
+            "CREATE TABLE operation_events ("
+            "operation_id VARCHAR(64) NOT NULL, sequence INTEGER NOT NULL, "
+            "event_kind VARCHAR(32) NOT NULL, operation_status VARCHAR(32), "
+            "stage_name VARCHAR(128), stage_status VARCHAR(32), payload JSON NOT NULL, "
+            "created_at DATETIME NOT NULL, PRIMARY KEY (operation_id, sequence))"
         )
+        request: dict[str, JsonValue] = {"market": "KXLEGACY"}
+        connection.execute(
+            text(
+                "INSERT INTO operations ("
+                "id, kind, status, idempotency_key, request_hash, request_payload, created_at"
+                ") VALUES ("
+                "'legacy-operation', 'forecast', 'queued', 'legacy-key', :request_hash, "
+                "'{\"market\":\"KXLEGACY\"}', '2026-01-01')"
+            ),
+            {"request_hash": sha256_json(request)},
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO operation_events VALUES ("
+            "'legacy-operation', 1, 'status', 'queued', NULL, NULL, '{}', '2026-01-01')"
+        )
+        connection.exec_driver_sql("CREATE TABLE markets (ticker VARCHAR(128) PRIMARY KEY)")
         connection.exec_driver_sql(
             "CREATE TABLE outcomes (market_ticker VARCHAR(128) PRIMARY KEY, "
             "resolved_at DATETIME NOT NULL, outcome INTEGER NOT NULL, "
             "settlement_payload JSON NOT NULL)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE tool_calls ("
+            "id VARCHAR(64) PRIMARY KEY, error TEXT)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE llm_calls ("
+            "run_id VARCHAR(64), sequence INTEGER)"
         )
 
     create_schema(engine)
@@ -300,6 +394,495 @@ def test_create_schema_adds_operation_lifecycle_to_version_five() -> None:
     assert "ix_operations_acknowledged_at" in indexes
     assert "uq_operations_retry_of_operation_id" in indexes
     assert migration_name == "durable_operation_lifecycle"
+
+
+def test_schema_ten_hash_chains_existing_operation_events() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, name VARCHAR(128) NOT NULL UNIQUE, "
+            "applied_at DATETIME NOT NULL)"
+        )
+        connection.execute(
+            text(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (:version, :name, '2026-01-01')"
+            ),
+            [
+                {"version": migration.version, "name": migration.name}
+                for migration in MIGRATIONS
+                if migration.version <= 9
+            ],
+        )
+        operations = Base.metadata.tables["operations"]
+        operations.create(connection)
+        connection.exec_driver_sql(
+            "CREATE TABLE operation_events ("
+            "operation_id VARCHAR(64) NOT NULL REFERENCES operations(id), "
+            "sequence INTEGER NOT NULL, event_kind VARCHAR(32) NOT NULL, "
+            "operation_status VARCHAR(32), stage_name VARCHAR(128), "
+            "stage_status VARCHAR(32), payload JSON NOT NULL, "
+            "created_at DATETIME NOT NULL, "
+            "PRIMARY KEY (operation_id, sequence))"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE tool_calls ("
+            "id VARCHAR(64) PRIMARY KEY, run_id VARCHAR(64) NOT NULL, "
+            "tool_id VARCHAR(128) NOT NULL, phase VARCHAR(64) NOT NULL, "
+            "input_hash VARCHAR(64) NOT NULL, output_hash VARCHAR(64), "
+            "error TEXT, latency_ms INTEGER)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE llm_calls ("
+            "run_id VARCHAR(64), sequence INTEGER)"
+        )
+        for table_name in ("markets", "artifacts", "outcome_observations", "outcomes"):
+            Base.metadata.tables[table_name].create(connection)
+        request: dict[str, JsonValue] = {"catalog_id": "legacy"}
+        connection.execute(
+            operations.insert().values(
+                id="legacy-operation",
+                kind="replay",
+                status="running",
+                idempotency_key="legacy-operation-key",
+                request_hash=sha256_json(request),
+                request_payload=request,
+                result_hash=None,
+                result_payload=None,
+                run_id=None,
+                current_stage=None,
+                created_at=datetime(2026, 1, 1, tzinfo=UTC),
+                started_at=datetime(2026, 1, 1, 0, 0, 1, tzinfo=UTC),
+                completed_at=None,
+                cancel_requested_at=None,
+                error_type=None,
+                error_message=None,
+                acknowledged_at=None,
+                retry_of_operation_id=None,
+            )
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO operation_events VALUES "
+            "('legacy-operation', 1, 'status', 'queued', NULL, NULL, '{}', "
+            "'2026-01-01 00:00:00'), "
+            "('legacy-operation', 2, 'status', 'running', NULL, NULL, '{}', "
+            "'2026-01-01 00:00:01')"
+        )
+
+    create_schema(engine)
+
+    with engine.connect() as connection:
+        columns = {
+            column["name"] for column in inspect(connection).get_columns("operation_events")
+        }
+        rows = connection.execute(
+            text(
+                "SELECT sequence, previous_hash, event_hash FROM operation_events "
+                "ORDER BY sequence"
+            )
+        ).all()
+        version = connection.execute(
+            text("SELECT MAX(version) FROM schema_migrations")
+        ).scalar_one()
+
+    assert {"previous_hash", "event_hash"} <= columns
+    assert version == 13
+    assert "provider_request_count" in {
+        column["name"] for column in inspect(engine).get_columns("llm_calls")
+    }
+    assert rows[0].previous_hash is None
+    assert len(rows[0].event_hash) == 64
+    assert rows[1].previous_hash == rows[0].event_hash
+    assert len(rows[1].event_hash) == 64
+    assert rows[2].previous_hash == rows[1].event_hash
+    assert len(rows[2].event_hash) == 64
+
+    with (
+        pytest.raises(DatabaseError, match="CHECK constraint failed"),
+        engine.begin() as connection,
+    ):
+        connection.exec_driver_sql(
+            "INSERT INTO llm_calls (run_id, sequence, provider_request_count) "
+            "VALUES ('negative-provider-count', 1, -1)"
+        )
+
+    with pytest.raises(DatabaseError, match="append-only"), engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE operation_events SET payload = '{\"tampered\": true}' "
+            "WHERE operation_id = 'legacy-operation' AND sequence = 1"
+        )
+    with pytest.raises(DatabaseError, match="append-only"), engine.begin() as connection:
+        connection.exec_driver_sql(
+            "DELETE FROM operation_events "
+            "WHERE operation_id = 'legacy-operation' AND sequence = 1"
+        )
+
+
+def test_schema_thirteen_appends_canonical_operation_projection_snapshots() -> None:
+    engine = _version_twelve_operation_engine()
+
+    create_schema(engine)
+
+    events = Base.metadata.tables["operation_events"]
+    with engine.connect() as connection:
+        version = connection.execute(
+            text("SELECT MAX(version) FROM schema_migrations")
+        ).scalar_one()
+        rows = connection.execute(
+            select(events).order_by(events.c.operation_id, events.c.sequence)
+        ).mappings().all()
+    grouped = {
+        operation_id: [row for row in rows if row["operation_id"] == operation_id]
+        for operation_id in {str(row["operation_id"]) for row in rows}
+    }
+    snapshots = {
+        operation_id: [
+            row
+            for row in operation_events
+            if row["payload"].get("action") == "projection_snapshot"
+        ]
+        for operation_id, operation_events in grouped.items()
+    }
+
+    assert version == 13
+    assert {operation_id: len(rows) for operation_id, rows in snapshots.items()} == {
+        "retry-operation": 1,
+        "retry-source": 1,
+    }
+    source_snapshot = snapshots["retry-source"][0]
+    retry_snapshot = snapshots["retry-operation"][0]
+    assert source_snapshot["sequence"] == 5
+    assert source_snapshot["previous_hash"] == grouped["retry-source"][-2]["event_hash"]
+    assert retry_snapshot["sequence"] == 2
+    assert retry_snapshot["previous_hash"] == grouped["retry-operation"][-2]["event_hash"]
+    projection_keys = {
+        "kind",
+        "idempotency_key",
+        "request_hash",
+        "result_hash",
+        "status",
+        "run_id",
+        "current_stage",
+        "created_at",
+        "started_at",
+        "completed_at",
+        "cancel_requested_at",
+        "error_type",
+        "error_message",
+        "acknowledged_at",
+        "retry_of_operation_id",
+        "retried_by_operation_id",
+    }
+    source_projection = source_snapshot["payload"]["projection"]
+    retry_projection = retry_snapshot["payload"]["projection"]
+    assert set(source_projection) == projection_keys
+    assert source_projection["retried_by_operation_id"] == "retry-operation"
+    assert retry_projection["retry_of_operation_id"] == "retry-source"
+
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        source = OperationRepository(session).get_detail("retry-source")
+        retry = OperationRepository(session).get_detail("retry-operation")
+
+    assert source is not None
+    assert source.lineage.retried_by_operation_id == "retry-operation"
+    assert retry is not None
+    assert retry.lineage.root_operation_id == "retry-source"
+
+    with pytest.raises(DatabaseError, match="append-only"), engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE operation_events SET payload = '{}' "
+            "WHERE operation_id = 'retry-source' AND sequence = 5"
+        )
+
+
+def test_schema_thirteen_rejects_a_tampered_operation_event_chain() -> None:
+    engine = _version_twelve_operation_engine()
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP TRIGGER trg_operation_events_no_update")
+        connection.exec_driver_sql(
+            "UPDATE operation_events SET payload = '{\"tampered\": true}' "
+            "WHERE operation_id = 'retry-source' AND sequence = 1"
+        )
+
+    with pytest.raises(SchemaMigrationError, match="failed its hash chain"):
+        create_schema(engine)
+
+
+def test_schema_thirteen_rejects_disagreeing_retry_history() -> None:
+    engine = _version_twelve_operation_engine(
+        retry_marker_successor="missing-successor"
+    )
+
+    with pytest.raises(SchemaMigrationError, match="retry marker disagrees"):
+        create_schema(engine)
+
+
+def test_schema_thirteen_rejects_a_row_lifecycle_that_disagrees_with_events() -> None:
+    engine = _version_twelve_operation_engine()
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE operations SET status = 'succeeded', "
+            "error_type = NULL, error_message = NULL WHERE id = 'retry-source'"
+        )
+
+    with pytest.raises(SchemaMigrationError, match="lifecycle history disagrees"):
+        create_schema(engine)
+
+
+def test_schema_thirteen_preserves_legacy_run_and_result_without_event_bindings() -> None:
+    engine = _version_twelve_operation_engine()
+    result: dict[str, JsonValue] = {"legacy": "receipt"}
+    operations = Base.metadata.tables["operations"]
+    with engine.begin() as connection:
+        connection.execute(
+            operations.update()
+            .where(operations.c.id == "retry-source")
+            .values(
+                result_payload=result,
+                result_hash=sha256_json(result),
+                run_id="legacy-run-link",
+            )
+        )
+
+    create_schema(engine)
+
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        operation = OperationRepository(session).get("retry-source")
+    assert operation is not None
+    assert operation.run_id == "legacy-run-link"
+    assert operation.result == result
+
+
+def test_schema_thirteen_rejects_operations_without_events() -> None:
+    engine = _version_twelve_operation_engine()
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP TRIGGER trg_operation_events_no_delete")
+        connection.exec_driver_sql(
+            "DELETE FROM operation_events WHERE operation_id = 'retry-source'"
+        )
+
+    with pytest.raises(SchemaMigrationError, match="has no event history"):
+        create_schema(engine)
+
+
+def _version_twelve_operation_engine(
+    *,
+    retry_marker_successor: str = "retry-operation",
+) -> Engine:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    created_at = datetime(2026, 1, 1, tzinfo=UTC)
+    request: dict[str, JsonValue] = {"catalog_id": "legacy"}
+    operations = Base.metadata.tables["operations"]
+    events = Base.metadata.tables["operation_events"]
+    with engine.begin() as connection:
+        Base.metadata.create_all(connection)
+        connection.exec_driver_sql(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, name VARCHAR(128) NOT NULL UNIQUE, "
+            "applied_at DATETIME NOT NULL)"
+        )
+        connection.execute(
+            text(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (:version, :name, '2026-01-01')"
+            ),
+            [
+                {"version": migration.version, "name": migration.name}
+                for migration in MIGRATIONS
+                if migration.version <= 12
+            ],
+        )
+        connection.execute(
+            operations.insert(),
+            (
+                {
+                    "id": "retry-source",
+                    "kind": "replay",
+                    "status": "failed",
+                    "idempotency_key": "retry-source-key",
+                    "request_hash": sha256_json(request),
+                    "request_payload": request,
+                    "result_hash": None,
+                    "result_payload": None,
+                    "run_id": None,
+                    "current_stage": None,
+                    "created_at": created_at,
+                    "started_at": created_at + timedelta(seconds=1),
+                    "completed_at": created_at + timedelta(seconds=2),
+                    "cancel_requested_at": None,
+                    "error_type": "RetryableFailure",
+                    "error_message": "retry this operation",
+                    "acknowledged_at": None,
+                    "retry_of_operation_id": None,
+                },
+                {
+                    "id": "retry-operation",
+                    "kind": "replay",
+                    "status": "queued",
+                    "idempotency_key": "retry-operation-key",
+                    "request_hash": sha256_json(request),
+                    "request_payload": request,
+                    "result_hash": None,
+                    "result_payload": None,
+                    "run_id": None,
+                    "current_stage": None,
+                    "created_at": created_at + timedelta(seconds=3),
+                    "started_at": None,
+                    "completed_at": None,
+                    "cancel_requested_at": None,
+                    "error_type": None,
+                    "error_message": None,
+                    "acknowledged_at": None,
+                    "retry_of_operation_id": "retry-source",
+                },
+            ),
+        )
+        connection.execute(
+            events.insert(),
+            (
+                _legacy_operation_event(
+                    operation_id="retry-source",
+                    sequence=1,
+                    status="queued",
+                    payload={},
+                    created_at=created_at,
+                ),
+                _legacy_operation_event(
+                    operation_id="retry-source",
+                    sequence=2,
+                    status="running",
+                    payload={},
+                    created_at=created_at + timedelta(seconds=1),
+                ),
+                _legacy_operation_event(
+                    operation_id="retry-source",
+                    sequence=3,
+                    status="failed",
+                    payload={
+                        "error_type": "RetryableFailure",
+                        "error_message": "retry this operation",
+                    },
+                    created_at=created_at + timedelta(seconds=2),
+                ),
+                _legacy_operation_event(
+                    operation_id="retry-source",
+                    sequence=4,
+                    status="failed",
+                    payload={
+                        "action": "retried",
+                        "retried_by_operation_id": retry_marker_successor,
+                    },
+                    created_at=created_at + timedelta(seconds=3),
+                ),
+                _legacy_operation_event(
+                    operation_id="retry-operation",
+                    sequence=1,
+                    status="queued",
+                    payload={"retry_of_operation_id": "retry-source"},
+                    created_at=created_at + timedelta(seconds=3),
+                ),
+            ),
+        )
+        next(
+            migration for migration in MIGRATIONS if migration.version == 10
+        ).upgrade(connection)
+    return engine
+
+
+def _legacy_operation_event(
+    *,
+    operation_id: str,
+    sequence: int,
+    status: str,
+    payload: dict[str, JsonValue],
+    created_at: datetime,
+) -> dict[str, object]:
+    return {
+        "operation_id": operation_id,
+        "sequence": sequence,
+        "event_kind": "status",
+        "operation_status": status,
+        "stage_name": None,
+        "stage_status": None,
+        "payload": payload,
+        "created_at": created_at,
+        "previous_hash": None,
+        "event_hash": "0" * 64,
+    }
+
+
+def test_schema_ten_rejects_missing_history_for_existing_operations() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, name VARCHAR(128) NOT NULL UNIQUE, "
+            "applied_at DATETIME NOT NULL)"
+        )
+        connection.execute(
+            text(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (:version, :name, '2026-01-01')"
+            ),
+            [
+                {"version": migration.version, "name": migration.name}
+                for migration in MIGRATIONS
+                if migration.version <= 9
+            ],
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)"
+        )
+        connection.exec_driver_sql("INSERT INTO operations VALUES ('orphaned-operation')")
+
+    with pytest.raises(
+        SchemaMigrationError,
+        match="operation_events is missing from a non-empty version 9 database",
+    ):
+        create_schema(engine)
+
+
+def test_schema_eleven_rejects_legacy_nondurable_tool_calls() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE schema_migrations ("
+            "version INTEGER PRIMARY KEY, name VARCHAR(128) NOT NULL UNIQUE, "
+            "applied_at DATETIME NOT NULL)"
+        )
+        connection.execute(
+            text(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (:version, :name, '2026-01-01')"
+            ),
+            [
+                {"version": migration.version, "name": migration.name}
+                for migration in MIGRATIONS
+                if migration.version <= 10
+            ],
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE tool_calls ("
+            "id VARCHAR(64) PRIMARY KEY, run_id VARCHAR(64) NOT NULL, "
+            "tool_id VARCHAR(128) NOT NULL, phase VARCHAR(64) NOT NULL, "
+            "input_hash VARCHAR(64) NOT NULL, output_hash VARCHAR(64), "
+            "error TEXT, latency_ms INTEGER)"
+        )
+        connection.exec_driver_sql(
+            "CREATE TABLE llm_calls ("
+            "run_id VARCHAR(64), sequence INTEGER)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO tool_calls VALUES "
+            "('ok', 'run', 'web_search', 'blind', 'input', 'output', NULL, 1), "
+            "('failed', 'run', 'web_fetch', 'blind', 'input', 'output', 'failed', 1)"
+        )
+
+    with pytest.raises(SchemaMigrationError, match="no guaranteed durable payloads"):
+        create_schema(engine)
 
 
 def test_create_schema_rejects_unversioned_nonempty_database() -> None:
@@ -642,6 +1225,7 @@ async def test_repository_persists_real_stage_and_llm_provenance() -> None:
         token_input=10,
         token_output=4,
         retry_count=1,
+        provider_request_count=2,
         status="completed",
         raw_artifact_hash="c" * 64,
     )
@@ -676,6 +1260,7 @@ async def test_repository_persists_real_stage_and_llm_provenance() -> None:
     assert stored_call.input_tokens == 10
     assert stored_call.output_tokens == 4
     assert stored_call.retry_count == 1
+    assert stored_call.provider_request_count == 2
     assert stored_call.raw_artifact_hash == "c" * 64
 
 
@@ -784,6 +1369,7 @@ async def test_inspection_repository_returns_ordered_truth_ledger(tmp_path: Path
                 "ticker": "KXABC-26DEC31-T1",
                 "status": "finalized",
                 "result": "no",
+                "settlement_ts": (fetched_at - timedelta(days=1)).isoformat(),
             }
         }
         artifact_hash = blob_store.put_json(outcome_payload)
@@ -798,7 +1384,7 @@ async def test_inspection_repository_returns_ordered_truth_ledger(tmp_path: Path
             content_type="application/json",
             created_at=fetched_at,
         )
-        outcomes = OutcomeRepository(session)
+        outcomes = OutcomeRepository(session, blob_store)
         observation = outcomes.append_observation(
             OutcomeObservationInput(
                 observation_id="inspection-outcome-observation",
@@ -1021,6 +1607,34 @@ def test_config_snapshot_repository_persists_payload() -> None:
     assert row.payload == payload
 
 
+def test_config_snapshot_repository_rejects_tampered_provenance() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    payload: dict[str, JsonValue] = {"provider": "vertex"}
+
+    with session_scope(factory) as session:
+        digest = ConfigSnapshotRepository(session).save(payload)
+        session.flush()
+        row = session.get(ConfigSnapshotRow, digest)
+        assert row is not None
+        row.payload = {"provider": "substituted"}
+        ForecastRunRepository(session).start_run(
+            run_id="tampered-config-run",
+            requested_market="KXCONFIG",
+            config_hash=digest,
+            started_at=utc_now(),
+            execution_mode=RunExecutionMode.SMOKE,
+        )
+
+        with pytest.raises(ValueError, match="stored integrity"):
+            ConfigSnapshotRepository(session).save(payload)
+        with pytest.raises(ValueError, match="stored integrity"):
+            ConfigSnapshotRepository(session).get(digest)
+        with pytest.raises(ValueError, match="stored integrity"):
+            InspectionRepository(session).get_run_detail("tampered-config-run")
+
+
 async def test_repository_persists_tool_results(tmp_path: Path) -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(engine)
@@ -1076,6 +1690,77 @@ async def test_repository_persists_tool_results(tmp_path: Path) -> None:
     assert len(cache_entries) == 4
     assert {tool_call.tool_id for tool_call in tool_calls} == {"web_search"}
     assert all(cache_entry.visibility_phase == "blind" for cache_entry in cache_entries)
+
+
+def test_failed_tool_payload_is_a_durable_integrity_checked_blob(tmp_path: Path) -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    blob_store = BlobStore(tmp_path / "blobs")
+    tool_result = ToolExecutionResult(
+        request=ToolRequest(
+            request_id="failed-firecrawl",
+            tool_id="web_search",
+            phase=ForecastPhase.BLIND,
+            query="current evidence",
+        ),
+        visibility=VisibilityPhase.BLIND,
+        cache_key="tool-cache-key",
+        cached=False,
+        succeeded=False,
+        error="FirecrawlResponseError: provider response rejected after receipt",
+        latency_ms=7,
+        artifact_hash=None,
+        payload=ToolResultPayload(
+            raw_output={
+                "provider": "firecrawl",
+                "operation": "search",
+                "credits_used": 2,
+                "estimated_credits": 2,
+                "credit_cost_kind": "reported",
+            }
+        ),
+    )
+    checkpoint = ForecastRunCheckpoint(
+        execution_mode=RunExecutionMode.LIVE,
+        tool_results=(tool_result,),
+    )
+    with session_scope(factory) as session:
+        repository = ForecastRunRepository(session, blob_store)
+        repository.start_run(
+            run_id="failed-tool-run",
+            requested_market="KXABC-26DEC31-T1",
+            config_hash="a" * 64,
+            started_at=utc_now(),
+            execution_mode=RunExecutionMode.LIVE,
+        )
+        repository.mark_failed(
+            run_id="failed-tool-run",
+            failed_at=utc_now(),
+            error_type="ResearchFailure",
+            error_message="research failed",
+            checkpoint=checkpoint,
+        )
+
+    with session_scope(factory) as session:
+        row = session.scalar(select(ToolCallRow))
+        artifacts = tuple(session.scalars(select(ArtifactRow)))
+    assert row is not None
+    assert not row.cached
+    assert not row.succeeded
+    assert row.output_hash is not None
+    assert blob_store.get_json(row.output_hash) == tool_result.payload.model_dump(mode="json")
+    assert {artifact.sha256 for artifact in artifacts} == {row.output_hash}
+
+    blob_path = (
+        blob_store.root
+        / row.output_hash[:2]
+        / row.output_hash[2:4]
+        / row.output_hash
+    )
+    blob_path.write_text("tampered", encoding="utf-8")
+    with pytest.raises(BlobIntegrityError, match="content integrity"):
+        blob_store.get_json(row.output_hash)
 
 
 class RefreshingMarketClient(StaticMarketClient):

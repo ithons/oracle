@@ -11,7 +11,12 @@ from oracle.core.types import JsonValue
 from oracle.market.quarantine import PriceLeakageError, assert_price_blind
 from oracle.research.source_cache import SourceDocument
 from oracle.tools.registry import ToolSpec
-from oracle.tools.schemas import ToolRequest, ToolResultPayload
+from oracle.tools.schemas import (
+    ToolCostCeilingError,
+    ToolProviderResponseError,
+    ToolRequest,
+    ToolResultPayload,
+)
 
 FIRECRAWL_SEARCH_ENDPOINT = "https://api.firecrawl.dev/v2/search"
 FIRECRAWL_SCRAPE_ENDPOINT = "https://api.firecrawl.dev/v2/scrape"
@@ -33,6 +38,10 @@ _PREDICTION_MARKET_DOMAINS = (
 
 class WebToolError(ValueError):
     pass
+
+
+class FirecrawlResponseError(ToolProviderResponseError, WebToolError):
+    """A safely redacted Firecrawl rejection with observed spend metadata."""
 
 
 class FirecrawlSearchTool:
@@ -70,58 +79,42 @@ class FirecrawlSearchTool:
                 json=body,
                 headers=_authorization_headers(self._api_key),
             )
-        payload = _firecrawl_payload(response, operation="search")
-        data = _required_object(payload.get("data"), "Firecrawl search data")
-        raw_results = data.get("web")
-        if not isinstance(raw_results, list):
-            raise WebToolError("Firecrawl search data.web must be a list")
-        search_id = _required_text(payload.get("id"), "Firecrawl search id")
-        credits_used = _required_nonnegative_int(
-            payload.get("creditsUsed"),
-            "Firecrawl search creditsUsed",
+        payload = _firecrawl_payload(
+            response,
+            operation="search",
+            estimated_credits=FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
         )
-
-        documents: list[SourceDocument] = []
-        discarded_count = 0
-        price_rejected_count = 0
-        blocked_domain_count = 0
-        for rank, raw_result in enumerate(raw_results[:limit], start=1):
-            document, reason = _search_document(raw_result, rank=rank, search_id=search_id)
-            if document is not None:
-                documents.append(document)
-            elif reason == "price_quarantine":
-                price_rejected_count += 1
-            elif reason == "prediction_market_domain":
-                blocked_domain_count += 1
-            else:
-                discarded_count += 1
-        if not documents:
-            raise WebToolError(
-                "Firecrawl search returned no usable price-blind web results"
+        credits_hint = _reported_credit_hint(payload)
+        _raise_if_credit_ceiling_exceeded(
+            operation="search",
+            credits_used=credits_hint,
+            estimated_credits=FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
+        )
+        try:
+            return _search_result_from_payload(
+                response=response,
+                payload=payload,
+                limit=limit,
+                endpoint=self._endpoint,
             )
-
-        warning, warning_redacted = _safe_provider_warning(payload.get("warning"))
-        fetched_at = utc_now().isoformat()
-        return ToolResultPayload(
-            documents=tuple(documents),
-            raw_output={
-                "provider": "firecrawl",
-                "operation": "search",
-                "endpoint": self._endpoint,
-                "status_code": response.status_code,
-                "search_id": search_id,
-                "credits_used": credits_used,
-                "estimated_credits": FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
-                "returned_result_count": len(raw_results),
-                "usable_result_count": len(documents),
-                "discarded_result_count": discarded_count,
-                "price_rejected_result_count": price_rejected_count,
-                "blocked_domain_result_count": blocked_domain_count,
-                "warning": warning,
-                "warning_redacted": warning_redacted,
-                "fetched_at": fetched_at,
-            },
-        )
+        except ToolProviderResponseError:
+            raise
+        except WebToolError as exc:
+            raise FirecrawlResponseError(
+                str(exc),
+                provider="firecrawl",
+                operation="search",
+                credits_used=credits_hint,
+                estimated_credits=FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
+            ) from exc
+        except Exception as exc:
+            raise FirecrawlResponseError(
+                "Firecrawl search response could not be safely processed",
+                provider="firecrawl",
+                operation="search",
+                credits_used=credits_hint,
+                estimated_credits=FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
+            ) from exc
 
 
 class FirecrawlScrapeTool:
@@ -160,57 +153,176 @@ class FirecrawlScrapeTool:
                 json=body,
                 headers=_authorization_headers(self._api_key),
             )
-        payload = _firecrawl_payload(response, operation="scrape")
-        data = _required_object(payload.get("data"), "Firecrawl scrape data")
-        markdown = _required_text(data.get("markdown"), "Firecrawl scrape markdown")
-        metadata = _optional_object(data.get("metadata"))
-        final_url = _scrape_final_url(metadata, fallback=source_url)
-        truncated = len(markdown) > _MAX_SCRAPE_CHARACTERS
-        content = markdown[:_MAX_SCRAPE_CHARACTERS]
-        warning, warning_redacted = _safe_provider_warning(data.get("warning"))
-        document_metadata = _scrape_metadata(
-            metadata,
-            source_url=source_url,
-            final_url=final_url,
-            truncated=truncated,
-            warning=warning,
-            warning_redacted=warning_redacted,
+        payload = _firecrawl_payload(
+            response,
+            operation="scrape",
+            estimated_credits=FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
         )
-        fetched_at = utc_now()
-        document = SourceDocument(
-            uri=final_url,
-            title=_first_text(metadata, ("title",)),
-            publisher=_hostname(final_url),
-            content=content,
-            content_type="text/markdown",
-            fetched_at=fetched_at,
-            credibility=0.5,
-            metadata=document_metadata,
+        credits_hint = _reported_credit_hint(
+            payload,
+            _optional_object(payload.get("data")),
+        )
+        _raise_if_credit_ceiling_exceeded(
+            operation="scrape",
+            credits_used=credits_hint,
+            estimated_credits=FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
         )
         try:
-            assert_price_blind(document)
-        except PriceLeakageError as exc:
-            raise WebToolError(
-                "Firecrawl scrape content was rejected by the blind price quarantine"
+            return _scrape_result_from_payload(
+                response=response,
+                payload=payload,
+                source_url=source_url,
+                endpoint=self._endpoint,
+            )
+        except ToolProviderResponseError:
+            raise
+        except WebToolError as exc:
+            raise FirecrawlResponseError(
+                str(exc),
+                provider="firecrawl",
+                operation="scrape",
+                credits_used=credits_hint,
+                estimated_credits=FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
+            ) from exc
+        except Exception as exc:
+            raise FirecrawlResponseError(
+                "Firecrawl scrape response could not be safely processed",
+                provider="firecrawl",
+                operation="scrape",
+                credits_used=credits_hint,
+                estimated_credits=FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
             ) from exc
 
-        return ToolResultPayload(
-            documents=(document,),
-            raw_output={
-                "provider": "firecrawl",
-                "operation": "scrape",
-                "endpoint": self._endpoint,
-                "status_code": response.status_code,
-                "source_url": source_url,
-                "final_url": final_url,
-                "estimated_credits": FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
-                "credit_cost_kind": "estimate",
-                "warning": warning,
-                "warning_redacted": warning_redacted,
-                "truncated": truncated,
-                "fetched_at": fetched_at.isoformat(),
-            },
+
+def _search_result_from_payload(
+    *,
+    response: httpx.Response,
+    payload: dict[object, object],
+    limit: int,
+    endpoint: str,
+) -> ToolResultPayload:
+    _validate_firecrawl_response(response, payload, operation="search")
+    data = _required_object(payload.get("data"), "Firecrawl search data")
+    raw_results = data.get("web")
+    if not isinstance(raw_results, list):
+        raise WebToolError("Firecrawl search data.web must be a list")
+    search_id = _required_text(payload.get("id"), "Firecrawl search id")
+    credits_used = _required_nonnegative_int(
+        payload.get("creditsUsed"),
+        "Firecrawl search creditsUsed",
+    )
+    if credits_used > FIRECRAWL_SEARCH_CREDIT_ESTIMATE:
+        raise ToolCostCeilingError(
+            "Firecrawl search exceeded its authorized credit ceiling: "
+            f"{credits_used} > {FIRECRAWL_SEARCH_CREDIT_ESTIMATE}",
+            provider="firecrawl",
+            operation="search",
+            credits_used=credits_used,
+            estimated_credits=FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
         )
+
+    documents: list[SourceDocument] = []
+    discarded_count = 0
+    price_rejected_count = 0
+    blocked_domain_count = 0
+    for rank, raw_result in enumerate(raw_results[:limit], start=1):
+        document, reason = _search_document(raw_result, rank=rank, search_id=search_id)
+        if document is not None:
+            documents.append(document)
+        elif reason == "price_quarantine":
+            price_rejected_count += 1
+        elif reason == "prediction_market_domain":
+            blocked_domain_count += 1
+        else:
+            discarded_count += 1
+    if not documents:
+        raise WebToolError("Firecrawl search returned no usable price-blind web results")
+
+    warning, warning_redacted = _safe_provider_warning(payload.get("warning"))
+    fetched_at = utc_now().isoformat()
+    return ToolResultPayload(
+        documents=tuple(documents),
+        raw_output={
+            "provider": "firecrawl",
+            "operation": "search",
+            "endpoint": endpoint,
+            "status_code": response.status_code,
+            "search_id": search_id,
+            "credits_used": credits_used,
+            "estimated_credits": FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
+            "credit_cost_kind": "reported",
+            "returned_result_count": len(raw_results),
+            "usable_result_count": len(documents),
+            "discarded_result_count": discarded_count,
+            "price_rejected_result_count": price_rejected_count,
+            "blocked_domain_result_count": blocked_domain_count,
+            "warning": warning,
+            "warning_redacted": warning_redacted,
+            "fetched_at": fetched_at,
+        },
+    )
+
+
+def _scrape_result_from_payload(
+    *,
+    response: httpx.Response,
+    payload: dict[object, object],
+    source_url: str,
+    endpoint: str,
+) -> ToolResultPayload:
+    _validate_firecrawl_response(response, payload, operation="scrape")
+    data = _required_object(payload.get("data"), "Firecrawl scrape data")
+    credits_used = _reported_scrape_credits(payload, data)
+    markdown = _required_text(data.get("markdown"), "Firecrawl scrape markdown")
+    metadata = _optional_object(data.get("metadata"))
+    final_url = _scrape_final_url(metadata, fallback=source_url)
+    truncated = len(markdown) > _MAX_SCRAPE_CHARACTERS
+    content = markdown[:_MAX_SCRAPE_CHARACTERS]
+    warning, warning_redacted = _safe_provider_warning(data.get("warning"))
+    document_metadata = _scrape_metadata(
+        metadata,
+        source_url=source_url,
+        final_url=final_url,
+        truncated=truncated,
+        warning=warning,
+        warning_redacted=warning_redacted,
+    )
+    fetched_at = utc_now()
+    document = SourceDocument(
+        uri=final_url,
+        title=_first_text(metadata, ("title",)),
+        publisher=_hostname(final_url),
+        content=content,
+        content_type="text/markdown",
+        fetched_at=fetched_at,
+        credibility=0.5,
+        metadata=document_metadata,
+    )
+    try:
+        assert_price_blind(document)
+    except PriceLeakageError as exc:
+        raise WebToolError(
+            "Firecrawl scrape content was rejected by the blind price quarantine"
+        ) from exc
+
+    return ToolResultPayload(
+        documents=(document,),
+        raw_output={
+            "provider": "firecrawl",
+            "operation": "scrape",
+            "endpoint": endpoint,
+            "status_code": response.status_code,
+            "source_url": source_url,
+            "final_url": final_url,
+            "credits_used": credits_used,
+            "estimated_credits": FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
+            "credit_cost_kind": "reported" if credits_used is not None else "estimate",
+            "warning": warning,
+            "warning_redacted": warning_redacted,
+            "truncated": truncated,
+            "fetched_at": fetched_at.isoformat(),
+        },
+    )
 
 
 class _ManagedAsyncClient:
@@ -222,7 +334,10 @@ class _ManagedAsyncClient:
     async def __aenter__(self) -> httpx.AsyncClient:
         if self._client is not None:
             return self._client
-        self._owned = httpx.AsyncClient(timeout=self._timeout_seconds)
+        self._owned = httpx.AsyncClient(
+            timeout=self._timeout_seconds,
+            trust_env=False,
+        )
         return self._owned
 
     async def __aexit__(
@@ -300,33 +415,41 @@ def _firecrawl_payload(
     response: httpx.Response,
     *,
     operation: str,
+    estimated_credits: int,
 ) -> dict[object, object]:
     try:
         payload: object = response.json()
     except ValueError as exc:
-        raise WebToolError(
-            f"Firecrawl {operation} returned invalid JSON with HTTP {response.status_code}"
+        raise FirecrawlResponseError(
+            f"Firecrawl {operation} returned invalid JSON with HTTP {response.status_code}",
+            provider="firecrawl",
+            operation=operation,
+            credits_used=None,
+            estimated_credits=estimated_credits,
         ) from exc
     if not isinstance(payload, dict):
-        raise WebToolError(f"Firecrawl {operation} response must be a JSON object")
-    if response.is_error:
-        suffix = _safe_provider_error_suffix(payload)
-        raise WebToolError(
-            f"Firecrawl {operation} failed with HTTP {response.status_code}{suffix}"
+        raise FirecrawlResponseError(
+            f"Firecrawl {operation} response must be a JSON object",
+            provider="firecrawl",
+            operation=operation,
+            credits_used=None,
+            estimated_credits=estimated_credits,
         )
-    if payload.get("success") is not True:
-        suffix = _safe_provider_error_suffix(payload)
-        raise WebToolError(f"Firecrawl {operation} response reported failure{suffix}")
     return payload
 
 
-def _safe_provider_error_suffix(payload: dict[object, object]) -> str:
-    parts: list[str] = []
-    for key in ("code", "error"):
-        text = _safe_provider_text(payload.get(key))
-        if text is not None:
-            parts.append(text)
-    return f": {'; '.join(parts)}" if parts else ""
+def _validate_firecrawl_response(
+    response: httpx.Response,
+    payload: dict[object, object],
+    *,
+    operation: str,
+) -> None:
+    if response.is_error:
+        raise WebToolError(
+            f"Firecrawl {operation} failed with HTTP {response.status_code}"
+        )
+    if payload.get("success") is not True:
+        raise WebToolError(f"Firecrawl {operation} response reported failure")
 
 
 def _safe_provider_warning(value: object) -> tuple[str | None, bool]:
@@ -524,6 +647,72 @@ def _optional_nonnegative_int(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
     return value
+
+
+def _reported_credit_hint(*sources: dict[object, object]) -> int | None:
+    reported = tuple(
+        parsed
+        for source in sources
+        if "creditsUsed" in source
+        if (parsed := _optional_nonnegative_int(source.get("creditsUsed"))) is not None
+    )
+    return max(reported) if reported else None
+
+
+def _raise_if_credit_ceiling_exceeded(
+    *,
+    operation: str,
+    credits_used: int | None,
+    estimated_credits: int,
+) -> None:
+    if credits_used is None or credits_used <= estimated_credits:
+        return
+    raise ToolCostCeilingError(
+        f"Firecrawl {operation} exceeded its authorized credit ceiling: "
+        f"{credits_used} > {estimated_credits}",
+        provider="firecrawl",
+        operation=operation,
+        credits_used=credits_used,
+        estimated_credits=estimated_credits,
+    )
+
+
+def _reported_scrape_credits(
+    payload: dict[object, object],
+    data: dict[object, object],
+) -> int | None:
+    reported: list[int] = []
+    invalid_label: str | None = None
+    for source, label in (
+        (payload, "Firecrawl scrape creditsUsed"),
+        (data, "Firecrawl scrape data.creditsUsed"),
+    ):
+        if "creditsUsed" not in source:
+            continue
+        parsed = _optional_nonnegative_int(source.get("creditsUsed"))
+        if parsed is None:
+            invalid_label = invalid_label or label
+        else:
+            reported.append(parsed)
+    if not reported:
+        if invalid_label is not None:
+            raise WebToolError(f"{invalid_label} must be a nonnegative integer")
+        return None
+    credits_used = max(reported)
+    if credits_used > FIRECRAWL_SCRAPE_CREDIT_ESTIMATE:
+        raise ToolCostCeilingError(
+            "Firecrawl scrape exceeded its authorized credit ceiling: "
+            f"{credits_used} > {FIRECRAWL_SCRAPE_CREDIT_ESTIMATE}",
+            provider="firecrawl",
+            operation="scrape",
+            credits_used=credits_used,
+            estimated_credits=FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
+        )
+    if invalid_label is not None:
+        raise WebToolError(f"{invalid_label} must be a nonnegative integer")
+    if len(set(reported)) != 1:
+        raise WebToolError("Firecrawl scrape returned conflicting creditsUsed values")
+    return credits_used
 
 
 def _copy_text(target: dict[str, JsonValue], key: str, value: object) -> None:

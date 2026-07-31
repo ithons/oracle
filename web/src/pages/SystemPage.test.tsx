@@ -1,9 +1,11 @@
 import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SystemPage } from "./SystemPage";
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -38,5 +40,8 @@ describe("SystemPage", () => {
     expect(screen.queryByRole("heading", { name: "Operation history" })).not.toBeInTheDocument();
     await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
     expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/v1/system/readiness");
+
+    await userEvent.setup().click(screen.getByRole("button", { name: "Refresh readiness" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
   });
 });

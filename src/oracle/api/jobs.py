@@ -5,9 +5,10 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 from uuid import uuid4
 
+from pydantic import ValidationError
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.api.experiment_operations import (
@@ -29,6 +30,7 @@ from oracle.evaluation.outcome_sync import (
     OutcomeSyncService,
     OutcomeSyncSummary,
 )
+from oracle.market.liveness import MarketLivenessError
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.observability.telemetry import StageTelemetryEvent, TelemetrySink
 from oracle.persistence.blob_store import BlobStore
@@ -40,6 +42,7 @@ from oracle.persistence.repositories import (
     OperationStateError,
 )
 from oracle.persistence.session import session_scope
+from oracle.runtime_assets import runtime_asset_root
 from oracle.services.execution import (
     FileExecutionLease,
     OperationBusyError,
@@ -48,8 +51,10 @@ from oracle.services.execution import (
 from oracle.services.experiments import (
     ExperimentCatalogEntry,
     ExperimentCatalogError,
+    ExperimentIncompleteUsageReceipt,
     ExperimentPreflight,
     ExperimentProviderContractError,
+    experiment_incomplete_usage_receipt,
 )
 from oracle.services.forecasting import (
     ForecastRequest,
@@ -58,8 +63,8 @@ from oracle.services.forecasting import (
     ForecastService,
 )
 from oracle.services.preflight import (
-    FIRECRAWL_CREDIT_CEILING,
-    LIVE_COST_CONFIRMATION_TEXT,
+    ForecastPreflight,
+    ForecastPreflightService,
 )
 from oracle.services.readiness import ForecastModeError, ReadinessService
 from oracle.services.replay import (
@@ -72,6 +77,7 @@ from oracle.services.replay import (
     ReplayService,
 )
 from oracle.services.runtime import ForecastEngineChoice, ResearchEngineChoice
+from oracle.tools.schemas import ToolCostCeilingError
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +115,11 @@ class ReplayOperationRunner(Protocol):
         raise NotImplementedError
 
 
+class ForecastPreflightInspector(Protocol):
+    async def inspect(self, market_input: str) -> ForecastPreflight:
+        raise NotImplementedError
+
+
 class ForecastOperationManager:
     """Runs one durable local operation at a time without hiding interrupted work."""
 
@@ -120,11 +131,20 @@ class ForecastOperationManager:
         outcome_sync_service: OutcomeSyncRunner | None = None,
         replay_service: ReplayOperationRunner | None = None,
         experiment_service_factory: ExperimentServiceFactory | None = None,
+        forecast_preflight_service: ForecastPreflightInspector | None = None,
         repository_root: Path | None = None,
+        workspace_root: Path | None = None,
     ) -> None:
         self._settings = settings
-        self._repository_root = (repository_root or _repository_root()).resolve()
-        self._service = ForecastService(settings)
+        self._repository_root = (repository_root or runtime_asset_root()).resolve()
+        self._workspace_root = workspace_root.resolve() if workspace_root is not None else None
+        self._service = ForecastService(
+            settings,
+            session_factory=session_factory,
+        )
+        self._forecast_preflight_service = forecast_preflight_service or ForecastPreflightService(
+            settings
+        )
         self._session_factory = session_factory
         self._blob_store = BlobStore(settings.storage.blob_dir)
         self._outcome_sync_service = outcome_sync_service or OutcomeSyncService(
@@ -136,13 +156,18 @@ class ForecastOperationManager:
             blob_store=self._blob_store,
         )
         self._replay_service = replay_service or ReplayService(
-            catalog=ReplayCatalog(self._repository_root),
+            catalog=ReplayCatalog(
+                self._repository_root,
+                workspace_root=self._workspace_root,
+            ),
             blob_store=self._blob_store,
         )
         experiment_factory = experiment_service_factory or LiveExperimentServiceFactory(
             settings=settings,
             repository_root=self._repository_root,
+            workspace_root=self._workspace_root,
             blob_store=self._blob_store,
+            session_factory=session_factory,
         )
         self._experiment_operations = ExperimentOperationCoordinator(
             session_factory=session_factory,
@@ -155,6 +180,7 @@ class ForecastOperationManager:
         self._active_task: asyncio.Task[None] | None = None
         self._active_operation_id: str | None = None
         self._recovery_operation_id: str | None = None
+        self._worker_started_once = False
         self._stopping = False
 
     async def start(self) -> None:
@@ -169,6 +195,7 @@ class ForecastOperationManager:
                 self._worker_loop(),
                 name="oracle-operation-worker",
             )
+            self._worker_started_once = True
         except BaseException:
             self._lease.release()
             raise
@@ -202,35 +229,73 @@ class ForecastOperationManager:
             finally:
                 self._lease.release()
 
-    def submit_forecast(
+    async def submit_forecast(
         self,
         *,
         market: str,
+        expected_config_fingerprint: str,
+        expected_authorization_fingerprint: str,
+        expected_preflight_hash: str,
         idempotency_key: str,
         confirm_live_cost: bool,
     ) -> OperationRecord:
         if self._stopping:
             raise OperationManagerClosedError("Oracle is shutting down and cannot start work.")
+        _require_bounded_string(
+            idempotency_key,
+            label="idempotency key",
+            minimum=8,
+            maximum=128,
+        )
+        _require_sha256(
+            expected_config_fingerprint,
+            label="forecast config fingerprint",
+        )
+        _require_sha256(
+            expected_authorization_fingerprint,
+            label="forecast authorization fingerprint",
+        )
+        _require_sha256(expected_preflight_hash, label="forecast preflight hash")
         if not confirm_live_cost:
-            raise OperationStateError("forecast submission requires live cost confirmation")
+            raise OperationStateError("forecast submission requires provider envelope confirmation")
         identifier = parse_market_identifier(market)
-        request: dict[str, JsonValue] = {
-            "market": identifier.ticker,
-            "model": "gemini-3.6-flash",
-            "thinking_level": "high",
-            "firecrawl_credit_ceiling": FIRECRAWL_CREDIT_CEILING,
-            "live_cost_confirmation": LIVE_COST_CONFIRMATION_TEXT,
-            "live_cost_confirmed": True,
-        }
         with session_scope(self._session_factory) as session:
             repository = OperationRepository(session)
             existing = repository.get_by_idempotency_key(idempotency_key)
             if existing is not None:
-                return repository.submit(
-                    operation_id=existing.operation_id,
-                    kind=OperationKind.FORECAST,
-                    idempotency_key=idempotency_key,
-                    request=request,
+                return _verify_existing_forecast_launch(
+                    existing,
+                    requested_market=market,
+                    market_ticker=identifier.ticker,
+                    config_fingerprint=expected_config_fingerprint,
+                    authorization_fingerprint=expected_authorization_fingerprint,
+                    preflight_hash=expected_preflight_hash,
+                )
+            self._require_live_readiness("Forecast")
+            if repository.list_active_operations(limit=1):
+                raise OperationBusyError(
+                    "Oracle is already running work. Wait for it to finish or cancel it."
+                )
+
+        operation_id = f"op_{uuid4().hex}"
+        request = await self._authorized_forecast_request(
+            market=market,
+            expected_config_fingerprint=expected_config_fingerprint,
+            expected_authorization_fingerprint=expected_authorization_fingerprint,
+            expected_preflight_hash=expected_preflight_hash,
+            confirmation_generation=1,
+        )
+        with session_scope(self._session_factory) as session:
+            repository = OperationRepository(session)
+            existing = repository.get_by_idempotency_key(idempotency_key)
+            if existing is not None:
+                return _verify_existing_forecast_launch(
+                    existing,
+                    requested_market=market,
+                    market_ticker=identifier.ticker,
+                    config_fingerprint=expected_config_fingerprint,
+                    authorization_fingerprint=expected_authorization_fingerprint,
+                    preflight_hash=expected_preflight_hash,
                 )
             self._require_live_readiness("Forecast")
             if repository.list_active_operations(limit=1):
@@ -238,7 +303,7 @@ class ForecastOperationManager:
                     "Oracle is already running work. Wait for it to finish or cancel it."
                 )
             operation = repository.submit(
-                operation_id=f"op_{uuid4().hex}",
+                operation_id=operation_id,
                 kind=OperationKind.FORECAST,
                 idempotency_key=idempotency_key,
                 request=request,
@@ -385,9 +450,7 @@ class ForecastOperationManager:
         confirm_live_cost: bool,
     ) -> OperationRecord:
         if self._stopping:
-            raise OperationManagerClosedError(
-                "Oracle is shutting down and cannot start work."
-            )
+            raise OperationManagerClosedError("Oracle is shutting down and cannot start work.")
         operation = await self._experiment_operations.submit(
             catalog_id=catalog_id,
             expected_config_fingerprint=expected_config_fingerprint,
@@ -411,9 +474,7 @@ class ForecastOperationManager:
         confirm_live_cost: bool,
     ) -> OperationRecord:
         if self._stopping:
-            raise OperationManagerClosedError(
-                "Oracle is shutting down and cannot start work."
-            )
+            raise OperationManagerClosedError("Oracle is shutting down and cannot start work.")
         operation = await self._experiment_operations.retry(
             operation_id,
             expected_config_fingerprint=expected_config_fingerprint,
@@ -452,6 +513,106 @@ class ForecastOperationManager:
         self._wake.set()
         return operation
 
+    async def retry_forecast(
+        self,
+        operation_id: str,
+        *,
+        expected_config_fingerprint: str,
+        expected_authorization_fingerprint: str,
+        expected_preflight_hash: str,
+        idempotency_key: str,
+        confirm_live_cost: bool,
+    ) -> OperationRecord:
+        if self._stopping:
+            raise OperationManagerClosedError("Oracle is shutting down and cannot start work.")
+        _require_bounded_string(
+            operation_id,
+            label="operation ID",
+            minimum=1,
+            maximum=64,
+        )
+        _require_bounded_string(
+            idempotency_key,
+            label="idempotency key",
+            minimum=8,
+            maximum=128,
+        )
+        _require_sha256(
+            expected_config_fingerprint,
+            label="forecast config fingerprint",
+        )
+        _require_sha256(
+            expected_authorization_fingerprint,
+            label="forecast authorization fingerprint",
+        )
+        _require_sha256(expected_preflight_hash, label="forecast preflight hash")
+        if not confirm_live_cost:
+            raise OperationStateError(
+                "forecast retries require a new provider envelope confirmation"
+            )
+
+        with session_scope(self._session_factory) as session:
+            repository = OperationRepository(session)
+            source = _forecast_retry_source(
+                repository,
+                operation_id=operation_id,
+                idempotency_key=idempotency_key,
+            )
+            existing = repository.get_by_idempotency_key(idempotency_key)
+            if existing is not None:
+                return _verify_existing_forecast_retry(
+                    existing,
+                    source=source,
+                    config_fingerprint=expected_config_fingerprint,
+                    authorization_fingerprint=expected_authorization_fingerprint,
+                    preflight_hash=expected_preflight_hash,
+                )
+            self._require_live_readiness("Forecast retry")
+            if repository.list_active_operations(limit=1):
+                raise OperationBusyError(
+                    "Oracle is already running work. Wait for it to finish or cancel it."
+                )
+            market = _forecast_retry_market(source.request)
+            generation = _forecast_confirmation_generation(source.request)
+
+        new_operation_id = f"op_{uuid4().hex}"
+        request = await self._authorized_forecast_request(
+            market=market,
+            expected_config_fingerprint=expected_config_fingerprint,
+            expected_authorization_fingerprint=expected_authorization_fingerprint,
+            expected_preflight_hash=expected_preflight_hash,
+            confirmation_generation=generation + 1,
+        )
+        with session_scope(self._session_factory) as session:
+            repository = OperationRepository(session)
+            source = _forecast_retry_source(
+                repository,
+                operation_id=operation_id,
+                idempotency_key=idempotency_key,
+            )
+            existing = repository.get_by_idempotency_key(idempotency_key)
+            if existing is not None:
+                return _verify_existing_forecast_retry(
+                    existing,
+                    source=source,
+                    config_fingerprint=expected_config_fingerprint,
+                    authorization_fingerprint=expected_authorization_fingerprint,
+                    preflight_hash=expected_preflight_hash,
+                )
+            self._require_live_readiness("Forecast retry")
+            if repository.list_active_operations(limit=1):
+                raise OperationBusyError(
+                    "Oracle is already running work. Wait for it to finish or cancel it."
+                )
+            operation = repository.retry_terminal(
+                operation_id,
+                new_operation_id=new_operation_id,
+                idempotency_key=idempotency_key,
+                request=request,
+            )
+        self._wake.set()
+        return operation
+
     def retry_operation(
         self,
         operation_id: str,
@@ -472,22 +633,16 @@ class ForecastOperationManager:
                 )
             if idempotency_key == source.idempotency_key:
                 raise OperationStateError("a retry requires a fresh idempotency key")
-            if source.kind is OperationKind.FORECAST and not confirm_live_cost:
-                raise OperationStateError(
-                    "forecast retries require a new confirmation of live provider cost"
-                )
+            if source.kind is OperationKind.FORECAST:
+                raise OperationStateError("forecast retries require a fresh forecast preflight")
             if source.kind is OperationKind.EXPERIMENT:
-                raise OperationStateError(
-                    "experiment retries require a fresh experiment preflight"
-                )
+                raise OperationStateError("experiment retries require a fresh experiment preflight")
             if self._handler_for(source.kind) is None:
                 raise OperationStateError(
                     f"manual retries for {source.kind.value} operations are not available"
                 )
 
             existing = repository.get_by_idempotency_key(idempotency_key)
-            if existing is None and source.kind is OperationKind.FORECAST:
-                self._require_live_readiness("Forecast retry")
             if existing is None and repository.list_active_operations(limit=1):
                 raise OperationBusyError(
                     "Oracle is already running work. Wait for it to finish or cancel it."
@@ -500,11 +655,85 @@ class ForecastOperationManager:
         self._wake.set()
         return operation
 
-    def _require_live_readiness(self, label: str) -> None:
-        blockers = ReadinessService(self._settings).real_forecast_blockers(
-            forecast_engine=ForecastEngineChoice.LLM,
-            research_engine=ResearchEngineChoice.LLM,
+    async def _authorized_forecast_request(
+        self,
+        *,
+        market: str,
+        expected_config_fingerprint: str,
+        expected_authorization_fingerprint: str,
+        expected_preflight_hash: str,
+        confirmation_generation: int,
+    ) -> dict[str, JsonValue]:
+        preflight = await self._verified_forecast_preflight(
+            market=market,
+            expected_config_fingerprint=expected_config_fingerprint,
+            expected_authorization_fingerprint=expected_authorization_fingerprint,
+            expected_preflight_hash=expected_preflight_hash,
         )
+        authorized_preflight = cast(
+            dict[str, JsonValue],
+            preflight.model_dump(mode="json"),
+        )
+        return {
+            "requested_market": preflight.requested_market,
+            "market": preflight.market_ticker,
+            "config_fingerprint": expected_config_fingerprint,
+            "authorization_fingerprint": expected_authorization_fingerprint,
+            "preflight_hash": expected_preflight_hash,
+            "authorized_preflight": authorized_preflight,
+            "execution_mode": preflight.execution_mode,
+            "provider": preflight.provider,
+            "model": preflight.model,
+            "thinking_level": preflight.thinking_level,
+            "agent_count": preflight.agent_count,
+            "agent_roster_fingerprint": preflight.agent_roster_fingerprint,
+            "max_retries": preflight.max_retries,
+            "gemini_call_ceiling": preflight.gemini_call_ceiling,
+            "gemini_provider_request_ceiling": (preflight.gemini_provider_request_ceiling),
+            "firecrawl_search_request_ceiling": (preflight.firecrawl_search_request_ceiling),
+            "firecrawl_scrape_request_ceiling": (preflight.firecrawl_scrape_request_ceiling),
+            "firecrawl_credit_ceiling": preflight.firecrawl_credit_ceiling,
+            "uses_live_gemini": preflight.uses_live_gemini,
+            "uses_firecrawl": preflight.uses_firecrawl,
+            "uses_network": preflight.uses_network,
+            "live_cost_confirmation": preflight.confirmation_text,
+            "live_cost_confirmed": True,
+            "confirmation_generation": confirmation_generation,
+        }
+
+    async def _verified_forecast_preflight(
+        self,
+        *,
+        market: str,
+        expected_config_fingerprint: str,
+        expected_authorization_fingerprint: str,
+        expected_preflight_hash: str,
+    ) -> ForecastPreflight:
+        preflight = await self._forecast_preflight_service.inspect(market)
+        identifier = parse_market_identifier(market)
+        if preflight.requested_market != market or preflight.market_ticker != identifier.ticker:
+            raise OperationStateError("forecast preflight disagrees with the requested market")
+        if preflight.config_fingerprint != expected_config_fingerprint:
+            raise OperationStateError("forecast configuration changed after preflight")
+        if not preflight.ready:
+            details = "; ".join(preflight.blockers) or "validation failed"
+            raise OperationStateError(f"forecast preflight is blocked: {details}")
+        if preflight.authorization_fingerprint != expected_authorization_fingerprint:
+            raise OperationStateError("forecast provider authorization changed after preflight")
+        current_preflight_hash = sha256_json(preflight.model_dump(mode="json"))
+        if current_preflight_hash != expected_preflight_hash:
+            raise OperationStateError("forecast exact preflight changed after confirmation")
+        return preflight
+
+    def _require_live_readiness(self, label: str) -> None:
+        blockers = list(
+            ReadinessService(self._settings).paid_forecast_blockers(
+                forecast_engine=ForecastEngineChoice.LLM,
+                research_engine=ResearchEngineChoice.LLM,
+            )
+        )
+        if self._worker_started_once and (self._worker is None or self._worker.done()):
+            blockers.append("operation worker is not running")
         if blockers:
             raise OperationStateError(f"{label} blocked: {'; '.join(blockers)}")
 
@@ -614,11 +843,30 @@ class ForecastOperationManager:
         )
         try:
             market = _required_string(operation.request, "market", maximum=512)
+            authorized_preflight = _validate_forecast_cost_boundary(operation.request)
+            self._require_live_readiness("Forecast execution")
+            await self._verified_forecast_preflight(
+                market=authorized_preflight.requested_market,
+                expected_config_fingerprint=_required_sha256(
+                    operation.request,
+                    "config_fingerprint",
+                ),
+                expected_authorization_fingerprint=_required_sha256(
+                    operation.request,
+                    "authorization_fingerprint",
+                ),
+                expected_preflight_hash=_required_sha256(
+                    operation.request,
+                    "preflight_hash",
+                ),
+            )
             prepared = self._service.prepare(
                 ForecastRequest(
                     market=market,
                     persist=True,
                     telemetry_sink=sink,
+                    expected_config_fingerprint=(authorized_preflight.config_fingerprint),
+                    operation_id=operation.operation_id,
                 ),
                 run_id=f"run_{operation.operation_id.removeprefix('op_')}",
                 on_run_started=lambda run_id: self._link_run(
@@ -763,6 +1011,7 @@ class ForecastOperationManager:
             error_type, error_message = _public_error(
                 exc,
                 repository_root=self._repository_root,
+                workspace_root=self._workspace_root,
             )
             logger.error(
                 "Replay operation %s failed with %s",
@@ -782,34 +1031,45 @@ class ForecastOperationManager:
             operation_id=operation.operation_id,
         )
         try:
+            self._require_live_readiness("Experiment execution")
             result = await self._experiment_operations.execute(
                 operation,
                 on_progress=sink,
-                is_cancelled=lambda: self._cancellation_requested(
-                    operation.operation_id
-                ),
+                is_cancelled=lambda: self._cancellation_requested(operation.operation_id),
             )
             self._experiment_operations.complete(operation, result)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
+            incomplete_result = _validated_experiment_incomplete_result(operation, exc)
             if self._stopping:
-                raise
+                with session_scope(self._session_factory) as session:
+                    OperationRepository(session).mark_interrupted(
+                        operation.operation_id,
+                        result=incomplete_result,
+                    )
+                return
             with session_scope(self._session_factory) as session:
-                OperationRepository(session).mark_cancelled(operation.operation_id)
+                OperationRepository(session).mark_cancelled(
+                    operation.operation_id,
+                    result=incomplete_result,
+                )
         except Exception as exc:
             error_type, error_message = _public_error(
                 exc,
                 repository_root=self._repository_root,
+                workspace_root=self._workspace_root,
             )
             logger.error(
                 "Experiment operation %s failed with %s",
                 operation.operation_id,
                 error_type,
             )
+            failure_result = _validated_experiment_incomplete_result(operation, exc)
             with session_scope(self._session_factory) as session:
                 OperationRepository(session).mark_failed(
                     operation.operation_id,
                     error_type=error_type,
                     error_message=error_message,
+                    result=failure_result,
                 )
 
     def _validate_replay_result(
@@ -970,6 +1230,153 @@ class OperationReplaySink:
             )
 
 
+def _validate_forecast_cost_boundary(
+    request: Mapping[str, JsonValue],
+) -> ForecastPreflight:
+    raw_preflight = request.get("authorized_preflight")
+    if not isinstance(raw_preflight, dict):
+        raise OperationStateError("forecast operation request has no authorized preflight")
+    try:
+        preflight = ForecastPreflight.model_validate(raw_preflight)
+    except ValidationError as exc:
+        raise OperationStateError(
+            "forecast operation request has an invalid authorized preflight"
+        ) from exc
+    normalized_preflight = cast(
+        dict[str, JsonValue],
+        preflight.model_dump(mode="json"),
+    )
+    preflight_hash = _required_sha256(request, "preflight_hash")
+    config_fingerprint = _required_sha256(request, "config_fingerprint")
+    authorization_fingerprint = _required_sha256(
+        request,
+        "authorization_fingerprint",
+    )
+    _required_int(
+        request,
+        "confirmation_generation",
+        minimum=1,
+        maximum=1_000_000,
+    )
+    if (
+        raw_preflight != normalized_preflight
+        or not preflight.ready
+        or preflight.config_fingerprint != config_fingerprint
+        or preflight.authorization_fingerprint != authorization_fingerprint
+        or sha256_json(normalized_preflight) != preflight_hash
+        or request.get("requested_market") != preflight.requested_market
+        or request.get("market") != preflight.market_ticker
+        or request.get("execution_mode") != preflight.execution_mode
+        or request.get("provider") != preflight.provider
+        or request.get("model") != preflight.model
+        or request.get("thinking_level") != preflight.thinking_level
+        or request.get("agent_count") != preflight.agent_count
+        or request.get("agent_roster_fingerprint") != preflight.agent_roster_fingerprint
+        or request.get("max_retries") != preflight.max_retries
+        or request.get("gemini_call_ceiling") != preflight.gemini_call_ceiling
+        or request.get("gemini_provider_request_ceiling")
+        != preflight.gemini_provider_request_ceiling
+        or request.get("firecrawl_search_request_ceiling")
+        != preflight.firecrawl_search_request_ceiling
+        or request.get("firecrawl_scrape_request_ceiling")
+        != preflight.firecrawl_scrape_request_ceiling
+        or request.get("firecrawl_credit_ceiling") != preflight.firecrawl_credit_ceiling
+        or request.get("uses_live_gemini") is not preflight.uses_live_gemini
+        or request.get("uses_firecrawl") is not preflight.uses_firecrawl
+        or request.get("uses_network") is not preflight.uses_network
+        or request.get("live_cost_confirmation") != preflight.confirmation_text
+        or request.get("live_cost_confirmed") is not True
+    ):
+        raise OperationStateError(
+            "forecast operation request disagrees with its authorized preflight"
+        )
+    return preflight
+
+
+def _verify_existing_forecast_launch(
+    existing: OperationRecord,
+    *,
+    requested_market: str,
+    market_ticker: str,
+    config_fingerprint: str,
+    authorization_fingerprint: str,
+    preflight_hash: str,
+) -> OperationRecord:
+    if (
+        existing.kind is not OperationKind.FORECAST
+        or existing.request.get("requested_market") != requested_market
+        or existing.request.get("market") != market_ticker
+        or existing.request.get("config_fingerprint") != config_fingerprint
+        or existing.request.get("authorization_fingerprint") != authorization_fingerprint
+        or existing.request.get("preflight_hash") != preflight_hash
+    ):
+        raise OperationStateError(
+            f"idempotency key {existing.idempotency_key!r} was already used for "
+            "a different operation"
+        )
+    _validate_forecast_cost_boundary(existing.request)
+    return existing
+
+
+def _forecast_retry_source(
+    repository: OperationRepository,
+    *,
+    operation_id: str,
+    idempotency_key: str,
+) -> OperationRecord:
+    source = repository.get(operation_id)
+    if source is None:
+        raise OperationStateError(f"unknown operation: {operation_id}")
+    if not source.status.is_terminal:
+        raise OperationStateError(
+            f"operation {operation_id!r} must be terminal before it can be retried"
+        )
+    if source.kind is not OperationKind.FORECAST:
+        raise OperationStateError("forecast retry requires a forecast operation")
+    if idempotency_key == source.idempotency_key:
+        raise OperationStateError("a retry requires a fresh idempotency key")
+    return source
+
+
+def _verify_existing_forecast_retry(
+    existing: OperationRecord,
+    *,
+    source: OperationRecord,
+    config_fingerprint: str,
+    authorization_fingerprint: str,
+    preflight_hash: str,
+) -> OperationRecord:
+    if (
+        existing.kind is not OperationKind.FORECAST
+        or existing.retry_of_operation_id != source.operation_id
+        or existing.request.get("config_fingerprint") != config_fingerprint
+        or existing.request.get("authorization_fingerprint") != authorization_fingerprint
+        or existing.request.get("preflight_hash") != preflight_hash
+    ):
+        raise OperationStateError(
+            f"idempotency key {existing.idempotency_key!r} was already used for "
+            "a different operation"
+        )
+    _validate_forecast_cost_boundary(existing.request)
+    return existing
+
+
+def _forecast_retry_market(request: Mapping[str, JsonValue]) -> str:
+    return _required_string(request, "market", maximum=512)
+
+
+def _forecast_confirmation_generation(request: Mapping[str, JsonValue]) -> int:
+    value = request.get("confirmation_generation")
+    if value is None:
+        return 0
+    return _required_int(
+        request,
+        "confirmation_generation",
+        minimum=1,
+        maximum=999_999,
+    )
+
+
 def _stage_status(event: StageTelemetryEvent) -> StageStatus:
     statuses = {
         "started": StageStatus.RUNNING,
@@ -1025,10 +1432,18 @@ def _public_error(
     exc: Exception,
     *,
     repository_root: Path | None = None,
+    workspace_root: Path | None = None,
 ) -> tuple[str, str]:
     if isinstance(
         exc,
-        (ForecastModeError, ForecastRequestError, MarketIdentifierError, OperationStateError),
+        (
+            ForecastModeError,
+            ForecastRequestError,
+            MarketIdentifierError,
+            MarketLivenessError,
+            OperationStateError,
+            ToolCostCeilingError,
+        ),
     ):
         return type(exc).__name__, str(exc)[:1000]
     if isinstance(exc, OutcomeSyncPartialError):
@@ -1037,17 +1452,51 @@ def _public_error(
         message = str(exc)
         if repository_root is not None:
             message = message.replace(str(repository_root), ".")
+        if workspace_root is not None:
+            message = message.replace(str(workspace_root), ".")
         return type(exc).__name__, message[:1000]
     if isinstance(exc, ExperimentCatalogError):
         message = str(exc)
         if repository_root is not None:
             message = message.replace(str(repository_root), ".")
+        if workspace_root is not None:
+            message = message.replace(str(workspace_root), ".")
         return type(exc).__name__, message[:1000]
     if isinstance(exc, ExperimentProviderContractError):
         return type(exc).__name__, str(exc)[:1000]
     return (
         type(exc).__name__,
         "Operation execution failed. Inspect the local Oracle process for the failure type.",
+    )
+
+
+def _validated_experiment_incomplete_result(
+    operation: OperationRecord,
+    exc: BaseException,
+) -> dict[str, JsonValue] | None:
+    receipt = experiment_incomplete_usage_receipt(exc)
+    if receipt is None:
+        return None
+    if not _incomplete_receipt_matches_operation(receipt, operation):
+        logger.error(
+            "Discarded an experiment usage receipt that did not match operation %s",
+            operation.operation_id,
+        )
+        return None
+    return cast(dict[str, JsonValue], receipt.model_dump(mode="json"))
+
+
+def _incomplete_receipt_matches_operation(
+    receipt: ExperimentIncompleteUsageReceipt,
+    operation: OperationRecord,
+) -> bool:
+    market_count = operation.request.get("market_count")
+    return (
+        receipt.catalog_id == operation.request.get("catalog_id")
+        and receipt.config_fingerprint == operation.request.get("config_fingerprint")
+        and receipt.authorization_fingerprint == operation.request.get("authorization_fingerprint")
+        and type(market_count) is int
+        and receipt.requested_markets == market_count
     )
 
 
@@ -1102,7 +1551,3 @@ def _require_bounded_string(
         raise OperationStateError(
             f"{label} must contain from {minimum} through {maximum} characters"
         )
-
-
-def _repository_root() -> Path:
-    return Path(__file__).resolve().parents[3]

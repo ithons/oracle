@@ -15,7 +15,7 @@ const CONFIG_FINGERPRINT = "a".repeat(64);
 const AUTHORIZATION_FINGERPRINT = "b".repeat(64);
 const PREFLIGHT_HASH = "c".repeat(64);
 const CONFIRMATION =
-  "This basket can make 52 Gemini generation calls, 104 provider requests including retries, 8 Firecrawl searches, and 24 Firecrawl scrapes, using at most 56 Firecrawl credits before cache hits.";
+  "This basket can make 52 Gemini logical generation calls (156 provider HTTP attempts including retries), 8 Firecrawl searches, and 12 Firecrawl scrapes, using at most 28 Firecrawl credits before cache hits.";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -28,9 +28,6 @@ describe("ExperimentsPage", () => {
     const preflight = experimentPreflight(entry);
     const fetchMock = experimentFetch(entry, preflight);
     vi.stubGlobal("fetch", fetchMock);
-    vi.spyOn(crypto, "randomUUID").mockReturnValue(
-      "experiment-idempotency-key" as ReturnType<typeof crypto.randomUUID>,
-    );
     renderExperiment();
     const user = userEvent.setup();
 
@@ -41,14 +38,16 @@ describe("ExperimentsPage", () => {
     expect(await screen.findByRole("heading", { name: "Ready for confirmation" })).toBeVisible();
     const seal = screen.getByRole("heading", { name: "Ready for confirmation" }).closest("section");
     expect(seal).not.toBeNull();
-    expect(within(seal as HTMLElement).getByText("Gemini calls").parentElement).toHaveTextContent("52");
-    expect(within(seal as HTMLElement).getByText("Provider requests").parentElement).toHaveTextContent("104");
-    expect(within(seal as HTMLElement).getByText("Firecrawl credits").parentElement).toHaveTextContent("56");
+    expect(within(seal as HTMLElement).getByText("Gemini logical calls").parentElement).toHaveTextContent("52");
+    expect(within(seal as HTMLElement).getByText("Provider HTTP attempts").parentElement).toHaveTextContent("156");
+    expect(within(seal as HTMLElement).getByText("Firecrawl credits").parentElement).toHaveTextContent("28");
+    expect(within(seal as HTMLElement).getByText("9".repeat(64))).toBeVisible();
     expect(within(seal as HTMLElement).getByText(PREFLIGHT_HASH)).toBeVisible();
     const basket = screen.getByRole("heading", { name: "Exact basket" }).closest("section");
     expect(basket).not.toBeNull();
     expect(within(basket as HTMLElement).getByText("KXRATE-26DEC-T4.5")).toBeVisible();
     expect(within(basket as HTMLElement).getByText("KXGDP-26-Q3-T2.0")).toBeVisible();
+    expect(within(basket as HTMLElement).getByText("e".repeat(64))).toBeVisible();
 
     const launch = screen.getByRole("button", { name: "Launch confirmed basket" });
     expect(launch).toBeDisabled();
@@ -77,7 +76,7 @@ describe("ExperimentsPage", () => {
       config_fingerprint: CONFIG_FINGERPRINT,
       authorization_fingerprint: AUTHORIZATION_FINGERPRINT,
       preflight_hash: PREFLIGHT_HASH,
-      idempotency_key: "experiment-idempotency-key",
+      idempotency_key: expect.stringMatching(/^oracle-[0-9a-f]{64}$/),
       confirm_live_cost: true,
     });
   });
@@ -112,6 +111,45 @@ describe("ExperimentsPage", () => {
     expect(screen.getByText(/preflight changed after confirmation/i)).toBeVisible();
     expect(screen.getByRole("checkbox", { name: /Authorize this exact live ceiling/ })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Launch confirmed basket" })).toBeDisabled();
+  });
+
+  it("reuses its idempotency key after an ambiguous launch failure", async () => {
+    const entry = experimentEntry();
+    const preflight = experimentPreflight(entry);
+    const baseFetch = experimentFetch(entry, preflight);
+    const startBodies: unknown[] = [];
+    let startAttempts = 0;
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/experiments") && init?.method === "POST") {
+        startBodies.push(JSON.parse(String(init.body)) as unknown);
+        startAttempts += 1;
+        if (startAttempts === 1) throw new TypeError("response lost");
+        return jsonResponse({ operation: experimentOperation() }, 202);
+      }
+      return baseFetch(input, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderExperiment();
+    const user = userEvent.setup();
+
+    await user.click(await screen.findByRole("radio", { name: /edge_audit_v1/ }));
+    await user.click(screen.getByRole("button", { name: "Run live preflight" }));
+    await user.click(
+      await screen.findByRole("checkbox", { name: /Authorize this exact live ceiling/ }),
+    );
+    const launch = screen.getByRole("button", { name: "Launch confirmed basket" });
+    await user.click(launch);
+    expect(await screen.findByText("Oracle could not reach its local service.")).toBeVisible();
+    await user.click(launch);
+
+    expect(await screen.findByRole("link", { name: /Open operation experiment-o/i })).toBeVisible();
+    expect(startBodies).toHaveLength(2);
+    expect(startBodies[1]).toEqual(startBodies[0]);
+    expect(startBodies[0]).toEqual(
+      expect.objectContaining({
+        idempotency_key: expect.stringMatching(/^oracle-[0-9a-f]{64}$/),
+      }),
+    );
   });
 
   it("shows readiness and basket blockers without offering confirmation", async () => {
@@ -228,17 +266,24 @@ function experimentPreflight(
     ],
     availability_checked: true,
     market_availability: [
-      { ticker: "KXRATE-26DEC-T4.5", available: true, blocker: null },
+      {
+        ticker: "KXRATE-26DEC-T4.5",
+        available: true,
+        blocker: null,
+        contract_fingerprint: "e".repeat(64),
+      },
       {
         ticker: "KXGDP-26-Q3-T2.0",
         available: ready,
         blocker: ready ? null : "market is unavailable",
+        contract_fingerprint: ready ? "f".repeat(64) : null,
       },
     ],
     verified_market_count: options.verifiedMarketCount ?? 2,
     ready,
     blockers: options.blockers ?? [],
     authorization_fingerprint: ready ? AUTHORIZATION_FINGERPRINT : null,
+    runtime_config_fingerprint: "9".repeat(64),
     provider: "vertex",
     model: "gemini-3.6-flash",
     thinking_level: "high",
@@ -246,10 +291,10 @@ function experimentPreflight(
     agent_roster_fingerprint: "d".repeat(64),
     gemini_calls_per_market: 26,
     gemini_call_ceiling: ready ? 52 : 0,
-    gemini_provider_request_ceiling: ready ? 104 : 0,
+    gemini_provider_request_ceiling: ready ? 156 : 0,
     firecrawl_search_request_ceiling: ready ? 8 : 0,
-    firecrawl_scrape_request_ceiling: ready ? 24 : 0,
-    firecrawl_credit_ceiling: ready ? 56 : 0,
+    firecrawl_scrape_request_ceiling: ready ? 12 : 0,
+    firecrawl_credit_ceiling: ready ? 28 : 0,
     confirmation_text: CONFIRMATION,
   };
 }

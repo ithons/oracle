@@ -16,7 +16,7 @@ from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 from oracle.research.source_cache import SourceDocument
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.registry import ToolSpec
-from oracle.tools.schemas import ToolExecutionResult, ToolRequest
+from oracle.tools.schemas import ToolCostCeilingError, ToolExecutionResult, ToolRequest
 
 _WEB_FETCH_TOOL_ID = "web_fetch"
 _SEARCH_EXCERPT_KIND = "search_excerpt"
@@ -124,10 +124,9 @@ class ResearchDocumentGatherer:
             if spec.tool_id == "web_search":
                 retrieval_budget.search_count += 1
             _append_unique(attempted_tool_ids, spec.tool_id)
-            result = await self._tool_executor.execute(
+            result = await self._execute_tool(
                 _task_tool_request(plan=plan, task=task, spec=spec)
             )
-            self._tool_results.append(result)
             if not result.succeeded or not result.payload.documents:
                 errors.append(_tool_failure_summary(result))
                 continue
@@ -239,7 +238,7 @@ class ResearchDocumentGatherer:
             retrieval_budget.seen_hosts.add(host)
             retrieval_budget.scrape_count += 1
             attempted_fetches += 1
-            fetch_result = await self._tool_executor.execute(
+            fetch_result = await self._execute_tool(
                 _fetch_tool_request(
                     plan=plan,
                     task=task,
@@ -249,7 +248,6 @@ class ResearchDocumentGatherer:
                     rank=rank,
                 )
             )
-            self._tool_results.append(fetch_result)
             if not fetch_result.succeeded or not fetch_result.payload.documents:
                 errors.append(_tool_failure_summary(fetch_result))
                 continue
@@ -288,6 +286,18 @@ class ResearchDocumentGatherer:
         elif attempted_fetches == 0 and duplicate_hosts:
             errors.append("web_search candidates reused hosts already retrieved during this run")
         return documents, errors, attempted_fetches, successful_fetches
+
+    async def _execute_tool(self, request: ToolRequest) -> ToolExecutionResult:
+        if self._tool_executor is None:
+            raise ResearchGatheringError("research tool executor is unavailable")
+        try:
+            result = await self._tool_executor.execute(request)
+        except ToolCostCeilingError as exc:
+            if exc.execution_result is not None:
+                self._tool_results.append(exc.execution_result)
+            raise
+        self._tool_results.append(result)
+        return result
 
     def _bootstrap_or_raise(self, plan: ResearchPlan) -> tuple[SourceDocument, ...]:
         if self._allow_bootstrap_fallback:
@@ -340,9 +350,12 @@ def bootstrap_documents(plan: ResearchPlan) -> tuple[SourceDocument, ...]:
     return tuple(
         SourceDocument(
             uri=f"local://research/{plan.market_ticker}/{task.dedup_key}",
-            title=f"Bootstrap research for {task.dedup_key}",
+            title=f"Synthetic smoke-test research for {task.dedup_key}",
             publisher="oracle",
-            content=f"Research task pending live tool integration: {task.question}",
+            content=(
+                "Synthetic smoke-test evidence only; no live source was queried: "
+                f"{task.question}"
+            ),
             credibility=0.45,
             metadata={"task_id": task.task_id, "dedup_key": task.dedup_key},
         )

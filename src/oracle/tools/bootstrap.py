@@ -12,9 +12,12 @@ class BootstrapResearchTool:
     async def run(self, request: ToolRequest) -> ToolResultPayload:
         document = SourceDocument(
             uri=f"local://tool/{request.tool_id}/{request.dedup_key or request.request_id}",
-            title=f"Bootstrap result for {request.tool_id}",
+            title=f"Synthetic smoke-test result for {request.tool_id}",
             publisher="oracle",
-            content=f"Research task pending live tool integration: {request.query}",
+            content=(
+                "Synthetic smoke-test evidence only; no live source was queried: "
+                f"{request.query}"
+            ),
             credibility=0.45,
             metadata={
                 "request_id": request.request_id,

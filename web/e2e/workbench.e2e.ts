@@ -3,7 +3,7 @@ import { expect, type Page, test } from "@playwright/test";
 
 const SEEDED_RUN_ID = "run-e2e-seeded";
 const PREFLIGHT_CONFIRMATION =
-  "This run calls live Gemini and may use up to 14 Firecrawl credits before cache hits.";
+  "This run can make 26 Gemini logical generation calls (78 provider HTTP attempts including retries), 4 Firecrawl searches, and 6 Firecrawl scrapes, using at most 14 Firecrawl credits before cache hits.";
 const REPLAY_CONTENT_HASH = "b".repeat(64);
 const OUTCOME_ARTIFACT_HASH = "a".repeat(64);
 const WCAG_2_2_AA_TAGS = [
@@ -43,22 +43,38 @@ async function stubBlockedPreflight(page: Page): Promise<void> {
       json: {
         requested_market: "KXHERMETIC-26DEC31-T1",
         market_ticker: "KXHERMETIC-26DEC31-T1",
+        event_ticker: "KXHERMETIC-26DEC31",
         title: "Hermetic forecast contract",
         proposition: "Will the hermetic forecast resolve yes?",
         resolution_criteria: "Resolves Yes only if the local fixture condition is met.",
         settlement_sources: ["Hermetic fixture"],
         close_time: "2026-12-31T23:00:00Z",
         expected_expiration_time: "2027-01-01T00:00:00Z",
+        category: "E2E",
+        domain_tags: ["e2e"],
+        sibling_markets: [],
         ambiguity_notes: ["The local fixture has no external settlement record."],
         execution_mode: "live",
+        config_fingerprint: "a".repeat(64),
+        authorization_fingerprint: null,
+        provider: "vertex",
         model: "gemini-3.6-flash",
         thinking_level: "high",
+        agent_count: 6,
+        agent_roster_fingerprint: "b".repeat(64),
+        max_retries: 2,
+        gemini_call_ceiling: 26,
+        gemini_provider_request_ceiling: 78,
         ready: false,
         blockers: ["Vertex AI project is not configured."],
         firecrawl_search_request_ceiling: 4,
         firecrawl_scrape_request_ceiling: 6,
         firecrawl_credit_ceiling: 14,
+        uses_live_gemini: true,
+        uses_firecrawl: true,
+        uses_network: true,
         confirmation_text: PREFLIGHT_CONFIRMATION,
+        preflight_hash: "c".repeat(64),
       },
     });
   });
@@ -147,6 +163,24 @@ test("keeps the system route focused on readiness", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "System readiness", level: 1 })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Preflight checks", level: 2 })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Operation history" })).toHaveCount(0);
+  await expectNoWcagViolations(page);
+  expect(externalRequests).toEqual([]);
+});
+
+test("keeps the complete operation ledger contained on mobile", async ({ page }) => {
+  const externalRequests = captureExternalRequests(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+
+  await page.goto("/operations", { waitUntil: "networkidle" });
+
+  await expect(page.getByRole("heading", { name: "Operation ledger", level: 1 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "No operations yet" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Operations" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  const documentWidth = await page.evaluate(() => document.documentElement.scrollWidth);
+  expect(documentWidth).toBeLessThanOrEqual(390);
   await expectNoWcagViolations(page);
   expect(externalRequests).toEqual([]);
 });
@@ -521,12 +555,18 @@ function experimentPreflightFixture(entry: ReturnType<typeof experimentCatalogFi
     ],
     availability_checked: true,
     market_availability: [
-      { ticker: "KXHERMETIC-26DEC31-T1", available: true, blocker: null },
+      {
+        ticker: "KXHERMETIC-26DEC31-T1",
+        available: true,
+        blocker: null,
+        contract_fingerprint: "e".repeat(64),
+      },
     ],
     verified_market_count: 1,
     ready: true,
     blockers: [],
     authorization_fingerprint: "b".repeat(64),
+    runtime_config_fingerprint: "9".repeat(64),
     provider: "vertex",
     model: "gemini-3.6-flash",
     thinking_level: "high",
@@ -534,11 +574,11 @@ function experimentPreflightFixture(entry: ReturnType<typeof experimentCatalogFi
     agent_roster_fingerprint: "d".repeat(64),
     gemini_calls_per_market: 26,
     gemini_call_ceiling: 26,
-    gemini_provider_request_ceiling: 52,
+    gemini_provider_request_ceiling: 78,
     firecrawl_search_request_ceiling: 4,
-    firecrawl_scrape_request_ceiling: 12,
-    firecrawl_credit_ceiling: 28,
+    firecrawl_scrape_request_ceiling: 6,
+    firecrawl_credit_ceiling: 14,
     confirmation_text:
-      "This basket can make 26 Gemini generation calls and use at most 28 Firecrawl credits.",
+      "This basket can make 26 Gemini logical generation calls (78 provider HTTP attempts including retries), 4 Firecrawl searches, and 6 Firecrawl scrapes, using at most 14 Firecrawl credits before cache hits.",
   } as const;
 }

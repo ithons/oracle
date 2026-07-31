@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
+import tempfile
 import threading
 import time
 import webbrowser
@@ -16,6 +18,7 @@ import typer
 from sqlalchemy.engine import make_url
 
 from oracle.config import load_settings
+from oracle.core.hashing import sha256_bytes
 from oracle.core.types import JsonValue
 from oracle.evaluation.backtest import (
     BacktestLeakageError,
@@ -46,6 +49,12 @@ from oracle.persistence.session import (
 from oracle.reporting.markdown import render_terminal_report
 from oracle.reporting.policy import render_policy_report
 from oracle.research.gathering import ResearchGatheringError
+from oracle.runtime_assets import (
+    RuntimeAssetError,
+    frontend_preparation_lock,
+    frontend_workspace,
+    runtime_asset_root,
+)
 from oracle.services.execution import (
     FileExecutionLease,
     OperationBusyError,
@@ -68,6 +77,10 @@ from oracle.services.runtime import (
 from oracle.tools.executor import ToolExecutionError
 
 app = typer.Typer(no_args_is_help=True)
+
+_FRONTEND_INSTALL_MARKER_NAME = ".oracle-install-complete.json"
+_FRONTEND_INSTALL_MARKER_VERSION = 1
+
 
 def _exclusive_forecast_command[**P, R](command: Callable[P, R]) -> Callable[P, R]:
     @wraps(command)
@@ -128,7 +141,10 @@ def gui(
 ) -> None:
     """Build and serve the local Oracle forecasting workbench."""
     _require_current_database()
-    web_root = _repository_root() / "web"
+    try:
+        web_root = frontend_workspace()
+    except (OSError, RuntimeAssetError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
     _prepare_frontend(web_root, rebuild=rebuild)
     url = f"http://127.0.0.1:{port}"
     if not no_open:
@@ -141,8 +157,14 @@ def gui(
     typer.echo(f"Oracle workbench: {url}")
     import uvicorn
 
+    from oracle.api.app import create_app
+
     uvicorn.run(
-        "oracle.api.app:app",
+        create_app(
+            repository_root=runtime_asset_root(),
+            workspace_root=Path.cwd(),
+            frontend_dir=web_root / "dist",
+        ),
         host="127.0.0.1",
         port=port,
         reload=False,
@@ -298,7 +320,7 @@ def forecast(
     if not smoke_test:
         raise typer.BadParameter(
             "Live forecasts must use the durable browser workbench. "
-            "Run `uv run oracle gui`, or pass --smoke-test for no-spend plumbing output."
+            "Run `oracle gui`, or pass --smoke-test for no-spend plumbing output."
         )
     settings = load_settings()
     try:
@@ -509,7 +531,7 @@ def _require_current_database() -> None:
         database = parsed.database
         if database and database != ":memory:" and not Path(database).is_file():
             raise typer.BadParameter(
-                f"database does not exist at {database}; run `uv run oracle init-db`"
+                f"database does not exist at {database}; run `oracle init-db`"
             )
     engine = create_db_engine(settings.database.url)
     try:
@@ -521,22 +543,104 @@ def _require_current_database() -> None:
     if actual != expected:
         raise typer.BadParameter(
             f"database schema is version {actual}, expected {expected}; "
-            "run `uv run oracle init-db`"
+            "run `oracle init-db`"
         )
-
-
-def _repository_root() -> Path:
-    return Path(__file__).resolve().parents[3]
 
 
 def _prepare_frontend(web_root: Path, *, rebuild: bool) -> None:
     package = web_root / "package.json"
     if not package.is_file():
         raise typer.BadParameter(f"frontend manifest is missing: {package}")
-    if not (web_root / "node_modules").is_dir():
-        _run_npm(web_root, ("ci",))
-    if rebuild or _frontend_build_required(web_root):
-        _run_npm(web_root, ("run", "build"))
+    with frontend_preparation_lock(web_root):
+        install_identity = _frontend_install_identity(web_root)
+        if not _frontend_install_is_current(web_root, install_identity):
+            _invalidate_frontend_install_marker(web_root)
+            _run_npm(web_root, ("ci", "--include=dev"))
+            if not (web_root / "node_modules").is_dir():
+                raise typer.BadParameter(
+                    "npm ci completed without creating the frontend dependency directory"
+                )
+            _write_frontend_install_marker(web_root, install_identity)
+        if rebuild or _frontend_build_required(web_root):
+            _run_npm(web_root, ("run", "build"))
+
+
+def _frontend_install_identity(web_root: Path) -> dict[str, JsonValue]:
+    lock_path = web_root / "package-lock.json"
+    try:
+        content = lock_path.read_bytes()
+    except OSError as exc:
+        raise typer.BadParameter(f"frontend lockfile is unavailable: {lock_path}") from exc
+    try:
+        payload: object = json.loads(content)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise typer.BadParameter(f"frontend lockfile is invalid: {lock_path}") from exc
+    if not isinstance(payload, dict):
+        raise typer.BadParameter(f"frontend lockfile is invalid: {lock_path}")
+    lockfile_version = payload.get("lockfileVersion")
+    if type(lockfile_version) is not int:
+        raise typer.BadParameter(
+            f"frontend lockfile has no integer lockfileVersion: {lock_path}"
+        )
+    return {
+        "marker_version": _FRONTEND_INSTALL_MARKER_VERSION,
+        "package_lock_sha256": sha256_bytes(content),
+        "package_lock_version": lockfile_version,
+    }
+
+
+def _frontend_install_marker(web_root: Path) -> Path:
+    return web_root / "node_modules" / _FRONTEND_INSTALL_MARKER_NAME
+
+
+def _frontend_install_is_current(
+    web_root: Path,
+    expected: dict[str, JsonValue],
+) -> bool:
+    node_modules = web_root / "node_modules"
+    marker = _frontend_install_marker(web_root)
+    if not node_modules.is_dir() or not marker.is_file() or marker.is_symlink():
+        return False
+    try:
+        actual: object = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return actual == expected
+
+
+def _invalidate_frontend_install_marker(web_root: Path) -> None:
+    marker = _frontend_install_marker(web_root)
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError as exc:
+        raise typer.BadParameter(
+            f"frontend dependency marker could not be reset: {marker}"
+        ) from exc
+
+
+def _write_frontend_install_marker(
+    web_root: Path,
+    identity: dict[str, JsonValue],
+) -> None:
+    marker = _frontend_install_marker(web_root)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{_FRONTEND_INSTALL_MARKER_NAME}.",
+        dir=marker.parent,
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            json.dump(identity, file, sort_keys=True, separators=(",", ":"))
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, marker)
+    except OSError as exc:
+        raise typer.BadParameter(
+            f"frontend dependency marker could not be written: {marker}"
+        ) from exc
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _frontend_build_required(web_root: Path) -> bool:

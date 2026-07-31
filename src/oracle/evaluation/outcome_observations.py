@@ -49,6 +49,10 @@ class OutcomeObservationIssue(StrEnum):
     SETTLEMENT_AFTER_FETCH = "settlement_after_fetch"
 
 
+class OutcomeEvidenceIntegrityError(ValueError):
+    """Raised when derived outcome state disagrees with its raw evidence."""
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class OutcomeObservationDraft:
     requested_ticker: str
@@ -111,48 +115,101 @@ class KalshiOutcomeObservationProvider:
                 timeout=self._timeout_seconds,
                 transport=self._transport,
                 follow_redirects=False,
+                trust_env=False,
             ) as client:
                 response = await client.get(url)
         except httpx.HTTPError:
-            return validate_outcome_observation(
-                OutcomeObservationDraft(
-                    requested_ticker=market_ticker,
-                    payload_ticker=None,
-                    provider=OutcomeProvider.KALSHI,
-                    endpoint_tier=endpoint_tier,
-                    attempted_at=attempted_at,
-                    fetched_at=None,
-                    http_status_code=None,
-                    fetch_status=OutcomeFetchStatus.FETCH_ERROR,
-                    provider_status=None,
-                    observed_result=None,
-                    resolved_at=None,
-                    raw_payload=None,
-                    issue=OutcomeObservationIssue.FETCH_ERROR,
-                )
+            return canonical_outcome_observation(
+                requested_ticker=market_ticker,
+                provider=OutcomeProvider.KALSHI,
+                endpoint_tier=endpoint_tier,
+                attempted_at=attempted_at,
+                fetched_at=None,
+                http_status_code=None,
+                fetch_status=OutcomeFetchStatus.FETCH_ERROR,
+                raw_payload=None,
             )
 
         fetched_at = self._clock()
         raw_payload = _response_payload(response)
-        fetch_status, issue = _response_status(response.status_code)
-        market_payload = _market_payload(raw_payload)
-        return validate_outcome_observation(
-            OutcomeObservationDraft(
-                requested_ticker=market_ticker,
-                payload_ticker=_string_field(market_payload, "ticker"),
-                provider=OutcomeProvider.KALSHI,
-                endpoint_tier=endpoint_tier,
-                attempted_at=attempted_at,
-                fetched_at=fetched_at,
-                http_status_code=response.status_code,
-                fetch_status=fetch_status,
-                provider_status=_string_field(market_payload, "status"),
-                observed_result=_string_field(market_payload, "result"),
-                resolved_at=_datetime_field(market_payload, "settlement_ts"),
-                raw_payload=raw_payload,
-                issue=issue,
-            )
+        fetch_status, _ = _response_status(response.status_code)
+        return canonical_outcome_observation(
+            requested_ticker=market_ticker,
+            provider=OutcomeProvider.KALSHI,
+            endpoint_tier=endpoint_tier,
+            attempted_at=attempted_at,
+            fetched_at=fetched_at,
+            http_status_code=response.status_code,
+            fetch_status=fetch_status,
+            raw_payload=raw_payload,
         )
+
+
+def canonical_outcome_observation(
+    *,
+    requested_ticker: str,
+    provider: OutcomeProvider,
+    endpoint_tier: OutcomeEndpointTier,
+    attempted_at: datetime,
+    fetched_at: datetime | None,
+    http_status_code: int | None,
+    fetch_status: OutcomeFetchStatus,
+    raw_payload: JsonValue,
+) -> OutcomeObservationResult:
+    if provider is not OutcomeProvider.KALSHI:
+        raise OutcomeEvidenceIntegrityError(f"unsupported outcome provider: {provider!r}")
+    market_payload = _market_payload(raw_payload)
+    return validate_outcome_observation(
+        OutcomeObservationDraft(
+            requested_ticker=requested_ticker,
+            payload_ticker=_string_field(market_payload, "ticker"),
+            provider=provider,
+            endpoint_tier=endpoint_tier,
+            attempted_at=attempted_at,
+            fetched_at=fetched_at,
+            http_status_code=http_status_code,
+            fetch_status=fetch_status,
+            provider_status=_string_field(market_payload, "status"),
+            observed_result=_string_field(market_payload, "result"),
+            resolved_at=_datetime_field(market_payload, "settlement_ts"),
+            raw_payload=raw_payload,
+            issue=None,
+        )
+    )
+
+
+def validate_outcome_evidence(
+    observation: OutcomeObservationResult,
+) -> OutcomeObservationResult:
+    canonical = canonical_outcome_observation(
+        requested_ticker=observation.requested_ticker,
+        provider=observation.provider,
+        endpoint_tier=observation.endpoint_tier,
+        attempted_at=observation.attempted_at,
+        fetched_at=observation.fetched_at,
+        http_status_code=observation.http_status_code,
+        fetch_status=observation.fetch_status,
+        raw_payload=observation.raw_payload,
+    )
+    derived_fields = (
+        "payload_ticker",
+        "provider_status",
+        "observed_result",
+        "resolved_at",
+        "issue",
+        "disposition",
+        "outcome",
+    )
+    mismatches = tuple(
+        field
+        for field in derived_fields
+        if getattr(observation, field) != getattr(canonical, field)
+    )
+    if mismatches:
+        raise OutcomeEvidenceIntegrityError(
+            "outcome observation columns disagree with raw evidence: " + ", ".join(mismatches)
+        )
+    return canonical
 
 
 def validate_outcome_observation(

@@ -33,6 +33,43 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/oracle"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"config/default.toml" = "oracle/_assets/config/default.toml"
+"config/tools.toml" = "oracle/_assets/config/tools.toml"
+"config/agents.toml" = "oracle/_assets/config/agents.toml"
+"config/experiments" = "oracle/_assets/config/experiments"
+"prompts" = "oracle/_assets/prompts"
+"examples/backtests" = "oracle/_assets/examples/backtests"
+"web/package.json" = "oracle/_assets/web/package.json"
+"web/package-lock.json" = "oracle/_assets/web/package-lock.json"
+"web/index.html" = "oracle/_assets/web/index.html"
+"web/vite.config.ts" = "oracle/_assets/web/vite.config.ts"
+"web/playwright.config.ts" = "oracle/_assets/web/playwright.config.ts"
+"web/tsconfig.json" = "oracle/_assets/web/tsconfig.json"
+"web/tsconfig.app.json" = "oracle/_assets/web/tsconfig.app.json"
+"web/tsconfig.node.json" = "oracle/_assets/web/tsconfig.node.json"
+"web/tsconfig.e2e.json" = "oracle/_assets/web/tsconfig.e2e.json"
+"web/src" = "oracle/_assets/web/src"
+"web/e2e" = "oracle/_assets/web/e2e"
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+  "/.env",
+  "/.env.*",
+  "/data",
+  "/dist",
+  "/web/coverage",
+  "/web/dist",
+  "/web/node_modules",
+  "/web/playwright-report",
+  "/web/test-results",
+  "**/.env",
+  "**/.env.*",
+  "**/*.key",
+  "**/*.pem",
+  "**/*.tsbuildinfo",
+]
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"

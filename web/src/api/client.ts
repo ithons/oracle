@@ -149,13 +149,38 @@ export function getRun(runId: string, signal?: AbortSignal): Promise<RunDetail> 
 
 export function getMarketRuns(
   ticker: string,
+  query: { readonly limit: number; readonly offset: number },
   signal?: AbortSignal,
 ): Promise<MarketRunsResponse> {
-  return requestJson(`/markets/${encodeURIComponent(ticker)}/runs`, {}, { signal });
+  const params = new URLSearchParams({
+    limit: String(query.limit),
+    offset: String(query.offset),
+  });
+  return requestJson(
+    `/markets/${encodeURIComponent(ticker)}/runs?${params.toString()}`,
+    {},
+    { signal },
+  );
 }
 
-export function getOperations(signal?: AbortSignal): Promise<OperationListResponse> {
-  return requestJson("/operations", {}, { signal });
+export interface OperationQuery {
+  readonly limit: number;
+  readonly offset: number;
+  readonly snapshotAt?: string;
+}
+
+export function getOperations(
+  query: OperationQuery,
+  signal?: AbortSignal,
+): Promise<OperationListResponse> {
+  const params = new URLSearchParams({
+    limit: String(query.limit),
+    offset: String(query.offset),
+  });
+  if (query.snapshotAt !== undefined) {
+    params.set("snapshot_at", query.snapshotAt);
+  }
+  return requestJson(`/operations?${params.toString()}`, {}, { signal });
 }
 
 export function getOperation(

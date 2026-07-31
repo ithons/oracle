@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -9,6 +9,7 @@ import { OutcomesPage } from "./OutcomesPage";
 const ARTIFACT_HASH = "a".repeat(64);
 
 afterEach(() => {
+  window.history.replaceState(null, "", "/");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -65,10 +66,6 @@ describe("OutcomesPage", () => {
       return jsonResponse({ detail: "unknown test request" }, 404);
     });
     vi.stubGlobal("fetch", fetchMock);
-    vi.spyOn(crypto, "randomUUID").mockReturnValue(
-      "outcome-idempotency-key" as ReturnType<typeof crypto.randomUUID>,
-    );
-
     render(
       <RouterProvider>
         <OutcomesPage />
@@ -95,7 +92,7 @@ describe("OutcomesPage", () => {
       String(input).endsWith("/outcomes/sync"),
     );
     expect(JSON.parse(String(syncCall?.[1]?.body))).toEqual({
-      idempotency_key: "outcome-idempotency-key",
+      idempotency_key: expect.stringMatching(/^oracle-[0-9a-f]{64}$/),
       limit: 100,
     });
     expect(new Headers(syncCall?.[1]?.headers).get("X-CSRF-Token")).toBe("csrf-outcomes");
@@ -148,6 +145,56 @@ describe("OutcomesPage", () => {
     const start = await screen.findByRole("button", { name: "Start outcome sync" });
     expect(start).toBeDisabled();
     expect(screen.getByText(/operation worker is blocked/i)).toBeVisible();
+  });
+
+  it("keeps previous-page recovery visible for empty outcome offsets", async () => {
+    vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
+    window.history.replaceState(
+      null,
+      "",
+      "/outcomes?status_offset=20&history_offset=20",
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.endsWith("/system/readiness")) {
+          return jsonResponse(readinessResponse());
+        }
+        if (url.includes("/outcomes/status?")) {
+          return jsonResponse({ markets: [], limit: 20, offset: 20 });
+        }
+        if (url.includes("/outcomes/history?")) {
+          return jsonResponse({
+            observations: [],
+            market_ticker: null,
+            operation_id: null,
+            limit: 20,
+            offset: 20,
+          });
+        }
+        return jsonResponse({ detail: "unknown test request" }, 404);
+      }),
+    );
+
+    render(
+      <RouterProvider>
+        <OutcomesPage />
+      </RouterProvider>,
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "This outcome status page is empty" }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", { name: "This observation history page is empty" }),
+    ).toBeVisible();
+    const statusPages = screen.getByRole("navigation", { name: "Outcome status pages" });
+    const historyPages = screen.getByRole("navigation", { name: "Outcome history pages" });
+    expect(within(statusPages).getByRole("button", { name: "Previous" })).toBeEnabled();
+    expect(within(historyPages).getByRole("button", { name: "Previous" })).toBeEnabled();
+    expect(within(statusPages).getByText("No records on this page")).toBeVisible();
+    expect(within(historyPages).getByText("No records on this page")).toBeVisible();
   });
 });
 

@@ -16,6 +16,7 @@ import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
 import { StatusPill } from "../components/StatusPill";
 import { useApi } from "../hooks/useApi";
 import { sentenceCase, shortId } from "../utils/format";
+import { releaseIdempotencyKey, reserveIdempotencyKey } from "../utils/idempotency";
 import { AppLink } from "../utils/router";
 
 type ReplayInspection =
@@ -170,12 +171,18 @@ export function ReplayLabPage() {
     setLaunching(true);
     setLaunchError(null);
     setCreatedOperation(null);
+    const identity = JSON.stringify({
+      catalog_id: completeInspection.dataset.catalog_id,
+      content_hash: contentHash,
+    });
+    let idempotencyKey: string | undefined;
     try {
+      idempotencyKey = await reserveIdempotencyKey("replay-start", identity);
       const response = await startReplay(
         {
           catalog_id: completeInspection.dataset.catalog_id,
           content_hash: contentHash,
-          idempotency_key: crypto.randomUUID(),
+          idempotency_key: idempotencyKey,
         },
         csrfToken,
       );
@@ -183,9 +190,13 @@ export function ReplayLabPage() {
     } catch (error: unknown) {
       if (
         error instanceof ApiError &&
-        error.status === 409 &&
-        /dataset.*changed|changed after preflight/i.test(error.message)
+        (error.status === 404 ||
+          (error.status === 409 &&
+            /dataset.*changed|changed after preflight/i.test(error.message)))
       ) {
+        if (idempotencyKey !== undefined) {
+          releaseIdempotencyKey("replay-start", identity, idempotencyKey);
+        }
         setInspection({
           status: "stale",
           data: completeInspection,
@@ -231,6 +242,7 @@ export function ReplayLabPage() {
             <button
               type="button"
               className="text-button"
+              disabled={launching}
               onClick={refreshCatalog}
             >
               Refresh
@@ -266,6 +278,7 @@ export function ReplayLabPage() {
                     name="replay-dataset"
                     value={dataset.catalog_id}
                     checked={selectedId === dataset.catalog_id}
+                    disabled={launching}
                     onChange={() => selectDataset(dataset.catalog_id)}
                   />
                   <span className="dataset-option-copy">
@@ -345,7 +358,7 @@ export function ReplayLabPage() {
         {launchError !== null && <p className="inline-error" role="alert">{launchError}</p>}
         {createdOperation !== null && (
           <p className="action-feedback" role="status">
-            Replay queued.{" "}
+            Operation available ({sentenceCase(createdOperation.status)}).{" "}
             <AppLink to={`/operations/${encodeURIComponent(createdOperation.id)}`}>
               Open operation {shortId(createdOperation.id)}
             </AppLink>

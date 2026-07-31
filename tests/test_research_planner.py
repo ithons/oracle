@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+from pathlib import Path
+
+from oracle.core.types import ForecastPhase
 from oracle.market.schemas import ForecastQuestion
 from oracle.research.planner import (
     DeterministicResearchPlanner,
     contextualized_research_question,
     expand_tool_domains_for_text,
 )
+from oracle.tools.registry import ToolRegistry
 
 
 def test_deterministic_research_planner_includes_question_domain_tags() -> None:
@@ -95,6 +99,19 @@ def test_expand_tool_domains_for_text_adds_political_background_domains() -> Non
     assert "government" in domains
     assert "news" in domains
     assert "wikipedia" in domains
+
+
+def test_news_only_draft_retains_firecrawl_search_domain() -> None:
+    domains = expand_tool_domains_for_text(
+        ("news",),
+        "Find the latest reporting about the event.",
+    )
+    registry = ToolRegistry.from_toml(Path("config/tools.toml"))
+
+    selected = registry.allowed_for_domains(domains, ForecastPhase.BLIND)
+
+    assert domains == ("web", "news")
+    assert [spec.tool_id for spec in selected] == ["web_search"]
 
 
 def test_expand_tool_domains_for_text_does_not_treat_generic_research_as_academic() -> None:

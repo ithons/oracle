@@ -245,7 +245,7 @@ export function EvaluationPage() {
               Previous {PAGE_SIZE}
             </button>
             <span>
-              {first}–{last} of {cohorts.data.total}
+              {first} to {last} of {cohorts.data.total}
             </span>
             <button
               type="button"

@@ -39,7 +39,17 @@ class PromptRenderError(ValueError):
 
 class PromptRegistry:
     def __init__(self, templates: tuple[PromptTemplate, ...]) -> None:
+        names = [template.name for template in templates]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise PromptRenderError(
+                f"duplicate prompt template: {', '.join(duplicates)}"
+            )
         self._templates = {template.name: template for template in templates}
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._templates))
 
     @classmethod
     def from_dir(cls, root: Path) -> PromptRegistry:
@@ -54,11 +64,14 @@ class PromptRegistry:
 
 
 def parse_prompt_file(path: Path) -> PromptTemplate:
-    text = path.read_text(encoding="utf-8")
-    metadata, body = _split_frontmatter(text, path)
+    return parse_prompt_text(path.read_text(encoding="utf-8"), source=path)
+
+
+def parse_prompt_text(text: str, *, source: Path) -> PromptTemplate:
+    metadata, body = _split_frontmatter(text, source)
     return PromptTemplate(
-        name=_required_metadata(metadata, "name", path),
-        version=_required_metadata(metadata, "version", path),
+        name=_required_metadata(metadata, "name", source),
+        version=_required_metadata(metadata, "version", source),
         body=body.strip(),
     )
 

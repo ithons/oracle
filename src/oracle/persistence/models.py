@@ -5,6 +5,7 @@ from enum import StrEnum
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     CheckConstraint,
     Float,
     ForeignKey,
@@ -120,6 +121,7 @@ class OperationRow(Base):
     idempotency_key: Mapped[str] = mapped_column(String(128), unique=True)
     request_hash: Mapped[str] = mapped_column(String(64))
     request_payload: Mapped[dict[str, object]] = mapped_column(JSON)
+    result_hash: Mapped[str | None] = mapped_column(String(64))
     result_payload: Mapped[dict[str, object] | None] = mapped_column(JSON)
     run_id: Mapped[str | None] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
     current_stage: Mapped[str | None] = mapped_column(String(128))
@@ -170,6 +172,8 @@ class OperationEventRow(Base):
     stage_status: Mapped[str | None] = mapped_column(String(32))
     payload: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    previous_hash: Mapped[str | None] = mapped_column(String(64))
+    event_hash: Mapped[str] = mapped_column(String(64))
 
 
 class RunStageRow(Base):
@@ -387,6 +391,10 @@ class LLMCallRow(Base):
         CheckConstraint("input_tokens IS NULL OR input_tokens >= 0", name="ck_llm_input_tokens"),
         CheckConstraint("output_tokens IS NULL OR output_tokens >= 0", name="ck_llm_output_tokens"),
         CheckConstraint("retry_count >= 0", name="ck_llm_retry_count_nonnegative"),
+        CheckConstraint(
+            "provider_request_count IS NULL OR provider_request_count >= 0",
+            name="ck_llm_provider_request_count_nonnegative",
+        ),
     )
 
     run_id: Mapped[str] = mapped_column(
@@ -403,6 +411,7 @@ class LLMCallRow(Base):
     input_tokens: Mapped[int | None] = mapped_column(Integer)
     output_tokens: Mapped[int | None] = mapped_column(Integer)
     retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    provider_request_count: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(32), index=True)
     error_type: Mapped[str | None] = mapped_column(String(256))
     error_message: Mapped[str | None] = mapped_column(Text)
@@ -706,6 +715,8 @@ class ToolCallRow(Base):
     phase: Mapped[str] = mapped_column(String(64), index=True)
     input_hash: Mapped[str] = mapped_column(String(64))
     output_hash: Mapped[str | None] = mapped_column(String(64))
+    cached: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    succeeded: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1")
     error: Mapped[str | None] = mapped_column(Text)
     latency_ms: Mapped[int | None] = mapped_column(Integer)
 

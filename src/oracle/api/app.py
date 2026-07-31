@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi import Path as ApiPath
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import AwareDatetime
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -22,6 +23,7 @@ from oracle.api.jobs import (
     OperationManagerClosedError,
 )
 from oracle.api.schemas import (
+    ForecastPreflightPayload,
     ForecastPreflightRequest,
     ForecastStartPayload,
     ForecastStartRequest,
@@ -64,6 +66,7 @@ from oracle.persistence.repositories import (
     OutcomeRepository,
 )
 from oracle.persistence.session import create_db_engine, create_session_factory, session_scope
+from oracle.runtime_assets import frontend_dist_dir, runtime_asset_root
 from oracle.services.execution import OperationBusyError
 from oracle.services.experiments import (
     ExperimentCatalogError,
@@ -71,7 +74,6 @@ from oracle.services.experiments import (
 )
 from oracle.services.preflight import (
     LIVE_COST_CONFIRMATION_TEXT,
-    ForecastPreflight,
     ForecastPreflightService,
 )
 from oracle.services.readiness import ReadinessCheck, ReadinessService
@@ -96,6 +98,7 @@ def create_app(
     preflight_service: ForecastPreflightService | None = None,
     replay_service: ReplayService | None = None,
     repository_root: Path | None = None,
+    workspace_root: Path | None = None,
     frontend_dir: Path | None = None,
 ) -> FastAPI:
     factory = session_factory
@@ -127,7 +130,10 @@ def create_app(
         nonlocal replay
         if replay is None:
             replay = ReplayService(
-                catalog=ReplayCatalog(repository_root or _repository_root()),
+                catalog=ReplayCatalog(
+                    repository_root or runtime_asset_root(),
+                    workspace_root=workspace_root,
+                ),
                 blob_store=BlobStore(get_settings().storage.blob_dir),
             )
         return replay
@@ -141,7 +147,9 @@ def create_app(
                     settings=get_settings(),
                     session_factory=get_session_factory(),
                     replay_service=get_replay_service(),
+                    forecast_preflight_service=get_preflight_service(),
                     repository_root=repository_root,
+                    workspace_root=workspace_root,
                 )
             await manager.start()
             application.state.operation_manager = manager
@@ -174,6 +182,14 @@ def create_app(
         LocalBrowserSecurityMiddleware,
         security=browser_security,
     )
+
+    @app.exception_handler(OperationStateError)
+    async def operation_state_error(
+        _request: Request,
+        exc: OperationStateError,
+    ) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
     app.include_router(
         create_evaluation_cohort_router(
             lambda: _ready_factory(get_session_factory),
@@ -190,13 +206,17 @@ def create_app(
         return active_manager
 
     def replay_error_detail(exc: ReplayCatalogError) -> str:
-        root = (repository_root or _repository_root()).resolve()
-        return str(exc).replace(str(root), ".")
+        root = (repository_root or runtime_asset_root()).resolve()
+        detail = str(exc).replace(str(root), ".")
+        if workspace_root is not None:
+            detail = detail.replace(str(workspace_root.resolve()), ".")
+        return detail
 
     app.include_router(
         create_experiment_router(
             manager_provider=require_manager,
-            repository_root=(repository_root or _repository_root()).resolve(),
+            repository_root=(repository_root or runtime_asset_root()).resolve(),
+            workspace_root=workspace_root,
         )
     )
 
@@ -303,10 +323,17 @@ def create_app(
                 limit=limit,
                 offset=offset,
             )
+            total = repository.count_market_runs(market_ticker)
             market_exists = repository.market_exists(market_ticker)
         if not market_exists:
             raise HTTPException(status_code=404, detail=f"unknown market: {market_ticker}")
-        return {"market_ticker": market_ticker, "runs": list(runs)}
+        return {
+            "market_ticker": market_ticker,
+            "runs": list(runs),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
 
     @app.get("/api/v1/markets/{market_ticker}/outcome")
     async def get_market_outcome(market_ticker: str) -> dict[str, JsonValue]:
@@ -325,30 +352,47 @@ def create_app(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    "Confirm the live Gemini forecast cost before starting. "
+                    "Confirm the live provider envelope before starting. "
                     f"{LIVE_COST_CONFIRMATION_TEXT}"
                 ),
             )
         try:
-            operation = require_manager().submit_forecast(
+            operation = await require_manager().submit_forecast(
                 market=request.market,
+                expected_config_fingerprint=request.config_fingerprint,
+                expected_authorization_fingerprint=(request.authorization_fingerprint),
+                expected_preflight_hash=request.preflight_hash,
                 idempotency_key=request.idempotency_key,
                 confirm_live_cost=request.confirm_live_cost,
             )
         except MarketIdentifierError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except KalshiClientError as exc:
+            status_code = 404 if exc.status_code == 404 else 502
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
         except OperationBusyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except OperationManagerClosedError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except OperationStateError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Forecast preflight could not be verified: {exc}",
+            ) from exc
         return ForecastStartPayload(operation=OperationPayload.from_record(operation))
 
     @app.post("/api/v1/forecasts/preflight")
-    async def forecast_preflight(request: ForecastPreflightRequest) -> ForecastPreflight:
+    async def forecast_preflight(
+        request: ForecastPreflightRequest,
+    ) -> ForecastPreflightPayload:
         try:
-            return await get_preflight_service().inspect(request.market)
+            result = await get_preflight_service().inspect(request.market)
+            return ForecastPreflightPayload(
+                **result.model_dump(mode="python"),
+                preflight_hash=sha256_json(result.model_dump(mode="json")),
+            )
         except MarketIdentifierError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except KalshiClientError as exc:
@@ -544,14 +588,26 @@ def create_app(
     async def list_operations(
         limit: Annotated[int, Query(ge=1, le=500)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
+        snapshot_at: Annotated[AwareDatetime | None, Query()] = None,
     ) -> OperationListPayload:
+        requested_at = utc_now()
+        if snapshot_at is not None and snapshot_at > requested_at:
+            raise HTTPException(status_code=422, detail="snapshot_at cannot be in the future")
+        effective_snapshot = snapshot_at or requested_at
         with session_scope(_ready_factory(get_session_factory)) as session:
-            operations = OperationRepository(session).list_operations(
+            repository = OperationRepository(session)
+            operations = repository.list_operations(
+                created_at_or_before=effective_snapshot,
                 limit=limit,
                 offset=offset,
             )
+            total = repository.count_operations(created_at_or_before=effective_snapshot)
         return OperationListPayload(
-            operations=tuple(OperationPayload.from_record(item) for item in operations)
+            operations=tuple(OperationPayload.from_record(item) for item in operations),
+            total=total,
+            limit=limit,
+            offset=offset,
+            snapshot_at=effective_snapshot,
         )
 
     @app.get("/api/v1/operations/{operation_id}")
@@ -609,8 +665,8 @@ def create_app(
                 raise HTTPException(
                     status_code=422,
                     detail=(
-                        "Confirm the exact live Gemini and Firecrawl cost again "
-                        "before retrying."
+                        "Confirm the exact Gemini call and HTTP-attempt ceilings and "
+                        "Firecrawl request and credit ceilings again before retrying."
                     ),
                 )
             if (
@@ -629,9 +685,7 @@ def create_app(
                 operation = await require_manager().retry_experiment(
                     operation_id,
                     expected_config_fingerprint=request.config_fingerprint,
-                    expected_authorization_fingerprint=(
-                        request.authorization_fingerprint
-                    ),
+                    expected_authorization_fingerprint=(request.authorization_fingerprint),
                     expected_preflight_hash=request.preflight_hash,
                     idempotency_key=request.idempotency_key,
                     confirm_live_cost=request.confirm_live_cost,
@@ -646,17 +700,54 @@ def create_app(
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             except OperationStateError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-            return OperationRetryPayload(
-                operation=OperationPayload.from_record(operation)
-            )
-        if source.kind is OperationKind.FORECAST and not request.confirm_live_cost:
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "Confirm the live Gemini forecast cost again before retrying. "
-                    f"{LIVE_COST_CONFIRMATION_TEXT}"
-                ),
-            )
+            return OperationRetryPayload(operation=OperationPayload.from_record(operation))
+        if source.kind is OperationKind.FORECAST:
+            if not request.confirm_live_cost:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Confirm the exact Gemini call and HTTP-attempt ceilings and "
+                        "Firecrawl request and credit ceilings again before retrying."
+                    ),
+                )
+            if (
+                request.config_fingerprint is None
+                or request.authorization_fingerprint is None
+                or request.preflight_hash is None
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Forecast retries require fresh config and authorization "
+                        "fingerprints and preflight hash from a new preflight."
+                    ),
+                )
+            try:
+                operation = await require_manager().retry_forecast(
+                    operation_id,
+                    expected_config_fingerprint=request.config_fingerprint,
+                    expected_authorization_fingerprint=(request.authorization_fingerprint),
+                    expected_preflight_hash=request.preflight_hash,
+                    idempotency_key=request.idempotency_key,
+                    confirm_live_cost=request.confirm_live_cost,
+                )
+            except KalshiClientError as exc:
+                status_code = 404 if exc.status_code == 404 else 502
+                raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+            except MarketIdentifierError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except OperationBusyError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except OperationManagerClosedError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except OperationStateError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Forecast preflight could not be verified: {exc}",
+                ) from exc
+            return OperationRetryPayload(operation=OperationPayload.from_record(operation))
         try:
             operation = require_manager().retry_operation(
                 operation_id,
@@ -689,7 +780,7 @@ def create_app(
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
 
-    static_root = frontend_dir or Path(__file__).resolve().parents[3] / "web" / "dist"
+    static_root = frontend_dir or frontend_dist_dir()
     assets = static_root / "assets"
     if assets.is_dir():
         app.mount("/assets", StaticFiles(directory=assets), name="assets")
@@ -702,7 +793,7 @@ def create_app(
         if not index.is_file():
             raise HTTPException(
                 status_code=503,
-                detail="Oracle's browser assets are not built. Run `npm run build` in web/.",
+                detail="Oracle's browser assets are not built. Run `oracle gui --rebuild`.",
             )
         return FileResponse(index)
 
@@ -730,7 +821,7 @@ def _default_session_factory(settings: Settings) -> sessionmaker[Session]:
         )
         if database_missing:
             raise DatabaseNotReadyError(
-                f"database does not exist at {database}; run `uv run oracle init-db`"
+                f"database does not exist at {database}; run `oracle init-db`"
             )
 
     engine = create_db_engine(database_url)
@@ -745,7 +836,7 @@ def _default_session_factory(settings: Settings) -> sessionmaker[Session]:
         engine.dispose()
         raise DatabaseNotReadyError(
             f"database schema is version {actual_version}, expected {expected_version}; "
-            "run `uv run oracle init-db`"
+            "run `oracle init-db`"
         )
     return create_session_factory(engine)
 
@@ -785,7 +876,7 @@ def _readiness_action(name: str) -> str | None:
         "llm": "Set GOOGLE_VERTEX_PROJECT, then reload this page.",
         "credentials": "Run gcloud auth application-default login.",
         "web search": "Set FIRECRAWL_API_KEY, then reload this page.",
-        "database": "Run uv run oracle init-db.",
+        "database": "Run oracle init-db.",
         "operation worker": "Close the other Oracle process or use its browser window.",
     }
     return actions.get(name)
@@ -851,10 +942,6 @@ def _last_event_sequence(request: Request) -> int:
 
 def _replay_catalog_error_status(exc: ReplayCatalogError) -> int:
     return 404 if str(exc).startswith("unknown replay catalog ID:") else 422
-
-
-def _repository_root() -> Path:
-    return Path(__file__).resolve().parents[3]
 
 
 async def _event_stream(
