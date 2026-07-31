@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, cast
@@ -17,6 +18,9 @@ from oracle.market.schemas import (
 )
 
 QueryParams = dict[str, str | int | float | bool | None]
+_MAX_REQUEST_ATTEMPTS = 3
+_MAX_RETRY_DELAY_SECONDS = 2.0
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
 class KalshiClientError(RuntimeError):
@@ -31,10 +35,14 @@ class KalshiClient:
         base_url: str,
         timeout_seconds: float = 20.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        retry_delay_seconds: float = 0.25,
     ) -> None:
+        if retry_delay_seconds < 0:
+            raise ValueError("Kalshi retry delay must be nonnegative")
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
         self._transport = transport
+        self._retry_delay_seconds = retry_delay_seconds
 
     async def get_market(self, ticker: str) -> KalshiMarket:
         payload = await self.get_market_payload(ticker)
@@ -105,20 +113,47 @@ class KalshiClient:
         params: QueryParams | None = None,
     ) -> dict[str, JsonValue]:
         url = f"{self._base_url}{path}"
-        try:
-            async with httpx.AsyncClient(
-                timeout=self._timeout,
-                transport=self._transport,
-            ) as client:
-                response = await client.get(url, params=params)
-        except httpx.HTTPError as exc:
-            raise KalshiClientError(f"Kalshi request failed: {url}: {exc}") from exc
-        if response.status_code >= 400:
-            raise KalshiClientError(
-                f"Kalshi request failed with {response.status_code}: {url}",
-                status_code=response.status_code,
-            )
-        return cast(dict[str, JsonValue], response.json())
+        async with httpx.AsyncClient(
+            timeout=self._timeout,
+            transport=self._transport,
+        ) as client:
+            for attempt in range(_MAX_REQUEST_ATTEMPTS):
+                try:
+                    response = await client.get(url, params=params)
+                except httpx.TransportError as exc:
+                    if attempt + 1 == _MAX_REQUEST_ATTEMPTS:
+                        raise KalshiClientError(
+                            f"Kalshi request failed: {url}: {exc}"
+                        ) from exc
+                    await asyncio.sleep(
+                        self._retry_delay_seconds * float(2**attempt)
+                    )
+                    continue
+                if response.status_code < 400:
+                    return cast(dict[str, JsonValue], response.json())
+                if (
+                    response.status_code in _RETRYABLE_STATUS_CODES
+                    and attempt + 1 < _MAX_REQUEST_ATTEMPTS
+                ):
+                    await asyncio.sleep(self._retry_delay(response, attempt))
+                    continue
+                raise KalshiClientError(
+                    f"Kalshi request failed with {response.status_code}: {url}",
+                    status_code=response.status_code,
+                )
+        raise AssertionError("Kalshi request attempts ended without a result")
+
+    def _retry_delay(self, response: httpx.Response, attempt: int) -> float:
+        retry_after = response.headers.get("Retry-After")
+        if retry_after is not None:
+            try:
+                return min(_MAX_RETRY_DELAY_SECONDS, max(0.0, float(retry_after)))
+            except ValueError:
+                pass
+        return min(
+            _MAX_RETRY_DELAY_SECONDS,
+            self._retry_delay_seconds * float(2**attempt),
+        )
 
     async def _market_payload_from_event(self, event_ticker: str) -> dict[str, JsonValue]:
         try:

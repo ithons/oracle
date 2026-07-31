@@ -263,13 +263,66 @@ async def test_live_client_reveals_resolved_event_market_ticker(tmp_path: Path) 
 
 
 async def test_kalshi_client_wraps_network_errors() -> None:
+    calls = 0
+
     def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
         raise httpx.ConnectError("dns failed", request=request)
 
     client = KalshiClient(
         base_url="https://kalshi.test/trade-api/v2",
         transport=httpx.MockTransport(handler),
+        retry_delay_seconds=0,
     )
 
     with pytest.raises(KalshiClientError, match="Kalshi request failed"):
         await client.get_market("KXEVENT-26")
+
+    assert calls == 3
+
+
+async def test_kalshi_client_retries_transient_read_failures() -> None:
+    statuses = iter((503, 429, 200))
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        status = next(statuses)
+        return httpx.Response(
+            status_code=status,
+            headers={"Retry-After": "0"},
+            json={"markets": []},
+        )
+
+    client = KalshiClient(
+        base_url="https://kalshi.test/trade-api/v2",
+        transport=httpx.MockTransport(handler),
+        retry_delay_seconds=0,
+    )
+
+    payload = await client.get_markets_payload(status="open", limit=200)
+
+    assert payload == {"markets": []}
+    assert calls == 3
+
+
+async def test_kalshi_client_does_not_retry_permanent_read_failures() -> None:
+    calls = 0
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(status_code=400, json={"error": "bad request"})
+
+    client = KalshiClient(
+        base_url="https://kalshi.test/trade-api/v2",
+        transport=httpx.MockTransport(handler),
+        retry_delay_seconds=0,
+    )
+
+    with pytest.raises(KalshiClientError, match="failed with 400"):
+        await client.get_markets_payload(status="open")
+
+    assert calls == 1
