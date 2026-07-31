@@ -1,37 +1,72 @@
 # Oracle Architecture
 
-Oracle is a local-first forecasting research system for Kalshi markets. The core invariant is that blind forecasting stages receive a `ForecastQuestion`, never price-bearing market data. Market prices, orderbooks, volume, liquidity, and trade history are revealed only after locked blind forecasts have been aggregated.
+Oracle is a local-first forecasting research system for Kalshi markets. Its central invariant is
+that blind forecasting stages receive a compiled `ForecastQuestion`, never price-bearing market
+data. Market prices, orderbooks, volume, liquidity, and trade history become available only after
+the blind aggregate is locked.
 
-## Components
+## System Shape
 
-- `market`: parses Kalshi identifiers, fetches market metadata, compiles price-blind questions, and enforces quarantine.
-- `research`: creates domain-aware research tasks, gathers cached source documents, and can use structured LLM planning and extraction.
-- `tools`: exposes registry-gated blind-safe research tools, including Firecrawl search and targeted page retrieval, Kalshi metadata, Wikipedia summaries, Open-Meteo weather forecasts, Federal Register search, arXiv search, SEC company facts, and ESPN scoreboard snapshots.
-- `evidence`: stores normalized sources, fetches, claims, and claim graph edges.
-- `forecasting`: defines configurable agent rosters, critiques, revisions, locked forecast outputs, and provider-neutral structured LLM engines.
-- `aggregation`: pools forecasts on log-odds with robust trimming, roster prior weights, calibration weighting, source-overlap penalties, and disagreement widening.
-- `recommendation`: converts final beliefs plus executable prices into BUY YES, BUY NO, or NO EDGE.
-- `persistence`: stores immutable run state, source artifacts, tool traces, sanitized config snapshots, outcomes, and evaluations.
-- `evaluation`: validates replay datasets, scores resolved forecasts with Brier score, log loss, calibration buckets, replay dataset provenance, backtest summaries, and per-agent metrics.
-- `reporting`: renders structured markdown reports with source, evidence, uncertainty, disagreement, and edge diagnostics.
-- `api`: exposes a loopback-only inspection and operation API with Host, origin, CSRF, and
-  content-security boundaries. Forecast requests run through one durable local worker.
-- `web`: provides the React control room, truth ledger, market cohorts, run inspection, and
-  readiness views without duplicating forecasting logic.
-- `orchestration`: wires the typed workflow without coupling the core to any one agent framework, and emits optional stage telemetry.
+- `market` parses identifiers, fetches exact Kalshi records, compiles price-blind questions, and
+  enforces quarantine.
+- `research` plans evidence needs, gathers Firecrawl documents, verifies excerpts, and records
+  source coverage and quality. Firecrawl is the only general web provider.
+- `forecasting` runs the configured six-agent roster through blind forecast, critique, blind
+  revision, and market-aware revision using Vertex Gemini 3.6 Flash with high thinking.
+- `aggregation` pools locked forecasts on log odds with trimming, roster priors, source-overlap
+  penalties, and disagreement widening.
+- `recommendation` compares the final belief with a newly fetched executable quote and applies
+  fees, freshness, quantity, uncertainty, and conservative-edge gates.
+- `persistence` stores immutable run graphs, provider traces, content-addressed artifacts, durable
+  operations, accepted outcomes, observations, and evaluation records in SQLite.
+- `evaluation` derives manifested targets from accepted outcomes, records scored or excluded v2
+  evaluations, summarizes truthful cohorts, and runs deterministic dataset replay.
+- `services` owns forecast, outcome, replay, experiment, readiness, and execution boundaries.
+- `api` exposes a loopback-only operation and inspection surface with Host, origin, CSRF, and
+  content-security enforcement.
+- `web` is the primary operating interface for forecasts, operations, outcomes, replay,
+  experiments, evaluation, and system readiness.
 
-## Price Quarantine
+## Durable Operation Boundary
 
-The quarantine layer recursively scans blind-stage payload keys for price-bearing fields. A run should be invalidated if any blind input contains bid, ask, price, volume, liquidity, orderbook, trade, spread, or equivalent market microstructure fields.
+Forecasts, outcome synchronization, replays, and experiments enter one persisted queue. Each
+operation records a canonical request hash, append-only status and stage events, cancellation,
+lineage, and a compact result receipt. One file lease prevents concurrent workers. Startup marks
+abandoned work interrupted instead of pretending it completed.
 
-## Implemented Roadmap
+Paid operations require an explicit confirmation. Forecast requests bind model and Firecrawl
+ceilings. Experiment requests additionally bind the exact basket, config fingerprint, agent
+roster, retry ceiling, authorization fingerprint, and full preflight hash. Execution rechecks these
+facts before the first paid call. Exact idempotent replays return the original operation even if
+readiness later changes; new work remains blocked.
 
-1. Keep the core schemas and invariants small and heavily tested.
-2. Add real Kalshi ingestion and content-addressed raw artifact storage.
-3. Add Gemini structured output adapters and registry-gated tool execution.
-4. Add SQLAlchemy run persistence, config snapshots, and inspection endpoints.
-5. Add deterministic backtesting with replay datasets, automatic post-resolution evaluation, and per-agent scoring.
+## Truth and Evaluation
 
-## External Data Requirement
+An accepted outcome must point to the immutable Kalshi observation that established it. Provider
+payloads are stored by SHA-256, and conflicting truth cannot overwrite an accepted record. Outcome
+repair revalidates stored artifacts before deriving any missing evaluation.
 
-The replay infrastructure is implemented: manifests, validation, provenance, summary output, and JSONL record creation from market snapshots. Calibration quality now depends on adding real historical Kalshi snapshots and outcomes rather than synthetic data.
+Evaluation schema v2 emits every manifested target: each agent at blind, blind revision, and
+market-aware phases, the blind aggregate, the final price-exposed aggregate, and the market
+baseline. Missing or invalid provenance becomes an explicit exclusion. Cohorts never mix different
+manifests, configs, observed models, research quality, execution modes, or domains. Paired Brier
+deltas are defined as target minus contemporaneous market baseline, so a negative value is better.
+
+## Replay and Experiments
+
+Replay accepts only repository-bounded catalog entries. Preflight validates temporal provenance,
+record and byte limits, and an exact content hash. Execution performs no live Gemini, Firecrawl,
+or network calls and verifies the summary artifact before display.
+
+Experiments accept only repository-bounded TOML configs and exact configured tickers. Preflight
+checks every market and computes worst-case Gemini requests and Firecrawl credits. Any unavailable
+market, stale config, changed roster, or changed cost authorization blocks execution. Each market
+is persisted immediately. Before success, Oracle rebuilds every record and observed provider usage
+from the forecast traces, verifies the exact basket partition and ceilings, and registers only a
+content-addressed summary. Partial failures remain explicit.
+
+## Remaining Scientific Requirement
+
+The machinery can preserve and evaluate evidence, but calibration claims still require a large,
+representative set of real historical Kalshi snapshots and outcomes. Synthetic replay fixtures
+exercise correctness only and must not be presented as performance evidence.

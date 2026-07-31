@@ -1,116 +1,101 @@
 # Oracle
 
-Oracle is a research pipeline for forecasting Kalshi markets without quietly copying the market. It compiles a price-blind question, gathers time-stamped evidence, runs six forecasters through critique and revision, and aggregates their locked beliefs. Only then does it reveal the market. A fresh quote is fetched after the final aggregation for the recommendation gate.
+Oracle is a local-first research system for forecasting Kalshi markets without quietly copying
+the market. Six Gemini forecasters answer a price-blind question, critique and revise their
+beliefs, and lock a blind aggregate before Oracle reveals a fresh executable quote. The final
+recommendation then applies fee, freshness, quantity, uncertainty, and edge gates.
 
-The system preserves three distinct facts:
-
-- what the agents believed before seeing price;
-- how that belief changed after price exposure;
-- whether the final belief cleared executable price, fee, freshness, quantity, and uncertainty gates.
-
-Oracle does not place orders or observe fills. Policy results are counterfactual one-contract quote returns, not portfolio ROI.
-
-## Current status
-
-This is research software, not a validated trading strategy. No persisted result currently establishes that Oracle beats the market.
-
-`oracle replay` is deliberately labeled deterministic pipeline replay. It validates temporal provenance, rejects resolution leakage, and scores each case against its contemporaneous market probability. Its default runner does not recreate historical LLM calls or historical web research, so it is not presented as a live-model backtest.
+Oracle does not place orders or observe fills. Policy results are counterfactual one-contract
+quote returns, not portfolio ROI. No persisted result currently establishes that Oracle beats
+the market.
 
 ## Setup
 
-Use the project virtual environment for every command:
+Provision the repository environment and initialize schema 8 explicitly:
 
 ```bash
 uv sync --all-groups
+uv run oracle init-db
 ```
 
-Live forecasts use Vertex AI through Google Application Default Credentials:
-
-Oracle supports one model configuration: Gemini 3.6 Flash with maximum (`high`) thinking.
-Sampling parameters are intentionally left to the model.
+Live work uses Vertex AI with Gemini 3.6 Flash at `high`, the maximum supported thinking level
+for this configuration. It uses Firecrawl for web research.
 
 ```bash
 gcloud auth application-default login
 export GOOGLE_VERTEX_PROJECT=your-project-id
 export GOOGLE_VERTEX_LOCATION=global
-```
-
-A real forecast also requires Firecrawl search. Keep the API key outside the repository and expose it through the configured environment variable:
-
-```bash
 export FIRECRAWL_API_KEY=your-firecrawl-api-key
-```
-
-Then check the whole environment:
-
-```bash
 uv run oracle doctor
 ```
 
-`doctor` fails when Firecrawl search, prompts, the agent roster, project configuration, or storage access is not ready. It detects configured credentials but does not spend Firecrawl credits or retrieve an ADC token.
+`doctor` checks configuration without retrieving an ADC token or spending Firecrawl credits.
+Keep all credentials outside the repository.
 
-Live research treats search text as discovery only. For the standard four-task plan, Oracle can spend up to 8 search credits, then selects no more than six unique-host pages for basic-proxy scrapes at an estimated 1 credit each. That is a 14-credit pre-cache ceiling under Firecrawl's current pricing. Each page is capped at 20,000 characters and the admitted scraped corpus at 80,000 characters. Actual search credits, scrape estimates, cache hits, selection ranks, and truncation are retained with the run.
+## Browser Workbench
 
-Initialize local state explicitly:
-
-```bash
-uv run oracle init-db
-```
-
-This creates or migrates `data/oracle.sqlite3`. The inspection server never creates or migrates the database.
-
-## Core commands
-
-```bash
-uv run oracle forecast KXEXAMPLE-26JUN30-YES --persist
-uv run oracle record-outcome KXEXAMPLE-26JUN30-YES yes
-uv run oracle evaluate-run <run-id>
-uv run oracle watch-outcomes
-uv run oracle policy-report --limit 50
-```
-
-Normal forecasts refuse deterministic engines, bootstrap research, or missing general search. Use `--smoke-test` only to exercise plumbing. `--market-json` accepts a local market fixture.
-
-Outcome watching records only finalized markets with a settlement timestamp. Historical market lookup is used when the active endpoint no longer contains the ticker.
-
-For curated replay datasets:
-
-```bash
-uv run oracle validate-replay examples/backtests/synthetic/manifest.toml
-uv run oracle replay examples/backtests/synthetic/manifest.toml
-uv run oracle make-replay-record --help
-```
-
-Every replay record needs a unique `case_id`, an offset-aware `as_of`, and `snapshot_at` provenance. Scored records also need an outcome resolved after `as_of`.
-
-## Browser workbench
-
-Launch the local workbench after initializing the database:
+Start the primary interface:
 
 ```bash
 uv run oracle gui
 ```
 
-The launcher builds the React client, binds one worker to `127.0.0.1`, and opens the browser.
-Use `--no-open` when browser launch is undesirable. The workbench starts persisted live
-forecasts only after readiness passes and the user confirms provider cost. It exposes active
-stages, durable failures, the blind-to-reveal seam, recommendation math, evidence provenance,
-configuration hashes, and outcomes. A missing or stale schema produces a setup error instead
-of mutating state.
+The launcher builds the React client, binds a single durable worker to `127.0.0.1`, and opens the
+browser. Use `--no-open` when needed. The server refuses a missing or stale database instead of
+creating or migrating state implicitly.
 
-## Integrity model
+The workbench provides:
 
-Price-bearing tools are forbidden during blind phases. Oracle checks declared tool capabilities, nested payload keys, semantic price language, cached documents, assembled research context, and forecast text. Evidence claims must resolve to real source fetches, and forecast citations must resolve to claims in the run graph.
+- a forecast desk with exact Gemini and Firecrawl ceilings plus explicit live-cost confirmation;
+- a durable operation view with progress, cancellation, sanitized failures, and restart recovery;
+- a truth ledger that preserves blind, revealed, evidence, model, and configuration provenance;
+- an outcome register backed only by immutable Kalshi observations and content-addressed payloads;
+- deterministic replay with exact dataset fingerprints and zero Gemini, Firecrawl, or network use;
+- cost-bounded experiments that refuse stale configs, substituted tickers, or changed authorization;
+- evaluation cohorts separated by manifest, configuration, observed model, research quality, mode,
+  and domain, with honest exclusions and paired market comparisons.
 
-Runs are append-only. Repeated forecasts retain independent traces, failures retain terminal stage and LLM metadata, and SQLite foreign keys are enabled on every connection. Raw source and market payloads live in the ignored `data/` tree.
+Only a confirmed live forecast or experiment can spend provider resources. A standard forecast
+can use up to eight Firecrawl searches and six selected-page scrapes, a 14-credit pre-cache
+ceiling under the configured estimates. Experiment preflight computes a separate exact basket
+ceiling before confirmation.
+
+## Advanced Local Utilities
+
+The browser is the normal operating surface. These CLI commands remain for dataset preparation
+and offline inspection:
+
+```bash
+uv run oracle validate-replay examples/backtests/synthetic/manifest.toml
+uv run oracle replay examples/backtests/synthetic/manifest.toml
+uv run oracle make-replay-record --help
+uv run oracle policy-report --limit 50
+```
+
+The `forecast` command accepts only `--smoke-test`; paid live forecasts must enter the durable
+browser queue.
+
+Deterministic replay validates temporal provenance and rejects resolution leakage, but it does not
+recreate historical Gemini calls or web research. Synthetic examples must not be used as evidence
+of calibration quality.
+
+## Integrity and Storage
+
+Price-bearing tools and payloads are forbidden during blind phases. Oracle checks declared tool
+capabilities, nested keys, semantic price language, cached sources, assembled context, and model
+output. Evidence citations must resolve through the persisted run graph.
+
+Runs, accepted outcomes, outcome observations, and v2 evaluations are append-only. Raw provider
+payloads and generated SQLite state live under the ignored `data/` tree. The loopback API enforces
+Host, origin, CSRF, and content-security boundaries.
 
 ## Verification
 
 ```bash
-uv run pytest
-uv run ruff check
-uv run mypy src tests
-cd web && npm test && npm run typecheck && npm run build
+UV_CACHE_DIR=.uv-cache uv run pytest
+UV_CACHE_DIR=.uv-cache uv run ruff check
+UV_CACHE_DIR=.uv-cache uv run mypy src tests
+cd web && npm test && npm run typecheck && npm run build && npm run e2e
 ```
 
 ## License
