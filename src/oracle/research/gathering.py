@@ -20,6 +20,7 @@ from oracle.tools.schemas import ToolExecutionResult, ToolRequest
 
 _WEB_FETCH_TOOL_ID = "web_fetch"
 _SEARCH_EXCERPT_KIND = "search_excerpt"
+_MAX_SEARCHES_PER_RUN = 4
 _MAX_SCRAPES_PER_RUN = 6
 _MAX_SCRAPED_CHARACTERS_PER_RUN = 80_000
 
@@ -31,6 +32,7 @@ class ResearchGatheringError(RuntimeError):
 @dataclass
 class _RetrievalBudget:
     seen_hosts: set[str] = field(default_factory=set)
+    search_count: int = 0
     scrape_count: int = 0
     scraped_characters: int = 0
 
@@ -110,6 +112,16 @@ class ResearchDocumentGatherer:
             errors.append("web_fetch requires a ranked web_search discovery result")
 
         for spec in specs:
+            if (
+                spec.tool_id == "web_search"
+                and retrieval_budget.search_count >= _MAX_SEARCHES_PER_RUN
+            ):
+                errors.append(
+                    f"web_search skipped: run search limit of {_MAX_SEARCHES_PER_RUN} reached"
+                )
+                continue
+            if spec.tool_id == "web_search":
+                retrieval_budget.search_count += 1
             _append_unique(attempted_tool_ids, spec.tool_id)
             result = await self._tool_executor.execute(
                 _task_tool_request(plan=plan, task=task, spec=spec)

@@ -142,15 +142,13 @@ async def test_gatherer_keeps_direct_documents_when_fetch_is_unavailable() -> No
 async def test_gatherer_caps_scrapes_at_six_and_preserves_search_results() -> None:
     search_spec = _search_spec()
     fetch_spec = _fetch_spec()
-    tasks = tuple(_task(f"task-{index}", SourcePriority.SECONDARY) for index in range(7))
+    tasks = tuple(_task(f"task-{index}", SourcePriority.PRIMARY) for index in range(4))
     discovery_tool = _DiscoveryTool(
         search_spec,
         {
-            task.task_id: (
-                _search_excerpt(
-                    f"https://host-{index}.example/report",
-                    rank=1,
-                ),
+            task.task_id: tuple(
+                _search_excerpt(f"https://host-{index}-{rank}.example/report", rank=rank)
+                for rank in (1, 2)
             )
             for index, task in enumerate(tasks)
         },
@@ -168,13 +166,61 @@ async def test_gatherer_caps_scrapes_at_six_and_preserves_search_results() -> No
 
     assert len(documents) == 6
     assert len(fetch_tool.requests) == 6
-    assert sum(1 for result in gatherer.tool_results if result.request.tool_id == "web_search") == 7
+    assert sum(1 for result in gatherer.tool_results if result.request.tool_id == "web_search") == 4
     assert sum(1 for result in gatherer.tool_results if result.request.tool_id == "web_fetch") == 6
     final_coverage = gatherer.coverage.tasks[-1]
     assert final_coverage.status is ResearchTaskStatus.FAILED
     assert final_coverage.attempted_tool_ids == ("web_search",)
     assert final_coverage.successful_tool_ids == ("web_search",)
     assert final_coverage.errors == ("web_fetch skipped: run scrape limit of 6 reached",)
+
+
+async def test_gatherer_caps_searches_at_four() -> None:
+    search_spec = _search_spec()
+    direct_spec = ToolSpec(
+        tool_id="official_record",
+        domain="official",
+        aliases=("record",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=0,
+    )
+    tasks = tuple(_task(f"task-{index}", SourcePriority.SECONDARY) for index in range(5))
+    discovery_tool = _DiscoveryTool(
+        search_spec,
+        {
+            task.task_id: (
+                _search_excerpt(f"https://host-{index}.example/report", rank=1),
+            )
+            for index, task in enumerate(tasks)
+        },
+    )
+    gatherer = ResearchDocumentGatherer(
+        ToolExecutor(
+            registry=ToolRegistry((search_spec, direct_spec)),
+            tools=(discovery_tool, _DirectTool(direct_spec)),
+        ),
+        allow_bootstrap_fallback=False,
+    )
+
+    documents = await gatherer.gather_documents(
+        _plan(
+            *(
+                task.model_copy(update={"tool_domains": ("web", "official")})
+                for task in tasks
+            )
+        )
+    )
+
+    assert len(documents) == 5
+    assert len(gatherer.tool_results) == 9
+    assert sum(
+        result.request.tool_id == "web_search" for result in gatherer.tool_results
+    ) == 4
+    final_coverage = gatherer.coverage.tasks[-1]
+    assert final_coverage.status is ResearchTaskStatus.DEGRADED
+    assert final_coverage.attempted_tool_ids == ("official_record",)
+    assert final_coverage.errors == ("web_search skipped: run search limit of 4 reached",)
 
 
 async def test_gatherer_preserves_failed_fetch_and_reports_failed_coverage() -> None:
