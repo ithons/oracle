@@ -401,6 +401,10 @@ class LLMCallRow(Base):
         ForeignKey("forecast_runs.id"), primary_key=True, index=True
     )
     sequence: Mapped[int] = mapped_column(Integer, primary_key=True)
+    provider_attempt_id: Mapped[str | None] = mapped_column(
+        ForeignKey("provider_attempts.attempt_id"),
+        index=True,
+    )
     prompt_name: Mapped[str] = mapped_column(String(256))
     prompt_version: Mapped[str] = mapped_column(String(128))
     provider: Mapped[str] = mapped_column(String(128))
@@ -922,6 +926,10 @@ class ToolCallRow(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
+    provider_attempt_id: Mapped[str | None] = mapped_column(
+        ForeignKey("provider_attempts.attempt_id"),
+        index=True,
+    )
     tool_id: Mapped[str] = mapped_column(String(128), index=True)
     phase: Mapped[str] = mapped_column(String(64), index=True)
     input_hash: Mapped[str] = mapped_column(String(64))

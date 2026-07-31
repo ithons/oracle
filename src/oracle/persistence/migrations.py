@@ -1735,6 +1735,143 @@ def provider_journal_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefiniti
     return tuple(_sqlite_trigger_definition(statement) for statement in sql)
 
 
+_PROVIDER_ATTEMPT_TRACE_TABLES = ("llm_calls", "tool_calls")
+
+
+def _add_provider_attempt_trace_correlation(connection: Connection) -> None:
+    table_names = set(inspect(connection).get_table_names())
+    required_tables = {"provider_attempts", *_PROVIDER_ATTEMPT_TRACE_TABLES}
+    missing_tables = required_tables - table_names
+    if missing_tables:
+        missing = ", ".join(sorted(missing_tables))
+        raise SchemaMigrationError(
+            f"version 15 database is missing provider trace tables: {missing}"
+        )
+
+    for table_name in _PROVIDER_ATTEMPT_TRACE_TABLES:
+        columns = {
+            str(column["name"])
+            for column in inspect(connection).get_columns(table_name)
+        }
+        if "provider_attempt_id" not in columns:
+            connection.exec_driver_sql(
+                f"ALTER TABLE {table_name} ADD COLUMN provider_attempt_id "
+                "VARCHAR(44) REFERENCES provider_attempts (attempt_id)"
+            )
+        _require_exact_provider_attempt_trace_column(connection, table_name)
+        _create_provider_attempt_trace_index_if_missing(connection, table_name)
+        _require_exact_provider_attempt_trace_index(connection, table_name)
+
+
+def _require_exact_provider_attempt_trace_column(
+    connection: Connection,
+    table_name: str,
+) -> None:
+    columns = {
+        str(column["name"]): column
+        for column in inspect(connection).get_columns(table_name)
+    }
+    column = columns.get("provider_attempt_id")
+    if column is None:
+        raise SchemaMigrationError(
+            f"{table_name} is missing required column: provider_attempt_id"
+        )
+    column_type = column["type"]
+    if (
+        not bool(column.get("nullable"))
+        or column.get("default") is not None
+        or not isinstance(column_type, String)
+        or column_type.length != 44
+    ):
+        raise SchemaMigrationError(
+            f"{table_name}.provider_attempt_id has an unexpected definition"
+        )
+
+    foreign_keys = [
+        foreign_key
+        for foreign_key in inspect(connection).get_foreign_keys(table_name)
+        if "provider_attempt_id" in foreign_key.get("constrained_columns", ())
+    ]
+    if len(foreign_keys) != 1:
+        raise SchemaMigrationError(
+            f"{table_name}.provider_attempt_id has an unexpected foreign key"
+        )
+    foreign_key = foreign_keys[0]
+    if (
+        foreign_key.get("constrained_columns") != ["provider_attempt_id"]
+        or foreign_key.get("referred_table") != "provider_attempts"
+        or foreign_key.get("referred_columns") != ["attempt_id"]
+    ):
+        raise SchemaMigrationError(
+            f"{table_name}.provider_attempt_id has an unexpected foreign key"
+        )
+
+
+def _create_provider_attempt_trace_index_if_missing(
+    connection: Connection,
+    table_name: str,
+) -> None:
+    expected_name = f"ix_{table_name}_provider_attempt_id"
+    indexes = {
+        str(index["name"]): index
+        for index in inspect(connection).get_indexes(table_name)
+    }
+    if expected_name in indexes:
+        return
+    table = Base.metadata.tables[table_name]
+    expected_index = next(
+        (
+            index
+            for index in table.indexes
+            if index.name == expected_name
+        ),
+        None,
+    )
+    if expected_index is None:
+        raise SchemaMigrationError(
+            f"model metadata is missing provider trace index {expected_name!r}"
+        )
+    connection.execute(CreateIndex(expected_index))
+
+
+def _require_exact_provider_attempt_trace_index(
+    connection: Connection,
+    table_name: str,
+) -> None:
+    expected_name = f"ix_{table_name}_provider_attempt_id"
+    correlation_indexes = [
+        index
+        for index in inspect(connection).get_indexes(table_name)
+        if "provider_attempt_id" in index.get("column_names", ())
+    ]
+    if (
+        len(correlation_indexes) != 1
+        or correlation_indexes[0].get("name") != expected_name
+        or correlation_indexes[0].get("column_names") != ["provider_attempt_id"]
+        or bool(correlation_indexes[0].get("unique"))
+    ):
+        raise SchemaMigrationError(
+            f"{table_name}.provider_attempt_id has an unexpected index"
+        )
+    if connection.dialect.name != "sqlite":
+        return
+    table = Base.metadata.tables[table_name]
+    expected_index = next(
+        index for index in table.indexes if index.name == expected_name
+    )
+    existing_sql = connection.exec_driver_sql(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+        (expected_name,),
+    ).scalar_one_or_none()
+    expected_sql = str(CreateIndex(expected_index).compile(dialect=connection.dialect))
+    if not isinstance(existing_sql, str) or normalize_sqlite_ddl(
+        existing_sql
+    ) != normalize_sqlite_ddl(expected_sql):
+        raise SchemaMigrationError(
+            f"SQLite index {expected_name!r} has an unexpected definition"
+        )
+
+
 def core_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
     statements = (
         _immutable_trigger_sql("outcome_observations", "UPDATE"),
@@ -1995,6 +2132,11 @@ MIGRATIONS = (
         15,
         "immutable_terminal_forecast_run_graphs",
         _add_immutable_terminal_forecast_run_graphs,
+    ),
+    Migration(
+        16,
+        "provider_attempt_trace_correlation",
+        _add_provider_attempt_trace_correlation,
     ),
 )
 

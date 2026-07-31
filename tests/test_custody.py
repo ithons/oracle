@@ -429,7 +429,7 @@ def test_exact_trigger_comparison_preserves_status_literal_case(tmp_path: Path) 
     )
 
     with engine.begin() as connection:
-        connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version = 15")
+        connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version >= 15")
     with pytest.raises(SchemaMigrationError, match="unexpected definition"):
         create_schema(engine)
 

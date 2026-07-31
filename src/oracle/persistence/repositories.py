@@ -89,6 +89,7 @@ from oracle.persistence.models import (
     OutcomeRow,
     PolicyDecisionRow,
     PolicyEvaluationRow,
+    ProviderAttemptRow,
     RecommendationRow,
     ResearchQualityReportRow,
     ResearchTaskRow,
@@ -1480,6 +1481,8 @@ class ForecastRunRepository:
 
     def save_llm_calls(self, *, run_id: str, calls: tuple[LLMCallRecord, ...]) -> None:
         self._require_running_run(run_id)
+        for call in calls:
+            self._require_provider_attempt_for_run(run_id, call.provider_attempt_id)
         sequences: set[int] = set()
         for call in calls:
             if call.sequence in sequences or self._llm_call_exists(run_id, call.sequence):
@@ -1489,6 +1492,7 @@ class ForecastRunRepository:
                 LLMCallRow(
                     run_id=run_id,
                     sequence=call.sequence,
+                    provider_attempt_id=call.provider_attempt_id,
                     prompt_name=call.prompt_name,
                     prompt_version=call.prompt_version,
                     provider=call.provider,
@@ -1558,6 +1562,31 @@ class ForecastRunRepository:
             for row in self._session.new
         )
         return pending or self._session.get(LLMCallRow, (run_id, sequence)) is not None
+
+    def _require_provider_attempt_for_run(
+        self,
+        run_id: str,
+        provider_attempt_id: str | None,
+    ) -> None:
+        if provider_attempt_id is None:
+            return
+        pending = next(
+            (
+                row
+                for row in self._session.new
+                if isinstance(row, ProviderAttemptRow)
+                and row.attempt_id == provider_attempt_id
+            ),
+            None,
+        )
+        attempt = pending or self._session.get(ProviderAttemptRow, provider_attempt_id)
+        if attempt is None:
+            raise ValueError(f"unknown provider attempt: {provider_attempt_id}")
+        if attempt.run_id != run_id:
+            raise ValueError(
+                f"provider attempt {provider_attempt_id!r} belongs to run "
+                f"{attempt.run_id!r}, not {run_id!r}"
+            )
 
     def _save_checkpoint(
         self,
@@ -1758,6 +1787,8 @@ class ForecastRunRepository:
         if self._blob_store is None:
             raise ValueError("tool result persistence requires a blob store")
         for result in results:
+            self._require_provider_attempt_for_run(run_id, result.provider_attempt_id)
+        for result in results:
             output_payload = result.payload.model_dump(mode="json")
             json_payload = _json_value(output_payload)
             output_hash = self._blob_store.put_json(json_payload)
@@ -1770,6 +1801,7 @@ class ForecastRunRepository:
                 ToolCallRow(
                     id=_tool_call_id(run_id, result),
                     run_id=run_id,
+                    provider_attempt_id=result.provider_attempt_id,
                     tool_id=result.request.tool_id,
                     phase=result.request.phase.value,
                     input_hash=sha256_json(_json_value(result.request.model_dump(mode="json"))),
@@ -5517,6 +5549,7 @@ def _source_fetch_row_payload(row: SourceFetchRow) -> dict[str, JsonValue]:
 def _tool_call_row_payload(row: ToolCallRow) -> dict[str, JsonValue]:
     return {
         "id": row.id,
+        "provider_attempt_id": row.provider_attempt_id,
         "tool_id": row.tool_id,
         "phase": row.phase,
         "input_hash": row.input_hash,
@@ -5531,6 +5564,7 @@ def _tool_call_row_payload(row: ToolCallRow) -> dict[str, JsonValue]:
 def _llm_call_row_payload(row: LLMCallRow) -> dict[str, JsonValue]:
     return {
         "sequence": row.sequence,
+        "provider_attempt_id": row.provider_attempt_id,
         "prompt_name": row.prompt_name,
         "prompt_version": row.prompt_version,
         "provider": row.provider,

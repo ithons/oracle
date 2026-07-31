@@ -25,6 +25,10 @@ class StructuredLLMClient(Protocol):
 
 class LLMCallRecord(OracleModel):
     sequence: int = Field(ge=1)
+    provider_attempt_id: str | None = Field(
+        default=None,
+        pattern=r"^pat_[0-9a-f]{40}$",
+    )
     prompt_name: str
     prompt_version: str
     provider: str

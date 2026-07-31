@@ -73,6 +73,10 @@ class ToolResultPayload(OracleModel):
 
 class ToolExecutionResult(OracleModel):
     request: ToolRequest
+    provider_attempt_id: str | None = Field(
+        default=None,
+        pattern=r"^pat_[0-9a-f]{40}$",
+    )
     visibility: VisibilityPhase
     cache_key: str
     cached: bool

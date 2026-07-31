@@ -165,6 +165,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (13, "canonical_operation_projections"),
         (14, "append_only_provider_attempt_journal"),
         (15, "immutable_terminal_forecast_run_graphs"),
+        (16, "provider_attempt_trace_correlation"),
     ]
     assert [row.version for row in first] == list(range(1, len(first) + 1))
 
@@ -493,7 +494,7 @@ def test_schema_ten_hash_chains_existing_operation_events() -> None:
         ).scalar_one()
 
     assert {"previous_hash", "event_hash"} <= columns
-    assert version == 15
+    assert version == 16
     assert "provider_request_count" in {
         column["name"] for column in inspect(engine).get_columns("llm_calls")
     }
@@ -551,7 +552,7 @@ def test_schema_thirteen_appends_canonical_operation_projection_snapshots() -> N
         for operation_id, operation_events in grouped.items()
     }
 
-    assert version == 15
+    assert version == 16
     assert {operation_id: len(rows) for operation_id, rows in snapshots.items()} == {
         "retry-operation": 1,
         "retry-source": 1,
@@ -1277,7 +1278,7 @@ def test_terminal_forecast_run_trigger_definition_is_revalidated() -> None:
     create_schema(engine)
     with engine.begin() as connection:
         connection.exec_driver_sql(
-            "DELETE FROM schema_migrations WHERE version = 15"
+            "DELETE FROM schema_migrations WHERE version >= 15"
         )
         connection.exec_driver_sql(
             "DROP TRIGGER trg_forecast_runs_terminal_no_update"
