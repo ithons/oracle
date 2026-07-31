@@ -3,7 +3,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import typer
 
+from oracle.cli.main import _require_live_experiment_cost_confirmation
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, RecommendationAction
 from oracle.experiments.edge_audit import (
@@ -31,6 +33,16 @@ from oracle.recommendation.schemas import (
     ShadowPolicyResult,
     TradeCandidate,
 )
+
+
+def test_live_experiment_requires_explicit_bounded_cost_confirmation() -> None:
+    with pytest.raises(
+        typer.BadParameter,
+        match="may use up to 42 Firecrawl credits before cache hits",
+    ):
+        _require_live_experiment_cost_confirmation(confirmed=False, market_count=3)
+
+    _require_live_experiment_cost_confirmation(confirmed=True, market_count=3)
 
 
 class FakeListingClient:

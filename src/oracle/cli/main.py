@@ -73,6 +73,7 @@ from oracle.services.forecasting import (
     build_market_client,
     persist_forecast_result,
 )
+from oracle.services.preflight import FIRECRAWL_CREDIT_CEILING
 from oracle.services.readiness import (
     ForecastModeError,
     ReadinessService,
@@ -373,6 +374,13 @@ def edge_audit_experiment(
             help="Persist each normal forecast run before writing experiment records.",
         ),
     ] = False,
+    confirm_live_cost: Annotated[
+        bool,
+        typer.Option(
+            "--confirm-live-cost",
+            help="Confirm live Gemini use and the bounded Firecrawl credit ceiling.",
+        ),
+    ] = False,
     limit: Annotated[
         int | None,
         typer.Option("--limit", min=1, help="Run only the first N configured markets."),
@@ -403,6 +411,11 @@ def edge_audit_experiment(
         experiment_config = load_edge_audit_config(config_path)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
+    specs = experiment_config.markets[:limit] if limit is not None else experiment_config.markets
+    _require_live_experiment_cost_confirmation(
+        confirmed=confirm_live_cost,
+        market_count=len(specs),
+    )
     settings = load_settings()
     _validate_real_forecast_mode(
         forecast_engine_choice=forecast_engine_choice,
@@ -417,7 +430,6 @@ def edge_audit_experiment(
         experiment_config.output_dir
         / f"{experiment_config.experiment_id}_{started}.jsonl"
     )
-    specs = experiment_config.markets[:limit] if limit is not None else experiment_config.markets
     lister = KalshiClient(
         base_url=settings.kalshi.base_url,
         timeout_seconds=settings.kalshi.timeout_seconds,
@@ -507,6 +519,23 @@ def edge_audit_experiment(
     typer.echo(render_edge_audit_table(records, summary))
     if not summary.cohort_complete:
         raise typer.Exit(1)
+
+
+def _require_live_experiment_cost_confirmation(
+    *,
+    confirmed: bool,
+    market_count: int,
+) -> None:
+    if market_count <= 0:
+        raise typer.BadParameter("the experiment contains no markets")
+    if confirmed:
+        return
+    credit_ceiling = market_count * FIRECRAWL_CREDIT_CEILING
+    raise typer.BadParameter(
+        "Confirm live experiment cost with --confirm-live-cost. "
+        f"This basket calls live Gemini for {market_count} markets and may use up to "
+        f"{credit_ceiling} Firecrawl credits before cache hits."
+    )
 
 
 def _validate_real_forecast_mode(
