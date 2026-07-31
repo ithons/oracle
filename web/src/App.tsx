@@ -3,6 +3,7 @@ import { ControlRoomPage } from "./pages/ControlRoomPage";
 import { LedgerPage } from "./pages/LedgerPage";
 import { MarketPage } from "./pages/MarketPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
+import { OperationPage } from "./pages/OperationPage";
 import { RunPage } from "./pages/RunPage";
 import { SystemPage } from "./pages/SystemPage";
 import { matchRoute, useRouter } from "./utils/router";
@@ -24,6 +25,9 @@ export default function App() {
       break;
     case "run":
       page = <RunPage runId={route.runId} />;
+      break;
+    case "operation":
+      page = <OperationPage operationId={route.operationId} />;
       break;
     case "system":
       page = <SystemPage />;

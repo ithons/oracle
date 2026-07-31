@@ -1,4 +1,11 @@
-import type { OperationEvent } from "./contracts";
+import type {
+  JsonObject,
+  JsonValue,
+  OperationEvent,
+  OperationEventKind,
+  OperationStageStatus,
+  OperationStatus,
+} from "./contracts";
 
 export type EventStreamState = "connecting" | "open" | "closed";
 
@@ -6,7 +13,29 @@ export interface EventSubscription {
   close(): void;
 }
 
-const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "interrupted"]);
+const OPERATION_STATUSES = new Set<OperationStatus>([
+  "queued",
+  "running",
+  "cancel_requested",
+  "succeeded",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
+const TERMINAL_STATUSES = new Set<OperationStatus>([
+  "succeeded",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
+const EVENT_KINDS = new Set<OperationEventKind>(["operation.status", "operation.stage"]);
+const STAGE_STATUSES = new Set<OperationStageStatus>([
+  "pending",
+  "running",
+  "completed",
+  "failed",
+  "skipped",
+]);
 
 export function subscribeToOperation(
   operationId: string,
@@ -47,15 +76,66 @@ function parseEvent(value: string): OperationEvent | null {
   if (
     !isRecord(payload) ||
     typeof payload.sequence !== "number" ||
+    !Number.isInteger(payload.sequence) ||
     typeof payload.operation_id !== "string" ||
-    typeof payload.kind !== "string" ||
+    !isOperationEventKind(payload.kind) ||
+    !isNullableOperationStatus(payload.status) ||
+    !isNullableString(payload.stage) ||
+    !isNullableStageStatus(payload.stage_status) ||
+    !isJsonObject(payload.payload) ||
+    !isNullableString(payload.message) ||
     typeof payload.created_at !== "string"
   ) {
     return null;
   }
-  return payload as unknown as OperationEvent;
+  return {
+    sequence: payload.sequence,
+    operation_id: payload.operation_id,
+    kind: payload.kind,
+    status: payload.status,
+    stage: payload.stage,
+    stage_status: payload.stage_status,
+    payload: payload.payload,
+    message: payload.message,
+    created_at: payload.created_at,
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
+function isOperationEventKind(value: unknown): value is OperationEventKind {
+  return typeof value === "string" && EVENT_KINDS.has(value as OperationEventKind);
+}
+
+function isNullableOperationStatus(value: unknown): value is OperationStatus | null {
+  return value === null ||
+    (typeof value === "string" && OPERATION_STATUSES.has(value as OperationStatus));
+}
+
+function isNullableStageStatus(value: unknown): value is OperationStageStatus | null {
+  return value === null ||
+    (typeof value === "string" && STAGE_STATUSES.has(value as OperationStageStatus));
+}
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return isRecord(value) && !Array.isArray(value) && Object.values(value).every(isJsonValue);
+}
+
+function isJsonValue(value: unknown): value is JsonValue {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean"
+  ) {
+    return true;
+  }
+  if (typeof value === "number") return Number.isFinite(value);
+  if (Array.isArray(value)) return value.every(isJsonValue);
+  return isJsonObject(value);
 }

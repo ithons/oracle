@@ -97,6 +97,7 @@ export type RouteMatch =
   | { readonly page: "ledger" }
   | { readonly page: "market"; readonly ticker: string }
   | { readonly page: "run"; readonly runId: string }
+  | { readonly page: "operation"; readonly operationId: string }
   | { readonly page: "system" }
   | { readonly page: "not-found" };
 
@@ -117,6 +118,10 @@ export function matchRoute(pathname: string): RouteMatch {
   const run = pathname.match(/^\/runs\/([^/]+)$/);
   if (run?.[1] !== undefined) {
     return { page: "run", runId: decodeURIComponent(run[1]) };
+  }
+  const operation = pathname.match(/^\/operations\/([^/]+)$/);
+  if (operation?.[1] !== undefined) {
+    return { page: "operation", operationId: decodeURIComponent(operation[1]) };
   }
   return { page: "not-found" };
 }

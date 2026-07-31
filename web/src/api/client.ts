@@ -4,7 +4,10 @@ import type {
   ForecastStartRequest,
   ForecastStartResponse,
   MarketRunsResponse,
+  OperationDetail,
   OperationListResponse,
+  OperationRetryRequest,
+  OperationRetryResponse,
   OperationSummary,
   ReadinessResponse,
   RunDetail,
@@ -139,8 +142,31 @@ export function getOperations(signal?: AbortSignal): Promise<OperationListRespon
 export function getOperation(
   operationId: string,
   signal?: AbortSignal,
-): Promise<OperationSummary> {
+): Promise<OperationDetail> {
   return requestJson(`/operations/${encodeURIComponent(operationId)}`, {}, { signal });
+}
+
+export function acknowledgeOperation(
+  operationId: string,
+  csrfToken: string,
+): Promise<OperationDetail> {
+  return requestJson(
+    `/operations/${encodeURIComponent(operationId)}/acknowledge`,
+    { method: "POST", body: "{}" },
+    { csrfToken },
+  );
+}
+
+export function retryOperation(
+  operationId: string,
+  retry: OperationRetryRequest,
+  csrfToken: string,
+): Promise<OperationRetryResponse> {
+  return requestJson(
+    `/operations/${encodeURIComponent(operationId)}/retry`,
+    { method: "POST", body: JSON.stringify(retry) },
+    { csrfToken },
+  );
 }
 
 export function startForecast(

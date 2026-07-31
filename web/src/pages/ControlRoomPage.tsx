@@ -7,7 +7,7 @@ import { OperationRow } from "../components/OperationRow";
 import { StatusPill } from "../components/StatusPill";
 import { useApi } from "../hooks/useApi";
 import { formatDate, sentenceCase } from "../utils/format";
-import { useRouter } from "../utils/router";
+import { AppLink, useRouter } from "../utils/router";
 
 const ACTIVE = new Set(["queued", "running", "cancel_requested"]);
 const ATTENTION = new Set(["failed", "interrupted"]);
@@ -306,15 +306,12 @@ export function ControlRoomPage() {
                     <strong>{operation.market ?? operation.kind}</strong>
                     <p>{operation.error_message ?? "The operation ended before completion."}</p>
                   </div>
-                  {operation.run_id !== null && (
-                    <button
-                      className="text-button"
-                      type="button"
-                      onClick={() => navigate(`/runs/${encodeURIComponent(operation.run_id ?? "")}`)}
-                    >
-                      Inspect
-                    </button>
-                  )}
+                  <AppLink
+                    className="text-link"
+                    to={`/operations/${encodeURIComponent(operation.id)}`}
+                  >
+                    Inspect operation
+                  </AppLink>
                 </li>
               ))}
             </ul>

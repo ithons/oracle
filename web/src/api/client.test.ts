@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, cancelOperation, getRuns, preflightForecast } from "./client";
+import {
+  acknowledgeOperation,
+  ApiError,
+  cancelOperation,
+  getRuns,
+  preflightForecast,
+  retryOperation,
+} from "./client";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -64,6 +71,37 @@ describe("API client", () => {
     const [, request] = fetchMock.mock.calls[0] ?? [];
     expect(request?.method).toBe("POST");
     expect(new Headers(request?.headers).get("X-CSRF-Token")).toBe("token-123");
+  });
+
+  it("uses protected operation acknowledgement and retry endpoints", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () =>
+      new Response(JSON.stringify({ operation: { id: "retry-1" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await acknowledgeOperation("operation/one", "action-token");
+    await retryOperation(
+      "operation/one",
+      { idempotency_key: "fresh-retry-key", confirm_live_cost: false },
+      "action-token",
+    );
+
+    const [acknowledgeUrl, acknowledgeRequest] = fetchMock.mock.calls[0] ?? [];
+    expect(acknowledgeUrl).toBe("/api/v1/operations/operation%2Fone/acknowledge");
+    expect(acknowledgeRequest?.method).toBe("POST");
+    expect(new Headers(acknowledgeRequest?.headers).get("X-CSRF-Token")).toBe("action-token");
+
+    const [retryUrl, retryRequest] = fetchMock.mock.calls[1] ?? [];
+    expect(retryUrl).toBe("/api/v1/operations/operation%2Fone/retry");
+    expect(retryRequest?.method).toBe("POST");
+    expect(JSON.parse(String(retryRequest?.body))).toEqual({
+      idempotency_key: "fresh-retry-key",
+      confirm_live_cost: false,
+    });
+    expect(new Headers(retryRequest?.headers).get("X-CSRF-Token")).toBe("action-token");
   });
 
   it("surfaces precise API detail", async () => {

@@ -9,8 +9,18 @@ export type OperationStatus =
   | "cancelled"
   | "interrupted";
 export type OperationKind = "forecast" | "outcome_sync" | "replay" | "experiment";
+export type OperationEventKind = "operation.status" | "operation.stage";
+export type OperationStageStatus = "pending" | "running" | "completed" | "failed" | "skipped";
 export type RunStatus = "pending" | "running" | "completed" | "failed" | "invalidated";
 export type RunView = "all" | "attention" | "resolved";
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | readonly JsonValue[]
+  | { readonly [key: string]: JsonValue };
+export type JsonObject = Readonly<Record<string, JsonValue>>;
 
 export interface ReadinessCheck {
   readonly id: string;
@@ -40,6 +50,8 @@ export interface OperationSummary {
   readonly completed_at: string | null;
   readonly error_type: string | null;
   readonly error_message: string | null;
+  readonly acknowledged_at: string | null;
+  readonly retry_of_operation_id: string | null;
 }
 
 export interface OperationListResponse {
@@ -49,11 +61,42 @@ export interface OperationListResponse {
 export interface OperationEvent {
   readonly sequence: number;
   readonly operation_id: string;
-  readonly kind: string;
+  readonly kind: OperationEventKind;
   readonly status: OperationStatus | null;
   readonly stage: string | null;
+  readonly stage_status: OperationStageStatus | null;
+  readonly payload: JsonObject;
   readonly message: string | null;
   readonly created_at: string;
+}
+
+export interface OperationAcknowledgement {
+  readonly acknowledged: boolean;
+  readonly acknowledged_at: string | null;
+}
+
+export interface OperationLineage {
+  readonly root_operation_id: string;
+  readonly retry_of_operation_id: string | null;
+  readonly retried_by_operation_id: string | null;
+  readonly attempt: number;
+}
+
+export interface OperationDetail extends OperationSummary {
+  readonly request: JsonObject;
+  readonly result: JsonObject | null;
+  readonly events: readonly OperationEvent[];
+  readonly acknowledgement: OperationAcknowledgement;
+  readonly lineage: OperationLineage;
+}
+
+export interface OperationRetryRequest {
+  readonly idempotency_key: string;
+  readonly confirm_live_cost: boolean;
+}
+
+export interface OperationRetryResponse {
+  readonly operation: OperationSummary;
 }
 
 export interface ForecastStartRequest {

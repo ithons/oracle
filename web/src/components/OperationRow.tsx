@@ -76,6 +76,9 @@ export function OperationRow({
       </div>
       <StatusPill status={status} />
       <div className="operation-actions">
+        <AppLink to={`/operations/${encodeURIComponent(operation.id)}`} className="text-link">
+          Open operation
+        </AppLink>
         {operation.run_id !== null && (
           <AppLink to={`/runs/${encodeURIComponent(operation.run_id)}`} className="text-link">
             Open run
