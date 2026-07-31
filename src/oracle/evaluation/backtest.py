@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import tomllib
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -28,6 +29,11 @@ from oracle.orchestration.workflow import (
 from oracle.persistence.blob_store import BlobStore
 from oracle.recommendation.schemas import Recommendation
 from oracle.research.source_cache import SourceCache
+
+MAX_REPLAY_SHARD_BYTES = 64 * 1024 * 1024
+MAX_REPLAY_RECORD_BYTES = 1024 * 1024
+MAX_REPLAY_DATASET_BYTES = 256 * 1024 * 1024
+MAX_REPLAY_DATASET_RECORDS = 10_000
 
 
 class BacktestLeakageError(ValueError):
@@ -168,18 +174,66 @@ class DeterministicPipelineReplayRunner:
         ).run(ingestion.market.ticker)
 
 
+@dataclass(frozen=True, slots=True)
+class _LoadedReplayShard:
+    path: Path
+    byte_count: int
+    content_hash: str
+    records: tuple[BacktestInputRecord, ...]
+
+
 def load_backtest_records(path: Path) -> tuple[BacktestInputRecord, ...]:
+    return _load_replay_shard(path).records
+
+
+def _load_replay_shard(path: Path) -> _LoadedReplayShard:
+    raw = _read_replay_shard(path)
     records: list[BacktestInputRecord] = []
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_number, line in enumerate(raw.splitlines(), start=1):
         stripped = line.strip()
         if not stripped:
             continue
+        if len(stripped) > MAX_REPLAY_RECORD_BYTES:
+            raise ValueError(
+                f"replay record exceeds {MAX_REPLAY_RECORD_BYTES} bytes at line "
+                f"{line_number}: {path}"
+            )
         try:
-            payload = json.loads(stripped)
+            text = stripped.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"invalid UTF-8 at line {line_number}: {path}") from exc
+        try:
+            payload = json.loads(text)
         except json.JSONDecodeError as exc:
             raise ValueError(f"invalid JSONL at line {line_number}: {path}") from exc
-        records.append(BacktestInputRecord.model_validate(payload))
-    return tuple(records)
+        try:
+            record = BacktestInputRecord.model_validate(payload)
+        except ValueError as exc:
+            raise ValueError(f"invalid replay record at line {line_number}: {path}") from exc
+        records.append(record)
+        if len(records) > MAX_REPLAY_DATASET_RECORDS:
+            raise ValueError(
+                f"replay shard exceeds {MAX_REPLAY_DATASET_RECORDS} records: {path}"
+            )
+    return _LoadedReplayShard(
+        path=path,
+        byte_count=len(raw),
+        content_hash=sha256_bytes(raw),
+        records=tuple(records),
+    )
+
+
+def _read_replay_shard(path: Path) -> bytes:
+    try:
+        with path.open("rb") as file:
+            raw = file.read(MAX_REPLAY_SHARD_BYTES + 1)
+    except OSError as exc:
+        raise ValueError(f"cannot read replay shard: {path}") from exc
+    if len(raw) > MAX_REPLAY_SHARD_BYTES:
+        raise ValueError(
+            f"replay shard exceeds {MAX_REPLAY_SHARD_BYTES} bytes: {path}"
+        )
+    return raw
 
 
 def build_backtest_record_payload(
@@ -220,25 +274,28 @@ def load_backtest_dataset_bundle(path: Path) -> BacktestDataset:
             return _load_manifest_dataset(toml_manifest)
         if json_manifest.exists():
             return _load_manifest_dataset(json_manifest)
-        records = _load_directory_jsonl_records(path)
-        record_files = tuple(str(record_file) for record_file in sorted(path.glob("*.jsonl")))
+        shard_paths = tuple(sorted(path.glob("*.jsonl")))
+        if not shard_paths:
+            raise ValueError(f"backtest directory has no JSONL shards: {path}")
+        shards = _load_replay_shards(shard_paths)
         return BacktestDataset(
             metadata=_dataset_metadata(
                 path=path,
-                record_files=record_files,
+                shards=shards,
                 name=path.name,
             ),
-            records=records,
+            records=_records_from_shards(shards),
         )
 
     if path.suffix == ".jsonl":
+        shards = _load_replay_shards((path,))
         return BacktestDataset(
             metadata=_dataset_metadata(
                 path=path,
-                record_files=(str(path),),
+                shards=shards,
                 name=path.stem,
             ),
-            records=load_backtest_records(path),
+            records=_records_from_shards(shards),
         )
     if path.suffix in {".json", ".toml"}:
         return _load_manifest_dataset(path)
@@ -353,19 +410,18 @@ async def run_backtest(
 
 def _load_manifest_dataset(path: Path) -> BacktestDataset:
     manifest = _load_backtest_manifest(path)
-    records: list[BacktestInputRecord] = []
-    record_files: list[str] = []
-    for record_file in manifest.record_files:
-        shard_path = record_file if record_file.is_absolute() else path.parent / record_file
-        record_files.append(str(shard_path))
-        records.extend(load_backtest_records(shard_path))
+    shard_paths = tuple(
+        record_file if record_file.is_absolute() else path.parent / record_file
+        for record_file in manifest.record_files
+    )
+    shards = _load_replay_shards(shard_paths)
     return BacktestDataset(
         metadata=_dataset_metadata(
             path=path,
-            record_files=tuple(record_files),
+            shards=shards,
             manifest=manifest,
         ),
-        records=tuple(records),
+        records=_records_from_shards(shards),
     )
 
 
@@ -380,51 +436,63 @@ def _load_backtest_manifest(path: Path) -> BacktestDatasetManifest:
     return BacktestDatasetManifest.model_validate(raw)
 
 
-def _load_directory_jsonl_records(path: Path) -> tuple[BacktestInputRecord, ...]:
-    record_files = tuple(sorted(path.glob("*.jsonl")))
-    if not record_files:
-        raise ValueError(f"backtest directory has no JSONL shards: {path}")
+def _load_replay_shards(paths: tuple[Path, ...]) -> tuple[_LoadedReplayShard, ...]:
+    shards: list[_LoadedReplayShard] = []
+    byte_count = 0
+    record_count = 0
+    for path in paths:
+        shard = _load_replay_shard(path)
+        byte_count += shard.byte_count
+        record_count += len(shard.records)
+        if byte_count > MAX_REPLAY_DATASET_BYTES:
+            raise ValueError(
+                f"replay dataset exceeds {MAX_REPLAY_DATASET_BYTES} bytes"
+            )
+        if record_count > MAX_REPLAY_DATASET_RECORDS:
+            raise ValueError(
+                f"replay dataset exceeds {MAX_REPLAY_DATASET_RECORDS} records"
+            )
+        shards.append(shard)
+    return tuple(shards)
+
+
+def _records_from_shards(
+    shards: tuple[_LoadedReplayShard, ...],
+) -> tuple[BacktestInputRecord, ...]:
     records: list[BacktestInputRecord] = []
-    for record_file in record_files:
-        records.extend(load_backtest_records(record_file))
+    for shard in shards:
+        records.extend(shard.records)
     return tuple(records)
 
 
 def _dataset_metadata(
     *,
     path: Path,
-    record_files: tuple[str, ...],
+    shards: tuple[_LoadedReplayShard, ...],
     name: str | None = None,
     manifest: BacktestDatasetManifest | None = None,
 ) -> BacktestDatasetMetadata:
+    content_hash = _dataset_content_hash(shards)
     dataset_id = manifest.dataset_id if manifest is not None else None
     if dataset_id is None:
-        dataset_id = _dataset_id(path=path, record_files=record_files)
+        dataset_id = f"dataset_{content_hash[:24]}"
     return BacktestDatasetMetadata(
         dataset_id=dataset_id,
-        content_hash=_dataset_content_hash(record_files),
+        content_hash=content_hash,
         source_path=str(path),
         name=manifest.name if manifest is not None else name,
         description=manifest.description if manifest is not None else None,
         source=manifest.source if manifest is not None else None,
         temporal_policy=manifest.temporal_policy if manifest is not None else None,
         tags=manifest.tags if manifest is not None else (),
-        record_files=record_files,
+        record_files=tuple(str(shard.path) for shard in shards),
     )
 
 
-def _dataset_id(*, path: Path, record_files: tuple[str, ...]) -> str:
-    del path
-    digest = _dataset_content_hash(record_files)
-    return f"dataset_{digest[:24]}"
-
-
-def _dataset_content_hash(record_files: tuple[str, ...]) -> str:
+def _dataset_content_hash(shards: tuple[_LoadedReplayShard, ...]) -> str:
     return sha256_json(
         {
-            "record_content_hashes": [
-                sha256_bytes(Path(record_file).read_bytes()) for record_file in record_files
-            ],
+            "record_content_hashes": [shard.content_hash for shard in shards],
         }
     )
 

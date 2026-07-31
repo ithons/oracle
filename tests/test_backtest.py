@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+import oracle.evaluation.backtest as backtest_module
+from oracle.core.hashing import sha256_bytes, sha256_json
 from oracle.core.types import JsonValue
 from oracle.evaluation.backtest import (
     BacktestDatasetMetadata,
@@ -189,10 +191,59 @@ def test_dataset_fingerprint_depends_on_contents_not_path(tmp_path: Path) -> Non
 
     assert first_dataset.metadata.dataset_id == second_dataset.metadata.dataset_id
     assert first_dataset.metadata.content_hash == second_dataset.metadata.content_hash
+    assert first_dataset.metadata.content_hash == sha256_json(
+        {"record_content_hashes": [sha256_bytes(first.read_bytes())]}
+    )
 
     _write_backtest_record(second, "changed-case")
     changed_dataset = load_backtest_dataset_bundle(second)
     assert changed_dataset.metadata.content_hash != first_dataset.metadata.content_hash
+
+
+def test_replay_reader_rejects_oversized_shards_and_records(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    oversized_shard = tmp_path / "oversized-shard.jsonl"
+    oversized_shard.write_bytes(b"x" * 17)
+    monkeypatch.setattr(backtest_module, "MAX_REPLAY_SHARD_BYTES", 16)
+
+    with pytest.raises(ValueError, match="replay shard exceeds 16 bytes"):
+        load_backtest_records(oversized_shard)
+
+    monkeypatch.setattr(backtest_module, "MAX_REPLAY_SHARD_BYTES", 1024)
+    oversized_record = tmp_path / "oversized-record.jsonl"
+    oversized_record.write_bytes(b'{"value":"123456789"}\n')
+    monkeypatch.setattr(backtest_module, "MAX_REPLAY_RECORD_BYTES", 12)
+
+    with pytest.raises(ValueError, match="replay record exceeds 12 bytes at line 1"):
+        load_backtest_records(oversized_record)
+
+
+def test_replay_dataset_record_limit_applies_across_manifest_shards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_backtest_record(tmp_path / "first.jsonl", "case-a")
+    _write_backtest_record(tmp_path / "second.jsonl", "case-b")
+    manifest = tmp_path / "manifest.toml"
+    manifest.write_text(
+        'record_files = ["first.jsonl", "second.jsonl"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(backtest_module, "MAX_REPLAY_DATASET_RECORDS", 1)
+
+    with pytest.raises(ValueError, match="replay dataset exceeds 1 records"):
+        load_backtest_dataset_bundle(manifest)
+
+
+def test_replay_reader_rejects_invalid_utf8_with_line_number(tmp_path: Path) -> None:
+    records_path = tmp_path / "invalid.jsonl"
+    valid_record = json.dumps({"market": _market_payload()}).encode("utf-8")
+    records_path.write_bytes(valid_record + b"\n\xff\n")
+
+    with pytest.raises(ValueError, match="invalid UTF-8 at line 2"):
+        load_backtest_records(records_path)
 
 
 def test_validate_backtest_dataset_allows_warning_only_records(tmp_path: Path) -> None:
