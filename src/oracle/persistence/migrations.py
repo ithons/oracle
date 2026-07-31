@@ -16,6 +16,7 @@ from sqlalchemy import (
     inspect,
     select,
 )
+from sqlalchemy.schema import CreateIndex, CreateTable
 
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_iso_or_none, utc_now
@@ -48,6 +49,12 @@ class Migration:
     version: int
     name: str
     upgrade: Callable[[Connection], None]
+
+
+@dataclass(frozen=True, slots=True)
+class SQLiteTriggerDefinition:
+    name: str
+    sql: str
 
 
 @dataclass(slots=True)
@@ -1548,6 +1555,216 @@ def _projection_migration_datetime(
     return value
 
 
+def _add_append_only_provider_attempt_journal(connection: Connection) -> None:
+    attempt_table = Base.metadata.tables["provider_attempts"]
+    receipt_table = Base.metadata.tables["provider_attempt_receipts"]
+    attempt_table.create(connection, checkfirst=True)
+    receipt_table.create(connection, checkfirst=True)
+    if connection.dialect.name == "sqlite":
+        _require_exact_sqlite_table(connection, attempt_table)
+        _require_exact_sqlite_table(connection, receipt_table)
+    _require_migration_columns(
+        connection,
+        table_name=attempt_table.name,
+        required_columns={
+            "attempt_id",
+            "idempotency_key_hash",
+            "start_hash",
+            "schema_version",
+            "owner_operation_id",
+            "run_id",
+            "provider",
+            "model",
+            "provider_operation",
+            "authorization_scope_hash",
+            "authorized_request_limit",
+            "authorized_firecrawl_credit_estimate",
+            "authorized_firecrawl_credit_limit",
+            "authorized_at",
+            "started_at",
+            "recorded_at",
+            "metadata_json",
+        },
+    )
+    _require_migration_columns(
+        connection,
+        table_name=receipt_table.name,
+        required_columns={
+            "attempt_id",
+            "receipt_hash",
+            "schema_version",
+            "start_hash",
+            "authorization_scope_hash",
+            "terminal_status",
+            "usage_status",
+            "observed_request_count_min",
+            "observed_request_count_max",
+            "gemini_prompt_tokens",
+            "gemini_thought_tokens",
+            "gemini_output_tokens",
+            "gemini_total_tokens",
+            "gemini_cache_tokens",
+            "gemini_tool_tokens",
+            "firecrawl_reported_credits",
+            "firecrawl_estimated_credits",
+            "firecrawl_unresolved_credits_min",
+            "firecrawl_unresolved_credits_max",
+            "finished_at",
+            "recorded_at",
+            "terminal_error_code",
+            "metadata_json",
+        },
+    )
+    if connection.dialect.name != "sqlite":
+        return
+
+    for definition in provider_journal_sqlite_trigger_definitions():
+        _install_validated_sqlite_trigger(connection, definition)
+
+
+def _require_exact_sqlite_table(connection: Connection, table: Table) -> None:
+    existing_table_sql = connection.exec_driver_sql(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table.name,),
+    ).scalar_one_or_none()
+    expected_table_sql = str(CreateTable(table).compile(dialect=connection.dialect))
+    if not isinstance(existing_table_sql, str) or _normalized_sqlite_ddl(
+        existing_table_sql
+    ) != _normalized_sqlite_ddl(expected_table_sql):
+        raise SchemaMigrationError(
+            f"SQLite table {table.name!r} has an unexpected definition"
+        )
+
+    existing_indexes = {
+        str(name): str(sql)
+        for name, sql in connection.exec_driver_sql(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
+            (table.name,),
+        )
+    }
+    expected_indexes = {
+        str(index.name): str(CreateIndex(index).compile(dialect=connection.dialect))
+        for index in table.indexes
+    }
+    if set(existing_indexes) != set(expected_indexes):
+        raise SchemaMigrationError(
+            f"SQLite table {table.name!r} has an unexpected index set"
+        )
+    for name, expected_sql in expected_indexes.items():
+        if _normalized_sqlite_ddl(existing_indexes[name]) != _normalized_sqlite_ddl(
+            expected_sql
+        ):
+            raise SchemaMigrationError(
+                f"SQLite index {name!r} has an unexpected definition"
+            )
+
+
+def _require_migration_columns(
+    connection: Connection,
+    *,
+    table_name: str,
+    required_columns: set[str],
+) -> None:
+    columns = {
+        str(column["name"])
+        for column in inspect(connection).get_columns(table_name)
+    }
+    missing_columns = required_columns - columns
+    if missing_columns:
+        missing = ", ".join(sorted(missing_columns))
+        raise SchemaMigrationError(f"{table_name} is missing required columns: {missing}")
+
+
+def _immutable_trigger_sql(table_name: str, operation: str) -> str:
+    suffix = operation.casefold()
+    return (
+        f"CREATE TRIGGER trg_{table_name}_no_{suffix} "
+        f"BEFORE {operation} ON {table_name} BEGIN "
+        f"SELECT RAISE(ABORT, '{table_name} is append-only'); END"
+    )
+
+
+def _duplicate_guard_trigger_sql(
+    *,
+    table_name: str,
+    unique_columns: tuple[str, ...],
+    all_columns: tuple[str, ...],
+) -> tuple[str, str]:
+    collision = " OR ".join(
+        f"stored.{column} IS NEW.{column}" for column in unique_columns
+    )
+    identical = " AND ".join(
+        f"stored.{column} IS NEW.{column}" for column in all_columns
+    )
+    conflict_name = f"trg_{table_name}_duplicate_conflict"
+    identical_name = f"trg_{table_name}_duplicate_identical"
+    conflict = (
+        f"CREATE TRIGGER {conflict_name} BEFORE INSERT ON {table_name} WHEN "
+        f"EXISTS (SELECT 1 FROM {table_name} AS stored WHERE {collision}) "
+        f"AND NOT EXISTS (SELECT 1 FROM {table_name} AS stored WHERE {identical}) "
+        f"BEGIN SELECT RAISE(ABORT, '{table_name} duplicate differs'); END"
+    )
+    ignore = (
+        f"CREATE TRIGGER {identical_name} BEFORE INSERT ON {table_name} WHEN "
+        f"EXISTS (SELECT 1 FROM {table_name} AS stored WHERE {identical}) "
+        "BEGIN SELECT RAISE(IGNORE); END"
+    )
+    return conflict, ignore
+
+
+def provider_journal_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
+    attempt_table = Base.metadata.tables["provider_attempts"]
+    receipt_table = Base.metadata.tables["provider_attempt_receipts"]
+    sql = (
+        _immutable_trigger_sql("provider_attempts", "UPDATE"),
+        _immutable_trigger_sql("provider_attempts", "DELETE"),
+        *_duplicate_guard_trigger_sql(
+            table_name="provider_attempts",
+            unique_columns=("attempt_id", "idempotency_key_hash", "start_hash"),
+            all_columns=tuple(column.name for column in attempt_table.columns),
+        ),
+        _immutable_trigger_sql("provider_attempt_receipts", "UPDATE"),
+        _immutable_trigger_sql("provider_attempt_receipts", "DELETE"),
+        *_duplicate_guard_trigger_sql(
+            table_name="provider_attempt_receipts",
+            unique_columns=("attempt_id", "receipt_hash"),
+            all_columns=tuple(column.name for column in receipt_table.columns),
+        ),
+    )
+    return tuple(_sqlite_trigger_definition(statement) for statement in sql)
+
+
+def _sqlite_trigger_definition(sql: str) -> SQLiteTriggerDefinition:
+    words = sql.split()
+    if len(words) < 3 or words[0:2] != ["CREATE", "TRIGGER"]:
+        raise SchemaMigrationError("provider journal trigger definition is invalid")
+    return SQLiteTriggerDefinition(name=words[2], sql=sql)
+
+
+def _install_validated_sqlite_trigger(
+    connection: Connection,
+    definition: SQLiteTriggerDefinition,
+) -> None:
+    existing = connection.exec_driver_sql(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+        (definition.name,),
+    ).scalar_one_or_none()
+    if existing is None:
+        connection.exec_driver_sql(definition.sql)
+        return
+    if not isinstance(existing, str) or _normalized_sqlite_ddl(existing) != (
+        _normalized_sqlite_ddl(definition.sql)
+    ):
+        raise SchemaMigrationError(
+            f"SQLite trigger {definition.name!r} has an unexpected definition"
+        )
+
+
+def _normalized_sqlite_ddl(sql: str) -> str:
+    return " ".join(sql.rstrip(";").split()).casefold()
+
+
 MIGRATIONS = (
     Migration(1, "initial_runtime_schema", _create_initial_schema),
     Migration(2, "market_reveal_purpose", _add_market_reveal_purpose),
@@ -1569,6 +1786,11 @@ MIGRATIONS = (
         13,
         "canonical_operation_projections",
         _add_canonical_operation_projections,
+    ),
+    Migration(
+        14,
+        "append_only_provider_attempt_journal",
+        _add_append_only_provider_attempt_journal,
     ),
 )
 

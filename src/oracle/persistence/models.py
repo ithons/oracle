@@ -419,6 +419,217 @@ class LLMCallRow(Base):
     metadata_json: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
 
 
+class ProviderAttemptRow(Base):
+    __tablename__ = "provider_attempts"
+    __table_args__ = (
+        CheckConstraint(
+            "schema_version = 'oracle.provider-attempt.start.v1'",
+            name="ck_provider_attempt_schema_version",
+        ),
+        CheckConstraint(
+            "provider IN ('vertex', 'firecrawl')",
+            name="ck_provider_attempt_provider",
+        ),
+        CheckConstraint(
+            "provider_operation IN ('generate_content', 'search', 'scrape')",
+            name="ck_provider_attempt_operation",
+        ),
+        CheckConstraint(
+            "authorized_request_limit > 0",
+            name="ck_provider_attempt_authorized_requests",
+        ),
+        CheckConstraint(
+            "length(idempotency_key_hash) = 64 AND length(start_hash) = 64 "
+            "AND length(authorization_scope_hash) = 64 "
+            "AND attempt_id = 'pat_' || substr(idempotency_key_hash, 1, 40)",
+            name="ck_provider_attempt_hash_lengths",
+        ),
+        CheckConstraint(
+            "authorized_firecrawl_credit_estimate IS NULL OR "
+            "authorized_firecrawl_credit_estimate >= 0",
+            name="ck_provider_attempt_credit_estimate",
+        ),
+        CheckConstraint(
+            "authorized_firecrawl_credit_limit IS NULL OR "
+            "authorized_firecrawl_credit_limit >= 0",
+            name="ck_provider_attempt_credit_limit",
+        ),
+        CheckConstraint(
+            "authorized_at <= started_at AND started_at <= recorded_at",
+            name="ck_provider_attempt_timestamp_order",
+        ),
+        CheckConstraint(
+            "(provider = 'vertex' AND provider_operation = 'generate_content' "
+            "AND model = 'gemini-3.6-flash' "
+            "AND authorized_firecrawl_credit_estimate IS NULL "
+            "AND authorized_firecrawl_credit_limit IS NULL) OR "
+            "(provider = 'firecrawl' AND model IS NULL "
+            "AND authorized_request_limit = 1 AND ("
+            "(provider_operation = 'search' "
+            "AND authorized_firecrawl_credit_estimate = 2 "
+            "AND authorized_firecrawl_credit_limit = 2) OR "
+            "(provider_operation = 'scrape' "
+            "AND authorized_firecrawl_credit_estimate = 1 "
+            "AND authorized_firecrawl_credit_limit = 1)))",
+            name="ck_provider_attempt_provider_shape",
+        ),
+        UniqueConstraint(
+            "attempt_id",
+            "start_hash",
+            "authorization_scope_hash",
+            name="uq_provider_attempt_terminal_binding",
+        ),
+        Index("ix_provider_attempts_owner_started", "owner_operation_id", "started_at"),
+        Index("ix_provider_attempts_run_started", "run_id", "started_at"),
+        Index("ix_provider_attempts_provider_started", "provider", "started_at"),
+    )
+
+    attempt_id: Mapped[str] = mapped_column(String(44), primary_key=True)
+    idempotency_key_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    start_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    schema_version: Mapped[str] = mapped_column(String(64))
+    owner_operation_id: Mapped[str] = mapped_column(
+        ForeignKey("operations.id"),
+        index=True,
+    )
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("forecast_runs.id"),
+        index=True,
+    )
+    provider: Mapped[str] = mapped_column(String(32), index=True)
+    model: Mapped[str | None] = mapped_column(String(256))
+    provider_operation: Mapped[str] = mapped_column(String(64), index=True)
+    authorization_scope_hash: Mapped[str] = mapped_column(String(64), index=True)
+    authorized_request_limit: Mapped[int] = mapped_column(Integer)
+    authorized_firecrawl_credit_estimate: Mapped[int | None] = mapped_column(Integer)
+    authorized_firecrawl_credit_limit: Mapped[int | None] = mapped_column(Integer)
+    authorized_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    recorded_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    metadata_json: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
+
+
+class ProviderAttemptReceiptRow(Base):
+    __tablename__ = "provider_attempt_receipts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("attempt_id", "start_hash", "authorization_scope_hash"),
+            (
+                "provider_attempts.attempt_id",
+                "provider_attempts.start_hash",
+                "provider_attempts.authorization_scope_hash",
+            ),
+            name="fk_provider_receipt_start_binding",
+        ),
+        CheckConstraint(
+            "schema_version = 'oracle.provider-attempt.terminal.v1'",
+            name="ck_provider_receipt_schema_version",
+        ),
+        CheckConstraint(
+            "length(receipt_hash) = 64 AND length(start_hash) = 64 "
+            "AND length(authorization_scope_hash) = 64",
+            name="ck_provider_receipt_hash_lengths",
+        ),
+        CheckConstraint(
+            "terminal_status IN ('succeeded', 'error', 'cancelled', 'crashed')",
+            name="ck_provider_receipt_terminal_status",
+        ),
+        CheckConstraint(
+            "terminal_error_code IS NULL OR terminal_error_code IN "
+            "('authentication', 'authorization', 'rate_limit', 'http', 'transport', "
+            "'invalid_response', 'cost_ceiling', 'internal', 'worker_crash', 'unknown')",
+            name="ck_provider_receipt_terminal_error_code",
+        ),
+        CheckConstraint(
+            "usage_status IN ('exact', 'estimated', 'incomplete')",
+            name="ck_provider_receipt_usage_status",
+        ),
+        CheckConstraint(
+            "observed_request_count_min >= 0 AND "
+            "(observed_request_count_max IS NULL OR "
+            "observed_request_count_max >= observed_request_count_min)",
+            name="ck_provider_receipt_request_range",
+        ),
+        CheckConstraint(
+            "firecrawl_unresolved_credits_min IS NULL OR "
+            "firecrawl_unresolved_credits_max IS NULL OR "
+            "firecrawl_unresolved_credits_max >= firecrawl_unresolved_credits_min",
+            name="ck_provider_receipt_credit_range",
+        ),
+        CheckConstraint(
+            "coalesce(gemini_prompt_tokens, 0) >= 0 "
+            "AND coalesce(gemini_thought_tokens, 0) >= 0 "
+            "AND coalesce(gemini_output_tokens, 0) >= 0 "
+            "AND coalesce(gemini_total_tokens, 0) >= 0 "
+            "AND coalesce(gemini_cache_tokens, 0) >= 0 "
+            "AND coalesce(gemini_tool_tokens, 0) >= 0 "
+            "AND coalesce(firecrawl_reported_credits, 0) >= 0 "
+            "AND coalesce(firecrawl_estimated_credits, 0) >= 0 "
+            "AND coalesce(firecrawl_unresolved_credits_min, 0) >= 0 "
+            "AND coalesce(firecrawl_unresolved_credits_max, 0) >= 0",
+            name="ck_provider_receipt_usage_nonnegative",
+        ),
+        CheckConstraint(
+            "observed_request_count_max != 0 OR ("
+            "coalesce(gemini_prompt_tokens, 0) = 0 "
+            "AND coalesce(gemini_thought_tokens, 0) = 0 "
+            "AND coalesce(gemini_output_tokens, 0) = 0 "
+            "AND coalesce(gemini_total_tokens, 0) = 0 "
+            "AND coalesce(gemini_cache_tokens, 0) = 0 "
+            "AND coalesce(gemini_tool_tokens, 0) = 0 "
+            "AND coalesce(firecrawl_reported_credits, 0) = 0 "
+            "AND coalesce(firecrawl_estimated_credits, 0) = 0 "
+            "AND coalesce(firecrawl_unresolved_credits_min, 0) = 0 "
+            "AND coalesce(firecrawl_unresolved_credits_max, 0) = 0)",
+            name="ck_provider_receipt_zero_request_usage",
+        ),
+        CheckConstraint(
+            "finished_at <= recorded_at",
+            name="ck_provider_receipt_timestamp_order",
+        ),
+        CheckConstraint(
+            "((terminal_status IN ('error', 'crashed')) "
+            "AND terminal_error_code IS NOT NULL) OR "
+            "((terminal_status IN ('succeeded', 'cancelled')) "
+            "AND terminal_error_code IS NULL)",
+            name="ck_provider_receipt_terminal_error",
+        ),
+        CheckConstraint(
+            "terminal_status != 'crashed' OR usage_status = 'incomplete'",
+            name="ck_provider_receipt_crash_incomplete",
+        ),
+        Index("ix_provider_receipts_finished", "finished_at"),
+        Index("ix_provider_receipts_terminal_status", "terminal_status"),
+    )
+
+    attempt_id: Mapped[str] = mapped_column(String(44), primary_key=True)
+    receipt_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    schema_version: Mapped[str] = mapped_column(String(64))
+    start_hash: Mapped[str] = mapped_column(String(64))
+    authorization_scope_hash: Mapped[str] = mapped_column(String(64))
+    terminal_status: Mapped[str] = mapped_column(String(32), index=True)
+    usage_status: Mapped[str] = mapped_column(String(32), index=True)
+    observed_request_count_min: Mapped[int] = mapped_column(Integer)
+    observed_request_count_max: Mapped[int | None] = mapped_column(Integer)
+
+    gemini_prompt_tokens: Mapped[int | None] = mapped_column(Integer)
+    gemini_thought_tokens: Mapped[int | None] = mapped_column(Integer)
+    gemini_output_tokens: Mapped[int | None] = mapped_column(Integer)
+    gemini_total_tokens: Mapped[int | None] = mapped_column(Integer)
+    gemini_cache_tokens: Mapped[int | None] = mapped_column(Integer)
+    gemini_tool_tokens: Mapped[int | None] = mapped_column(Integer)
+
+    firecrawl_reported_credits: Mapped[int | None] = mapped_column(Integer)
+    firecrawl_estimated_credits: Mapped[int | None] = mapped_column(Integer)
+    firecrawl_unresolved_credits_min: Mapped[int | None] = mapped_column(Integer)
+    firecrawl_unresolved_credits_max: Mapped[int | None] = mapped_column(Integer)
+
+    finished_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    recorded_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    terminal_error_code: Mapped[str | None] = mapped_column(String(32))
+    metadata_json: Mapped[dict[str, object]] = mapped_column(JSON, default=dict)
+
+
 class AggregationRow(Base):
     __tablename__ = "aggregations"
 
