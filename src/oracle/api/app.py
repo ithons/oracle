@@ -285,6 +285,7 @@ def create_app(
             operation = require_manager().submit_forecast(
                 market=request.market,
                 idempotency_key=request.idempotency_key,
+                confirm_live_cost=request.confirm_live_cost,
             )
         except MarketIdentifierError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

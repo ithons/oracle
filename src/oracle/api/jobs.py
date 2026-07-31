@@ -30,6 +30,10 @@ from oracle.services.forecasting import (
     ForecastResponse,
     ForecastService,
 )
+from oracle.services.preflight import (
+    FIRECRAWL_CREDIT_CEILING,
+    LIVE_COST_CONFIRMATION_TEXT,
+)
 from oracle.services.readiness import ForecastModeError
 
 logger = logging.getLogger(__name__)
@@ -108,14 +112,20 @@ class ForecastOperationManager:
         *,
         market: str,
         idempotency_key: str,
+        confirm_live_cost: bool,
     ) -> OperationRecord:
         if self._stopping:
             raise OperationManagerClosedError("Oracle is shutting down and cannot start work.")
+        if not confirm_live_cost:
+            raise OperationStateError("forecast submission requires live cost confirmation")
         identifier = parse_market_identifier(market)
         request: dict[str, JsonValue] = {
             "market": identifier.ticker,
             "model": "gemini-3.6-flash",
             "thinking_level": "high",
+            "firecrawl_credit_ceiling": FIRECRAWL_CREDIT_CEILING,
+            "live_cost_confirmation": LIVE_COST_CONFIRMATION_TEXT,
+            "live_cost_confirmed": True,
         }
         with session_scope(self._session_factory) as session:
             repository = OperationRepository(session)

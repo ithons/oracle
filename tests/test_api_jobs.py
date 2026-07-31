@@ -40,13 +40,21 @@ def test_manager_submission_is_idempotent_and_rejects_competing_work() -> None:
     factory = _sqlite_memory_factory()
     manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
 
+    with pytest.raises(OperationStateError, match="live cost confirmation"):
+        manager.submit_forecast(
+            market=_MARKET,
+            idempotency_key="forecast-unconfirmed",
+            confirm_live_cost=False,
+        )
     submitted = manager.submit_forecast(
         market=_MARKET,
         idempotency_key="forecast-request-one",
+        confirm_live_cost=True,
     )
     repeated = manager.submit_forecast(
         market=_MARKET,
         idempotency_key="forecast-request-one",
+        confirm_live_cost=True,
     )
 
     assert repeated.operation_id == submitted.operation_id
@@ -54,16 +62,24 @@ def test_manager_submission_is_idempotent_and_rejects_competing_work() -> None:
         "market": _MARKET,
         "model": "gemini-3.6-flash",
         "thinking_level": "high",
+        "firecrawl_credit_ceiling": 14,
+        "live_cost_confirmation": (
+            "This run calls live Gemini and may use up to 14 Firecrawl credits "
+            "before cache hits."
+        ),
+        "live_cost_confirmed": True,
     }
     with pytest.raises(OperationStateError, match="different operation"):
         manager.submit_forecast(
             market="KXOTHER-26DEC31-T1",
             idempotency_key="forecast-request-one",
+            confirm_live_cost=True,
         )
     with pytest.raises(OperationBusyError, match="already running work"):
         manager.submit_forecast(
             market="KXOTHER-26DEC31-T1",
             idempotency_key="forecast-request-two",
+            confirm_live_cost=True,
         )
 
     with session_scope(factory) as session:
@@ -254,6 +270,7 @@ async def test_worker_recovers_an_unhandled_operation_failure(
     submitted = manager.submit_forecast(
         market=_MARKET,
         idempotency_key="worker-recovery-key",
+        confirm_live_cost=True,
     )
     recovered = None
     for _ in range(100):
