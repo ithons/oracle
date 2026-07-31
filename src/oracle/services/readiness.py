@@ -79,7 +79,7 @@ def validate_real_forecast_mode(
         f"{'; '.join(blockers)}. "
         "For Vertex, set GOOGLE_VERTEX_PROJECT or llm.vertex_project. "
         "GOOGLE_CLOUD_PROJECT is also accepted as a fallback. Disable "
-        "tools.bootstrap_enabled, configure web_search or an MCP search profile, "
+        "tools.bootstrap_enabled, set FIRECRAWL_API_KEY, "
         "or pass --smoke-test for plumbing output only."
     )
 
@@ -157,7 +157,7 @@ def _has_live_research_tool(settings: Settings) -> bool:
         registry = ToolRegistry.from_toml(settings.tools.registry_path)
         specs = registry.allowed_for_phase(ForecastPhase.BLIND)
         tool_ids = {tool.spec.tool_id for tool in build_research_tools(settings, specs)}
-        return bool(tool_ids & {"web_search", "mcp_web_search"})
+        return "web_search" in tool_ids
     except (OSError, ValueError):
         return False
 
@@ -175,12 +175,12 @@ def _tool_checks(settings: Settings) -> tuple[ReadinessCheck, ...]:
         )
     tool_ids = tuple(sorted(tool.spec.tool_id for tool in tools))
     checks = [ReadinessCheck("research tools", "ok", ", ".join(tool_ids))]
-    if not {"web_search", "mcp_web_search"} & set(tool_ids):
+    if "web_search" not in tool_ids:
         checks.append(
             ReadinessCheck(
                 "web search",
                 "fail",
-                "generic search is unavailable; configure web_search or an MCP search profile",
+                "Firecrawl search is unavailable; set FIRECRAWL_API_KEY",
             )
         )
     return tuple(checks)

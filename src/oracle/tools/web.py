@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import json
-import re
-from html.parser import HTMLParser
+import ipaddress
 from types import TracebackType
 from urllib.parse import urlparse
 
@@ -10,80 +8,207 @@ import httpx
 
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
+from oracle.market.quarantine import PriceLeakageError, assert_price_blind
 from oracle.research.source_cache import SourceDocument
 from oracle.tools.registry import ToolSpec
 from oracle.tools.schemas import ToolRequest, ToolResultPayload
+
+FIRECRAWL_SEARCH_ENDPOINT = "https://api.firecrawl.dev/v2/search"
+FIRECRAWL_SCRAPE_ENDPOINT = "https://api.firecrawl.dev/v2/scrape"
+FIRECRAWL_DEFAULT_SEARCH_RESULTS = 5
+FIRECRAWL_MAX_SEARCH_RESULTS = 10
+FIRECRAWL_SEARCH_CREDIT_ESTIMATE = 2
+FIRECRAWL_SCRAPE_CREDIT_ESTIMATE = 1
+
+_FIRECRAWL_SERVER_TIMEOUT_MS = 15_000
+_FIRECRAWL_SCRAPE_MAX_AGE_MS = 86_400_000
+_MAX_SCRAPE_CHARACTERS = 20_000
+_PREDICTION_MARKET_DOMAINS = (
+    "kalshi.com",
+    "manifold.markets",
+    "polymarket.com",
+    "predictit.org",
+)
 
 
 class WebToolError(ValueError):
     pass
 
 
-class WebFetchTool:
+class FirecrawlSearchTool:
     def __init__(
         self,
         spec: ToolSpec,
         *,
+        api_key: str,
+        endpoint: str = FIRECRAWL_SEARCH_ENDPOINT,
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 20.0,
     ) -> None:
         self.spec = spec
+        self._api_key = _required_api_key(api_key)
+        self._endpoint = endpoint
         self._client = client
         self._timeout_seconds = timeout_seconds
 
     async def run(self, request: ToolRequest) -> ToolResultPayload:
-        url = _request_url(request)
+        query = _search_query(request.query)
+        limit = _search_result_limit(request.parameters.get("max_results"))
+        body: dict[str, JsonValue] = {
+            "query": query,
+            "limit": limit,
+            "sources": ["web"],
+            "country": "US",
+            "highlights": True,
+            "ignoreInvalidURLs": True,
+            "excludeDomains": list(_PREDICTION_MARKET_DOMAINS),
+            "timeout": _FIRECRAWL_SERVER_TIMEOUT_MS,
+        }
         async with _client_context(self._client, timeout_seconds=self._timeout_seconds) as client:
-            response = await client.get(url, follow_redirects=True)
-        response.raise_for_status()
-        document = _document_from_response(response)
+            response = await client.post(
+                self._endpoint,
+                json=body,
+                headers=_authorization_headers(self._api_key),
+            )
+        payload = _firecrawl_payload(response, operation="search")
+        data = _required_object(payload.get("data"), "Firecrawl search data")
+        raw_results = data.get("web")
+        if not isinstance(raw_results, list):
+            raise WebToolError("Firecrawl search data.web must be a list")
+        search_id = _required_text(payload.get("id"), "Firecrawl search id")
+        credits_used = _required_nonnegative_int(
+            payload.get("creditsUsed"),
+            "Firecrawl search creditsUsed",
+        )
+
+        documents: list[SourceDocument] = []
+        discarded_count = 0
+        price_rejected_count = 0
+        blocked_domain_count = 0
+        for rank, raw_result in enumerate(raw_results[:limit], start=1):
+            document, reason = _search_document(raw_result, rank=rank, search_id=search_id)
+            if document is not None:
+                documents.append(document)
+            elif reason == "price_quarantine":
+                price_rejected_count += 1
+            elif reason == "prediction_market_domain":
+                blocked_domain_count += 1
+            else:
+                discarded_count += 1
+        if not documents:
+            raise WebToolError(
+                "Firecrawl search returned no usable price-blind web results"
+            )
+
+        warning, warning_redacted = _safe_provider_warning(payload.get("warning"))
+        fetched_at = utc_now().isoformat()
         return ToolResultPayload(
-            documents=(document,),
+            documents=tuple(documents),
             raw_output={
-                "url": str(response.url),
+                "provider": "firecrawl",
+                "operation": "search",
+                "endpoint": self._endpoint,
                 "status_code": response.status_code,
-                "content_type": response.headers.get("content-type"),
-                "fetched_at": utc_now().isoformat(),
+                "search_id": search_id,
+                "credits_used": credits_used,
+                "estimated_credits": FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
+                "returned_result_count": len(raw_results),
+                "usable_result_count": len(documents),
+                "discarded_result_count": discarded_count,
+                "price_rejected_result_count": price_rejected_count,
+                "blocked_domain_result_count": blocked_domain_count,
+                "warning": warning,
+                "warning_redacted": warning_redacted,
+                "fetched_at": fetched_at,
             },
         )
 
 
-class JsonWebSearchTool:
+class FirecrawlScrapeTool:
     def __init__(
         self,
         spec: ToolSpec,
         *,
-        endpoint: str,
-        api_key: str | None = None,
+        api_key: str,
+        endpoint: str = FIRECRAWL_SCRAPE_ENDPOINT,
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 20.0,
     ) -> None:
         self.spec = spec
+        self._api_key = _required_api_key(api_key)
         self._endpoint = endpoint
-        self._api_key = api_key
         self._client = client
         self._timeout_seconds = timeout_seconds
 
     async def run(self, request: ToolRequest) -> ToolResultPayload:
-        max_results = _int_parameter(request.parameters.get("max_results"), default=5)
-        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+        source_url = _targeted_scrape_url(request)
+        body: dict[str, JsonValue] = {
+            "url": source_url,
+            "formats": ["markdown"],
+            "onlyMainContent": True,
+            "maxAge": _FIRECRAWL_SCRAPE_MAX_AGE_MS,
+            "timeout": _FIRECRAWL_SERVER_TIMEOUT_MS,
+            "removeBase64Images": True,
+            "blockAds": True,
+            "proxy": "basic",
+            "storeInCache": True,
+        }
         async with _client_context(self._client, timeout_seconds=self._timeout_seconds) as client:
-            response = await client.get(
+            response = await client.post(
                 self._endpoint,
-                params={"q": request.query, "max_results": max_results},
-                headers=headers,
-                follow_redirects=True,
+                json=body,
+                headers=_authorization_headers(self._api_key),
             )
-        response.raise_for_status()
-        payload = response.json()
-        documents = _documents_from_search_payload(payload, max_results=max_results)
+        payload = _firecrawl_payload(response, operation="scrape")
+        data = _required_object(payload.get("data"), "Firecrawl scrape data")
+        markdown = _required_text(data.get("markdown"), "Firecrawl scrape markdown")
+        metadata = _optional_object(data.get("metadata"))
+        final_url = _scrape_final_url(metadata, fallback=source_url)
+        truncated = len(markdown) > _MAX_SCRAPE_CHARACTERS
+        content = markdown[:_MAX_SCRAPE_CHARACTERS]
+        warning, warning_redacted = _safe_provider_warning(data.get("warning"))
+        document_metadata = _scrape_metadata(
+            metadata,
+            source_url=source_url,
+            final_url=final_url,
+            truncated=truncated,
+            warning=warning,
+            warning_redacted=warning_redacted,
+        )
+        fetched_at = utc_now()
+        document = SourceDocument(
+            uri=final_url,
+            title=_first_text(metadata, ("title",)),
+            publisher=_hostname(final_url),
+            content=content,
+            content_type="text/markdown",
+            fetched_at=fetched_at,
+            credibility=0.5,
+            metadata=document_metadata,
+        )
+        try:
+            assert_price_blind(document)
+        except PriceLeakageError as exc:
+            raise WebToolError(
+                "Firecrawl scrape content was rejected by the blind price quarantine"
+            ) from exc
+
+        estimated_credits = _scrape_credit_estimate(metadata)
         return ToolResultPayload(
-            documents=documents,
+            documents=(document,),
             raw_output={
+                "provider": "firecrawl",
+                "operation": "scrape",
                 "endpoint": self._endpoint,
                 "status_code": response.status_code,
-                "result_count": len(documents),
-                "fetched_at": utc_now().isoformat(),
+                "source_url": source_url,
+                "final_url": final_url,
+                "estimated_credits": estimated_credits,
+                "credit_cost_kind": "estimate",
+                "warning": warning,
+                "warning_redacted": warning_redacted,
+                "truncated": truncated,
+                "fetched_at": fetched_at.isoformat(),
             },
         )
 
@@ -118,163 +243,303 @@ def _client_context(
     return _ManagedAsyncClient(client, timeout_seconds=timeout_seconds)
 
 
-def _request_url(request: ToolRequest) -> str:
-    explicit_url = request.parameters.get("url")
-    if isinstance(explicit_url, str):
-        return _validate_http_url(explicit_url)
-    match = re.search(r"https?://\S+", request.query)
-    if match is None:
-        raise WebToolError("web_fetch requires a URL in request parameters or query")
-    return _validate_http_url(match.group(0).rstrip(".,);]"))
+def _authorization_headers(api_key: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
 
 
-def _validate_http_url(value: str) -> str:
-    parsed = urlparse(value.strip())
+def _required_api_key(value: str) -> str:
+    key = value.strip()
+    if not key:
+        raise WebToolError("Firecrawl API key must not be empty")
+    return key
+
+
+def _search_query(value: str) -> str:
+    query = value.strip()
+    if not query:
+        raise WebToolError("Firecrawl search query must not be empty")
+    if len(query) > 500:
+        raise WebToolError("Firecrawl search query must not exceed 500 characters")
+    return query
+
+
+def _search_result_limit(value: JsonValue) -> int:
+    if value is None:
+        return FIRECRAWL_DEFAULT_SEARCH_RESULTS
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise WebToolError("Firecrawl max_results must be an integer")
+    if not 1 <= value <= FIRECRAWL_MAX_SEARCH_RESULTS:
+        raise WebToolError(
+            f"Firecrawl max_results must be between 1 and {FIRECRAWL_MAX_SEARCH_RESULTS}"
+        )
+    return value
+
+
+def _targeted_scrape_url(request: ToolRequest) -> str:
+    value = request.parameters.get("url")
+    if not isinstance(value, str):
+        raise WebToolError("Firecrawl scrape requires an explicit URL parameter")
+    return _validate_scrape_url(value)
+
+
+def _validate_scrape_url(value: str) -> str:
+    url = _validate_public_http_url(value)
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if _is_prediction_market_host(host):
+        raise WebToolError("Firecrawl scrape refuses prediction-market domains")
+    if parsed.path.lower().endswith(".pdf"):
+        raise WebToolError("Firecrawl scrape refuses automatic PDF retrieval")
+    return url
+
+
+def _firecrawl_payload(
+    response: httpx.Response,
+    *,
+    operation: str,
+) -> dict[object, object]:
+    try:
+        payload: object = response.json()
+    except ValueError as exc:
+        raise WebToolError(
+            f"Firecrawl {operation} returned invalid JSON with HTTP {response.status_code}"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise WebToolError(f"Firecrawl {operation} response must be a JSON object")
+    if response.is_error:
+        suffix = _safe_provider_error_suffix(payload)
+        raise WebToolError(
+            f"Firecrawl {operation} failed with HTTP {response.status_code}{suffix}"
+        )
+    if payload.get("success") is not True:
+        suffix = _safe_provider_error_suffix(payload)
+        raise WebToolError(f"Firecrawl {operation} response reported failure{suffix}")
+    return payload
+
+
+def _safe_provider_error_suffix(payload: dict[object, object]) -> str:
+    parts: list[str] = []
+    for key in ("code", "error"):
+        text = _safe_provider_text(payload.get(key))
+        if text is not None:
+            parts.append(text)
+    return f": {'; '.join(parts)}" if parts else ""
+
+
+def _safe_provider_warning(value: object) -> tuple[str | None, bool]:
+    text = _safe_provider_text(value)
+    if text is None:
+        return None, False
+    try:
+        assert_price_blind(text)
+    except PriceLeakageError:
+        return None, True
+    return text, False
+
+
+def _safe_provider_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())[:240]
+    if not text:
+        return None
+    try:
+        assert_price_blind(text)
+    except PriceLeakageError:
+        return None
+    return text
+
+
+def _search_document(
+    raw_result: object,
+    *,
+    rank: int,
+    search_id: str,
+) -> tuple[SourceDocument | None, str | None]:
+    if not isinstance(raw_result, dict):
+        return None, "malformed"
+    url_value = raw_result.get("url")
+    if not isinstance(url_value, str):
+        return None, "missing_url"
+    try:
+        url = _validate_public_http_url(url_value)
+    except WebToolError:
+        return None, "invalid_url"
+    host = _hostname(url)
+    if _is_prediction_market_host(host):
+        return None, "prediction_market_domain"
+    provider_metadata = _optional_object(raw_result.get("metadata"))
+    description = _first_text(raw_result, ("description",)) or _first_text(
+        provider_metadata,
+        ("description",),
+    )
+    if description is None:
+        return None, "missing_content"
+    metadata: dict[str, JsonValue] = {
+        "fetched_by": "firecrawl_search",
+        "provider": "firecrawl",
+        "retrieval_kind": "search_excerpt",
+        "search_id": search_id,
+        "rank": rank,
+    }
+    _copy_text(metadata, "category", raw_result.get("category"))
+    _copy_int(metadata, "provider_position", raw_result.get("position"))
+    _copy_int(metadata, "provider_status_code", provider_metadata.get("statusCode"))
+    document = SourceDocument(
+        uri=url,
+        title=_first_text(raw_result, ("title",))
+        or _first_text(provider_metadata, ("title",)),
+        publisher=host,
+        content=description,
+        content_type="text/plain",
+        credibility=0.5,
+        metadata=metadata,
+    )
+    try:
+        assert_price_blind(document)
+    except PriceLeakageError:
+        return None, "price_quarantine"
+    return document, None
+
+
+def _scrape_final_url(metadata: dict[object, object], *, fallback: str) -> str:
+    for key in ("url", "sourceURL"):
+        value = metadata.get(key)
+        if not isinstance(value, str):
+            continue
+        return _validate_scrape_url(value)
+    return fallback
+
+
+def _scrape_metadata(
+    provider_metadata: dict[object, object],
+    *,
+    source_url: str,
+    final_url: str,
+    truncated: bool,
+    warning: str | None,
+    warning_redacted: bool,
+) -> dict[str, JsonValue]:
+    metadata: dict[str, JsonValue] = {
+        "fetched_by": "firecrawl_scrape",
+        "provider": "firecrawl",
+        "retrieval_kind": "page_content",
+        "source_url": source_url,
+        "final_url": final_url,
+        "truncated": truncated,
+        "warning": warning,
+        "warning_redacted": warning_redacted,
+    }
+    _copy_text(metadata, "language", provider_metadata.get("language"))
+    _copy_text(metadata, "provider_content_type", provider_metadata.get("contentType"))
+    _copy_int(metadata, "provider_status_code", provider_metadata.get("statusCode"))
+    _copy_int(metadata, "provider_num_pages", provider_metadata.get("numPages"))
+    _copy_int(metadata, "provider_total_pages", provider_metadata.get("totalPages"))
+    return metadata
+
+
+def _scrape_credit_estimate(metadata: dict[object, object]) -> int:
+    pages = _optional_nonnegative_int(metadata.get("numPages"))
+    if pages is None or pages < 1:
+        return FIRECRAWL_SCRAPE_CREDIT_ESTIMATE
+    return pages
+
+
+def _validate_public_http_url(value: str) -> str:
+    url = value.strip()
+    parsed = urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise WebToolError(f"unsupported web URL: {value}")
-    return value.strip()
+        raise WebToolError("Firecrawl source URL must use HTTP or HTTPS")
+    if parsed.username is not None or parsed.password is not None:
+        raise WebToolError("Firecrawl source URL must not contain credentials")
+    host = parsed.hostname
+    if host is None:
+        raise WebToolError("Firecrawl source URL must contain a hostname")
+    normalized_host = host.lower().rstrip(".")
+    if normalized_host == "localhost" or normalized_host.endswith((".localhost", ".local")):
+        raise WebToolError("Firecrawl source URL must be publicly routable")
+    try:
+        address = ipaddress.ip_address(normalized_host)
+    except ValueError:
+        address = None
+    if address is not None and not address.is_global:
+        raise WebToolError("Firecrawl source URL must be publicly routable")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise WebToolError("Firecrawl source URL contains an invalid port") from exc
+    if port not in {None, 80, 443}:
+        raise WebToolError("Firecrawl source URL must use a standard web port")
+    return url
 
 
-def _document_from_response(response: httpx.Response) -> SourceDocument:
-    content_type = response.headers.get("content-type", "application/octet-stream").split(";")[0]
-    publisher = response.url.host
-    if "html" in content_type:
-        parsed = _html_to_text(response.text)
-        content = parsed.text
-        title = parsed.title
-    elif "json" in content_type:
-        content = json.dumps(response.json(), sort_keys=True)
-        title = str(response.url)
-    else:
-        content = response.text
-        title = str(response.url)
-    return SourceDocument(
-        uri=str(response.url),
-        title=title,
-        publisher=publisher,
-        content=content,
-        content_type=content_type,
-        credibility=0.65,
-        metadata={
-            "http_status": response.status_code,
-            "fetched_by": "web_fetch",
-        },
+def _hostname(url: str) -> str:
+    return (urlparse(url).hostname or "").lower().rstrip(".")
+
+
+def _is_prediction_market_host(host: str) -> bool:
+    normalized = host.lower().rstrip(".")
+    return any(
+        normalized == domain or normalized.endswith(f".{domain}")
+        for domain in _PREDICTION_MARKET_DOMAINS
     )
 
 
-def _documents_from_search_payload(
-    payload: object,
-    *,
-    max_results: int,
-) -> tuple[SourceDocument, ...]:
-    if not isinstance(payload, dict):
-        raise WebToolError("web_search response must be a JSON object")
-    raw_results = payload.get("results")
-    if not isinstance(raw_results, list):
-        raise WebToolError("web_search response must contain a results list")
-    documents: list[SourceDocument] = []
-    for raw_result in raw_results[:max_results]:
-        if not isinstance(raw_result, dict):
-            continue
-        uri = _first_str(raw_result, ("url", "link", "uri"))
-        if uri is None:
-            continue
-        documents.append(
-            SourceDocument(
-                uri=_validate_http_url(uri),
-                title=_first_str(raw_result, ("title", "name")),
-                publisher=_first_str(raw_result, ("publisher", "source")),
-                content=_first_str(raw_result, ("content", "snippet", "description")) or "",
-                content_type="text/plain",
-                credibility=0.6,
-                metadata={
-                    "fetched_by": "web_search",
-                    "rank": len(documents) + 1,
-                    "raw_result": _json_object(raw_result),
-                },
-            )
-        )
-    return tuple(documents)
+def _required_object(value: object, name: str) -> dict[object, object]:
+    if not isinstance(value, dict):
+        raise WebToolError(f"{name} must be an object")
+    return value
 
 
-def _first_str(payload: dict[object, object], keys: tuple[str, ...]) -> str | None:
+def _optional_object(value: object) -> dict[object, object]:
+    return value if isinstance(value, dict) else {}
+
+
+def _required_text(value: object, name: str) -> str:
+    text = _optional_text(value)
+    if text is None:
+        raise WebToolError(f"{name} must be a nonempty string")
+    return text
+
+
+def _optional_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
+def _first_text(payload: dict[object, object], keys: tuple[str, ...]) -> str | None:
     for key in keys:
-        value = payload.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
+        text = _optional_text(payload.get(key))
+        if text is not None:
+            return text
     return None
 
 
-def _json_object(payload: dict[object, object]) -> dict[str, JsonValue]:
-    return {str(key): _json_value(value) for key, value in payload.items()}
+def _required_nonnegative_int(value: object, name: str) -> int:
+    parsed = _optional_nonnegative_int(value)
+    if parsed is None:
+        raise WebToolError(f"{name} must be a nonnegative integer")
+    return parsed
 
 
-def _json_value(value: object) -> JsonValue:
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
-    if isinstance(value, list):
-        return [_json_value(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _json_value(item) for key, item in value.items()}
-    return str(value)
+def _optional_nonnegative_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
 
 
-def _int_parameter(value: JsonValue, *, default: int) -> int:
-    if value is None:
-        return default
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    if isinstance(value, str):
-        return int(value)
-    raise WebToolError(f"expected integer parameter, got {type(value).__name__}")
+def _copy_text(target: dict[str, JsonValue], key: str, value: object) -> None:
+    text = _safe_provider_text(value)
+    if text is not None:
+        target[key] = text
 
 
-class _ParsedHtml:
-    def __init__(self) -> None:
-        self.title: str | None = None
-        self.text = ""
-
-
-class _HtmlTextParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self._parts: list[str] = []
-        self._title_parts: list[str] = []
-        self._ignored_depth = 0
-        self._in_title = False
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        del attrs
-        if tag in {"script", "style", "noscript"}:
-            self._ignored_depth += 1
-        if tag == "title":
-            self._in_title = True
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag in {"script", "style", "noscript"} and self._ignored_depth:
-            self._ignored_depth -= 1
-        if tag == "title":
-            self._in_title = False
-
-    def handle_data(self, data: str) -> None:
-        stripped = " ".join(data.split())
-        if not stripped:
-            return
-        if self._in_title:
-            self._title_parts.append(stripped)
-        if self._ignored_depth == 0:
-            self._parts.append(stripped)
-
-    def parsed(self) -> _ParsedHtml:
-        parsed = _ParsedHtml()
-        parsed.title = " ".join(self._title_parts) or None
-        parsed.text = "\n".join(self._parts)
-        return parsed
-
-
-def _html_to_text(html: str) -> _ParsedHtml:
-    parser = _HtmlTextParser()
-    parser.feed(html)
-    return parser.parsed()
+def _copy_int(target: dict[str, JsonValue], key: str, value: object) -> None:
+    parsed = _optional_nonnegative_int(value)
+    if parsed is not None:
+        target[key] = parsed

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import httpx
@@ -33,7 +34,7 @@ from oracle.tools.executor import ToolExecutor
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolPermissionError, ToolRegistry, ToolSpec
 from oracle.tools.schemas import ToolRequest, ToolResultPayload
-from oracle.tools.web import JsonWebSearchTool, WebFetchTool
+from oracle.tools.web import FirecrawlScrapeTool, FirecrawlSearchTool, WebToolError
 
 
 def test_tool_registry_loads_config_and_enforces_visibility() -> None:
@@ -45,7 +46,10 @@ def test_tool_registry_loads_config_and_enforces_visibility() -> None:
     assert web_search.is_allowed(ForecastPhase.BLIND)
     assert not price_tool.is_allowed(ForecastPhase.BLIND)
     assert price_tool.is_allowed(ForecastPhase.MARKET_AWARE)
-    assert registry.allowed_for_domains(("web",), ForecastPhase.BLIND)[0].tool_id == "web_search"
+    assert [
+        spec.tool_id
+        for spec in registry.allowed_for_domains(("web",), ForecastPhase.BLIND)
+    ] == ["web_search"]
 
 
 async def test_tool_executor_caches_successful_results(tmp_path: Path) -> None:
@@ -363,10 +367,10 @@ async def test_research_gatherer_rejects_empty_live_research_without_bootstrap(
         await gatherer.gather_documents(plan)
 
 
-async def test_web_fetch_tool_fetches_and_normalizes_html() -> None:
+async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metadata() -> None:
     spec = ToolSpec(
         tool_id="web_fetch",
-        domain="general",
+        domain="retrieval",
         aliases=("fetch",),
         blind_allowed=True,
         market_visible_allowed=True,
@@ -374,20 +378,45 @@ async def test_web_fetch_tool_fetches_and_normalizes_html() -> None:
     )
 
     def handler(request: httpx.Request) -> httpx.Response:
-        assert str(request.url) == "https://example.test/report"
+        assert str(request.url) == "https://firecrawl.test/v2/scrape"
+        assert request.headers["authorization"] == "Bearer test-key"
+        assert json.loads(request.content) == {
+            "url": "https://example.test/report",
+            "formats": ["markdown"],
+            "onlyMainContent": True,
+            "maxAge": 86_400_000,
+            "timeout": 15_000,
+            "removeBase64Images": True,
+            "blockAds": True,
+            "proxy": "basic",
+            "storeInCache": True,
+        }
         return httpx.Response(
             200,
-            headers={"content-type": "text/html; charset=utf-8"},
-            text="""
-            <html>
-              <head><title>Official Report</title><script>ignored()</script></head>
-              <body><h1>Result</h1><p>Evidence text.</p></body>
-            </html>
-            """,
+            json={
+                "success": True,
+                "data": {
+                    "markdown": "# Result\n\nEvidence text.",
+                    "metadata": {
+                        "title": "Official Report",
+                        "url": "https://example.test/report",
+                        "statusCode": 200,
+                        "contentType": "text/html",
+                        "product": {"price": {"amount": 99}},
+                    },
+                    "warning": None,
+                },
+            },
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await WebFetchTool(spec, client=client).run(
+        tool = FirecrawlScrapeTool(
+            spec,
+            api_key="test-key",
+            endpoint="https://firecrawl.test/v2/scrape",
+            client=client,
+        )
+        result = await tool.run(
             ToolRequest(
                 request_id="fetch_1",
                 tool_id="web_fetch",
@@ -396,16 +425,27 @@ async def test_web_fetch_tool_fetches_and_normalizes_html() -> None:
                 parameters={"url": "https://example.test/report"},
             )
         )
+        with pytest.raises(WebToolError, match="explicit URL"):
+            await tool.run(
+                ToolRequest(
+                    request_id="fetch_2",
+                    tool_id="web_fetch",
+                    phase=ForecastPhase.BLIND,
+                    query="Fetch official report",
+                )
+            )
 
     document = result.documents[0]
     assert document.uri == "https://example.test/report"
     assert document.title == "Official Report"
     assert document.publisher == "example.test"
     assert "Result" in document.content
-    assert "ignored" not in document.content
+    assert document.metadata["retrieval_kind"] == "page_content"
+    assert "product" not in document.metadata
+    assert result.raw_output["estimated_credits"] == 1
 
 
-async def test_json_web_search_tool_maps_results_to_documents() -> None:
+async def test_firecrawl_search_tool_maps_price_blind_results_and_costs() -> None:
     spec = ToolSpec(
         tool_id="web_search",
         domain="general",
@@ -416,33 +456,63 @@ async def test_json_web_search_tool_maps_results_to_documents() -> None:
     )
 
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.params["q"] == "current evidence"
-        assert request.url.params["max_results"] == "1"
+        assert str(request.url) == "https://firecrawl.test/v2/search"
         assert request.headers["authorization"] == "Bearer test-key"
+        assert json.loads(request.content) == {
+            "query": "current evidence",
+            "limit": 4,
+            "sources": ["web"],
+            "country": "US",
+            "highlights": True,
+            "ignoreInvalidURLs": True,
+            "excludeDomains": [
+                "kalshi.com",
+                "manifold.markets",
+                "polymarket.com",
+                "predictit.org",
+            ],
+            "timeout": 15_000,
+        }
         return httpx.Response(
             200,
             json={
-                "results": [
-                    {
-                        "url": "https://example.test/source",
-                        "title": "Source",
-                        "snippet": "Evidence snippet.",
-                        "publisher": "Example",
-                    },
-                    {
-                        "url": "https://example.test/ignored",
-                        "title": "Ignored",
-                        "snippet": "Ignored snippet.",
-                    },
-                ]
+                "success": True,
+                "data": {
+                    "web": [
+                        {
+                            "url": "https://example.test/source",
+                            "title": "Source",
+                            "description": "Evidence snippet.",
+                            "position": 1,
+                            "metadata": {
+                                "statusCode": 200,
+                                "product": {"price": {"amount": 99}},
+                            },
+                        },
+                        {
+                            "url": "https://example.test/leak",
+                            "title": "Leaked quote",
+                            "description": "Kalshi market price is 63 cents.",
+                        },
+                        {
+                            "url": "https://polymarket.com/event/example",
+                            "title": "Blocked market",
+                            "description": "Market discussion.",
+                        },
+                        {"title": "Missing URL", "description": "No source."},
+                    ]
+                },
+                "warning": "One provider was unavailable.",
+                "id": "search-job-1",
+                "creditsUsed": 2,
             },
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        result = await JsonWebSearchTool(
+        result = await FirecrawlSearchTool(
             spec,
-            endpoint="https://search.test/api",
             api_key="test-key",
+            endpoint="https://firecrawl.test/v2/search",
             client=client,
         ).run(
             ToolRequest(
@@ -450,7 +520,7 @@ async def test_json_web_search_tool_maps_results_to_documents() -> None:
                 tool_id="web_search",
                 phase=ForecastPhase.BLIND,
                 query="current evidence",
-                parameters={"max_results": 1},
+                parameters={"max_results": 4},
             )
         )
 
@@ -458,6 +528,89 @@ async def test_json_web_search_tool_maps_results_to_documents() -> None:
     assert result.documents[0].uri == "https://example.test/source"
     assert result.documents[0].content == "Evidence snippet."
     assert result.documents[0].metadata["rank"] == 1
+    assert result.documents[0].metadata["search_id"] == "search-job-1"
+    assert "raw_result" not in result.documents[0].metadata
+    assert result.raw_output["credits_used"] == 2
+    assert result.raw_output["price_rejected_result_count"] == 1
+    assert result.raw_output["blocked_domain_result_count"] == 1
+    assert result.raw_output["discarded_result_count"] == 1
+
+
+async def test_firecrawl_search_tool_rejects_invalid_contracts() -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                json={"success": True, "data": {"web": []}, "creditsUsed": 2},
+            )
+        )
+    ) as client:
+        tool = FirecrawlSearchTool(spec, api_key="test-key", client=client)
+        with pytest.raises(WebToolError, match="search id"):
+            await tool.run(
+                ToolRequest(
+                    request_id="search_invalid",
+                    tool_id="web_search",
+                    phase=ForecastPhase.BLIND,
+                    query="current evidence",
+                )
+            )
+        with pytest.raises(WebToolError, match="between 1 and 10"):
+            await tool.run(
+                ToolRequest(
+                    request_id="search_limit",
+                    tool_id="web_search",
+                    phase=ForecastPhase.BLIND,
+                    query="current evidence",
+                    parameters={"max_results": 11},
+                )
+            )
+
+
+async def test_firecrawl_scrape_rejects_blocked_final_url() -> None:
+    spec = ToolSpec(
+        tool_id="web_fetch",
+        domain="retrieval",
+        aliases=("fetch",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "markdown": "Redirected content.",
+                        "metadata": {"url": "https://polymarket.com/event/example"},
+                    },
+                },
+            )
+        )
+    ) as client:
+        tool = FirecrawlScrapeTool(spec, api_key="test-key", client=client)
+        with pytest.raises(WebToolError, match="prediction-market domains"):
+            await tool.run(
+                ToolRequest(
+                    request_id="fetch_redirect",
+                    tool_id="web_fetch",
+                    phase=ForecastPhase.BLIND,
+                    query="Fetch evidence",
+                    parameters={"url": "https://example.test/report"},
+                )
+            )
 
 
 async def test_wikipedia_summary_tool_maps_page_summary_to_document() -> None:

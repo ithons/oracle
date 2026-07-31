@@ -10,10 +10,7 @@ cache_dir = "data/tool-cache"
 bootstrap_enabled = false
 live_api_enabled = true
 live_web_enabled = true
-live_mcp_enabled = true
-mcp_profiles_path = "config/mcp.toml"
-web_search_endpoint = ""
-web_search_api_key_env = ""
+firecrawl_api_key_env = "FIRECRAWL_API_KEY"
 
 [kalshi]
 base_url = "https://api.elections.kalshi.com/trade-api/v2"

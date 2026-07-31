@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from urllib.parse import urlparse
+
 from oracle.core.hashing import sha256_text
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase
@@ -9,14 +12,27 @@ from oracle.evidence.schemas import (
     ResearchTaskStatus,
 )
 from oracle.market.quarantine import assert_price_blind
-from oracle.research.schemas import ResearchPlan
+from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 from oracle.research.source_cache import SourceDocument
 from oracle.tools.executor import ToolExecutor
+from oracle.tools.registry import ToolSpec
 from oracle.tools.schemas import ToolExecutionResult, ToolRequest
+
+_WEB_FETCH_TOOL_ID = "web_fetch"
+_SEARCH_EXCERPT_KIND = "search_excerpt"
+_MAX_SCRAPES_PER_RUN = 6
+_MAX_SCRAPED_CHARACTERS_PER_RUN = 80_000
 
 
 class ResearchGatheringError(RuntimeError):
     pass
+
+
+@dataclass
+class _RetrievalBudget:
+    seen_hosts: set[str] = field(default_factory=set)
+    scrape_count: int = 0
+    scraped_characters: int = 0
 
 
 class ResearchDocumentGatherer:
@@ -49,91 +65,215 @@ class ResearchDocumentGatherer:
 
         documents: list[SourceDocument] = []
         task_coverage: list[ResearchTaskCoverage] = []
+        retrieval_budget = _RetrievalBudget()
+        fetch_spec = _available_web_fetch_spec(self._tool_executor)
         for task in plan.tasks:
-            specs = self._tool_executor.available_for_domains(
-                task.tool_domains,
-                ForecastPhase.BLIND,
+            task_documents, coverage = await self._gather_task(
+                plan=plan,
+                task=task,
+                fetch_spec=fetch_spec,
+                retrieval_budget=retrieval_budget,
             )
-            attempted_tool_ids = tuple(spec.tool_id for spec in specs)
-            successful_tool_ids: list[str] = []
-            task_documents: list[SourceDocument] = []
-            errors: list[str] = []
-            bootstrap_used = False
-            if not specs:
-                errors.append("no registered blind-safe tools matched this task")
-            for spec in specs:
-                result = await self._tool_executor.execute(
-                    ToolRequest(
-                        request_id=_tool_request_id(task.task_id, spec.tool_id),
-                        tool_id=spec.tool_id,
-                        phase=ForecastPhase.BLIND,
-                        query=task.question,
-                        task_id=task.task_id,
-                        dedup_key=task.dedup_key,
-                        freshness_required=task.freshness_required,
-                        parameters={
-                            "market_ticker": plan.market_ticker,
-                            "priority": task.priority.value,
-                        },
-                    )
-                )
-                self._tool_results.append(result)
-                if not result.succeeded or not result.payload.documents:
-                    errors.append(_tool_failure_summary(result))
-                    continue
-                successful_tool_ids.append(spec.tool_id)
-                result_is_bootstrap = result.payload.raw_output.get("mode") == "bootstrap"
-                bootstrap_used = bootstrap_used or result_is_bootstrap
-                fetched_at = result.cache_created_at or utc_now()
-                for document in result.payload.documents:
-                    task_documents.append(
-                        document.model_copy(
-                            update={
-                                "fetched_at": document.fetched_at or fetched_at,
-                                "metadata": {
-                                    **document.metadata,
-                                    "task_id": task.task_id,
-                                    "dedup_key": task.dedup_key,
-                                    "tool_id": spec.tool_id,
-                                    "tool_cache_key": result.cache_key,
-                                    "tool_cache_hit": result.cached,
-                                    "tool_cache_created_at": (
-                                        result.cache_created_at.isoformat()
-                                        if result.cache_created_at is not None
-                                        else None
-                                    ),
-                                    "tool_cache_expires_at": (
-                                        result.cache_expires_at.isoformat()
-                                        if result.cache_expires_at is not None
-                                        else None
-                                    ),
-                                },
-                            }
-                        )
-                    )
             documents.extend(task_documents)
-            task_coverage.append(
-                ResearchTaskCoverage(
-                    task_id=task.task_id,
-                    status=(
-                        ResearchTaskStatus.DEGRADED
-                        if task_documents and (bootstrap_used or errors)
-                        else ResearchTaskStatus.COMPLETED
-                        if task_documents
-                        else ResearchTaskStatus.FAILED
-                    ),
-                    attempted_tool_ids=attempted_tool_ids,
-                    successful_tool_ids=tuple(successful_tool_ids),
-                    document_count=len(task_documents),
-                    errors=tuple(errors),
-                    bootstrap_used=bootstrap_used,
-                )
-            )
+            task_coverage.append(coverage)
         self._coverage = _coverage(tuple(task_coverage))
         if documents:
             assert_price_blind(documents)
             return tuple(documents)
         return self._bootstrap_or_raise(plan)
+
+    async def _gather_task(
+        self,
+        *,
+        plan: ResearchPlan,
+        task: ResearchTask,
+        fetch_spec: ToolSpec | None,
+        retrieval_budget: _RetrievalBudget,
+    ) -> tuple[list[SourceDocument], ResearchTaskCoverage]:
+        if self._tool_executor is None:
+            raise ResearchGatheringError("research tool executor is unavailable")
+        matched_specs = self._tool_executor.available_for_domains(
+            task.tool_domains,
+            ForecastPhase.BLIND,
+        )
+        specs = tuple(spec for spec in matched_specs if spec.tool_id != _WEB_FETCH_TOOL_ID)
+        attempted_tool_ids: list[str] = []
+        successful_tool_ids: list[str] = []
+        task_documents: list[SourceDocument] = []
+        errors: list[str] = []
+        bootstrap_used = False
+        retrieval_slots = _retrieval_limit(task.priority)
+
+        if not matched_specs:
+            errors.append("no registered blind-safe tools matched this task")
+        elif not specs:
+            errors.append("web_fetch requires a ranked web_search discovery result")
+
+        for spec in specs:
+            _append_unique(attempted_tool_ids, spec.tool_id)
+            result = await self._tool_executor.execute(
+                _task_tool_request(plan=plan, task=task, spec=spec)
+            )
+            self._tool_results.append(result)
+            if not result.succeeded or not result.payload.documents:
+                errors.append(_tool_failure_summary(result))
+                continue
+
+            _append_unique(successful_tool_ids, spec.tool_id)
+            result_is_bootstrap = result.payload.raw_output.get("mode") == "bootstrap"
+            bootstrap_used = bootstrap_used or result_is_bootstrap
+            discovery_documents, direct_documents = _partition_discovery_documents(
+                result.payload.documents
+            )
+            task_documents.extend(
+                _with_execution_metadata(document, task=task, spec=spec, result=result)
+                for document in direct_documents
+            )
+            if not discovery_documents or retrieval_slots == 0:
+                continue
+
+            (
+                fetched_documents,
+                fetch_errors,
+                attempted_fetches,
+                successful_fetches,
+            ) = await self._retrieve_discovery_documents(
+                plan=plan,
+                task=task,
+                discovery_result=result,
+                discovery_documents=discovery_documents,
+                fetch_spec=fetch_spec,
+                retrieval_budget=retrieval_budget,
+                retrieval_slots=retrieval_slots,
+            )
+            task_documents.extend(fetched_documents)
+            errors.extend(fetch_errors)
+            if attempted_fetches:
+                _append_unique(attempted_tool_ids, _WEB_FETCH_TOOL_ID)
+                retrieval_slots -= attempted_fetches
+            if successful_fetches:
+                _append_unique(successful_tool_ids, _WEB_FETCH_TOOL_ID)
+
+        coverage = ResearchTaskCoverage(
+            task_id=task.task_id,
+            status=(
+                ResearchTaskStatus.DEGRADED
+                if task_documents and (bootstrap_used or errors)
+                else ResearchTaskStatus.COMPLETED
+                if task_documents
+                else ResearchTaskStatus.FAILED
+            ),
+            attempted_tool_ids=tuple(attempted_tool_ids),
+            successful_tool_ids=tuple(successful_tool_ids),
+            document_count=len(task_documents),
+            errors=tuple(errors),
+            bootstrap_used=bootstrap_used,
+        )
+        return task_documents, coverage
+
+    async def _retrieve_discovery_documents(
+        self,
+        *,
+        plan: ResearchPlan,
+        task: ResearchTask,
+        discovery_result: ToolExecutionResult,
+        discovery_documents: tuple[SourceDocument, ...],
+        fetch_spec: ToolSpec | None,
+        retrieval_budget: _RetrievalBudget,
+        retrieval_slots: int,
+    ) -> tuple[list[SourceDocument], list[str], int, int]:
+        if self._tool_executor is None:
+            raise ResearchGatheringError("research tool executor is unavailable")
+        if fetch_spec is None:
+            return (
+                [],
+                ["web_search returned discovery candidates but web_fetch is unavailable"],
+                0,
+                0,
+            )
+
+        documents: list[SourceDocument] = []
+        errors: list[str] = []
+        attempted_fetches = 0
+        successful_fetches = 0
+        duplicate_hosts = 0
+        invalid_hosts = 0
+        budget_error: str | None = None
+
+        for rank, discovery_document in _ranked_discovery_documents(discovery_documents):
+            if attempted_fetches >= retrieval_slots:
+                break
+            host = _normalized_http_host(discovery_document.uri)
+            if host is None:
+                invalid_hosts += 1
+                continue
+            if host in retrieval_budget.seen_hosts:
+                duplicate_hosts += 1
+                continue
+            if retrieval_budget.scrape_count >= _MAX_SCRAPES_PER_RUN:
+                budget_error = (
+                    f"web_fetch skipped: run scrape limit of {_MAX_SCRAPES_PER_RUN} reached"
+                )
+                break
+            if retrieval_budget.scraped_characters >= _MAX_SCRAPED_CHARACTERS_PER_RUN:
+                budget_error = (
+                    "web_fetch skipped: run document character limit of "
+                    f"{_MAX_SCRAPED_CHARACTERS_PER_RUN} reached"
+                )
+                break
+
+            retrieval_budget.seen_hosts.add(host)
+            retrieval_budget.scrape_count += 1
+            attempted_fetches += 1
+            fetch_result = await self._tool_executor.execute(
+                _fetch_tool_request(
+                    plan=plan,
+                    task=task,
+                    spec=fetch_spec,
+                    discovery_result=discovery_result,
+                    discovery_document=discovery_document,
+                    rank=rank,
+                )
+            )
+            self._tool_results.append(fetch_result)
+            if not fetch_result.succeeded or not fetch_result.payload.documents:
+                errors.append(_tool_failure_summary(fetch_result))
+                continue
+
+            fetched_evidence = tuple(
+                document
+                for document in fetch_result.payload.documents
+                if not _is_search_excerpt(document)
+            )
+            if not fetched_evidence:
+                errors.append("web_fetch returned discovery excerpts instead of page content")
+                continue
+            admitted, admission_errors = _admit_scraped_documents(
+                fetched_evidence,
+                retrieval_budget,
+            )
+            if admitted:
+                successful_fetches += 1
+            documents.extend(
+                _with_execution_metadata(
+                    document,
+                    task=task,
+                    spec=fetch_spec,
+                    result=fetch_result,
+                )
+                for document in admitted
+            )
+            errors.extend(admission_errors)
+
+        if invalid_hosts:
+            errors.append(
+                f"web_search discarded {invalid_hosts} candidate(s) without a valid HTTP host"
+            )
+        if budget_error is not None:
+            errors.append(budget_error)
+        elif attempted_fetches == 0 and duplicate_hosts:
+            errors.append("web_search candidates reused hosts already retrieved during this run")
+        return documents, errors, attempted_fetches, successful_fetches
 
     def _bootstrap_or_raise(self, plan: ResearchPlan) -> tuple[SourceDocument, ...]:
         if self._allow_bootstrap_fallback:
@@ -175,9 +315,7 @@ class ResearchDocumentGatherer:
             for result in self._tool_results
             if not result.succeeded or not result.payload.documents
         )
-        failure_summary = "; ".join(
-            _tool_failure_summary(result) for result in failures[:8]
-        )
+        failure_summary = "; ".join(_tool_failure_summary(result) for result in failures[:8])
         raise ResearchGatheringError(
             "live research produced no source documents"
             + (f": {failure_summary}" if failure_summary else "")
@@ -198,8 +336,202 @@ def bootstrap_documents(plan: ResearchPlan) -> tuple[SourceDocument, ...]:
     )
 
 
-def _tool_request_id(task_id: str, tool_id: str) -> str:
-    return f"toolreq_{sha256_text(f'{task_id}:{tool_id}')[:24]}"
+def _available_web_fetch_spec(executor: ToolExecutor) -> ToolSpec | None:
+    return next(
+        (
+            spec
+            for spec in executor.available_for_domains(
+                (_WEB_FETCH_TOOL_ID,),
+                ForecastPhase.BLIND,
+            )
+            if spec.tool_id == _WEB_FETCH_TOOL_ID
+        ),
+        None,
+    )
+
+
+def _task_tool_request(
+    *,
+    plan: ResearchPlan,
+    task: ResearchTask,
+    spec: ToolSpec,
+) -> ToolRequest:
+    return ToolRequest(
+        request_id=_tool_request_id(task.task_id, spec.tool_id),
+        tool_id=spec.tool_id,
+        phase=ForecastPhase.BLIND,
+        query=task.question,
+        task_id=task.task_id,
+        dedup_key=task.dedup_key,
+        freshness_required=task.freshness_required,
+        parameters={
+            "market_ticker": plan.market_ticker,
+            "priority": task.priority.value,
+        },
+    )
+
+
+def _fetch_tool_request(
+    *,
+    plan: ResearchPlan,
+    task: ResearchTask,
+    spec: ToolSpec,
+    discovery_result: ToolExecutionResult,
+    discovery_document: SourceDocument,
+    rank: int,
+) -> ToolRequest:
+    return ToolRequest(
+        request_id=_tool_request_id(
+            task.task_id,
+            spec.tool_id,
+            discriminator=discovery_document.uri,
+        ),
+        tool_id=spec.tool_id,
+        phase=ForecastPhase.BLIND,
+        query=task.question,
+        task_id=task.task_id,
+        dedup_key=task.dedup_key,
+        freshness_required=task.freshness_required,
+        parameters={
+            "url": discovery_document.uri,
+            "market_ticker": plan.market_ticker,
+            "priority": task.priority.value,
+            "discovery_request_id": discovery_result.request.request_id,
+            "discovery_rank": rank,
+        },
+    )
+
+
+def _partition_discovery_documents(
+    documents: tuple[SourceDocument, ...],
+) -> tuple[tuple[SourceDocument, ...], tuple[SourceDocument, ...]]:
+    discovery = tuple(document for document in documents if _is_search_excerpt(document))
+    direct = tuple(document for document in documents if not _is_search_excerpt(document))
+    return discovery, direct
+
+
+def _is_search_excerpt(document: SourceDocument) -> bool:
+    return document.metadata.get("retrieval_kind") == _SEARCH_EXCERPT_KIND
+
+
+def _with_execution_metadata(
+    document: SourceDocument,
+    *,
+    task: ResearchTask,
+    spec: ToolSpec,
+    result: ToolExecutionResult,
+) -> SourceDocument:
+    fetched_at = result.cache_created_at or utc_now()
+    return document.model_copy(
+        update={
+            "fetched_at": document.fetched_at or fetched_at,
+            "metadata": {
+                **document.metadata,
+                "task_id": task.task_id,
+                "dedup_key": task.dedup_key,
+                "tool_id": spec.tool_id,
+                "tool_request_id": result.request.request_id,
+                "tool_cache_key": result.cache_key,
+                "tool_cache_hit": result.cached,
+                "tool_cache_created_at": (
+                    result.cache_created_at.isoformat()
+                    if result.cache_created_at is not None
+                    else None
+                ),
+                "tool_cache_expires_at": (
+                    result.cache_expires_at.isoformat()
+                    if result.cache_expires_at is not None
+                    else None
+                ),
+            },
+        }
+    )
+
+
+def _ranked_discovery_documents(
+    documents: tuple[SourceDocument, ...],
+) -> tuple[tuple[int, SourceDocument], ...]:
+    ranked = (
+        (_discovery_rank(document, fallback=index), index, document)
+        for index, document in enumerate(documents, start=1)
+    )
+    return tuple((rank, document) for rank, _, document in sorted(ranked))
+
+
+def _discovery_rank(document: SourceDocument, *, fallback: int) -> int:
+    rank = document.metadata.get("rank")
+    if isinstance(rank, int) and not isinstance(rank, bool) and rank > 0:
+        return rank
+    return fallback
+
+
+def _normalized_http_host(uri: str) -> str | None:
+    parsed = urlparse(uri)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname is None:
+        return None
+    host = parsed.hostname.lower().rstrip(".")
+    return host.removeprefix("www.")
+
+
+def _retrieval_limit(priority: SourcePriority) -> int:
+    return 2 if priority is SourcePriority.PRIMARY else 1
+
+
+def _admit_scraped_documents(
+    documents: tuple[SourceDocument, ...],
+    budget: _RetrievalBudget,
+) -> tuple[tuple[SourceDocument, ...], tuple[str, ...]]:
+    admitted: list[SourceDocument] = []
+    errors: list[str] = []
+    for document in documents:
+        remaining = _MAX_SCRAPED_CHARACTERS_PER_RUN - budget.scraped_characters
+        if remaining <= 0:
+            errors.append(
+                "web_fetch page content omitted because the run document character limit "
+                "was reached"
+            )
+            break
+        if not document.content:
+            errors.append("web_fetch returned an empty page document")
+            continue
+        if len(document.content) <= remaining:
+            admitted.append(document)
+            budget.scraped_characters += len(document.content)
+            continue
+        admitted.append(
+            document.model_copy(
+                update={
+                    "content": document.content[:remaining],
+                    "metadata": {
+                        **document.metadata,
+                        "gathering_truncated": True,
+                        "gathering_original_characters": len(document.content),
+                        "gathering_character_limit": _MAX_SCRAPED_CHARACTERS_PER_RUN,
+                    },
+                }
+            )
+        )
+        budget.scraped_characters = _MAX_SCRAPED_CHARACTERS_PER_RUN
+        errors.append("web_fetch page content truncated at the run document character limit")
+        break
+    return tuple(admitted), tuple(errors)
+
+
+def _tool_request_id(
+    task_id: str,
+    tool_id: str,
+    *,
+    discriminator: str | None = None,
+) -> str:
+    identity = f"{task_id}:{tool_id}"
+    if discriminator is not None:
+        identity = f"{identity}:{discriminator}"
+    return f"toolreq_{sha256_text(identity)[:24]}"
+
+
+def _append_unique(values: list[str], value: str) -> None:
+    if value not in values:
+        values.append(value)
 
 
 def _tool_failure_summary(result: ToolExecutionResult) -> str:
@@ -226,9 +558,7 @@ def _bootstrap_task_coverage(
         successful_tool_ids=(),
         document_count=1,
         errors=(
-            prior.errors
-            if prior is not None
-            else ("no research tool executor is configured",)
+            prior.errors if prior is not None else ("no research tool executor is configured",)
         ),
         bootstrap_used=True,
     )

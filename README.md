@@ -35,13 +35,21 @@ export GOOGLE_VERTEX_PROJECT=your-project-id
 export GOOGLE_VERTEX_LOCATION=global
 ```
 
-A real forecast also requires a runnable general web search tool. The committed configuration intentionally contains no working search endpoint. Configure either `tools.web_search_endpoint` in `config/default.toml` or an enabled `mcp_web_search` profile in `config/mcp.toml`, then check the whole environment:
+A real forecast also requires Firecrawl search. Keep the API key outside the repository and expose it through the configured environment variable:
+
+```bash
+export FIRECRAWL_API_KEY=your-firecrawl-api-key
+```
+
+Then check the whole environment:
 
 ```bash
 uv run oracle doctor
 ```
 
-`doctor` fails when search, prompts, the agent roster, project configuration, or storage access is not ready. It detects `gcloud` but does not retrieve an ADC token.
+`doctor` fails when Firecrawl search, prompts, the agent roster, project configuration, or storage access is not ready. It detects configured credentials but does not spend Firecrawl credits or retrieve an ADC token.
+
+Live research treats search text as discovery only. For the standard four-task plan, Oracle can spend up to 8 search credits, then selects no more than six unique-host pages for basic-proxy scrapes at an estimated 1 credit each. That is a 14-credit pre-cache ceiling under Firecrawl's current pricing. Each page is capped at 20,000 characters and the admitted scraped corpus at 80,000 characters. Actual search credits, scrape estimates, cache hits, selection ranks, and truncation are retained with the run.
 
 Initialize local state explicitly:
 

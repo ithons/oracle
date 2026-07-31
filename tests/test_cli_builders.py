@@ -38,9 +38,8 @@ from oracle.tools.domain import (
     WikipediaSummaryTool,
 )
 from oracle.tools.kalshi import KalshiMarketMetadataTool
-from oracle.tools.mcp import MCPResearchTool
 from oracle.tools.registry import ToolSpec
-from oracle.tools.web import JsonWebSearchTool, WebFetchTool
+from oracle.tools.web import FirecrawlScrapeTool, FirecrawlSearchTool
 
 
 async def test_build_research_engine_uses_configured_tool_cache(tmp_path: Path) -> None:
@@ -224,6 +223,7 @@ def test_real_forecast_mode_accepts_an_instantiated_live_tool(
     monkeypatch: MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("GOOGLE_VERTEX_PROJECT", "test-project")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "test-firecrawl-key")
     registry_path = tmp_path / "tools.toml"
     registry_path.write_text(
         """
@@ -242,7 +242,6 @@ cache_ttl_seconds = 300
         registry_path=registry_path,
         bootstrap_enabled=False,
         live_web_enabled=True,
-        web_search_endpoint="https://search.test/api",
     )
 
     blockers = real_forecast_mode_blockers(
@@ -254,7 +253,46 @@ cache_ttl_seconds = 300
     assert blockers == ()
 
 
-def test_build_research_tools_uses_live_web_tools_when_enabled(tmp_path: Path) -> None:
+def test_real_forecast_mode_rejects_missing_firecrawl_key(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_VERTEX_PROJECT", "test-project")
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+    registry_path = tmp_path / "tools.toml"
+    registry_path.write_text(
+        """
+[[tools]]
+id = "web_search"
+domain = "general"
+aliases = ["web", "search"]
+blind_allowed = true
+market_visible_allowed = true
+cache_ttl_seconds = 300
+""".strip(),
+        encoding="utf-8",
+    )
+    settings = _settings(
+        tmp_path=tmp_path,
+        registry_path=registry_path,
+        bootstrap_enabled=False,
+        live_web_enabled=True,
+    )
+
+    blockers = real_forecast_mode_blockers(
+        forecast_engine_choice=ForecastEngineChoice.LLM,
+        research_engine_choice=ResearchEngineChoice.LLM,
+        settings=settings,
+    )
+
+    assert blockers == ("no general research search tool is runnable",)
+
+
+def test_build_research_tools_uses_live_web_tools_when_enabled(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "test-firecrawl-key")
     registry_path = tmp_path / "tools.toml"
     registry_path.write_text("tools = []\n", encoding="utf-8")
     settings = _settings(
@@ -262,7 +300,6 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(tmp_path: Path) -
         registry_path=registry_path,
         live_api_enabled=True,
         live_web_enabled=True,
-        web_search_endpoint="https://search.test/api",
     )
     specs = (
         ToolSpec(
@@ -343,8 +380,8 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(tmp_path: Path) -
 
     assert [type(tool) for tool in tools] == [
         KalshiMarketMetadataTool,
-        JsonWebSearchTool,
-        WebFetchTool,
+        FirecrawlSearchTool,
+        FirecrawlScrapeTool,
         WikipediaSummaryTool,
         OpenMeteoForecastTool,
         FederalRegisterSearchTool,
@@ -352,42 +389,6 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(tmp_path: Path) -
         SECCompanyFactsTool,
         ESPNScoreboardTool,
     ]
-
-
-def test_build_research_tools_uses_enabled_mcp_profiles(tmp_path: Path) -> None:
-    registry_path = tmp_path / "tools.toml"
-    registry_path.write_text("tools = []\n", encoding="utf-8")
-    mcp_profiles_path = tmp_path / "mcp.toml"
-    mcp_profiles_path.write_text(
-        """
-[[profiles]]
-tool_id = "mcp_web_search"
-server_name = "search-server"
-mcp_tool_name = "search"
-command = ["python", "-m", "server"]
-""".strip(),
-        encoding="utf-8",
-    )
-    settings = _settings(
-        tmp_path=tmp_path,
-        registry_path=registry_path,
-        live_mcp_enabled=True,
-        mcp_profiles_path=mcp_profiles_path,
-    )
-    specs = (
-        ToolSpec(
-            tool_id="mcp_web_search",
-            domain="mcp",
-            aliases=("mcp",),
-            blind_allowed=True,
-            market_visible_allowed=True,
-            cache_ttl_seconds=300,
-        ),
-    )
-
-    tools = build_research_tools(settings, specs)
-
-    assert [type(tool) for tool in tools] == [MCPResearchTool]
 
 
 def _settings(
@@ -398,9 +399,6 @@ def _settings(
     bootstrap_enabled: bool = True,
     live_api_enabled: bool = False,
     live_web_enabled: bool = False,
-    live_mcp_enabled: bool = False,
-    mcp_profiles_path: Path | None = None,
-    web_search_endpoint: str | None = None,
 ) -> Settings:
     return Settings(
         database=DatabaseSettings(url="sqlite+pysqlite:///:memory:"),
@@ -411,9 +409,6 @@ def _settings(
             bootstrap_enabled=bootstrap_enabled,
             live_api_enabled=live_api_enabled,
             live_web_enabled=live_web_enabled,
-            live_mcp_enabled=live_mcp_enabled,
-            mcp_profiles_path=mcp_profiles_path or tmp_path / "mcp.toml",
-            web_search_endpoint=web_search_endpoint,
         ),
         kalshi=KalshiSettings(
             base_url="https://kalshi.test/trade-api/v2",

@@ -170,7 +170,6 @@ def _blocked_settings() -> Settings:
                     "bootstrap_enabled": True,
                     "live_api_enabled": False,
                     "live_web_enabled": False,
-                    "live_mcp_enabled": False,
                 }
             ),
             "llm": settings.llm.model_copy(update={"vertex_project": None}),

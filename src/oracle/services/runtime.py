@@ -33,9 +33,8 @@ from oracle.tools.domain import (
 )
 from oracle.tools.executor import ResearchTool, ToolExecutor
 from oracle.tools.kalshi import KalshiMarketMetadataTool
-from oracle.tools.mcp_profiles import MCPProfileRegistry
 from oracle.tools.registry import ToolRegistry, ToolSpec
-from oracle.tools.web import JsonWebSearchTool, WebFetchTool
+from oracle.tools.web import FirecrawlScrapeTool, FirecrawlSearchTool
 
 
 class ForecastEngineChoice(StrEnum):
@@ -138,15 +137,8 @@ def build_research_tools(
     tool_specs: tuple[ToolSpec, ...],
 ) -> tuple[ResearchTool, ...]:
     tools: list[ResearchTool] = []
-    mcp_profiles = (
-        MCPProfileRegistry.from_toml(settings.tools.mcp_profiles_path)
-        if settings.tools.live_mcp_enabled
-        else None
-    )
     for spec in tool_specs:
         live_tool = _build_live_tool(settings, spec)
-        if live_tool is None and mcp_profiles is not None:
-            live_tool = mcp_profiles.enabled_tool(spec)
         if live_tool is not None:
             tools.append(live_tool)
         elif settings.tools.bootstrap_enabled:
@@ -165,18 +157,19 @@ def _build_live_tool(settings: Settings, spec: ToolSpec) -> ResearchTool | None:
         )
     if not settings.tools.live_web_enabled:
         return None
-    if spec.tool_id == "web_fetch":
-        return WebFetchTool(spec, timeout_seconds=settings.kalshi.timeout_seconds)
-    if spec.tool_id == "web_search" and settings.tools.web_search_endpoint:
-        api_key = (
-            os.getenv(settings.tools.web_search_api_key_env)
-            if settings.tools.web_search_api_key_env
-            else None
-        )
-        return JsonWebSearchTool(
+    firecrawl_api_key = os.getenv(settings.tools.firecrawl_api_key_env)
+    if not firecrawl_api_key:
+        return None
+    if spec.tool_id == "web_search":
+        return FirecrawlSearchTool(
             spec,
-            endpoint=settings.tools.web_search_endpoint,
-            api_key=api_key,
+            api_key=firecrawl_api_key,
+            timeout_seconds=settings.kalshi.timeout_seconds,
+        )
+    if spec.tool_id == "web_fetch":
+        return FirecrawlScrapeTool(
+            spec,
+            api_key=firecrawl_api_key,
             timeout_seconds=settings.kalshi.timeout_seconds,
         )
     if spec.tool_id == "wikipedia_summary":

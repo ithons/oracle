@@ -22,30 +22,16 @@ aliases = ["web", "search"]
 blind_allowed = true
 market_visible_allowed = true
 cache_ttl_seconds = 3600
+version = "firecrawl-search-v1"
 
 [[tools]]
 id = "web_fetch"
-domain = "general"
-aliases = ["web", "fetch"]
+domain = "retrieval"
+aliases = ["fetch", "document"]
 blind_allowed = true
 market_visible_allowed = true
 cache_ttl_seconds = 86400
-
-[[tools]]
-id = "mcp_web_search"
-domain = "mcp"
-aliases = ["mcp", "web", "search"]
-blind_allowed = true
-market_visible_allowed = true
-cache_ttl_seconds = 3600
-
-[[tools]]
-id = "mcp_document_fetch"
-domain = "mcp"
-aliases = ["mcp", "document", "fetch"]
-blind_allowed = true
-market_visible_allowed = true
-cache_ttl_seconds = 86400
+version = "firecrawl-scrape-v1"
 
 [[tools]]
 id = "wikipedia_summary"

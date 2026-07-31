@@ -417,7 +417,7 @@ def _readiness_action(name: str) -> str | None:
     actions = {
         "llm": "Set GOOGLE_VERTEX_PROJECT, then reload this page.",
         "credentials": "Run gcloud auth application-default login.",
-        "web search": "Configure a general web-search endpoint or MCP search profile.",
+        "web search": "Set FIRECRAWL_API_KEY, then reload this page.",
         "database": "Run uv run oracle init-db.",
         "operation worker": "Close the other Oracle process or use its browser window.",
     }
