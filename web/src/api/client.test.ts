@@ -4,9 +4,16 @@ import {
   acknowledgeOperation,
   ApiError,
   cancelOperation,
+  getOutcomeHistory,
+  getOutcomeStatuses,
+  getReplayCatalog,
+  getReplaySummary,
   getRuns,
+  preflightReplay,
   preflightForecast,
   retryOperation,
+  startOutcomeSync,
+  startReplay,
 } from "./client";
 
 afterEach(() => {
@@ -102,6 +109,84 @@ describe("API client", () => {
       confirm_live_cost: false,
     });
     expect(new Headers(retryRequest?.headers).get("X-CSRF-Token")).toBe("action-token");
+  });
+
+  it("uses exact outcome query and protected sync contracts", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () =>
+      new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await getOutcomeStatuses({ limit: 20, offset: 40 });
+    await getOutcomeHistory({
+      marketTicker: "KX RATE/YES",
+      operationId: "operation/one",
+      limit: 15,
+      offset: 30,
+    });
+    await startOutcomeSync(
+      { idempotency_key: "outcome-sync-key", limit: 75 },
+      "outcome-token",
+    );
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "/api/v1/outcomes/status?limit=20&offset=40",
+    );
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(
+      "/api/v1/outcomes/history?limit=15&offset=30" +
+        "&market_ticker=KX+RATE%2FYES&operation_id=operation%2Fone",
+    );
+    const [syncUrl, syncRequest] = fetchMock.mock.calls[2] ?? [];
+    expect(syncUrl).toBe("/api/v1/outcomes/sync");
+    expect(JSON.parse(String(syncRequest?.body))).toEqual({
+      idempotency_key: "outcome-sync-key",
+      limit: 75,
+    });
+    expect(new Headers(syncRequest?.headers).get("X-CSRF-Token")).toBe("outcome-token");
+  });
+
+  it("uses bounded replay preflight, launch, and verified summary endpoints", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () =>
+      new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await getReplayCatalog();
+    await preflightReplay({ catalog_id: "examples:rates/2026" }, "replay-token");
+    await startReplay(
+      {
+        catalog_id: "examples:rates/2026",
+        content_hash: "a".repeat(64),
+        idempotency_key: "replay-start-key",
+      },
+      "replay-token",
+    );
+    await getReplaySummary("operation/one");
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/v1/replays/catalog");
+    const [preflightUrl, preflightRequest] = fetchMock.mock.calls[1] ?? [];
+    expect(preflightUrl).toBe("/api/v1/replays/preflight");
+    expect(JSON.parse(String(preflightRequest?.body))).toEqual({
+      catalog_id: "examples:rates/2026",
+    });
+    expect(new Headers(preflightRequest?.headers).get("X-CSRF-Token")).toBe("replay-token");
+    const [startUrl, startRequest] = fetchMock.mock.calls[2] ?? [];
+    expect(startUrl).toBe("/api/v1/replays");
+    expect(JSON.parse(String(startRequest?.body))).toEqual({
+      catalog_id: "examples:rates/2026",
+      content_hash: "a".repeat(64),
+      idempotency_key: "replay-start-key",
+    });
+    expect(new Headers(startRequest?.headers).get("X-CSRF-Token")).toBe("replay-token");
+    expect(fetchMock.mock.calls[3]?.[0]).toBe(
+      "/api/v1/replays/operation%2Fone/summary",
+    );
   });
 
   it("surfaces precise API detail", async () => {

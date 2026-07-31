@@ -8,6 +8,8 @@ import { statusTone } from "./StatusPill";
 const NAVIGATION = [
   { href: "/", label: "Forecast" },
   { href: "/ledger", label: "Ledger" },
+  { href: "/outcomes", label: "Outcomes" },
+  { href: "/lab", label: "Lab" },
 ] as const;
 
 export function AppShell({ children }: { readonly children: ReactNode }) {

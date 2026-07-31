@@ -109,6 +109,237 @@ export interface ForecastStartResponse {
   readonly operation: OperationSummary;
 }
 
+export interface OutcomeSyncRequest {
+  readonly idempotency_key: string;
+  readonly limit: number;
+}
+
+export interface OutcomeSyncResponse {
+  readonly operation: OperationSummary;
+}
+
+export type OutcomeProvider = "kalshi";
+export type OutcomeEndpointTier = "live" | "historical";
+export type OutcomeFetchStatus = "fetched" | "not_found" | "http_error" | "fetch_error";
+export type OutcomeDisposition =
+  | "accepted"
+  | "unresolved"
+  | "not_found"
+  | "rejected"
+  | "fetch_failed";
+export type OutcomeObservationIssue =
+  | "not_found"
+  | "http_error"
+  | "fetch_error"
+  | "invalid_payload"
+  | "ticker_mismatch"
+  | "not_finalized"
+  | "invalid_result"
+  | "invalid_settlement_time"
+  | "settlement_after_fetch";
+
+export interface AcceptedOutcome {
+  readonly market_ticker: string;
+  readonly outcome: boolean;
+  readonly resolved_at: string;
+  readonly accepted_at: string;
+  readonly accepted_observation_id: string;
+}
+
+export interface OutcomeObservation {
+  readonly id: string;
+  readonly operation_id: string | null;
+  readonly market_ticker: string;
+  readonly payload_ticker: string | null;
+  readonly provider: OutcomeProvider | null;
+  readonly endpoint_tier: OutcomeEndpointTier | null;
+  readonly attempted_at: string;
+  readonly fetched_at: string | null;
+  readonly http_status: number | null;
+  readonly fetch_status: OutcomeFetchStatus | null;
+  readonly provider_status: string | null;
+  readonly observed_outcome: boolean | null;
+  readonly provider_resolved_at: string | null;
+  readonly payload_artifact_hash: string | null;
+  readonly disposition: OutcomeDisposition;
+  readonly issue: OutcomeObservationIssue | null;
+}
+
+export interface OutcomeMarketStatus {
+  readonly market_ticker: string;
+  readonly accepted: AcceptedOutcome | null;
+  readonly latest_observation: OutcomeObservation | null;
+  readonly observation_count: number;
+}
+
+export interface OutcomeStatusListResponse {
+  readonly markets: readonly OutcomeMarketStatus[];
+  readonly limit: number;
+  readonly offset: number;
+}
+
+export interface OutcomeHistoryResponse {
+  readonly observations: readonly OutcomeObservation[];
+  readonly market_ticker: string | null;
+  readonly operation_id: string | null;
+  readonly limit: number;
+  readonly offset: number;
+}
+
+export type ReplaySourceKind = "jsonl" | "manifest" | "directory";
+
+export interface ReplayValidationIssue {
+  readonly severity: string;
+  readonly message: string;
+  readonly record_index: number | null;
+  readonly case_id: string | null;
+}
+
+export interface ReplayDatasetValidation {
+  readonly valid: boolean;
+  readonly total_records: number;
+  readonly scored_records: number;
+  readonly byte_count: number;
+  readonly issues: readonly ReplayValidationIssue[];
+}
+
+export interface ReplayCatalogEntry {
+  readonly catalog_id: string;
+  readonly source_kind: ReplaySourceKind;
+  readonly source_path: string;
+  readonly dataset_id: string | null;
+  readonly content_hash: string | null;
+  readonly name: string;
+  readonly description: string | null;
+  readonly source: string | null;
+  readonly temporal_policy: string | null;
+  readonly tags: readonly string[];
+  readonly validation: ReplayDatasetValidation;
+  readonly dataset_byte_limit: number;
+  readonly dataset_record_limit: number;
+  readonly shard_byte_limit: number;
+  readonly record_byte_limit: number;
+  readonly manifest_byte_limit: number;
+}
+
+export interface ReplayCatalogResponse {
+  readonly datasets: readonly ReplayCatalogEntry[];
+}
+
+export interface ReplayPreflightRequest {
+  readonly catalog_id: string;
+}
+
+export interface ReplayPreflight {
+  readonly dataset: ReplayCatalogEntry;
+  readonly ready: boolean;
+  readonly blockers: readonly string[];
+  readonly mode: "deterministic_pipeline_replay";
+  readonly execution_notice: string;
+  readonly uses_live_gemini: false;
+  readonly uses_firecrawl: false;
+  readonly uses_network: false;
+  readonly firecrawl_credit_ceiling: 0;
+}
+
+export interface ReplayPreflightResponse {
+  readonly preflight: ReplayPreflight;
+}
+
+export interface ReplayStartRequest {
+  readonly catalog_id: string;
+  readonly content_hash: string;
+  readonly idempotency_key: string;
+}
+
+export interface ReplayStartResponse {
+  readonly operation: OperationSummary;
+}
+
+export interface ReplayDatasetMetadata {
+  readonly dataset_id: string;
+  readonly content_hash: string | null;
+  readonly source_path: string;
+  readonly name: string | null;
+  readonly description: string | null;
+  readonly source: string | null;
+  readonly temporal_policy: string | null;
+  readonly tags: readonly string[];
+  readonly record_files: readonly string[];
+}
+
+export interface ReplayForecastEvaluation {
+  readonly run_id: string;
+  readonly market_ticker: string;
+  readonly phase: string;
+  readonly probability: number;
+  readonly outcome: boolean;
+  readonly brier_score: number;
+  readonly log_loss: number;
+  readonly calibration_bucket: number;
+}
+
+export interface ReplayAgentForecastEvaluation extends ReplayForecastEvaluation {
+  readonly agent_id: string;
+}
+
+export interface ReplayRecommendation {
+  readonly action: string;
+  readonly executable_price: number | null;
+  readonly expected_edge: number;
+  readonly conservative_edge: number;
+  readonly consensus_level: number;
+  readonly liquidity_note: string | null;
+  readonly diagnostics: JsonObject;
+}
+
+export interface ReplayCaseResult {
+  readonly case_id: string;
+  readonly run_id: string;
+  readonly market_ticker: string;
+  readonly raw_probability: number;
+  readonly final_probability: number;
+  readonly market_probability: number;
+  readonly recommendation: ReplayRecommendation;
+  readonly market_evaluation: ReplayForecastEvaluation | null;
+  readonly raw_evaluation: ReplayForecastEvaluation | null;
+  readonly final_evaluation: ReplayForecastEvaluation | null;
+  readonly raw_brier_improvement: number | null;
+  readonly final_brier_improvement: number | null;
+  readonly agent_evaluations: readonly ReplayAgentForecastEvaluation[];
+}
+
+export interface ReplayAgentScore {
+  readonly agent_id: string;
+  readonly phase: string;
+  readonly count: number;
+  readonly mean_brier: number;
+  readonly mean_log_loss: number;
+}
+
+export interface ReplaySummary {
+  readonly mode: string;
+  readonly dataset: ReplayDatasetMetadata | null;
+  readonly total_cases: number;
+  readonly scored_cases: number;
+  readonly mean_market_brier: number | null;
+  readonly mean_raw_brier: number | null;
+  readonly mean_final_brier: number | null;
+  readonly mean_raw_brier_improvement: number | null;
+  readonly mean_final_brier_improvement: number | null;
+  readonly mean_market_log_loss: number | null;
+  readonly mean_raw_log_loss: number | null;
+  readonly mean_final_log_loss: number | null;
+  readonly agent_scores: readonly ReplayAgentScore[];
+  readonly cases: readonly ReplayCaseResult[];
+}
+
+export interface ReplaySummaryResponse {
+  readonly operation_id: string;
+  readonly summary_artifact_hash: string;
+  readonly summary: ReplaySummary;
+}
+
 export interface ForecastPreflightRequest {
   readonly market: string;
 }

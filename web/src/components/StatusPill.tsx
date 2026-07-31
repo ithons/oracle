@@ -2,10 +2,18 @@ import { sentenceCase } from "../utils/format";
 
 export type StatusTone = "ok" | "active" | "warning" | "fault" | "quiet";
 
-const OK = new Set(["ready", "completed", "succeeded", "passed"]);
+const OK = new Set([
+  "ready",
+  "completed",
+  "succeeded",
+  "passed",
+  "accepted",
+  "valid",
+  "verified",
+]);
 const ACTIVE = new Set(["queued", "running", "cancel_requested", "in_progress"]);
-const WARNING = new Set(["degraded", "warning", "interrupted"]);
-const FAULT = new Set(["blocked", "failed", "cancelled"]);
+const WARNING = new Set(["degraded", "warning", "interrupted", "unresolved", "not_found", "stale"]);
+const FAULT = new Set(["blocked", "failed", "cancelled", "rejected", "fetch_failed", "error"]);
 
 export function statusTone(status: string): StatusTone {
   const normalized = status.toLowerCase();

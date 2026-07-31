@@ -5,12 +5,15 @@ import {
   cancelOperation,
   getOperation,
   getReadiness,
+  getReplaySummary,
   retryOperation,
 } from "../api/client";
 import type {
   OperationDetail,
   OperationEvent,
+  OperationKind,
   OperationSummary,
+  ReplaySummary,
 } from "../api/contracts";
 import { subscribeToOperation, type EventStreamState } from "../api/events";
 import { ErrorState, LoadingState } from "../components/AsyncState";
@@ -225,13 +228,13 @@ export function OperationPage({ operationId }: { readonly operationId: string })
       <header className="page-header record-header operation-detail-header">
         <div>
           <div className="record-context">
-            <AppLink to="/" className="back-link">
-              Active work
+            <AppLink to={operationHome(detail.kind).href} className="back-link">
+              {operationHome(detail.kind).label}
             </AppLink>
             <span>Attempt {detail.lineage.attempt}</span>
             <span>Created {formatDate(detail.created_at)}</span>
           </div>
-          <h1 className="operation-title">{detail.market ?? `${sentenceCase(detail.kind)} operation`}</h1>
+          <h1 className="operation-title">{detail.market ?? operationTitle(detail.kind)}</h1>
           <p className="operation-identifier">{detail.id}</p>
         </div>
         <div className="run-status">
@@ -436,6 +439,10 @@ export function OperationPage({ operationId }: { readonly operationId: string })
         </aside>
       </div>
 
+      {detail.kind === "replay" && detail.status === "succeeded" && (
+        <ReplayResult operationId={detail.id} />
+      )}
+
       <section className="instrument-section" aria-labelledby="operation-audit-heading">
         <div className="section-heading">
           <h2 id="operation-audit-heading">Sanitized operation audit</h2>
@@ -455,6 +462,171 @@ export function OperationPage({ operationId }: { readonly operationId: string })
       </section>
     </>
   );
+}
+
+function ReplayResult({ operationId }: { readonly operationId: string }) {
+  const result = useApi(
+    (signal) => getReplaySummary(operationId, signal),
+    `replay-summary-${operationId}`,
+  );
+
+  return (
+    <section className="instrument-section replay-result" aria-labelledby="replay-result-heading">
+      <div className="section-heading">
+        <div>
+          <h2 id="replay-result-heading">Verified replay result</h2>
+          <p className="section-description">
+            Aggregate scores loaded from the content-addressed summary artifact.
+          </p>
+        </div>
+        {result.status === "ready" && <StatusPill status="verified" />}
+      </div>
+      {result.status === "loading" && <LoadingState label="Loading verified replay summary" />}
+      {result.status === "error" && (
+        <ErrorState title="Replay summary is unavailable" error={result.error} />
+      )}
+      {result.status === "ready" && (
+        <ReplaySummaryRecord
+          summary={result.data.summary}
+          artifactHash={result.data.summary_artifact_hash}
+        />
+      )}
+    </section>
+  );
+}
+
+function ReplaySummaryRecord({
+  summary,
+  artifactHash,
+}: {
+  readonly summary: ReplaySummary;
+  readonly artifactHash: string;
+}) {
+  return (
+    <article className="replay-result-record">
+      <header>
+        <div>
+          <span className="record-kicker">Deterministic pipeline replay</span>
+          <h3>{summary.dataset?.name ?? summary.dataset?.dataset_id ?? "Replay dataset"}</h3>
+          <p>{summary.scored_cases} of {summary.total_cases} cases had recorded outcomes.</p>
+        </div>
+        <dl className="replay-result-counts">
+          <div><dt>Total cases</dt><dd>{summary.total_cases}</dd></div>
+          <div><dt>Scored</dt><dd>{summary.scored_cases}</dd></div>
+        </dl>
+      </header>
+
+      <div className="replay-score-table-shell">
+        <table className="replay-score-table">
+          <caption>Mean replay scores by forecast target</caption>
+          <thead>
+            <tr>
+              <th scope="col">Target</th>
+              <th scope="col">Brier</th>
+              <th scope="col">Log loss</th>
+              <th scope="col">Brier improvement vs market</th>
+            </tr>
+          </thead>
+          <tbody>
+            <ReplayScoreRow
+              label="Market baseline"
+              brier={summary.mean_market_brier}
+              logLoss={summary.mean_market_log_loss}
+              improvement={null}
+            />
+            <ReplayScoreRow
+              label="Blind aggregate"
+              brier={summary.mean_raw_brier}
+              logLoss={summary.mean_raw_log_loss}
+              improvement={summary.mean_raw_brier_improvement}
+            />
+            <ReplayScoreRow
+              label="Final aggregate"
+              brier={summary.mean_final_brier}
+              logLoss={summary.mean_final_log_loss}
+              improvement={summary.mean_final_brier_improvement}
+            />
+          </tbody>
+        </table>
+      </div>
+
+      {summary.agent_scores.length > 0 && (
+        <details className="replay-agent-scores">
+          <summary>Agent score breakdown</summary>
+          <div className="table-shell">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Agent</th>
+                  <th scope="col">Phase</th>
+                  <th scope="col">Forecasts</th>
+                  <th scope="col">Mean Brier</th>
+                  <th scope="col">Mean log loss</th>
+                </tr>
+              </thead>
+              <tbody>
+                {summary.agent_scores.map((score) => (
+                  <tr key={`${score.agent_id}-${score.phase}`}>
+                    <th scope="row">{score.agent_id}</th>
+                    <td>{sentenceCase(score.phase)}</td>
+                    <td className="number">{score.count}</td>
+                    <td className="number">{formatScore(score.mean_brier)}</td>
+                    <td className="number">{formatScore(score.mean_log_loss)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
+
+      <p className="replay-artifact-reference">
+        Verified summary artifact <code>{artifactHash}</code>
+      </p>
+    </article>
+  );
+}
+
+function ReplayScoreRow({
+  label,
+  brier,
+  logLoss,
+  improvement,
+}: {
+  readonly label: string;
+  readonly brier: number | null;
+  readonly logLoss: number | null;
+  readonly improvement: number | null;
+}) {
+  return (
+    <tr>
+      <th scope="row">{label}</th>
+      <td>{formatScore(brier)}</td>
+      <td>{formatScore(logLoss)}</td>
+      <td>{formatSignedScore(improvement)}</td>
+    </tr>
+  );
+}
+
+function formatScore(value: number | null): string {
+  return value === null ? "Not scored" : value.toFixed(4);
+}
+
+function formatSignedScore(value: number | null): string {
+  if (value === null) return "Not applicable";
+  return `${value > 0 ? "+" : ""}${value.toFixed(4)}`;
+}
+
+function operationHome(kind: OperationKind): { readonly href: string; readonly label: string } {
+  if (kind === "outcome_sync") return { href: "/outcomes", label: "Outcome register" };
+  if (kind === "replay") return { href: "/lab", label: "Replay lab" };
+  return { href: "/", label: "Forecast desk" };
+}
+
+function operationTitle(kind: OperationKind): string {
+  if (kind === "outcome_sync") return "Outcome synchronization";
+  if (kind === "replay") return "Deterministic replay";
+  return `${sentenceCase(kind)} operation`;
 }
 
 function OperationLineage({ detail }: { readonly detail: OperationDetail }) {

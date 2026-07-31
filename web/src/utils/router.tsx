@@ -95,6 +95,8 @@ export function AppLink({
 export type RouteMatch =
   | { readonly page: "control" }
   | { readonly page: "ledger" }
+  | { readonly page: "outcomes" }
+  | { readonly page: "lab" }
   | { readonly page: "market"; readonly ticker: string }
   | { readonly page: "run"; readonly runId: string }
   | { readonly page: "operation"; readonly operationId: string }
@@ -107,6 +109,12 @@ export function matchRoute(pathname: string): RouteMatch {
   }
   if (pathname === "/ledger") {
     return { page: "ledger" };
+  }
+  if (pathname === "/outcomes") {
+    return { page: "outcomes" };
+  }
+  if (pathname === "/lab") {
+    return { page: "lab" };
   }
   if (pathname === "/system") {
     return { page: "system" };

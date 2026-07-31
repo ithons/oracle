@@ -9,7 +9,17 @@ import type {
   OperationRetryRequest,
   OperationRetryResponse,
   OperationSummary,
+  OutcomeHistoryResponse,
+  OutcomeStatusListResponse,
+  OutcomeSyncRequest,
+  OutcomeSyncResponse,
   ReadinessResponse,
+  ReplayCatalogResponse,
+  ReplayPreflightRequest,
+  ReplayPreflightResponse,
+  ReplayStartRequest,
+  ReplayStartResponse,
+  ReplaySummaryResponse,
   RunDetail,
   RunListResponse,
   RunView,
@@ -178,6 +188,91 @@ export function startForecast(
     { method: "POST", body: JSON.stringify(request) },
     { csrfToken },
   );
+}
+
+export interface OutcomeStatusQuery {
+  readonly limit: number;
+  readonly offset: number;
+}
+
+export function getOutcomeStatuses(
+  query: OutcomeStatusQuery,
+  signal?: AbortSignal,
+): Promise<OutcomeStatusListResponse> {
+  const params = new URLSearchParams({
+    limit: String(query.limit),
+    offset: String(query.offset),
+  });
+  return requestJson(`/outcomes/status?${params.toString()}`, {}, { signal });
+}
+
+export interface OutcomeHistoryQuery {
+  readonly marketTicker?: string | undefined;
+  readonly operationId?: string | undefined;
+  readonly limit: number;
+  readonly offset: number;
+}
+
+export function getOutcomeHistory(
+  query: OutcomeHistoryQuery,
+  signal?: AbortSignal,
+): Promise<OutcomeHistoryResponse> {
+  const params = new URLSearchParams({
+    limit: String(query.limit),
+    offset: String(query.offset),
+  });
+  if (query.marketTicker !== undefined) {
+    params.set("market_ticker", query.marketTicker);
+  }
+  if (query.operationId !== undefined) {
+    params.set("operation_id", query.operationId);
+  }
+  return requestJson(`/outcomes/history?${params.toString()}`, {}, { signal });
+}
+
+export function startOutcomeSync(
+  request: OutcomeSyncRequest,
+  csrfToken: string,
+): Promise<OutcomeSyncResponse> {
+  return requestJson(
+    "/outcomes/sync",
+    { method: "POST", body: JSON.stringify(request) },
+    { csrfToken },
+  );
+}
+
+export function getReplayCatalog(signal?: AbortSignal): Promise<ReplayCatalogResponse> {
+  return requestJson("/replays/catalog", {}, { signal });
+}
+
+export function preflightReplay(
+  request: ReplayPreflightRequest,
+  csrfToken: string,
+  signal?: AbortSignal,
+): Promise<ReplayPreflightResponse> {
+  return requestJson(
+    "/replays/preflight",
+    { method: "POST", body: JSON.stringify(request) },
+    { csrfToken, signal },
+  );
+}
+
+export function startReplay(
+  request: ReplayStartRequest,
+  csrfToken: string,
+): Promise<ReplayStartResponse> {
+  return requestJson(
+    "/replays",
+    { method: "POST", body: JSON.stringify(request) },
+    { csrfToken },
+  );
+}
+
+export function getReplaySummary(
+  operationId: string,
+  signal?: AbortSignal,
+): Promise<ReplaySummaryResponse> {
+  return requestJson(`/replays/${encodeURIComponent(operationId)}/summary`, {}, { signal });
 }
 
 export function cancelOperation(

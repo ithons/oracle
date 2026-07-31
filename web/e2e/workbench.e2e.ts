@@ -4,6 +4,8 @@ import { expect, type Page, test } from "@playwright/test";
 const SEEDED_RUN_ID = "run-e2e-seeded";
 const PREFLIGHT_CONFIRMATION =
   "This run calls live Gemini and may use up to 14 Firecrawl credits before cache hits.";
+const REPLAY_CONTENT_HASH = "b".repeat(64);
+const OUTCOME_ARTIFACT_HASH = "a".repeat(64);
 const WCAG_2_2_AA_TAGS = [
   "wcag2a",
   "wcag2aa",
@@ -144,3 +146,159 @@ test("keeps the system route focused on readiness", async ({ page }) => {
   await expectNoWcagViolations(page);
   expect(externalRequests).toEqual([]);
 });
+
+test("presents accepted truth and outcome provenance on mobile", async ({ page }) => {
+  const externalRequests = captureExternalRequests(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const observation = outcomeObservationFixture();
+  await page.route("**/api/v1/outcomes/status**", async (route) => {
+    await route.fulfill({
+      json: {
+        markets: [
+          {
+            market_ticker: "KXHERMETIC-26DEC31-T1",
+            accepted: {
+              market_ticker: "KXHERMETIC-26DEC31-T1",
+              outcome: true,
+              resolved_at: "2027-01-01T00:00:00Z",
+              accepted_at: "2027-01-01T00:01:00Z",
+              accepted_observation_id: observation.id,
+            },
+            latest_observation: observation,
+            observation_count: 1,
+          },
+        ],
+        limit: 20,
+        offset: 0,
+      },
+    });
+  });
+  await page.route("**/api/v1/outcomes/history**", async (route) => {
+    await route.fulfill({
+      json: {
+        observations: [observation],
+        market_ticker: null,
+        operation_id: null,
+        limit: 20,
+        offset: 0,
+      },
+    });
+  });
+
+  await page.goto("/outcomes", { waitUntil: "networkidle" });
+
+  await expect(page.getByRole("heading", { name: "Outcome register", level: 1 })).toBeVisible();
+  await expect(page.getByText("YES", { exact: true })).toBeVisible();
+  await expect(page.getByText(OUTCOME_ARTIFACT_HASH).first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Start outcome sync" })).toBeEnabled();
+  await expect(page.getByRole("link", { name: "Outcomes" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  const recordBounds = await page.locator(".outcome-market-record").evaluate((element) => {
+    const rectangle = element.getBoundingClientRect();
+    return { left: rectangle.left, right: rectangle.right };
+  });
+  expect(recordBounds.left).toBeGreaterThanOrEqual(0);
+  expect(recordBounds.right).toBeLessThanOrEqual(390);
+  await expectNoWcagViolations(page);
+  expect(externalRequests).toEqual([]);
+});
+
+test("uses a keyboard-operable exact replay preflight with a zero-spend seal", async ({ page }) => {
+  const externalRequests = captureExternalRequests(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const dataset = replayDatasetFixture();
+  await page.route("**/api/v1/replays/catalog", async (route) => {
+    await route.fulfill({ json: { datasets: [dataset] } });
+  });
+  await page.route("**/api/v1/replays/preflight", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().postDataJSON()).toEqual({ catalog_id: dataset.catalog_id });
+    expect(route.request().headers()["x-csrf-token"]).toBe("e2e-csrf-token");
+    await route.fulfill({
+      json: {
+        preflight: {
+          dataset,
+          ready: true,
+          blockers: [],
+          mode: "deterministic_pipeline_replay",
+          execution_notice:
+            "Deterministic pipeline replay only. No live Gemini, Firecrawl, or network calls.",
+          uses_live_gemini: false,
+          uses_firecrawl: false,
+          uses_network: false,
+          firecrawl_credit_ceiling: 0,
+        },
+      },
+    });
+  });
+
+  await page.goto("/lab", { waitUntil: "networkidle" });
+  const datasetChoice = page.getByRole("radio", { name: /Hermetic replay set/ });
+  await datasetChoice.focus();
+  await page.keyboard.press("Space");
+  await expect(datasetChoice).toBeChecked();
+  await page.getByRole("button", { name: "Run replay preflight" }).click();
+
+  await expect(page.getByRole("heading", { name: "Ready and no-spend" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Launch exact preflight" })).toBeEnabled();
+  await expect(page.getByText("Gemini calls")).toBeVisible();
+  await expect(page.getByText("Firecrawl credits")).toBeVisible();
+  const specimenBounds = await page.locator(".dataset-specimen").evaluate((element) => {
+    const rectangle = element.getBoundingClientRect();
+    return { left: rectangle.left, right: rectangle.right };
+  });
+  expect(specimenBounds.left).toBeGreaterThanOrEqual(0);
+  expect(specimenBounds.right).toBeLessThanOrEqual(390);
+  await expectNoWcagViolations(page);
+  expect(externalRequests).toEqual([]);
+});
+
+function outcomeObservationFixture() {
+  return {
+    id: "observation-e2e",
+    operation_id: null,
+    market_ticker: "KXHERMETIC-26DEC31-T1",
+    payload_ticker: "KXHERMETIC-26DEC31-T1",
+    provider: "kalshi",
+    endpoint_tier: "historical",
+    attempted_at: "2027-01-01T00:00:30Z",
+    fetched_at: "2027-01-01T00:00:31Z",
+    http_status: 200,
+    fetch_status: "fetched",
+    provider_status: "finalized",
+    observed_outcome: true,
+    provider_resolved_at: "2027-01-01T00:00:00Z",
+    payload_artifact_hash: OUTCOME_ARTIFACT_HASH,
+    disposition: "accepted",
+    issue: null,
+  } as const;
+}
+
+function replayDatasetFixture() {
+  return {
+    catalog_id: "examples:hermetic",
+    source_kind: "manifest",
+    source_path: "examples/backtests/hermetic.toml",
+    dataset_id: "hermetic-v1",
+    content_hash: REPLAY_CONTENT_HASH,
+    name: "Hermetic replay set",
+    description: "Local resolved cases for browser verification.",
+    source: "E2E fixture",
+    temporal_policy: "Snapshots precede outcomes.",
+    tags: ["hermetic"],
+    validation: {
+      valid: true,
+      total_records: 3,
+      scored_records: 3,
+      byte_count: 4096,
+      issues: [],
+    },
+    dataset_byte_limit: 268_435_456,
+    dataset_record_limit: 10_000,
+    shard_byte_limit: 67_108_864,
+    record_byte_limit: 1_048_576,
+    manifest_byte_limit: 1_048_576,
+  } as const;
+}

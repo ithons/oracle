@@ -7,6 +7,7 @@ import type {
   OperationKind,
   OperationSummary,
   ReadinessResponse,
+  ReplaySummaryResponse,
 } from "../api/contracts";
 import { RouterProvider } from "../utils/router";
 import { OperationPage } from "./OperationPage";
@@ -154,6 +155,41 @@ describe("OperationPage", () => {
       idempotency_key: "replay-idempotency-key",
       confirm_live_cost: false,
     });
+    expect(
+      fetchMock.mock.calls.some(
+        ([input]) =>
+          String(input).includes("/replays/") && String(input).endsWith("/summary"),
+      ),
+    ).toBe(false);
+  });
+
+  it("loads a verified summary only for a successful replay operation", async () => {
+    const detail: OperationDetail = {
+      ...operationDetail({ kind: "replay" }),
+      status: "succeeded",
+      market: null,
+      run_id: null,
+      error_type: null,
+      error_message: null,
+    };
+    const fetchMock = operationFetch(detail, { replaySummary: replaySummaryResponse(detail.id) });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderOperation(detail.id);
+
+    expect(await screen.findByRole("heading", { name: "Deterministic replay" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Replay lab" })).toHaveAttribute("href", "/lab");
+    expect(
+      await screen.findByRole("heading", { name: "Verified replay result" }),
+    ).toBeVisible();
+    expect(screen.getByRole("table", { name: "Mean replay scores by forecast target" }))
+      .toHaveTextContent("0.1800");
+    expect(screen.getByText("c".repeat(64))).toBeVisible();
+    expect(
+      fetchMock.mock.calls.some(([input]) =>
+        String(input).endsWith(`/replays/${detail.id}/summary`),
+      ),
+    ).toBe(true);
   });
 
   it.each(["forecast", "replay"] as const)(
@@ -286,6 +322,7 @@ function operationFetch(
     readonly acknowledged?: OperationDetail;
     readonly cancelResponse?: Promise<Response>;
     readonly readiness?: ReadinessResponse;
+    readonly replaySummary?: ReplaySummaryResponse;
     readonly retry?: OperationSummary;
   } = {},
 ) {
@@ -303,12 +340,56 @@ function operationFetch(
     if (url.endsWith(`/${detail.id}/cancel`) && init?.method === "POST") {
       return actions.cancelResponse ?? jsonResponse(operationSummary({ status: "cancel_requested" }));
     }
+    if (url.endsWith(`/replays/${detail.id}/summary`)) {
+      return jsonResponse(actions.replaySummary ?? replaySummaryResponse(detail.id));
+    }
     if (url.endsWith(`/operations/${detail.id}`)) return jsonResponse(detail);
     return new Response(JSON.stringify({ detail: "unknown test request" }), {
       status: 404,
       headers: { "Content-Type": "application/json" },
     });
   });
+}
+
+function replaySummaryResponse(operationId: string): ReplaySummaryResponse {
+  return {
+    operation_id: operationId,
+    summary_artifact_hash: "c".repeat(64),
+    summary: {
+      mode: "deterministic_pipeline_replay",
+      dataset: {
+        dataset_id: "synthetic-v1",
+        content_hash: "b".repeat(64),
+        source_path: "examples/backtests/synthetic.toml",
+        name: "Synthetic replay",
+        description: null,
+        source: "Fixture",
+        temporal_policy: "Snapshots precede resolution.",
+        tags: ["synthetic"],
+        record_files: ["examples/backtests/synthetic.jsonl"],
+      },
+      total_cases: 8,
+      scored_cases: 6,
+      mean_market_brier: 0.2,
+      mean_raw_brier: 0.19,
+      mean_final_brier: 0.18,
+      mean_raw_brier_improvement: 0.01,
+      mean_final_brier_improvement: 0.02,
+      mean_market_log_loss: 0.6,
+      mean_raw_log_loss: 0.58,
+      mean_final_log_loss: 0.55,
+      agent_scores: [
+        {
+          agent_id: "base-rate",
+          phase: "blind",
+          count: 6,
+          mean_brier: 0.21,
+          mean_log_loss: 0.63,
+        },
+      ],
+      cases: [],
+    },
+  };
 }
 
 function activeOperationDetail(): OperationDetail {

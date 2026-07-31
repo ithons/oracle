@@ -4,6 +4,8 @@ import { LedgerPage } from "./pages/LedgerPage";
 import { MarketPage } from "./pages/MarketPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { OperationPage } from "./pages/OperationPage";
+import { OutcomesPage } from "./pages/OutcomesPage";
+import { ReplayLabPage } from "./pages/ReplayLabPage";
 import { RunPage } from "./pages/RunPage";
 import { SystemPage } from "./pages/SystemPage";
 import { matchRoute, useRouter } from "./utils/router";
@@ -19,6 +21,12 @@ export default function App() {
       break;
     case "ledger":
       page = <LedgerPage />;
+      break;
+    case "outcomes":
+      page = <OutcomesPage />;
+      break;
+    case "lab":
+      page = <ReplayLabPage />;
       break;
     case "market":
       page = <MarketPage ticker={route.ticker} />;
