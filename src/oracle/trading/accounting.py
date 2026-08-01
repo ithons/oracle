@@ -15,6 +15,38 @@ from oracle.trading.schemas import (
 )
 
 
+def opening_balance_transaction(
+    *,
+    portfolio_id: str,
+    mandate_id: str,
+    bankroll_microdollars: int,
+    occurred_at: datetime,
+) -> LedgerTransaction:
+    if bankroll_microdollars <= 0:
+        raise ValueError("opening bankroll must be positive")
+    return _transaction(
+        portfolio_id=portfolio_id,
+        sequence=1,
+        occurred_at=occurred_at,
+        previous_hash=None,
+        identity={"kind": "opening_balance", "mandate": mandate_id},
+        postings=(
+            LedgerPosting(
+                account=LedgerAccount.CASH,
+                amount_microdollars=bankroll_microdollars,
+                reference_type="campaign_mandate",
+                reference_id=mandate_id,
+            ),
+            LedgerPosting(
+                account=LedgerAccount.CAPITAL,
+                amount_microdollars=-bankroll_microdollars,
+                reference_type="campaign_mandate",
+                reference_id=mandate_id,
+            ),
+        ),
+    )
+
+
 def reservation_transaction(
     *,
     portfolio_id: str,

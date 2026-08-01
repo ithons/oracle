@@ -21,6 +21,7 @@ from oracle.persistence.trading_repositories import (
     TradingLedgerRepository,
     TradingRuntimeRepository,
 )
+from oracle.trading.accounting import opening_balance_transaction
 from oracle.trading.schemas import (
     AccountEnvironment,
     Fill,
@@ -43,6 +44,25 @@ from oracle.trading.types import (
 )
 
 _OCCURRED_AT = datetime(2026, 7, 31, 12, 0, tzinfo=UTC)
+
+
+def test_opening_bankroll_is_balanced_and_rebuildable() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    transaction = opening_balance_transaction(
+        portfolio_id="portfolio-blind",
+        mandate_id="mandate-1",
+        bankroll_microdollars=1_000_000_000,
+        occurred_at=_OCCURRED_AT,
+    )
+    with Session(engine) as session, session.begin():
+        repository = TradingLedgerRepository(session)
+        repository.append(transaction)
+        projection = repository.rebuild("portfolio-blind")
+
+    assert projection.conserved
+    assert projection.balances_microdollars[LedgerAccount.CASH] == 1_000_000_000
+    assert projection.balances_microdollars[LedgerAccount.CAPITAL] == -1_000_000_000
 
 
 def test_fixed_point_conversions_are_exact_and_reject_excess_precision() -> None:

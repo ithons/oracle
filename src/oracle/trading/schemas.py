@@ -100,6 +100,7 @@ class AlertStatus(StrEnum):
 
 
 class LedgerAccount(StrEnum):
+    CAPITAL = "capital"
     CASH = "cash"
     RESERVED_CASH = "reserved_cash"
     POSITION_COST = "position_cost"
