@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from sqlalchemy import func, insert, select, update
+from sqlalchemy.orm import Session
+
+from oracle.core.time import utc_now
+from oracle.persistence.models import (
+    LedgerPostingRow,
+    LedgerTransactionRow,
+    TradingRuntimeStateRow,
+)
+from oracle.trading.schemas import (
+    AccountEnvironment,
+    ForecastMode,
+    LedgerAccount,
+    LedgerTransaction,
+    OperatingModes,
+    TradingMode,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TradingRuntimeState:
+    version: int
+    modes: OperatingModes
+    risk_halted: bool
+    emergency_stopped: bool
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerProjection:
+    portfolio_id: str
+    as_of_sequence: int
+    as_of_transaction_hash: str | None
+    balances_microdollars: dict[LedgerAccount, int]
+
+    @property
+    def conserved(self) -> bool:
+        return sum(self.balances_microdollars.values()) == 0
+
+
+class TradingLedgerRepository:
+    """Append balanced transactions and rebuild balances from immutable postings."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def append(self, transaction: LedgerTransaction) -> None:
+        existing = self._session.get(LedgerTransactionRow, transaction.id)
+        if existing is not None:
+            if existing.transaction_hash == transaction.transaction_hash:
+                return
+            raise ValueError(
+                f"ledger transaction {transaction.id!r} already exists with different contents"
+            )
+
+        posting_rows = [
+            {
+                "transaction_id": transaction.id,
+                "posting_index": index,
+                "account": posting.account.value,
+                "amount_microdollars": posting.amount_microdollars,
+                "reference_type": posting.reference_type,
+                "reference_id": posting.reference_id,
+            }
+            for index, posting in enumerate(transaction.postings)
+        ]
+        transaction_row = {
+            "id": transaction.id,
+            "portfolio_id": transaction.portfolio_id,
+            "sequence": transaction.sequence,
+            "occurred_at": transaction.occurred_at,
+            "previous_hash": transaction.previous_hash,
+            "transaction_hash": transaction.transaction_hash,
+        }
+        with self._session.begin_nested():
+            self._session.execute(insert(LedgerPostingRow), posting_rows)
+            self._session.execute(insert(LedgerTransactionRow), transaction_row)
+
+    def rebuild(self, portfolio_id: str) -> LedgerProjection:
+        latest = self._session.execute(
+            select(LedgerTransactionRow)
+            .where(LedgerTransactionRow.portfolio_id == portfolio_id)
+            .order_by(LedgerTransactionRow.sequence.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        rows = self._session.execute(
+            select(
+                LedgerPostingRow.account,
+                func.sum(LedgerPostingRow.amount_microdollars),
+            )
+            .join(
+                LedgerTransactionRow,
+                LedgerTransactionRow.id == LedgerPostingRow.transaction_id,
+            )
+            .where(LedgerTransactionRow.portfolio_id == portfolio_id)
+            .group_by(LedgerPostingRow.account)
+        ).all()
+        balances = dict.fromkeys(LedgerAccount, 0)
+        for account, amount in rows:
+            balances[LedgerAccount(str(account))] = int(amount)
+        projection = LedgerProjection(
+            portfolio_id=portfolio_id,
+            as_of_sequence=latest.sequence if latest is not None else 0,
+            as_of_transaction_hash=(latest.transaction_hash if latest is not None else None),
+            balances_microdollars=balances,
+        )
+        if not projection.conserved:
+            raise ValueError("persisted ledger is not balanced")
+        return projection
+
+
+class TradingRuntimeRepository:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def get_or_create(self) -> TradingRuntimeState:
+        row = self._session.get(TradingRuntimeStateRow, 1)
+        if row is None:
+            row = TradingRuntimeStateRow(
+                id=1,
+                version=1,
+                forecast_mode=ForecastMode.DETERMINISTIC.value,
+                trading_mode=TradingMode.DISABLED.value,
+                account_environment=AccountEnvironment.NONE.value,
+                risk_halted=False,
+                emergency_stopped=False,
+                updated_at=utc_now(),
+            )
+            self._session.add(row)
+            self._session.flush()
+        return _runtime_state(row)
+
+    def set_modes(
+        self,
+        modes: OperatingModes,
+        *,
+        expected_version: int,
+    ) -> TradingRuntimeState:
+        if modes.trading_mode is TradingMode.LIVE:
+            raise ValueError("live trading requires a separately implemented promotion mandate")
+        changed_version = self._session.execute(
+            update(TradingRuntimeStateRow)
+            .where(
+                TradingRuntimeStateRow.id == 1,
+                TradingRuntimeStateRow.version == expected_version,
+                TradingRuntimeStateRow.emergency_stopped.is_(False),
+            )
+            .values(
+                version=expected_version + 1,
+                forecast_mode=modes.forecast_mode.value,
+                trading_mode=modes.trading_mode.value,
+                account_environment=modes.account_environment.value,
+                updated_at=utc_now(),
+            )
+            .returning(TradingRuntimeStateRow.version)
+        ).scalar_one_or_none()
+        if changed_version is None:
+            raise ValueError("trading runtime version changed or emergency stop is active")
+        row = self._session.get(TradingRuntimeStateRow, 1)
+        if row is None:
+            raise RuntimeError("trading runtime state disappeared after update")
+        self._session.refresh(row)
+        return _runtime_state(row)
+
+    def emergency_stop(self, *, expected_version: int) -> TradingRuntimeState:
+        changed_version = self._session.execute(
+            update(TradingRuntimeStateRow)
+            .where(
+                TradingRuntimeStateRow.id == 1,
+                TradingRuntimeStateRow.version == expected_version,
+            )
+            .values(
+                version=expected_version + 1,
+                trading_mode=TradingMode.DISABLED.value,
+                account_environment=AccountEnvironment.NONE.value,
+                risk_halted=True,
+                emergency_stopped=True,
+                updated_at=utc_now(),
+            )
+            .returning(TradingRuntimeStateRow.version)
+        ).scalar_one_or_none()
+        if changed_version is None:
+            raise ValueError("trading runtime version changed")
+        row = self._session.get(TradingRuntimeStateRow, 1)
+        if row is None:
+            raise RuntimeError("trading runtime state disappeared after emergency stop")
+        self._session.refresh(row)
+        return _runtime_state(row)
+
+
+def _runtime_state(row: TradingRuntimeStateRow) -> TradingRuntimeState:
+    return TradingRuntimeState(
+        version=row.version,
+        modes=OperatingModes(
+            forecast_mode=ForecastMode(row.forecast_mode),
+            trading_mode=TradingMode(row.trading_mode),
+            account_environment=AccountEnvironment(row.account_environment),
+        ),
+        risk_halted=row.risk_halted,
+        emergency_stopped=row.emergency_stopped,
+    )

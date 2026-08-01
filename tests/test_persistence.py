@@ -166,6 +166,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (14, "append_only_provider_attempt_journal"),
         (15, "immutable_terminal_forecast_run_graphs"),
         (16, "provider_attempt_trace_correlation"),
+        (17, "trading_foundations"),
     ]
     assert [row.version for row in first] == list(range(1, len(first) + 1))
 
@@ -203,8 +204,7 @@ def test_create_schema_migrates_existing_market_reveals_to_forecast_purpose() ->
         connection.exec_driver_sql("CREATE TABLE critiques (id VARCHAR(64) PRIMARY KEY)")
         connection.exec_driver_sql("CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)")
         connection.exec_driver_sql(
-            "CREATE TABLE tool_calls ("
-            "id VARCHAR(64) PRIMARY KEY, error TEXT)"
+            "CREATE TABLE tool_calls (id VARCHAR(64) PRIMARY KEY, error TEXT)"
         )
         connection.exec_driver_sql("CREATE TABLE markets (ticker VARCHAR(128) PRIMARY KEY)")
         connection.exec_driver_sql(
@@ -273,7 +273,7 @@ def test_create_schema_adds_research_quality_truth_columns_to_version_four() -> 
             "operation_id VARCHAR(64) NOT NULL, sequence INTEGER NOT NULL, "
             "event_kind VARCHAR(32) NOT NULL, operation_status VARCHAR(32), "
             "stage_name VARCHAR(128), stage_status VARCHAR(32), payload JSON NOT NULL, "
-                "created_at DATETIME NOT NULL, PRIMARY KEY (operation_id, sequence))"
+            "created_at DATETIME NOT NULL, PRIMARY KEY (operation_id, sequence))"
         )
         connection.exec_driver_sql("CREATE TABLE markets (ticker VARCHAR(128) PRIMARY KEY)")
         connection.exec_driver_sql(
@@ -282,13 +282,9 @@ def test_create_schema_adds_research_quality_truth_columns_to_version_four() -> 
             "settlement_payload JSON NOT NULL)"
         )
         connection.exec_driver_sql(
-            "CREATE TABLE tool_calls ("
-            "id VARCHAR(64) PRIMARY KEY, error TEXT)"
+            "CREATE TABLE tool_calls (id VARCHAR(64) PRIMARY KEY, error TEXT)"
         )
-        connection.exec_driver_sql(
-            "CREATE TABLE llm_calls ("
-            "run_id VARCHAR(64), sequence INTEGER)"
-        )
+        connection.exec_driver_sql("CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)")
 
     create_schema(engine)
     create_schema(engine)
@@ -371,13 +367,9 @@ def test_create_schema_adds_operation_lifecycle_to_version_five() -> None:
             "settlement_payload JSON NOT NULL)"
         )
         connection.exec_driver_sql(
-            "CREATE TABLE tool_calls ("
-            "id VARCHAR(64) PRIMARY KEY, error TEXT)"
+            "CREATE TABLE tool_calls (id VARCHAR(64) PRIMARY KEY, error TEXT)"
         )
-        connection.exec_driver_sql(
-            "CREATE TABLE llm_calls ("
-            "run_id VARCHAR(64), sequence INTEGER)"
-        )
+        connection.exec_driver_sql("CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)")
 
     create_schema(engine)
     create_schema(engine)
@@ -439,10 +431,7 @@ def test_schema_ten_hash_chains_existing_operation_events() -> None:
             "input_hash VARCHAR(64) NOT NULL, output_hash VARCHAR(64), "
             "error TEXT, latency_ms INTEGER)"
         )
-        connection.exec_driver_sql(
-            "CREATE TABLE llm_calls ("
-            "run_id VARCHAR(64), sequence INTEGER)"
-        )
+        connection.exec_driver_sql("CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)")
         for table_name in ("markets", "artifacts", "outcome_observations", "outcomes"):
             Base.metadata.tables[table_name].create(connection)
         Base.metadata.tables["forecast_runs"].create(connection)
@@ -480,13 +469,10 @@ def test_schema_ten_hash_chains_existing_operation_events() -> None:
     create_schema(engine)
 
     with engine.connect() as connection:
-        columns = {
-            column["name"] for column in inspect(connection).get_columns("operation_events")
-        }
+        columns = {column["name"] for column in inspect(connection).get_columns("operation_events")}
         rows = connection.execute(
             text(
-                "SELECT sequence, previous_hash, event_hash FROM operation_events "
-                "ORDER BY sequence"
+                "SELECT sequence, previous_hash, event_hash FROM operation_events ORDER BY sequence"
             )
         ).all()
         version = connection.execute(
@@ -494,7 +480,7 @@ def test_schema_ten_hash_chains_existing_operation_events() -> None:
         ).scalar_one()
 
     assert {"previous_hash", "event_hash"} <= columns
-    assert version == 16
+    assert version == 17
     assert "provider_request_count" in {
         column["name"] for column in inspect(engine).get_columns("llm_calls")
     }
@@ -521,8 +507,7 @@ def test_schema_ten_hash_chains_existing_operation_events() -> None:
         )
     with pytest.raises(DatabaseError, match="append-only"), engine.begin() as connection:
         connection.exec_driver_sql(
-            "DELETE FROM operation_events "
-            "WHERE operation_id = 'legacy-operation' AND sequence = 1"
+            "DELETE FROM operation_events WHERE operation_id = 'legacy-operation' AND sequence = 1"
         )
 
 
@@ -536,23 +521,23 @@ def test_schema_thirteen_appends_canonical_operation_projection_snapshots() -> N
         version = connection.execute(
             text("SELECT MAX(version) FROM schema_migrations")
         ).scalar_one()
-        rows = connection.execute(
-            select(events).order_by(events.c.operation_id, events.c.sequence)
-        ).mappings().all()
+        rows = (
+            connection.execute(select(events).order_by(events.c.operation_id, events.c.sequence))
+            .mappings()
+            .all()
+        )
     grouped = {
         operation_id: [row for row in rows if row["operation_id"] == operation_id]
         for operation_id in {str(row["operation_id"]) for row in rows}
     }
     snapshots = {
         operation_id: [
-            row
-            for row in operation_events
-            if row["payload"].get("action") == "projection_snapshot"
+            row for row in operation_events if row["payload"].get("action") == "projection_snapshot"
         ]
         for operation_id, operation_events in grouped.items()
     }
 
-    assert version == 16
+    assert version == 17
     assert {operation_id: len(rows) for operation_id, rows in snapshots.items()} == {
         "retry-operation": 1,
         "retry-source": 1,
@@ -618,9 +603,7 @@ def test_schema_thirteen_rejects_a_tampered_operation_event_chain() -> None:
 
 
 def test_schema_thirteen_rejects_disagreeing_retry_history() -> None:
-    engine = _version_twelve_operation_engine(
-        retry_marker_successor="missing-successor"
-    )
+    engine = _version_twelve_operation_engine(retry_marker_successor="missing-successor")
 
     with pytest.raises(SchemaMigrationError, match="retry marker disagrees"):
         create_schema(engine)
@@ -793,9 +776,7 @@ def _version_twelve_operation_engine(
                 ),
             ),
         )
-        next(
-            migration for migration in MIGRATIONS if migration.version == 10
-        ).upgrade(connection)
+        next(migration for migration in MIGRATIONS if migration.version == 10).upgrade(connection)
     return engine
 
 
@@ -840,9 +821,7 @@ def test_schema_ten_rejects_missing_history_for_existing_operations() -> None:
                 if migration.version <= 9
             ],
         )
-        connection.exec_driver_sql(
-            "CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)"
-        )
+        connection.exec_driver_sql("CREATE TABLE operations (id VARCHAR(64) PRIMARY KEY)")
         connection.exec_driver_sql("INSERT INTO operations VALUES ('orphaned-operation')")
 
     with pytest.raises(
@@ -878,10 +857,7 @@ def test_schema_eleven_rejects_legacy_nondurable_tool_calls() -> None:
             "input_hash VARCHAR(64) NOT NULL, output_hash VARCHAR(64), "
             "error TEXT, latency_ms INTEGER)"
         )
-        connection.exec_driver_sql(
-            "CREATE TABLE llm_calls ("
-            "run_id VARCHAR(64), sequence INTEGER)"
-        )
+        connection.exec_driver_sql("CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER)")
         connection.exec_driver_sql(
             "INSERT INTO tool_calls VALUES "
             "('ok', 'run', 'web_search', 'blind', 'input', 'output', NULL, 1), "
@@ -1248,27 +1224,21 @@ def test_terminal_forecast_run_rows_are_database_immutable(status: RunStatus) ->
     table = cast(Table, ForecastRunRow.__table__)
     with engine.begin() as connection:
         stored = dict(
-            connection.execute(
-                select(table).where(table.c.id == f"immutable-{status.value}")
-            ).mappings().one()
+            connection.execute(select(table).where(table.c.id == f"immutable-{status.value}"))
+            .mappings()
+            .one()
         )
-        connection.execute(
-            sqlite_insert(table).values(**stored).prefix_with("OR REPLACE")
-        )
+        connection.execute(sqlite_insert(table).values(**stored).prefix_with("OR REPLACE"))
     changed = {**stored, "config_hash": "c" * 64}
     with (
         pytest.raises(DatabaseError, match="terminal forecast runs are immutable"),
         engine.begin() as connection,
     ):
-        connection.execute(
-            sqlite_insert(table).values(**changed).prefix_with("OR REPLACE")
-        )
+        connection.execute(sqlite_insert(table).values(**changed).prefix_with("OR REPLACE"))
 
     with engine.connect() as connection:
         digest = connection.scalar(
-            select(table.c.config_hash).where(
-                table.c.id == f"immutable-{status.value}"
-            )
+            select(table.c.config_hash).where(table.c.id == f"immutable-{status.value}")
         )
     assert digest == "a" * 64
 
@@ -1277,12 +1247,8 @@ def test_terminal_forecast_run_trigger_definition_is_revalidated() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(engine)
     with engine.begin() as connection:
-        connection.exec_driver_sql(
-            "DELETE FROM schema_migrations WHERE version >= 15"
-        )
-        connection.exec_driver_sql(
-            "DROP TRIGGER trg_forecast_runs_terminal_no_update"
-        )
+        connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version >= 15")
+        connection.exec_driver_sql("DROP TRIGGER trg_forecast_runs_terminal_no_update")
         connection.exec_driver_sql(
             "CREATE TRIGGER trg_forecast_runs_terminal_no_update "
             "BEFORE UPDATE ON forecast_runs BEGIN SELECT 1; END"
@@ -1448,10 +1414,7 @@ async def test_repository_persists_real_stage_and_llm_provenance() -> None:
         stored_call = session.get(LLMCallRow, ("provenance-run", 1))
 
     assert {stage.name for stage in stages} == set(terminal_events)
-    assert all(
-        stage.started_at == terminal_events[stage.name].started_at
-        for stage in stages
-    )
+    assert all(stage.started_at == terminal_events[stage.name].started_at for stage in stages)
     for stage in stages:
         completed_at = terminal_events[stage.name].completed_at
         assert completed_at is not None
@@ -1961,12 +1924,7 @@ def test_failed_tool_payload_is_a_durable_integrity_checked_blob(tmp_path: Path)
     assert blob_store.get_json(row.output_hash) == tool_result.payload.model_dump(mode="json")
     assert {artifact.sha256 for artifact in artifacts} == {row.output_hash}
 
-    blob_path = (
-        blob_store.root
-        / row.output_hash[:2]
-        / row.output_hash[2:4]
-        / row.output_hash
-    )
+    blob_path = blob_store.root / row.output_hash[:2] / row.output_hash[2:4] / row.output_hash
     blob_path.write_text("tampered", encoding="utf-8")
     with pytest.raises(BlobIntegrityError, match="content integrity"):
         blob_store.get_json(row.output_hash)

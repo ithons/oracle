@@ -298,8 +298,7 @@ def _upgrade_real_version_fifteen_trace_tables(engine: Engine) -> None:
                 "",
                 1,
             ).replace(
-                ", \n\tFOREIGN KEY(provider_attempt_id) "
-                "REFERENCES provider_attempts (attempt_id)",
+                ", \n\tFOREIGN KEY(provider_attempt_id) REFERENCES provider_attempts (attempt_id)",
                 "",
                 1,
             )
@@ -320,9 +319,7 @@ def _upgrade_real_version_fifteen_trace_tables(engine: Engine) -> None:
                     continue
                 assert isinstance(object_sql, str)
                 connection.exec_driver_sql(object_sql)
-        connection.exec_driver_sql(
-            "DELETE FROM schema_migrations WHERE version = 16"
-        )
+        connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version >= 16")
     create_schema(engine)
 
 
@@ -401,8 +398,7 @@ def test_whole_store_audit_reports_missing_columns_without_aborting(
 
     assert not audit.ok
     assert any(
-        finding.code == "missing_column"
-        and finding.subject == "database/config_snapshots/payload"
+        finding.code == "missing_column" and finding.subject == "database/config_snapshots/payload"
         for finding in audit.findings
     )
 
@@ -440,12 +436,9 @@ def test_provider_journal_audit_validates_rows_and_detects_tampering(
     assert "hash.provider-attempt-journal.v2" in valid.integrity_checks
 
     with engine.connect() as connection:
+        connection.exec_driver_sql("DROP TRIGGER trg_provider_attempt_receipts_no_update")
         connection.exec_driver_sql(
-            "DROP TRIGGER trg_provider_attempt_receipts_no_update"
-        )
-        connection.exec_driver_sql(
-            "UPDATE provider_attempt_receipts SET receipt_hash = ? "
-            "WHERE attempt_id = ?",
+            "UPDATE provider_attempt_receipts SET receipt_hash = ? WHERE attempt_id = ?",
             ("f" * 64, start.identity.attempt_id),
         )
         connection.commit()
@@ -591,8 +584,7 @@ def test_provider_journal_audit_rejects_run_that_was_never_running(
 
     assert not audit.ok
     assert any(
-        finding.code == "provider_start_authorization_error"
-        and "never running" in finding.detail
+        finding.code == "provider_start_authorization_error" and "never running" in finding.detail
         for finding in audit.findings
     )
 
@@ -612,10 +604,7 @@ def test_provider_journal_audit_rejects_orphaned_and_reused_attempts(
     orphaned = _audit_store(engine, blob_store)
 
     assert not orphaned.ok
-    assert any(
-        finding.code == "provider_terminal_trace_missing"
-        for finding in orphaned.findings
-    )
+    assert any(finding.code == "provider_terminal_trace_missing" for finding in orphaned.findings)
 
     with session_scope(factory) as session:
         for suffix, tool_id in (("a", "web_search"), ("b", "web_fetch")):
@@ -639,10 +628,7 @@ def test_provider_journal_audit_rejects_orphaned_and_reused_attempts(
 
     assert not reused.ok
     assert any(finding.code == "provider_trace_reused" for finding in reused.findings)
-    assert any(
-        finding.code == "provider_trace_shape_mismatch"
-        for finding in reused.findings
-    )
+    assert any(finding.code == "provider_trace_shape_mismatch" for finding in reused.findings)
 
 
 def test_provider_journal_audit_cross_checks_trace_status_and_usage(
@@ -722,11 +708,14 @@ def test_whole_store_audit_rejects_weakened_provider_trigger_with_intact_ledger(
         for finding in audit.findings
     )
     with engine.connect() as connection:
-        assert tuple(
-            connection.exec_driver_sql(
-                "SELECT version, name FROM schema_migrations ORDER BY version"
-            ).all()
-        ) == history
+        assert (
+            tuple(
+                connection.exec_driver_sql(
+                    "SELECT version, name FROM schema_migrations ORDER BY version"
+                ).all()
+            )
+            == history
+        )
 
 
 def test_whole_store_audit_rejects_noop_terminal_graph_trigger_with_intact_ledger(
@@ -759,11 +748,14 @@ def test_whole_store_audit_rejects_noop_terminal_graph_trigger_with_intact_ledge
         for finding in audit.findings
     )
     with engine.connect() as connection:
-        assert tuple(
-            connection.exec_driver_sql(
-                "SELECT version, name FROM schema_migrations ORDER BY version"
-            ).all()
-        ) == history
+        assert (
+            tuple(
+                connection.exec_driver_sql(
+                    "SELECT version, name FROM schema_migrations ORDER BY version"
+                ).all()
+            )
+            == history
+        )
 
 
 def test_exact_trigger_comparison_preserves_status_literal_case(tmp_path: Path) -> None:
@@ -816,9 +808,7 @@ def test_whole_store_audit_rejects_weakened_legacy_and_unknown_schema(
             "CREATE TRIGGER trg_unowned_destructive AFTER INSERT ON markets "
             "BEGIN DELETE FROM config_snapshots; END"
         )
-        connection.exec_driver_sql(
-            "CREATE VIEW unowned_market_view AS SELECT ticker FROM markets"
-        )
+        connection.exec_driver_sql("CREATE VIEW unowned_market_view AS SELECT ticker FROM markets")
 
     audit = _audit_store(engine, blob_store)
     codes = {finding.code for finding in audit.findings}
@@ -855,8 +845,7 @@ def test_whole_store_audit_rejects_table_collation_changes(tmp_path: Path) -> No
 
     assert not audit.ok
     assert any(
-        finding.code == "table_definition_mismatch"
-        and finding.subject == "database/table/markets"
+        finding.code == "table_definition_mismatch" and finding.subject == "database/table/markets"
         for finding in audit.findings
     )
 
@@ -876,18 +865,14 @@ def test_whole_store_audit_accepts_version_sixteen_append_column_ddl(
             ).scalars()
         )
     assert all(
-        "provider_attempt_id varchar(44) references provider_attempts (attempt_id)"
-        in definition
+        "provider_attempt_id varchar(44) references provider_attempts (attempt_id)" in definition
         for definition in definitions
     )
 
     audit = _audit_store(engine, blob_store)
 
     assert audit.ok
-    assert not any(
-        finding.code == "table_definition_mismatch"
-        for finding in audit.findings
-    )
+    assert not any(finding.code == "table_definition_mismatch" for finding in audit.findings)
 
 
 def test_whole_store_audit_rejects_partial_indexes_and_extra_columns(
@@ -898,12 +883,9 @@ def test_whole_store_audit_rejects_partial_indexes_and_extra_columns(
     with engine.begin() as connection:
         connection.exec_driver_sql(f"DROP INDEX {index_name}")
         connection.exec_driver_sql(
-            f"CREATE UNIQUE INDEX {index_name} "
-            "ON operations (retry_of_operation_id) WHERE 0"
+            f"CREATE UNIQUE INDEX {index_name} ON operations (retry_of_operation_id) WHERE 0"
         )
-        connection.exec_driver_sql(
-            "ALTER TABLE markets ADD COLUMN future_breaker TEXT NOT NULL"
-        )
+        connection.exec_driver_sql("ALTER TABLE markets ADD COLUMN future_breaker TEXT NOT NULL")
 
     audit = _audit_store(engine, blob_store)
     codes = {finding.code for finding in audit.findings}
@@ -1040,8 +1022,7 @@ def test_whole_store_audit_rejects_an_amputated_foreign_key_schema(
 
     assert not audit.ok
     assert any(
-        finding.code == "foreign_keys_mismatch"
-        and finding.subject == "database/market_snapshots"
+        finding.code == "foreign_keys_mismatch" and finding.subject == "database/market_snapshots"
         for finding in audit.findings
     )
 
@@ -1307,10 +1288,7 @@ def test_backup_validation_recomputes_non_source_findings(tmp_path: Path) -> Non
         source,
         integrity_adapters=(_PROVIDER_ADAPTER,),
     )
-    assert any(
-        finding.code == "unreferenced_artifact"
-        for finding in receipt.audit.findings
-    )
+    assert any(finding.code == "unreferenced_artifact" for finding in receipt.audit.findings)
 
     with (
         zipfile.ZipFile(source, mode="r") as input_archive,
@@ -1406,9 +1384,7 @@ def test_backup_restore_publishes_private_database_and_blob_modes(
         integrity_adapters=(_PROVIDER_ADAPTER,),
     )
 
-    restored_blob = (
-        restored_blobs.root / digest[:2] / digest[2:4] / digest
-    )
+    restored_blob = restored_blobs.root / digest[:2] / digest[2:4] / digest
     assert stat.S_IMODE(restored_database.stat().st_mode) == 0o600
     assert stat.S_IMODE(restored_blob.stat().st_mode) == 0o600
 
@@ -1669,12 +1645,10 @@ def test_csv_export_neutralizes_spreadsheet_formulas_without_changing_jsonl(
     csv_output = io.StringIO(newline="")
     write_table_csv_export(engine, "markets", csv_output)
     csv_rows = {
-        row["ticker"]: row["title"]
-        for row in csv.DictReader(io.StringIO(csv_output.getvalue()))
+        row["ticker"]: row["title"] for row in csv.DictReader(io.StringIO(csv_output.getvalue()))
     }
     assert csv_rows == {
-        ticker: f"'{title}" if ticker != "SAFE" else title
-        for ticker, title in titles.items()
+        ticker: f"'{title}" if ticker != "SAFE" else title for ticker, title in titles.items()
     }
 
     jsonl_output = io.StringIO()

@@ -1,0 +1,579 @@
+from __future__ import annotations
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Annotated
+
+from pydantic import Field, model_validator
+
+from oracle.core.hashing import sha256_json
+from oracle.core.types import JsonValue, OracleModel
+from oracle.trading.types import (
+    Microdollars,
+    NonNegativeMicrodollars,
+    NonNegativeQuantityUnits,
+    PositiveMicrodollars,
+    PriceUnits,
+    QuantityUnits,
+    principal_microdollars,
+)
+
+BasisPoints = Annotated[int, Field(ge=0, le=10_000)]
+PositiveVersion = Annotated[int, Field(ge=1)]
+
+
+class ForecastMode(StrEnum):
+    DETERMINISTIC = "deterministic"
+    REPLAY = "replay"
+    PROVIDER_BACKED = "provider_backed"
+
+
+class TradingMode(StrEnum):
+    DISABLED = "disabled"
+    PAPER = "paper"
+    DEMO = "demo"
+    LIVE = "live"
+
+
+class AccountEnvironment(StrEnum):
+    NONE = "none"
+    KALSHI_DEMO = "kalshi_demo"
+    KALSHI_PRODUCTION = "kalshi_production"
+
+
+class StrategyId(StrEnum):
+    BLIND_AGGREGATE = "blind_aggregate"
+    PRICE_AWARE_AGGREGATE = "price_aware_aggregate"
+
+
+class OutcomeSide(StrEnum):
+    YES = "yes"
+    NO = "no"
+
+
+class BrokerId(StrEnum):
+    PAPER = "paper"
+    KALSHI_DEMO = "kalshi_demo"
+    KALSHI_LIVE = "kalshi_live"
+
+
+class RiskDisposition(StrEnum):
+    APPROVED = "approved"
+    REDUCED = "reduced"
+    REJECTED = "rejected"
+
+
+class OrderEventKind(StrEnum):
+    CREATED = "created"
+    SUBMITTED = "submitted"
+    SUBMISSION_UNKNOWN = "submission_unknown"
+    ACKNOWLEDGED = "acknowledged"
+    PARTIALLY_FILLED = "partially_filled"
+    FILLED = "filled"
+    CANCEL_REQUESTED = "cancel_requested"
+    CANCELLED = "cancelled"
+    REJECTED = "rejected"
+
+
+class SettlementResult(StrEnum):
+    YES = "yes"
+    NO = "no"
+    VOID = "void"
+
+
+class ReconciliationStatus(StrEnum):
+    SUCCEEDED = "succeeded"
+    MISMATCH = "mismatch"
+    FAILED = "failed"
+
+
+class AlertSeverity(StrEnum):
+    INFO = "info"
+    WARNING = "warning"
+    CRITICAL = "critical"
+
+
+class AlertStatus(StrEnum):
+    OPEN = "open"
+    ACKNOWLEDGED = "acknowledged"
+    RESOLVED = "resolved"
+
+
+class LedgerAccount(StrEnum):
+    CASH = "cash"
+    RESERVED_CASH = "reserved_cash"
+    POSITION_COST = "position_cost"
+    FEES = "fees"
+    SETTLEMENT = "settlement"
+    PNL_CORRECTION = "pnl_correction"
+
+
+class OperatingModes(OracleModel):
+    forecast_mode: ForecastMode
+    trading_mode: TradingMode
+    account_environment: AccountEnvironment
+
+    @model_validator(mode="after")
+    def compatible_account(self) -> OperatingModes:
+        expected = {
+            TradingMode.DISABLED: AccountEnvironment.NONE,
+            TradingMode.PAPER: AccountEnvironment.NONE,
+            TradingMode.DEMO: AccountEnvironment.KALSHI_DEMO,
+            TradingMode.LIVE: AccountEnvironment.KALSHI_PRODUCTION,
+        }[self.trading_mode]
+        if self.account_environment is not expected:
+            raise ValueError("trading mode and account environment are incompatible")
+        return self
+
+
+class RiskCaps(OracleModel):
+    max_market_exposure_bps: BasisPoints = 500
+    max_event_exposure_bps: BasisPoints = 1_000
+    max_category_exposure_bps: BasisPoints = 2_000
+    max_total_open_exposure_bps: BasisPoints = 5_000
+    max_drawdown_bps: BasisPoints = 1_000
+
+    @model_validator(mode="after")
+    def ordered(self) -> RiskCaps:
+        caps = (
+            self.max_market_exposure_bps,
+            self.max_event_exposure_bps,
+            self.max_category_exposure_bps,
+            self.max_total_open_exposure_bps,
+        )
+        if caps != tuple(sorted(caps)):
+            raise ValueError("exposure caps must be ordered market, event, category, total")
+        if self.max_drawdown_bps == 0:
+            raise ValueError("drawdown cap must be positive")
+        return self
+
+
+class UniverseRules(OracleModel):
+    min_close_seconds: int = Field(default=7_200, ge=1)
+    max_close_seconds: int = Field(default=604_800, ge=1)
+    max_daily_forecasts: int = Field(default=8, ge=1)
+    allow_mve: bool = False
+
+    @model_validator(mode="after")
+    def ordered(self) -> UniverseRules:
+        if self.min_close_seconds >= self.max_close_seconds:
+            raise ValueError("minimum close horizon must precede maximum close horizon")
+        return self
+
+
+class ProviderLimits(OracleModel):
+    max_forecasts: int = Field(ge=0)
+    max_gemini_calls: int = Field(ge=0)
+    max_provider_attempts: int = Field(ge=0)
+    max_firecrawl_searches: int = Field(ge=0)
+    max_firecrawl_scrapes: int = Field(ge=0)
+    max_firecrawl_credits: int = Field(ge=0)
+    max_input_tokens: int = Field(ge=0)
+    max_output_tokens: int = Field(ge=0)
+    max_cost_microdollars: NonNegativeMicrodollars
+
+
+class CampaignMandate(OracleModel):
+    id: str = Field(min_length=1, max_length=64)
+    version: PositiveVersion
+    created_at: datetime
+    starts_at: datetime
+    expires_at: datetime
+    bankroll_microdollars: PositiveMicrodollars
+    strategies: tuple[StrategyId, ...]
+    provider_limits: ProviderLimits
+    risk_caps: RiskCaps = RiskCaps()
+    universe_rules: UniverseRules = UniverseRules()
+    forecast_config_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    rate_card_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    mandate_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def valid_mandate(self) -> CampaignMandate:
+        _require_aware(self.created_at, self.starts_at, self.expires_at)
+        if not self.created_at <= self.starts_at < self.expires_at:
+            raise ValueError("mandate timestamps are not ordered")
+        if not self.strategies or len(set(self.strategies)) != len(self.strategies):
+            raise ValueError("mandate strategies must be nonempty and unique")
+        _require_hash(self, "mandate_hash")
+        return self
+
+
+class ContractVersion(OracleModel):
+    id: str = Field(min_length=1, max_length=128)
+    ticker: str = Field(min_length=1, max_length=128)
+    event_ticker: str = Field(min_length=1, max_length=128)
+    category: str = Field(min_length=1, max_length=128)
+    title: str = Field(min_length=1)
+    rules: str = Field(min_length=1)
+    close_time: datetime
+    settlement_terms: str = Field(min_length=1)
+    observed_at: datetime
+    content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    supersedes_id: str | None = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def valid_contract(self) -> ContractVersion:
+        _require_aware(self.close_time, self.observed_at)
+        _require_hash(self, "content_hash")
+        return self
+
+
+class UniverseDecision(OracleModel):
+    id: str = Field(min_length=1, max_length=128)
+    scan_id: str = Field(min_length=1, max_length=128)
+    contract_version_id: str = Field(min_length=1, max_length=128)
+    included: bool
+    reason_code: str = Field(min_length=1, max_length=64)
+    reason_detail: str | None = None
+    score_bps: BasisPoints | None = None
+    decided_at: datetime
+
+    @model_validator(mode="after")
+    def valid_decision(self) -> UniverseDecision:
+        _require_aware(self.decided_at)
+        if not self.included and not self.reason_detail:
+            raise ValueError("excluded markets require a reason detail")
+        return self
+
+
+class AlphaSignal(OracleModel):
+    id: str = Field(min_length=1, max_length=128)
+    mandate_id: str
+    run_id: str
+    strategy: StrategyId
+    contract_version_id: str
+    quote_reference: str
+    probability_bps: BasisPoints
+    interval_lower_bps: BasisPoints
+    interval_upper_bps: BasisPoints
+    side: OutcomeSide
+    limit_price_units: PriceUnits
+    fee_microdollars: NonNegativeMicrodollars
+    point_edge_bps: int = Field(ge=-10_000, le=10_000)
+    conservative_edge_bps: int = Field(ge=-10_000, le=10_000)
+    created_at: datetime
+    signal_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def valid_signal(self) -> AlphaSignal:
+        _require_aware(self.created_at)
+        if not self.interval_lower_bps <= self.probability_bps <= self.interval_upper_bps:
+            raise ValueError("signal probability must lie within its interval")
+        _require_hash(self, "signal_hash")
+        return self
+
+
+class AllocationLine(OracleModel):
+    signal_id: str
+    quantity_units: QuantityUnits
+    expected_profit_microdollars: Microdollars
+    conservative_profit_microdollars: Microdollars
+    worst_case_loss_microdollars: PositiveMicrodollars
+
+
+class AllocationPlan(OracleModel):
+    id: str = Field(min_length=1, max_length=128)
+    mandate_id: str
+    strategy: StrategyId
+    created_at: datetime
+    lines: tuple[AllocationLine, ...]
+    expected_profit_microdollars: Microdollars
+    conservative_profit_microdollars: Microdollars
+    reserved_microdollars: NonNegativeMicrodollars
+    plan_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def valid_plan(self) -> AllocationPlan:
+        _require_aware(self.created_at)
+        if len({line.signal_id for line in self.lines}) != len(self.lines):
+            raise ValueError("allocation plan contains duplicate signals")
+        if sum(line.expected_profit_microdollars for line in self.lines) != (
+            self.expected_profit_microdollars
+        ):
+            raise ValueError("allocation point profit total is inconsistent")
+        if sum(line.conservative_profit_microdollars for line in self.lines) != (
+            self.conservative_profit_microdollars
+        ):
+            raise ValueError("allocation conservative profit total is inconsistent")
+        _require_hash(self, "plan_hash")
+        return self
+
+
+class RiskViolation(OracleModel):
+    code: str = Field(min_length=1, max_length=64)
+    limit_microdollars: NonNegativeMicrodollars | None = None
+    observed_microdollars: NonNegativeMicrodollars | None = None
+    detail: str = Field(min_length=1)
+
+
+class RiskDecision(OracleModel):
+    id: str = Field(min_length=1, max_length=128)
+    allocation_plan_id: str
+    disposition: RiskDisposition
+    approved_quantity_units: NonNegativeQuantityUnits
+    approved_reservation_microdollars: NonNegativeMicrodollars
+    violations: tuple[RiskViolation, ...] = ()
+    decided_at: datetime
+    risk_state_version: PositiveVersion
+    decision_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def valid_risk_decision(self) -> RiskDecision:
+        _require_aware(self.decided_at)
+        approved = self.approved_quantity_units > 0
+        if self.disposition is RiskDisposition.REJECTED and (
+            approved or self.approved_reservation_microdollars or not self.violations
+        ):
+            raise ValueError("rejected risk decisions require zero approval and violations")
+        if self.disposition is RiskDisposition.APPROVED and (
+            not approved or self.violations
+        ):
+            raise ValueError("approved risk decisions require quantity and no violations")
+        if self.disposition is RiskDisposition.REDUCED and (
+            not approved or not self.violations
+        ):
+            raise ValueError("reduced risk decisions require quantity and violations")
+        _require_hash(self, "decision_hash")
+        return self
+
+
+class OrderIntent(OracleModel):
+    id: str = Field(min_length=1, max_length=128)
+    client_order_id: str = Field(min_length=1, max_length=128)
+    mandate_id: str
+    strategy: StrategyId
+    allocation_plan_id: str
+    risk_decision_id: str
+    contract_version_id: str
+    ticker: str
+    side: OutcomeSide
+    quantity_units: QuantityUnits
+    limit_price_units: PriceUnits
+    broker: BrokerId
+    created_at: datetime
+    mandate_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    intent_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def valid_intent(self) -> OrderIntent:
+        _require_aware(self.created_at)
+        _require_hash(self, "intent_hash")
+        return self
+
+
+class OrderEvent(OracleModel):
+    order_intent_id: str
+    sequence: PositiveVersion
+    kind: OrderEventKind
+    occurred_at: datetime
+    broker_order_id: str | None = None
+    quantity_units: QuantityUnits | None = None
+    price_units: PriceUnits | None = None
+    detail: str | None = None
+    previous_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    event_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def valid_event(self) -> OrderEvent:
+        _require_aware(self.occurred_at)
+        if self.kind in {OrderEventKind.PARTIALLY_FILLED, OrderEventKind.FILLED} and (
+            self.quantity_units is None or self.price_units is None
+        ):
+            raise ValueError("fill events require quantity and price")
+        _require_hash(self, "event_hash")
+        return self
+
+
+class Fill(OracleModel):
+    id: str = Field(min_length=1, max_length=128)
+    order_intent_id: str = Field(min_length=1, max_length=128)
+    order_event_sequence: PositiveVersion
+    broker_fill_id: str | None = Field(default=None, max_length=128)
+    quantity_units: QuantityUnits
+    price_units: PriceUnits
+    principal_microdollars: NonNegativeMicrodollars
+    fee_microdollars: NonNegativeMicrodollars
+    filled_at: datetime
+
+    @model_validator(mode="after")
+    def exact_principal(self) -> Fill:
+        _require_aware(self.filled_at)
+        if self.principal_microdollars != principal_microdollars(
+            self.price_units,
+            self.quantity_units,
+        ):
+            raise ValueError("fill principal does not equal exact price times quantity")
+        return self
+
+
+class LedgerPosting(OracleModel):
+    account: LedgerAccount
+    amount_microdollars: Microdollars
+    reference_type: str = Field(min_length=1, max_length=64)
+    reference_id: str = Field(min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def nonzero(self) -> LedgerPosting:
+        if self.amount_microdollars == 0:
+            raise ValueError("ledger postings must be nonzero")
+        return self
+
+
+class LedgerTransaction(OracleModel):
+    id: str = Field(min_length=1, max_length=128)
+    portfolio_id: str = Field(min_length=1, max_length=128)
+    sequence: PositiveVersion
+    occurred_at: datetime
+    postings: tuple[LedgerPosting, ...] = Field(min_length=2)
+    previous_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    transaction_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def balanced_and_hashed(self) -> LedgerTransaction:
+        _require_aware(self.occurred_at)
+        if sum(posting.amount_microdollars for posting in self.postings) != 0:
+            raise ValueError("ledger transaction is not balanced")
+        identities = {
+            (
+                posting.account,
+                posting.reference_type,
+                posting.reference_id,
+                posting.amount_microdollars,
+            )
+            for posting in self.postings
+        }
+        if len(identities) != len(self.postings):
+            raise ValueError("ledger transaction contains duplicate postings")
+        _require_hash(self, "transaction_hash")
+        return self
+
+
+class Position(OracleModel):
+    id: str
+    portfolio_id: str
+    mandate_id: str
+    strategy: StrategyId
+    contract_version_id: str
+    side: OutcomeSide
+    quantity_units: NonNegativeQuantityUnits
+    cost_microdollars: NonNegativeMicrodollars
+    fees_microdollars: NonNegativeMicrodollars
+    as_of_ledger_sequence: NonNegativeQuantityUnits
+    version: PositiveVersion
+
+
+class Valuation(OracleModel):
+    id: str
+    position_id: str
+    valued_at: datetime
+    executable_exit_price_units: PriceUnits | None = None
+    exit_fee_microdollars: NonNegativeMicrodollars = 0
+    market_value_microdollars: NonNegativeMicrodollars
+    unrealized_pnl_microdollars: Microdollars
+    source_snapshot_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def valid_valuation(self) -> Valuation:
+        _require_aware(self.valued_at)
+        if self.executable_exit_price_units is None and self.market_value_microdollars != 0:
+            raise ValueError("missing executable exit requires a zero fail-closed value")
+        return self
+
+
+class SettlementVersion(OracleModel):
+    id: str
+    contract_version_id: str
+    version: PositiveVersion
+    result: SettlementResult
+    payout_price_units: PriceUnits
+    settled_at: datetime
+    observed_at: datetime
+    supersedes_id: str | None = None
+    source_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def valid_settlement(self) -> SettlementVersion:
+        _require_aware(self.settled_at, self.observed_at)
+        if self.observed_at < self.settled_at:
+            raise ValueError("settlement cannot be observed before it occurs")
+        return self
+
+
+class ReconciliationRun(OracleModel):
+    id: str
+    broker: BrokerId
+    started_at: datetime
+    completed_at: datetime | None = None
+    status: ReconciliationStatus
+    checked_through: datetime | None = None
+    mismatch_codes: tuple[str, ...] = ()
+    detail: str | None = None
+
+    @model_validator(mode="after")
+    def valid_reconciliation(self) -> ReconciliationRun:
+        _require_aware(self.started_at)
+        if self.completed_at is None:
+            raise ValueError("persisted reconciliation runs must be terminal")
+        _require_aware(self.completed_at)
+        if self.completed_at < self.started_at:
+            raise ValueError("reconciliation completion predates its start")
+        if self.status is ReconciliationStatus.MISMATCH and not self.mismatch_codes:
+            raise ValueError("mismatch reconciliation requires mismatch codes")
+        return self
+
+
+class TradingAlert(OracleModel):
+    id: str
+    code: str
+    severity: AlertSeverity
+    status: AlertStatus
+    created_at: datetime
+    detail: str
+    related_type: str | None = None
+    related_id: str | None = None
+    acknowledged_at: datetime | None = None
+    resolved_at: datetime | None = None
+    version: PositiveVersion
+
+    @model_validator(mode="after")
+    def valid_alert(self) -> TradingAlert:
+        timestamps = tuple(
+            value
+            for value in (self.created_at, self.acknowledged_at, self.resolved_at)
+            if value is not None
+        )
+        _require_aware(*timestamps)
+        if self.status is AlertStatus.OPEN and (
+            self.acknowledged_at is not None or self.resolved_at is not None
+        ):
+            raise ValueError("open alert cannot have terminal timestamps")
+        if self.status is AlertStatus.ACKNOWLEDGED and self.acknowledged_at is None:
+            raise ValueError("acknowledged alert requires acknowledgement time")
+        if self.status is AlertStatus.RESOLVED and self.resolved_at is None:
+            raise ValueError("resolved alert requires resolution time")
+        return self
+
+
+def hash_model(model: OracleModel, hash_field: str) -> str:
+    payload = model.model_dump(mode="json")
+    payload.pop(hash_field)
+    return sha256_json(payload)
+
+
+def _require_hash(model: OracleModel, hash_field: str) -> None:
+    if getattr(model, hash_field) != hash_model(model, hash_field):
+        raise ValueError(f"{hash_field} does not match immutable record contents")
+
+
+def _require_aware(*values: datetime) -> None:
+    if any(value.tzinfo is None or value.utcoffset() is None for value in values):
+        raise ValueError("trading timestamps must include a UTC offset")
+
+
+def json_metadata() -> dict[str, JsonValue]:
+    return {
+        "price": {"unit": "0.0001 USD", "scale": 10_000},
+        "quantity": {"unit": "0.01 contract", "scale": 100},
+        "accounting": {"unit": "microdollar", "scale": 1_000_000},
+    }

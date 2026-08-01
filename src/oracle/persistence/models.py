@@ -5,6 +5,7 @@ from enum import StrEnum
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     CheckConstraint,
     Float,
@@ -454,8 +455,7 @@ class ProviderAttemptRow(Base):
             name="ck_provider_attempt_credit_estimate",
         ),
         CheckConstraint(
-            "authorized_firecrawl_credit_limit IS NULL OR "
-            "authorized_firecrawl_credit_limit >= 0",
+            "authorized_firecrawl_credit_limit IS NULL OR authorized_firecrawl_credit_limit >= 0",
             name="ck_provider_attempt_credit_limit",
         ),
         CheckConstraint(
@@ -724,6 +724,379 @@ class PolicyEvaluationRow(Base):
     primary_rejection_reason: Mapped[str | None] = mapped_column(String(64), index=True)
     realized_return: Mapped[float | None] = mapped_column(Float)
     hit: Mapped[int | None] = mapped_column(Integer)
+
+
+class CampaignMandateRow(Base):
+    __tablename__ = "campaign_mandates"
+    __table_args__ = (
+        CheckConstraint("version > 0", name="ck_campaign_mandate_version_positive"),
+        CheckConstraint("bankroll_microdollars > 0", name="ck_campaign_bankroll_positive"),
+        UniqueConstraint("id", "version", name="uq_campaign_mandate_version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    starts_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    bankroll_microdollars: Mapped[int] = mapped_column(BigInteger)
+    mandate_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
+class TradingRuntimeStateRow(Base):
+    __tablename__ = "trading_runtime_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_trading_runtime_singleton"),
+        CheckConstraint("version > 0", name="ck_trading_runtime_version_positive"),
+        CheckConstraint(
+            "forecast_mode IN ('deterministic', 'replay', 'provider_backed')",
+            name="ck_trading_runtime_forecast_mode",
+        ),
+        CheckConstraint(
+            "trading_mode IN ('disabled', 'paper', 'demo', 'live')",
+            name="ck_trading_runtime_trading_mode",
+        ),
+        CheckConstraint(
+            "account_environment IN ('none', 'kalshi_demo', 'kalshi_production')",
+            name="ck_trading_runtime_account_environment",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    version: Mapped[int] = mapped_column(Integer)
+    forecast_mode: Mapped[str] = mapped_column(String(32))
+    trading_mode: Mapped[str] = mapped_column(String(32))
+    account_environment: Mapped[str] = mapped_column(String(32))
+    risk_halted: Mapped[bool] = mapped_column(Boolean, default=False)
+    emergency_stopped: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class ContractVersionRow(Base):
+    __tablename__ = "contract_versions"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    ticker: Mapped[str] = mapped_column(String(128), index=True)
+    event_ticker: Mapped[str] = mapped_column(String(128), index=True)
+    category: Mapped[str] = mapped_column(String(128), index=True)
+    close_time: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    observed_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    content_hash: Mapped[str] = mapped_column(String(64), index=True)
+    supersedes_id: Mapped[str | None] = mapped_column(ForeignKey("contract_versions.id"))
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
+class UniverseDecisionRow(Base):
+    __tablename__ = "universe_decisions"
+    __table_args__ = (
+        CheckConstraint("included IN (0, 1)", name="ck_universe_decision_included"),
+        CheckConstraint(
+            "score_bps IS NULL OR (score_bps >= 0 AND score_bps <= 10000)",
+            name="ck_universe_decision_score",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    scan_id: Mapped[str] = mapped_column(String(128), index=True)
+    contract_version_id: Mapped[str] = mapped_column(ForeignKey("contract_versions.id"))
+    included: Mapped[bool] = mapped_column(Boolean)
+    reason_code: Mapped[str] = mapped_column(String(64), index=True)
+    reason_detail: Mapped[str | None] = mapped_column(Text)
+    score_bps: Mapped[int | None] = mapped_column(Integer)
+    decided_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+
+
+class AlphaSignalRow(Base):
+    __tablename__ = "alpha_signals"
+    __table_args__ = (
+        CheckConstraint("probability_bps BETWEEN 0 AND 10000", name="ck_signal_probability"),
+        CheckConstraint("interval_lower_bps BETWEEN 0 AND probability_bps", name="ck_signal_lower"),
+        CheckConstraint(
+            "interval_upper_bps BETWEEN probability_bps AND 10000",
+            name="ck_signal_upper",
+        ),
+        CheckConstraint("limit_price_units BETWEEN 0 AND 10000", name="ck_signal_price"),
+        CheckConstraint("fee_microdollars >= 0", name="ck_signal_fee"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    mandate_id: Mapped[str] = mapped_column(ForeignKey("campaign_mandates.id"), index=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
+    strategy: Mapped[str] = mapped_column(String(32), index=True)
+    contract_version_id: Mapped[str] = mapped_column(ForeignKey("contract_versions.id"))
+    probability_bps: Mapped[int] = mapped_column(Integer)
+    interval_lower_bps: Mapped[int] = mapped_column(Integer)
+    interval_upper_bps: Mapped[int] = mapped_column(Integer)
+    side: Mapped[str] = mapped_column(String(8))
+    limit_price_units: Mapped[int] = mapped_column(Integer)
+    fee_microdollars: Mapped[int] = mapped_column(BigInteger)
+    point_edge_bps: Mapped[int] = mapped_column(Integer)
+    conservative_edge_bps: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    signal_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
+class AllocationPlanRow(Base):
+    __tablename__ = "allocation_plans"
+    __table_args__ = (CheckConstraint("reserved_microdollars >= 0", name="ck_allocation_reserved"),)
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    mandate_id: Mapped[str] = mapped_column(ForeignKey("campaign_mandates.id"), index=True)
+    strategy: Mapped[str] = mapped_column(String(32), index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    expected_profit_microdollars: Mapped[int] = mapped_column(BigInteger)
+    conservative_profit_microdollars: Mapped[int] = mapped_column(BigInteger)
+    reserved_microdollars: Mapped[int] = mapped_column(BigInteger)
+    plan_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
+class RiskDecisionRow(Base):
+    __tablename__ = "risk_decisions"
+    __table_args__ = (
+        CheckConstraint(
+            "disposition IN ('approved', 'reduced', 'rejected')",
+            name="ck_risk_decision_disposition",
+        ),
+        CheckConstraint("approved_quantity_units >= 0", name="ck_risk_quantity"),
+        CheckConstraint("approved_reservation_microdollars >= 0", name="ck_risk_reservation"),
+        CheckConstraint("risk_state_version > 0", name="ck_risk_state_version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    allocation_plan_id: Mapped[str] = mapped_column(ForeignKey("allocation_plans.id"), unique=True)
+    disposition: Mapped[str] = mapped_column(String(16), index=True)
+    approved_quantity_units: Mapped[int] = mapped_column(BigInteger)
+    approved_reservation_microdollars: Mapped[int] = mapped_column(BigInteger)
+    risk_state_version: Mapped[int] = mapped_column(Integer)
+    decided_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    decision_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
+class OrderIntentRow(Base):
+    __tablename__ = "order_intents"
+    __table_args__ = (
+        CheckConstraint(
+            "quantity_units > 0 AND quantity_units <= 922337203685477",
+            name="ck_order_intent_quantity",
+        ),
+        CheckConstraint("limit_price_units BETWEEN 0 AND 10000", name="ck_order_intent_price"),
+        CheckConstraint(
+            "broker IN ('paper', 'kalshi_demo', 'kalshi_live')",
+            name="ck_order_intent_broker",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    client_order_id: Mapped[str] = mapped_column(String(128), unique=True)
+    mandate_id: Mapped[str] = mapped_column(ForeignKey("campaign_mandates.id"), index=True)
+    strategy: Mapped[str] = mapped_column(String(32), index=True)
+    allocation_plan_id: Mapped[str] = mapped_column(ForeignKey("allocation_plans.id"))
+    risk_decision_id: Mapped[str] = mapped_column(ForeignKey("risk_decisions.id"))
+    contract_version_id: Mapped[str] = mapped_column(ForeignKey("contract_versions.id"))
+    ticker: Mapped[str] = mapped_column(String(128), index=True)
+    side: Mapped[str] = mapped_column(String(8))
+    quantity_units: Mapped[int] = mapped_column(BigInteger)
+    limit_price_units: Mapped[int] = mapped_column(Integer)
+    broker: Mapped[str] = mapped_column(String(32), index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    mandate_hash: Mapped[str] = mapped_column(String(64))
+    intent_hash: Mapped[str] = mapped_column(String(64), unique=True)
+
+
+class OrderEventRow(Base):
+    __tablename__ = "order_events"
+    __table_args__ = (
+        CheckConstraint("sequence > 0", name="ck_order_event_sequence"),
+        CheckConstraint(
+            "quantity_units IS NULL OR (quantity_units > 0 "
+            "AND quantity_units <= 922337203685477)",
+            name="ck_order_event_quantity",
+        ),
+        CheckConstraint(
+            "price_units IS NULL OR price_units BETWEEN 0 AND 10000",
+            name="ck_order_event_price",
+        ),
+    )
+
+    order_intent_id: Mapped[str] = mapped_column(ForeignKey("order_intents.id"), primary_key=True)
+    sequence: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), index=True)
+    occurred_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    broker_order_id: Mapped[str | None] = mapped_column(String(128), index=True)
+    quantity_units: Mapped[int | None] = mapped_column(BigInteger)
+    price_units: Mapped[int | None] = mapped_column(Integer)
+    detail: Mapped[str | None] = mapped_column(Text)
+    previous_hash: Mapped[str | None] = mapped_column(String(64))
+    event_hash: Mapped[str] = mapped_column(String(64))
+
+
+class FillRow(Base):
+    __tablename__ = "fills"
+    __table_args__ = (
+        CheckConstraint(
+            "quantity_units > 0 AND quantity_units <= 922337203685477",
+            name="ck_fill_quantity",
+        ),
+        CheckConstraint("price_units BETWEEN 0 AND 10000", name="ck_fill_price"),
+        CheckConstraint(
+            "principal_microdollars = price_units * quantity_units",
+            name="ck_fill_principal",
+        ),
+        CheckConstraint("fee_microdollars >= 0", name="ck_fill_fee"),
+        UniqueConstraint("order_intent_id", "broker_fill_id", name="uq_fill_broker_identity"),
+        ForeignKeyConstraint(
+            ["order_intent_id", "order_event_sequence"],
+            ["order_events.order_intent_id", "order_events.sequence"],
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    order_intent_id: Mapped[str] = mapped_column(String(128), index=True)
+    order_event_sequence: Mapped[int] = mapped_column(Integer)
+    broker_fill_id: Mapped[str | None] = mapped_column(String(128))
+    quantity_units: Mapped[int] = mapped_column(BigInteger)
+    price_units: Mapped[int] = mapped_column(Integer)
+    principal_microdollars: Mapped[int] = mapped_column(BigInteger)
+    fee_microdollars: Mapped[int] = mapped_column(BigInteger)
+    filled_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+
+
+class LedgerPostingRow(Base):
+    __tablename__ = "ledger_postings"
+    __table_args__ = (
+        CheckConstraint("posting_index >= 0", name="ck_ledger_posting_index"),
+        CheckConstraint("amount_microdollars != 0", name="ck_ledger_posting_nonzero"),
+    )
+
+    transaction_id: Mapped[str] = mapped_column(
+        ForeignKey("ledger_transactions.id", deferrable=True, initially="DEFERRED"),
+        primary_key=True,
+    )
+    posting_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account: Mapped[str] = mapped_column(String(32), index=True)
+    amount_microdollars: Mapped[int] = mapped_column(BigInteger)
+    reference_type: Mapped[str] = mapped_column(String(64), index=True)
+    reference_id: Mapped[str] = mapped_column(String(128), index=True)
+
+
+class LedgerTransactionRow(Base):
+    __tablename__ = "ledger_transactions"
+    __table_args__ = (
+        CheckConstraint("sequence > 0", name="ck_ledger_transaction_sequence"),
+        UniqueConstraint("portfolio_id", "sequence", name="uq_ledger_portfolio_sequence"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    portfolio_id: Mapped[str] = mapped_column(String(128), index=True)
+    sequence: Mapped[int] = mapped_column(Integer)
+    occurred_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    previous_hash: Mapped[str | None] = mapped_column(String(64))
+    transaction_hash: Mapped[str] = mapped_column(String(64), unique=True)
+
+
+class PositionRow(Base):
+    __tablename__ = "positions"
+    __table_args__ = (
+        CheckConstraint("version > 0", name="ck_position_version"),
+        CheckConstraint(
+            "quantity_units >= 0 AND quantity_units <= 922337203685477",
+            name="ck_position_quantity",
+        ),
+        CheckConstraint("cost_microdollars >= 0", name="ck_position_cost"),
+        CheckConstraint("fees_microdollars >= 0", name="ck_position_fees"),
+        UniqueConstraint(
+            "portfolio_id",
+            "contract_version_id",
+            "side",
+            name="uq_position_contract_side",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    portfolio_id: Mapped[str] = mapped_column(String(128), index=True)
+    mandate_id: Mapped[str] = mapped_column(ForeignKey("campaign_mandates.id"), index=True)
+    strategy: Mapped[str] = mapped_column(String(32), index=True)
+    contract_version_id: Mapped[str] = mapped_column(ForeignKey("contract_versions.id"))
+    side: Mapped[str] = mapped_column(String(8))
+    quantity_units: Mapped[int] = mapped_column(BigInteger)
+    cost_microdollars: Mapped[int] = mapped_column(BigInteger)
+    fees_microdollars: Mapped[int] = mapped_column(BigInteger)
+    as_of_ledger_sequence: Mapped[int] = mapped_column(BigInteger)
+    version: Mapped[int] = mapped_column(Integer)
+
+
+class ValuationRow(Base):
+    __tablename__ = "valuations"
+    __table_args__ = (
+        CheckConstraint("exit_fee_microdollars >= 0", name="ck_valuation_fee"),
+        CheckConstraint(
+            "executable_exit_price_units IS NULL OR "
+            "executable_exit_price_units BETWEEN 0 AND 10000",
+            name="ck_valuation_price",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    position_id: Mapped[str] = mapped_column(ForeignKey("positions.id"), index=True)
+    valued_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    executable_exit_price_units: Mapped[int | None] = mapped_column(Integer)
+    exit_fee_microdollars: Mapped[int] = mapped_column(BigInteger)
+    market_value_microdollars: Mapped[int] = mapped_column(BigInteger)
+    unrealized_pnl_microdollars: Mapped[int] = mapped_column(BigInteger)
+    source_snapshot_hash: Mapped[str] = mapped_column(String(64))
+
+
+class SettlementVersionRow(Base):
+    __tablename__ = "settlement_versions"
+    __table_args__ = (
+        CheckConstraint("version > 0", name="ck_settlement_version"),
+        CheckConstraint("result IN ('yes', 'no', 'void')", name="ck_settlement_result"),
+        CheckConstraint("payout_price_units BETWEEN 0 AND 10000", name="ck_settlement_payout"),
+        UniqueConstraint("contract_version_id", "version", name="uq_settlement_contract_version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    contract_version_id: Mapped[str] = mapped_column(ForeignKey("contract_versions.id"), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    result: Mapped[str] = mapped_column(String(8))
+    payout_price_units: Mapped[int] = mapped_column(Integer)
+    settled_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    observed_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    supersedes_id: Mapped[str | None] = mapped_column(ForeignKey("settlement_versions.id"))
+    source_hash: Mapped[str] = mapped_column(String(64))
+
+
+class ReconciliationRunRow(Base):
+    __tablename__ = "reconciliation_runs"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    broker: Mapped[str] = mapped_column(String(32), index=True)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    checked_through: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
+class TradingAlertRow(Base):
+    __tablename__ = "trading_alerts"
+    __table_args__ = (CheckConstraint("version > 0", name="ck_trading_alert_version"),)
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    code: Mapped[str] = mapped_column(String(64), index=True)
+    severity: Mapped[str] = mapped_column(String(16), index=True)
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    detail: Mapped[str] = mapped_column(Text)
+    related_type: Mapped[str | None] = mapped_column(String(64))
+    related_id: Mapped[str | None] = mapped_column(String(128))
+    acknowledged_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    resolved_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    version: Mapped[int] = mapped_column(Integer)
 
 
 class OutcomeObservationRow(Base):

@@ -184,7 +184,7 @@ def test_readiness_service_rejects_stale_persistent_database(tmp_path: Path) -> 
 
     checks = {check.name: check for check in report.checks}
     assert checks["database"].status == "fail"
-    assert "schema is version 1, expected 16" in checks["database"].detail
+    assert "schema is version 1, expected 17" in checks["database"].detail
     assert "oracle init-db" in checks["database"].detail
 
 
@@ -198,7 +198,7 @@ def test_readiness_service_accepts_current_persistent_database(tmp_path: Path) -
 
     checks = {check.name: check for check in report.checks}
     assert checks["database"].status == "ok"
-    assert checks["database"].detail.endswith("is ready (schema 16)")
+    assert checks["database"].detail.endswith("is ready (schema 17)")
 
 
 def test_forecast_request_allows_only_explicit_live_or_experiment_modes() -> None:
@@ -288,9 +288,7 @@ async def test_forecast_service_rejects_contract_drift_before_research() -> None
         await workflow.run(market.ticker)
 
     assert validation_calls == 1
-    completed = [
-        event.stage_name for event in workflow.stage_events if event.status == "completed"
-    ]
+    completed = [event.stage_name for event in workflow.stage_events if event.status == "completed"]
     failed = [event for event in workflow.stage_events if event.status == "failed"]
     assert completed == ["market_ingestion", "market_liveness", "question_compilation"]
     assert len(failed) == 1
@@ -769,16 +767,12 @@ async def test_execute_persists_completed_trace_when_result_persistence_fails(
         )
         llm_calls = tuple(
             session.scalars(
-                select(LLMCallRow).where(
-                    LLMCallRow.run_id == "run:result-persistence-failure"
-                )
+                select(LLMCallRow).where(LLMCallRow.run_id == "run:result-persistence-failure")
             )
         )
         tool_calls = tuple(
             session.scalars(
-                select(ToolCallRow).where(
-                    ToolCallRow.run_id == "run:result-persistence-failure"
-                )
+                select(ToolCallRow).where(ToolCallRow.run_id == "run:result-persistence-failure")
             )
         )
 
@@ -789,9 +783,7 @@ async def test_execute_persists_completed_trace_when_result_persistence_fails(
     assert stages
     assert stages[-1].name == "recommendation"
     assert [call.provider for call in llm_calls] == ["vertex-gemini"]
-    assert [(call.tool_id, call.succeeded) for call in tool_calls] == [
-        ("web_search", True)
-    ]
+    assert [(call.tool_id, call.succeeded) for call in tool_calls] == [("web_search", True)]
 
 
 async def test_execute_preserves_committed_result_when_persistence_raises_after_commit(
@@ -1071,9 +1063,7 @@ class CompletedTraceWorkflow:
 
     @property
     def checkpoint(self) -> ForecastRunCheckpoint:
-        return self._delegate.checkpoint.model_copy(
-            update={"tool_results": self._tool_results}
-        )
+        return self._delegate.checkpoint.model_copy(update={"tool_results": self._tool_results})
 
     async def run(self, market_ticker: str) -> ForecastRunResult:
         result = await self._delegate.run(market_ticker)

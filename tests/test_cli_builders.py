@@ -228,7 +228,7 @@ def test_init_db_is_explicit_and_idempotent(
 
     assert first.exit_code == 0
     assert second.exit_code == 0
-    assert "schema 16" in first.output
+    assert "schema 17" in first.output
     assert database_path.is_file()
 
 
@@ -530,18 +530,13 @@ cache_ttl_seconds = 300
     )
     settings = load_settings()
     settings = settings.model_copy(
-        update={
-            "tools": settings.tools.model_copy(update={"registry_path": registry_path})
-        }
+        update={"tools": settings.tools.model_copy(update={"registry_path": registry_path})}
     )
     runtime_inputs = capture_runtime_inputs(settings)
 
     blockers = paid_runtime_input_blockers(settings, runtime_inputs)
 
-    assert (
-        "captured runtime has extra configured blind tools: wikipedia_summary"
-        in blockers
-    )
+    assert "captured runtime has extra configured blind tools: wikipedia_summary" in blockers
     assert not any("extra runnable blind tools" in blocker for blocker in blockers)
 
 

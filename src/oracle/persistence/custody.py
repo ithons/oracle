@@ -98,6 +98,7 @@ _CORE_INTEGRITY_CHECKS = frozenset(
         "hash.config-snapshots",
         "hash.operation-events",
         "hash.operations",
+        "ledger.conservation",
         "schema.columns",
         "schema.keys",
         "schema.migrations",
@@ -210,9 +211,7 @@ class TriggerRequirement:
         ):
             raise ValueError("trigger requirements must have a name and valid SQL")
         if bool(self.fragments) == (self.exact_sql is not None):
-            raise ValueError(
-                "trigger requirements need either fragments or exact SQL"
-            )
+            raise ValueError("trigger requirements need either fragments or exact SQL")
         object.__setattr__(
             self,
             "fragments",
@@ -384,6 +383,7 @@ _SOURCE_ONLY_BLOB_FINDINGS = frozenset(
     {"stale_blob_temporary", "unknown_blob_file", "unregistered_blob"}
 )
 
+
 def provider_journal_integrity_adapter() -> SnapshotIntegrityAdapter:
     return SnapshotIntegrityAdapter(
         check_id=_PROVIDER_JOURNAL_CHECK_ID,
@@ -461,8 +461,7 @@ def create_backup_bundle(
             engine.dispose()
 
         artifacts = tuple(
-            BackupArtifact(sha256=record.sha256, byte_count=record.byte_count)
-            for record in records
+            BackupArtifact(sha256=record.sha256, byte_count=record.byte_count) for record in records
         )
         database_byte_count = snapshot.stat().st_size
         receipt = BackupReceipt(
@@ -487,9 +486,7 @@ def create_backup_bundle(
                 validation_limits=validation_limits,
             )
             if validated != receipt:
-                raise BackupValidationError(
-                    "backup receipt changed during independent validation"
-                )
+                raise BackupValidationError("backup receipt changed during independent validation")
             _publish_file_without_replacement(temporary, target)
         finally:
             _remove_file(temporary)
@@ -511,9 +508,7 @@ def validate_backup_bundle(
             with zipfile.ZipFile(bundle_file, mode="r") as archive:
                 receipt = _read_backup_receipt(archive, validation_limits)
                 _validate_archive_members(archive, receipt, validation_limits)
-                with tempfile.TemporaryDirectory(
-                    prefix="oracle-backup-validation-"
-                ) as work:
+                with tempfile.TemporaryDirectory(prefix="oracle-backup-validation-") as work:
                     root = Path(work)
                     _require_staging_capacity(
                         root,
@@ -531,10 +526,7 @@ def validate_backup_bundle(
                     blob_root = root / "blobs"
                     for artifact in receipt.artifacts:
                         target = (
-                            blob_root
-                            / artifact.sha256[:2]
-                            / artifact.sha256[2:4]
-                            / artifact.sha256
+                            blob_root / artifact.sha256[:2] / artifact.sha256[2:4] / artifact.sha256
                         )
                         _extract_archive_member(
                             archive,
@@ -543,9 +535,7 @@ def validate_backup_bundle(
                             expected_bytes=artifact.byte_count,
                         )
                     blob_store = BlobStore(blob_root)
-                    engine = create_engine(
-                        URL.create("sqlite+pysqlite", database=str(database))
-                    )
+                    engine = create_engine(URL.create("sqlite+pysqlite", database=str(database)))
                     try:
                         audit = audit_store(
                             engine,
@@ -557,17 +547,13 @@ def validate_backup_bundle(
                     finally:
                         engine.dispose()
                     if not audit.ok:
-                        raise BackupValidationError(
-                            "backup store failed its integrity audit"
-                        )
+                        raise BackupValidationError("backup store failed its integrity audit")
                     _validate_materialized_backup_audit(receipt, audit)
                     expected_inventory = tuple(
-                        (artifact.sha256, artifact.byte_count)
-                        for artifact in receipt.artifacts
+                        (artifact.sha256, artifact.byte_count) for artifact in receipt.artifacts
                     )
                     actual_inventory = tuple(
-                        (artifact.sha256, artifact.byte_count)
-                        for artifact in inventory
+                        (artifact.sha256, artifact.byte_count) for artifact in inventory
                     )
                     if actual_inventory != expected_inventory:
                         raise BackupValidationError(
@@ -651,10 +637,7 @@ def restore_backup_bundle(
             _ensure_empty_blob_root(blob_root)
             for artifact in receipt.artifacts:
                 staged_blob = (
-                    staged_blob_root
-                    / artifact.sha256[:2]
-                    / artifact.sha256[2:4]
-                    / artifact.sha256
+                    staged_blob_root / artifact.sha256[:2] / artifact.sha256[2:4] / artifact.sha256
                 )
                 target_blob = _restore_blob_target(blob_root, artifact.sha256)
                 _publish_file_without_replacement(
@@ -719,9 +702,7 @@ def _validate_receipt_audit(claimed: StoreAudit, actual: StoreAudit) -> None:
         or claimed.referenced_blobs != actual.referenced_blobs
         or claimed.verified_blobs != actual.verified_blobs
     ):
-        raise BackupValidationError(
-            "backup receipt audit does not match the archived database"
-        )
+        raise BackupValidationError("backup receipt audit does not match the archived database")
 
 
 def _validate_materialized_backup_audit(
@@ -741,9 +722,7 @@ def _validate_materialized_backup_audit(
             "materialized backup findings do not match the durable backup contents"
         )
     if actual.physical_blobs != len(receipt.artifacts):
-        raise BackupValidationError(
-            "materialized backup contains blobs outside the backup receipt"
-        )
+        raise BackupValidationError("materialized backup contains blobs outside the backup receipt")
     if receipt.audit.physical_blobs < len(receipt.artifacts):
         raise BackupValidationError(
             "backup receipt physical blob count is smaller than its inventory"
@@ -765,8 +744,7 @@ def write_jsonl_export(engine: Engine, output: TextIO) -> ExportSummary:
                         "schema": _EXPORT_ROW_SCHEMA,
                         "table": table_name,
                         "row": {
-                            column.name: _export_value(row[column.name])
-                            for column in table.columns
+                            column.name: _export_value(row[column.name]) for column in table.columns
                         },
                     }
                     output.write(canonical_json(record))
@@ -816,6 +794,7 @@ def _audit_connection(
     )
     findings.extend(schema_findings)
     findings.extend(_stored_hash_findings(connection))
+    findings.extend(_trading_ledger_findings(connection))
     findings.extend(_adapter_findings(connection, integrity_adapters))
 
     records = _artifact_inventory(connection)
@@ -855,10 +834,7 @@ def _audit_connection(
     return StoreAudit(
         schema_version=schema_version,
         integrity_checks=tuple(
-            sorted(
-                _CORE_INTEGRITY_CHECKS
-                | {adapter.check_id for adapter in integrity_adapters}
-            )
+            sorted(_CORE_INTEGRITY_CHECKS | {adapter.check_id for adapter in integrity_adapters})
         ),
         table_counts=table_counts,
         artifact_records=len(records),
@@ -930,9 +906,7 @@ def _schema_findings(
                 "SELECT version, name FROM schema_migrations ORDER BY version"
             ).all()
             applied = tuple((row[0], row[1]) for row in rows)
-            expected = tuple(
-                (migration.version, migration.name) for migration in MIGRATIONS
-            )
+            expected = tuple((migration.version, migration.name) for migration in MIGRATIONS)
             if applied != expected:
                 findings.append(
                     AuditFinding(
@@ -1107,9 +1081,7 @@ def _provider_trace_table_definitions_equivalent(
         return False
     return tuple(
         clause for clause in expected_clauses if "provider_attempt_id" not in clause
-    ) == tuple(
-        clause for clause in actual_clauses if "provider_attempt_id" not in clause
-    )
+    ) == tuple(clause for clause in actual_clauses if "provider_attempt_id" not in clause)
 
 
 def _sqlite_table_definition(
@@ -1352,9 +1324,7 @@ def _expected_unique_columns(table: Table) -> set[tuple[str, ...]]:
         if isinstance(constraint, UniqueConstraint)
     }
     indexes = {
-        tuple(column.name for column in index.columns)
-        for index in table.indexes
-        if index.unique
+        tuple(column.name for column in index.columns) for index in table.indexes if index.unique
     }
     return constraints | indexes
 
@@ -1363,13 +1333,9 @@ def _actual_unique_columns(
     constraints: Sequence[Mapping[str, object]],
     indexes: Sequence[Mapping[str, object]],
 ) -> set[tuple[str, ...]]:
-    columns = {
-        _string_tuple(constraint.get("column_names")) for constraint in constraints
-    }
+    columns = {_string_tuple(constraint.get("column_names")) for constraint in constraints}
     columns.update(
-        _string_tuple(index.get("column_names"))
-        for index in indexes
-        if index.get("unique")
+        _string_tuple(index.get("column_names")) for index in indexes if index.get("unique")
     )
     return columns
 
@@ -1451,10 +1417,49 @@ def _merge_trigger_requirement(
 ) -> None:
     existing = requirements.get(requirement.name)
     if existing is not None and existing != requirement:
-        raise CustodyError(
-            f"integrity checks disagree about trigger {requirement.name!r}"
-        )
+        raise CustodyError(f"integrity checks disagree about trigger {requirement.name!r}")
     requirements[requirement.name] = requirement
+
+
+def _trading_ledger_findings(connection: Connection) -> list[AuditFinding]:
+    tables = set(inspect(connection).get_table_names())
+    if not {"ledger_transactions", "ledger_postings"} <= tables:
+        return []
+    rows = connection.exec_driver_sql(
+        "SELECT transactions.id, transactions.portfolio_id, transactions.sequence, "
+        "transactions.previous_hash, transactions.transaction_hash, "
+        "COUNT(postings.posting_index), COALESCE(SUM(postings.amount_microdollars), 0) "
+        "FROM ledger_transactions AS transactions "
+        "LEFT JOIN ledger_postings AS postings ON postings.transaction_id = transactions.id "
+        "GROUP BY transactions.id ORDER BY transactions.portfolio_id, transactions.sequence"
+    ).all()
+    findings: list[AuditFinding] = []
+    prior_by_portfolio: dict[str, tuple[int, str]] = {}
+    for transaction_id, portfolio_id, sequence, previous_hash, digest, count, total in rows:
+        subject = f"ledger_transaction/{transaction_id}"
+        if count < 2 or total != 0:
+            findings.append(
+                AuditFinding(
+                    code="ledger_transaction_unbalanced",
+                    severity=FindingSeverity.ERROR,
+                    subject=subject,
+                    detail="ledger transaction does not contain balanced postings",
+                )
+            )
+        prior = prior_by_portfolio.get(str(portfolio_id))
+        expected_sequence = 1 if prior is None else prior[0] + 1
+        expected_previous = None if prior is None else prior[1]
+        if sequence != expected_sequence or previous_hash != expected_previous:
+            findings.append(
+                AuditFinding(
+                    code="ledger_chain_invalid",
+                    severity=FindingSeverity.ERROR,
+                    subject=subject,
+                    detail="ledger transaction sequence or previous hash is invalid",
+                )
+            )
+        prior_by_portfolio[str(portfolio_id)] = (int(sequence), str(digest))
+    return findings
 
 
 def _stored_hash_findings(connection: Connection) -> list[AuditFinding]:
@@ -1524,9 +1529,14 @@ def _operation_hash_findings(connection: Connection) -> list[AuditFinding]:
         OperationRow.result_hash,
         OperationRow.result_payload,
     ).order_by(OperationRow.id)
-    for operation_id, status, request_hash, request_payload, result_hash, result_payload in (
-        connection.execute(statement)
-    ):
+    for (
+        operation_id,
+        status,
+        request_hash,
+        request_payload,
+        result_hash,
+        result_payload,
+    ) in connection.execute(statement):
         subject = f"operation/{operation_id}"
         if (
             not isinstance(request_payload, dict)
@@ -1540,9 +1550,7 @@ def _operation_hash_findings(connection: Connection) -> list[AuditFinding]:
                     detail="stored operation request does not match its digest",
                 )
             )
-        result_matches = (
-            result_payload is None and result_hash is None
-        ) or (
+        result_matches = (result_payload is None and result_hash is None) or (
             isinstance(result_payload, dict)
             and sha256_json(cast(JsonValue, result_payload)) == result_hash
         )
@@ -1567,8 +1575,10 @@ def _operation_hash_findings(connection: Connection) -> list[AuditFinding]:
                     detail=f"stored operation status is invalid: {status!r}",
                 )
             )
-        if parsed_status is not None and not parsed_status.is_terminal and (
-            result_payload is not None or result_hash is not None
+        if (
+            parsed_status is not None
+            and not parsed_status.is_terminal
+            and (result_payload is not None or result_hash is not None)
         ):
             findings.append(
                 AuditFinding(
@@ -1671,8 +1681,7 @@ def _operation_projection_findings(connection: Connection) -> list[AuditFinding]
                         severity=FindingSeverity.ERROR,
                         subject=f"operation/{operation_id}",
                         detail=(
-                            "hash-chained events do not reproduce the stored operation "
-                            "projection"
+                            "hash-chained events do not reproduce the stored operation projection"
                         ),
                     )
                 )
@@ -1764,9 +1773,7 @@ def _snapshot_adapter_findings(
     findings = tuple(adapter.validate(connection))
     for finding in findings:
         if not all((finding.code, finding.subject, finding.detail)):
-            raise CustodyError(
-                f"integrity check {adapter.check_id!r} returned an invalid finding"
-            )
+            raise CustodyError(f"integrity check {adapter.check_id!r} returned an invalid finding")
     return findings
 
 
@@ -1787,9 +1794,7 @@ def _provider_journal_findings(connection: Connection) -> tuple[AuditFinding, ..
         for row in connection.execute(start_statement).mappings():
             attempt_id = str(row["attempt_id"])
             try:
-                start = validate_provider_start_mapping(
-                    cast(Mapping[str, object], row)
-                )
+                start = validate_provider_start_mapping(cast(Mapping[str, object], row))
             except ProviderReceiptIntegrityError as exc:
                 findings.append(
                     AuditFinding(
@@ -1802,9 +1807,7 @@ def _provider_journal_findings(connection: Connection) -> tuple[AuditFinding, ..
                 continue
             starts[attempt_id] = start
 
-    receipt_columns = {
-        column.name for column in ProviderAttemptReceiptRow.__table__.columns
-    }
+    receipt_columns = {column.name for column in ProviderAttemptReceiptRow.__table__.columns}
     if "provider_attempt_receipts" in table_names and _has_columns(
         connection,
         "provider_attempt_receipts",
@@ -1863,9 +1866,7 @@ def _provider_authorization_findings(
 
     required_tables = {
         "forecast_runs": {column.name for column in ForecastRunRow.__table__.columns},
-        "operation_events": {
-            column.name for column in OperationEventRow.__table__.columns
-        },
+        "operation_events": {column.name for column in OperationEventRow.__table__.columns},
         "operations": {column.name for column in OperationRow.__table__.columns},
     }
     if any(
@@ -2007,9 +2008,7 @@ def _provider_trace_correlation_findings(
                         code="provider_trace_shape_mismatch",
                         severity=FindingSeverity.ERROR,
                         subject=subject,
-                        detail=(
-                            "LLM trace does not match its Vertex generate_content start"
-                        ),
+                        detail=("LLM trace does not match its Vertex generate_content start"),
                     )
                 )
             receipt = receipts.get(attempt_id)
@@ -2087,9 +2086,7 @@ def _provider_trace_correlation_findings(
                         code="provider_trace_terminal_mismatch",
                         severity=FindingSeverity.ERROR,
                         subject=subject,
-                        detail=(
-                            "successful tool trace disagrees with provider terminal status"
-                        ),
+                        detail=("successful tool trace disagrees with provider terminal status"),
                     )
                 )
 
@@ -2156,10 +2153,7 @@ def _llm_receipt_correlation_findings(
         isinstance(request_count, int)
         and not isinstance(request_count, bool)
         and request_count >= usage.request_count_min
-        and (
-            usage.request_count_max is None
-            or request_count <= usage.request_count_max
-        )
+        and (usage.request_count_max is None or request_count <= usage.request_count_max)
     )
     if not request_count_valid:
         findings.append(
@@ -2172,10 +2166,7 @@ def _llm_receipt_correlation_findings(
         )
 
     metadata_retry_count = receipt.metadata.retry_count
-    if (
-        metadata_retry_count is not None
-        and row["retry_count"] != metadata_retry_count
-    ):
+    if metadata_retry_count is not None and row["retry_count"] != metadata_retry_count:
         findings.append(
             AuditFinding(
                 code="provider_trace_usage_mismatch",
@@ -2297,9 +2288,7 @@ def _artifact_reference_findings(
                         code="unregistered_blob_reference",
                         severity=FindingSeverity.ERROR,
                         subject=subject,
-                        detail=(
-                            f"{reference.column} points to {value}, which has no artifact row"
-                        ),
+                        detail=(f"{reference.column} points to {value}, which has no artifact row"),
                     )
                 )
     return references, findings
@@ -2310,9 +2299,7 @@ def _reference_subject(
     primary_keys: Sequence[str],
     row: RowMapping,
 ) -> str:
-    identity = ",".join(
-        f"{column}={row[column]!r}" for column in primary_keys
-    )
+    identity = ",".join(f"{column}={row[column]!r}" for column in primary_keys)
     return f"{table}[{identity}]" if identity else table
 
 
@@ -2370,9 +2357,7 @@ def _verify_artifact(
             code="blob_byte_count_mismatch",
             severity=FindingSeverity.ERROR,
             subject=subject,
-            detail=(
-                f"artifact row records {record.byte_count} bytes, but blob has {len(content)}"
-            ),
+            detail=(f"artifact row records {record.byte_count} bytes, but blob has {len(content)}"),
         )
     return None
 
@@ -2450,37 +2435,53 @@ def _inspect_blob_entry(
     try:
         status = entry.stat(follow_symlinks=False)
     except OSError as exc:
-        return None, None, AuditFinding(
-            code="blob_entry_unreadable",
-            severity=FindingSeverity.ERROR,
-            subject=subject,
-            detail=f"blob entry could not be inspected: {exc}",
+        return (
+            None,
+            None,
+            AuditFinding(
+                code="blob_entry_unreadable",
+                severity=FindingSeverity.ERROR,
+                subject=subject,
+                detail=f"blob entry could not be inspected: {exc}",
+            ),
         )
     if stat.S_ISLNK(status.st_mode):
-        return None, None, AuditFinding(
-            code="blob_symlink",
-            severity=FindingSeverity.ERROR,
-            subject=subject,
-            detail="blob store contains a symbolic link",
+        return (
+            None,
+            None,
+            AuditFinding(
+                code="blob_symlink",
+                severity=FindingSeverity.ERROR,
+                subject=subject,
+                detail="blob store contains a symbolic link",
+            ),
         )
     if stat.S_ISDIR(status.st_mode):
         return path, None, None
     if not stat.S_ISREG(status.st_mode):
-        return None, None, AuditFinding(
-            code="invalid_blob_entry",
-            severity=FindingSeverity.ERROR,
-            subject=subject,
-            detail="blob entry is not a regular file",
+        return (
+            None,
+            None,
+            AuditFinding(
+                code="invalid_blob_entry",
+                severity=FindingSeverity.ERROR,
+                subject=subject,
+                detail="blob entry is not a regular file",
+            ),
         )
     digest = _digest_from_blob_path(relative)
     if digest is not None:
         return None, digest, None
     code = "stale_blob_temporary" if entry.name.endswith(".tmp") else "unknown_blob_file"
-    return None, None, AuditFinding(
-        code=code,
-        severity=FindingSeverity.WARNING,
-        subject=subject,
-        detail="file is outside the content-addressed blob layout",
+    return (
+        None,
+        None,
+        AuditFinding(
+            code=code,
+            severity=FindingSeverity.WARNING,
+            subject=subject,
+            detail="file is outside the content-addressed blob layout",
+        ),
     )
 
 
@@ -2505,10 +2506,7 @@ def _table_names(connection: Connection) -> tuple[str, ...]:
 
 
 def _column_names(connection: Connection, table_name: str) -> set[str]:
-    return {
-        str(column["name"])
-        for column in inspect(connection).get_columns(table_name)
-    }
+    return {str(column["name"]) for column in inspect(connection).get_columns(table_name)}
 
 
 def _has_columns(
@@ -2523,9 +2521,7 @@ def _table_counts(connection: Connection) -> tuple[TableCount, ...]:
     counts: list[TableCount] = []
     quote = connection.dialect.identifier_preparer.quote
     for table in _table_names(connection):
-        count = connection.exec_driver_sql(
-            f"SELECT COUNT(*) FROM {quote(table)}"
-        ).scalar_one()
+        count = connection.exec_driver_sql(f"SELECT COUNT(*) FROM {quote(table)}").scalar_one()
         counts.append(TableCount(table=table, rows=int(count)))
     return tuple(counts)
 
@@ -2636,12 +2632,7 @@ def _extract_restore_staging(
                 expected_bytes=receipt.database_byte_count,
             )
             for artifact in receipt.artifacts:
-                target = (
-                    blob_root
-                    / artifact.sha256[:2]
-                    / artifact.sha256[2:4]
-                    / artifact.sha256
-                )
+                target = blob_root / artifact.sha256[:2] / artifact.sha256[2:4] / artifact.sha256
                 _extract_archive_member(
                     archive,
                     artifact.archive_name,
@@ -2765,9 +2756,8 @@ def _preflight_zip_container(
         ) = _ZIP_EOCD.unpack_from(tail, relative_offset)
     except struct.error as exc:
         raise BackupValidationError("backup ZIP end record is malformed") from exc
-    if (
-        signature != _ZIP_EOCD_SIGNATURE
-        or relative_offset + _ZIP_EOCD.size + comment_size != len(tail)
+    if signature != _ZIP_EOCD_SIGNATURE or relative_offset + _ZIP_EOCD.size + comment_size != len(
+        tail
     ):
         raise BackupValidationError("backup ZIP end record is malformed")
     eocd_offset = archive_size - tail_size + relative_offset
@@ -2782,16 +2772,12 @@ def _preflight_zip_container(
         locator_offset = eocd_offset - _ZIP64_LOCATOR.size
         locator = _read_file_range(source, locator_offset, _ZIP64_LOCATOR.size)
         try:
-            locator_signature, locator_disk, zip64_offset, disk_count = (
-                _ZIP64_LOCATOR.unpack(locator)
+            locator_signature, locator_disk, zip64_offset, disk_count = _ZIP64_LOCATOR.unpack(
+                locator
             )
         except struct.error as exc:
             raise BackupValidationError("backup ZIP64 locator is malformed") from exc
-        if (
-            locator_signature != _ZIP64_LOCATOR_SIGNATURE
-            or locator_disk != 0
-            or disk_count != 1
-        ):
+        if locator_signature != _ZIP64_LOCATOR_SIGNATURE or locator_disk != 0 or disk_count != 1:
             raise BackupValidationError("backup ZIP64 locator is invalid")
         zip64_record = _read_file_range(source, zip64_offset, _ZIP64_EOCD.size)
         try:
@@ -2817,11 +2803,7 @@ def _preflight_zip_container(
             raise BackupValidationError("backup ZIP64 end record is invalid")
         central_end = zip64_offset
 
-    if (
-        disk_number != 0
-        or central_disk != 0
-        or entries_on_disk != total_entries
-    ):
+    if disk_number != 0 or central_disk != 0 or entries_on_disk != total_entries:
         raise BackupValidationError("multi-disk backup archives are not supported")
     if total_entries > limits.max_members:
         raise BackupValidationError("backup exceeds its archive member limit")
@@ -2854,9 +2836,7 @@ def _read_backup_receipt(
     archive: zipfile.ZipFile,
     limits: BackupValidationLimits,
 ) -> BackupReceipt:
-    receipt_infos = [
-        info for info in archive.infolist() if info.filename == _BACKUP_RECEIPT_NAME
-    ]
+    receipt_infos = [info for info in archive.infolist() if info.filename == _BACKUP_RECEIPT_NAME]
     if len(receipt_infos) != 1:
         raise BackupValidationError("backup must contain exactly one receipt")
     info = receipt_infos[0]
@@ -2892,9 +2872,7 @@ def _parse_backup_receipt(value: object) -> BackupReceipt:
     _require_keys(database, {"name", "sha256", "byte_count"}, label="backup database")
     if database["name"] != _BACKUP_DATABASE_NAME:
         raise BackupValidationError("backup database entry name is invalid")
-    database_sha256 = _required_digest(
-        database["sha256"], label="backup database digest"
-    )
+    database_sha256 = _required_digest(database["sha256"], label="backup database digest")
     database_byte_count = _required_nonnegative_int(
         database["byte_count"], label="backup database byte count"
     )
@@ -3005,13 +2983,9 @@ def _parse_store_audit(value: object) -> StoreAudit:
 def _parse_integrity_checks(value: object) -> tuple[str, ...]:
     if not isinstance(value, list):
         raise BackupValidationError("backup audit integrity checks must be a list")
-    checks = tuple(
-        _required_string(item, label="backup audit integrity check") for item in value
-    )
+    checks = tuple(_required_string(item, label="backup audit integrity check") for item in value)
     if checks != tuple(sorted(set(checks))):
-        raise BackupValidationError(
-            "backup audit integrity checks are not unique and canonical"
-        )
+        raise BackupValidationError("backup audit integrity checks are not unique and canonical")
     return checks
 
 
@@ -3038,9 +3012,7 @@ def _parse_table_count(value: object, index: int) -> TableCount:
 def _parse_audit_findings(value: object) -> tuple[AuditFinding, ...]:
     if not isinstance(value, list):
         raise BackupValidationError("backup audit findings must be a list")
-    findings = tuple(
-        _parse_audit_finding(item, index) for index, item in enumerate(value)
-    )
+    findings = tuple(_parse_audit_finding(item, index) for index, item in enumerate(value))
     if findings != tuple(sorted(findings, key=_finding_sort_key)):
         raise BackupValidationError("backup audit findings are not in canonical order")
     return findings
@@ -3053,9 +3025,7 @@ def _parse_audit_finding(value: object, index: int) -> AuditFinding:
         {"code", "severity", "subject", "detail"},
         label=f"backup finding {index}",
     )
-    raw_severity = _required_string(
-        payload["severity"], label="backup finding severity"
-    )
+    raw_severity = _required_string(payload["severity"], label="backup finding severity")
     try:
         severity = FindingSeverity(raw_severity)
     except ValueError as exc:
@@ -3106,11 +3076,14 @@ def _validate_archive_members(
         raise BackupValidationError("backup exceeds its total uncompressed byte limit")
     if database_info.file_size != receipt.database_byte_count:
         raise BackupValidationError("backup database byte count does not match its receipt")
-    if _hash_archive_member(
-        archive,
-        _BACKUP_DATABASE_NAME,
-        expected_bytes=receipt.database_byte_count,
-    ) != receipt.database_sha256:
+    if (
+        _hash_archive_member(
+            archive,
+            _BACKUP_DATABASE_NAME,
+            expected_bytes=receipt.database_byte_count,
+        )
+        != receipt.database_sha256
+    ):
         raise BackupValidationError("backup database digest does not match its receipt")
     for artifact in receipt.artifacts:
         info = info_by_name[artifact.archive_name]
@@ -3123,11 +3096,14 @@ def _validate_archive_members(
             raise BackupValidationError(
                 f"backup blob {artifact.sha256!r} byte count does not match its receipt"
             )
-        if _hash_archive_member(
-            archive,
-            artifact.archive_name,
-            expected_bytes=artifact.byte_count,
-        ) != artifact.sha256:
+        if (
+            _hash_archive_member(
+                archive,
+                artifact.archive_name,
+                expected_bytes=artifact.byte_count,
+            )
+            != artifact.sha256
+        ):
             raise BackupValidationError(
                 f"backup blob {artifact.sha256!r} digest does not match its receipt"
             )
@@ -3214,9 +3190,7 @@ def _hash_archive_member(
                 )
             digest.update(chunk)
     if byte_count != expected_bytes:
-        raise BackupValidationError(
-            f"backup member {name!r} did not match its declared byte count"
-        )
+        raise BackupValidationError(f"backup member {name!r} did not match its declared byte count")
     return digest.hexdigest()
 
 
@@ -3241,10 +3215,13 @@ def _extract_archive_member(
     descriptor = os.open(target, flags | close_on_exec, 0o600)
     byte_count = 0
     try:
-        with archive.open(name, mode="r") as source, os.fdopen(
-            descriptor,
-            mode="wb",
-        ) as destination:
+        with (
+            archive.open(name, mode="r") as source,
+            os.fdopen(
+                descriptor,
+                mode="wb",
+            ) as destination,
+        ):
             descriptor = -1
             while chunk := source.read(1024 * 1024):
                 byte_count += len(chunk)
@@ -3265,14 +3242,8 @@ def _extract_archive_member(
 
 
 def _validate_restore_layout(database: Path, blob_root: Path) -> None:
-    if (
-        database == blob_root
-        or blob_root in database.parents
-        or database in blob_root.parents
-    ):
-        raise BackupRestoreError(
-            "restore database and blob root must be separate paths"
-        )
+    if database == blob_root or blob_root in database.parents or database in blob_root.parents:
+        raise BackupRestoreError("restore database and blob root must be separate paths")
 
 
 def _preflight_restore_targets(database: Path, blob_root: Path) -> None:
@@ -3289,9 +3260,7 @@ def _require_empty_blob_root(blob_root: Path) -> None:
     except OSError as exc:
         raise BackupRestoreError("restore blob destination cannot be inspected") from exc
     if stat.S_ISLNK(status.st_mode) or not stat.S_ISDIR(status.st_mode):
-        raise BackupRestoreError(
-            "restore blob destination must be an empty directory, not a link"
-        )
+        raise BackupRestoreError("restore blob destination must be an empty directory, not a link")
     try:
         with os.scandir(blob_root) as entries:
             has_entries = next(entries, None) is not None
@@ -3309,9 +3278,7 @@ def _prepare_destination_parent(
 ) -> None:
     for component in (parent, *parent.parents):
         if component.is_symlink():
-            raise error_type(
-                f"destination {label} has a symbolic-link path component"
-            )
+            raise error_type(f"destination {label} has a symbolic-link path component")
     missing: list[Path] = []
     cursor = parent
     while not cursor.exists():
@@ -3394,10 +3361,7 @@ def _restore_publication_state(
         artifact.sha256
         for artifact in artifacts
         if _is_regular_path(
-            blob_root
-            / artifact.sha256[:2]
-            / artifact.sha256[2:4]
-            / artifact.sha256
+            blob_root / artifact.sha256[:2] / artifact.sha256[2:4] / artifact.sha256
         )
     )
     return blobs, _is_regular_path(database)

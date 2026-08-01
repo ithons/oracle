@@ -922,8 +922,7 @@ def _replay_legacy_operation_event(
             not isinstance(stage_name, str)
             or not stage_name
             or event_status is not prior.status
-            or prior.status
-            not in {OperationStatus.RUNNING, OperationStatus.CANCEL_REQUESTED}
+            or prior.status not in {OperationStatus.RUNNING, OperationStatus.CANCEL_REQUESTED}
         ):
             raise SchemaMigrationError(
                 f"operation {operation_id!r} event {sequence} has an invalid stage shape"
@@ -973,8 +972,7 @@ def _replay_legacy_operation_event(
         run_id = payload["run_id"]
         if (
             event_status is not prior.status
-            or prior.status
-            not in {OperationStatus.RUNNING, OperationStatus.CANCEL_REQUESTED}
+            or prior.status not in {OperationStatus.RUNNING, OperationStatus.CANCEL_REQUESTED}
             or not isinstance(run_id, str)
             or not run_id
             or prior.run_id_bound
@@ -1093,8 +1091,7 @@ def _replay_legacy_lifecycle_event(
     if next_status is OperationStatus.RUNNING:
         prior.started_at = created_at
     elif next_status is OperationStatus.CANCEL_REQUESTED or (
-        next_status is OperationStatus.CANCELLED
-        and prior.status is OperationStatus.QUEUED
+        next_status is OperationStatus.CANCELLED and prior.status is OperationStatus.QUEUED
     ):
         prior.cancel_requested_at = created_at
 
@@ -1153,11 +1150,7 @@ def _legacy_event_datetime(
     operation_id: str,
     sequence: object,
 ) -> datetime:
-    if (
-        not isinstance(value, datetime)
-        or value.tzinfo is None
-        or value.utcoffset() is None
-    ):
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise SchemaMigrationError(
             f"operation {operation_id!r} event {sequence} has an invalid timestamp"
         )
@@ -1225,20 +1218,28 @@ def _validate_legacy_operation_replay(
         raise SchemaMigrationError(
             f"operation {operation_id!r} lifecycle history disagrees with its stored projection"
         )
-    if replay.run_id_bound and _migration_optional_string(
-        row,
-        "run_id",
-        operation_id=operation_id,
-    ) != replay.run_id:
+    if (
+        replay.run_id_bound
+        and _migration_optional_string(
+            row,
+            "run_id",
+            operation_id=operation_id,
+        )
+        != replay.run_id
+    ):
         raise SchemaMigrationError(
             f"operation {operation_id!r} run-link history disagrees with its stored projection"
         )
-    if replay.result_hash_bound and _migration_hash(
-        row["result_hash"],
-        operation_id=operation_id,
-        label="result hash",
-        required=False,
-    ) != replay.result_hash:
+    if (
+        replay.result_hash_bound
+        and _migration_hash(
+            row["result_hash"],
+            operation_id=operation_id,
+            label="result hash",
+            required=False,
+        )
+        != replay.result_hash
+    ):
         raise SchemaMigrationError(
             f"operation {operation_id!r} result history disagrees with its stored projection"
         )
@@ -1631,9 +1632,7 @@ def _require_exact_sqlite_table(connection: Connection, table: Table) -> None:
     if not isinstance(existing_table_sql, str) or normalize_sqlite_ddl(
         existing_table_sql
     ) != normalize_sqlite_ddl(expected_table_sql):
-        raise SchemaMigrationError(
-            f"SQLite table {table.name!r} has an unexpected definition"
-        )
+        raise SchemaMigrationError(f"SQLite table {table.name!r} has an unexpected definition")
 
     existing_indexes = {
         str(name): str(sql)
@@ -1648,16 +1647,10 @@ def _require_exact_sqlite_table(connection: Connection, table: Table) -> None:
         for index in table.indexes
     }
     if set(existing_indexes) != set(expected_indexes):
-        raise SchemaMigrationError(
-            f"SQLite table {table.name!r} has an unexpected index set"
-        )
+        raise SchemaMigrationError(f"SQLite table {table.name!r} has an unexpected index set")
     for name, expected_sql in expected_indexes.items():
-        if normalize_sqlite_ddl(existing_indexes[name]) != normalize_sqlite_ddl(
-            expected_sql
-        ):
-            raise SchemaMigrationError(
-                f"SQLite index {name!r} has an unexpected definition"
-            )
+        if normalize_sqlite_ddl(existing_indexes[name]) != normalize_sqlite_ddl(expected_sql):
+            raise SchemaMigrationError(f"SQLite index {name!r} has an unexpected definition")
 
 
 def _require_migration_columns(
@@ -1666,10 +1659,7 @@ def _require_migration_columns(
     table_name: str,
     required_columns: set[str],
 ) -> None:
-    columns = {
-        str(column["name"])
-        for column in inspect(connection).get_columns(table_name)
-    }
+    columns = {str(column["name"]) for column in inspect(connection).get_columns(table_name)}
     missing_columns = required_columns - columns
     if missing_columns:
         missing = ", ".join(sorted(missing_columns))
@@ -1691,12 +1681,8 @@ def _duplicate_guard_trigger_sql(
     unique_columns: tuple[str, ...],
     all_columns: tuple[str, ...],
 ) -> tuple[str, str]:
-    collision = " OR ".join(
-        f"stored.{column} IS NEW.{column}" for column in unique_columns
-    )
-    identical = " AND ".join(
-        f"stored.{column} IS NEW.{column}" for column in all_columns
-    )
+    collision = " OR ".join(f"stored.{column} IS NEW.{column}" for column in unique_columns)
+    identical = " AND ".join(f"stored.{column} IS NEW.{column}" for column in all_columns)
     conflict_name = f"trg_{table_name}_duplicate_conflict"
     identical_name = f"trg_{table_name}_duplicate_identical"
     conflict = (
@@ -1749,10 +1735,7 @@ def _add_provider_attempt_trace_correlation(connection: Connection) -> None:
         )
 
     for table_name in _PROVIDER_ATTEMPT_TRACE_TABLES:
-        columns = {
-            str(column["name"])
-            for column in inspect(connection).get_columns(table_name)
-        }
+        columns = {str(column["name"]) for column in inspect(connection).get_columns(table_name)}
         if "provider_attempt_id" not in columns:
             connection.exec_driver_sql(
                 f"ALTER TABLE {table_name} ADD COLUMN provider_attempt_id "
@@ -1768,14 +1751,11 @@ def _require_exact_provider_attempt_trace_column(
     table_name: str,
 ) -> None:
     columns = {
-        str(column["name"]): column
-        for column in inspect(connection).get_columns(table_name)
+        str(column["name"]): column for column in inspect(connection).get_columns(table_name)
     }
     column = columns.get("provider_attempt_id")
     if column is None:
-        raise SchemaMigrationError(
-            f"{table_name} is missing required column: provider_attempt_id"
-        )
+        raise SchemaMigrationError(f"{table_name} is missing required column: provider_attempt_id")
     column_type = column["type"]
     if (
         not bool(column.get("nullable"))
@@ -1783,9 +1763,7 @@ def _require_exact_provider_attempt_trace_column(
         or not isinstance(column_type, String)
         or column_type.length != 44
     ):
-        raise SchemaMigrationError(
-            f"{table_name}.provider_attempt_id has an unexpected definition"
-        )
+        raise SchemaMigrationError(f"{table_name}.provider_attempt_id has an unexpected definition")
 
     foreign_keys = [
         foreign_key
@@ -1812,19 +1790,12 @@ def _create_provider_attempt_trace_index_if_missing(
     table_name: str,
 ) -> None:
     expected_name = f"ix_{table_name}_provider_attempt_id"
-    indexes = {
-        str(index["name"]): index
-        for index in inspect(connection).get_indexes(table_name)
-    }
+    indexes = {str(index["name"]): index for index in inspect(connection).get_indexes(table_name)}
     if expected_name in indexes:
         return
     table = Base.metadata.tables[table_name]
     expected_index = next(
-        (
-            index
-            for index in table.indexes
-            if index.name == expected_name
-        ),
+        (index for index in table.indexes if index.name == expected_name),
         None,
     )
     if expected_index is None:
@@ -1850,15 +1821,11 @@ def _require_exact_provider_attempt_trace_index(
         or correlation_indexes[0].get("column_names") != ["provider_attempt_id"]
         or bool(correlation_indexes[0].get("unique"))
     ):
-        raise SchemaMigrationError(
-            f"{table_name}.provider_attempt_id has an unexpected index"
-        )
+        raise SchemaMigrationError(f"{table_name}.provider_attempt_id has an unexpected index")
     if connection.dialect.name != "sqlite":
         return
     table = Base.metadata.tables[table_name]
-    expected_index = next(
-        index for index in table.indexes if index.name == expected_name
-    )
+    expected_index = next(index for index in table.indexes if index.name == expected_name)
     existing_sql = connection.exec_driver_sql(
         "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
         (expected_name,),
@@ -1867,9 +1834,7 @@ def _require_exact_provider_attempt_trace_index(
     if not isinstance(existing_sql, str) or normalize_sqlite_ddl(
         existing_sql
     ) != normalize_sqlite_ddl(expected_sql):
-        raise SchemaMigrationError(
-            f"SQLite index {expected_name!r} has an unexpected definition"
-        )
+        raise SchemaMigrationError(f"SQLite index {expected_name!r} has an unexpected definition")
 
 
 def core_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
@@ -1899,7 +1864,88 @@ def core_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition
         "NEW.event_hash IS NULL OR length(NEW.event_hash) != 64 "
         "BEGIN SELECT RAISE(ABORT, 'operation event chain is invalid'); END",
     )
+    return (
+        *(tuple(_sqlite_trigger_definition(statement) for statement in statements)),
+        *trading_integrity_sqlite_trigger_definitions(),
+    )
+
+
+_IMMUTABLE_TRADING_TABLES = (
+    "campaign_mandates",
+    "contract_versions",
+    "universe_decisions",
+    "alpha_signals",
+    "allocation_plans",
+    "risk_decisions",
+    "order_intents",
+    "order_events",
+    "fills",
+    "ledger_postings",
+    "ledger_transactions",
+    "valuations",
+    "settlement_versions",
+    "reconciliation_runs",
+    "trading_alerts",
+)
+
+
+def trading_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
+    statements = [
+        *(
+            _immutable_trigger_sql(table_name, operation)
+            for table_name in _IMMUTABLE_TRADING_TABLES
+            for operation in ("UPDATE", "DELETE")
+        ),
+        "CREATE TRIGGER trg_order_events_linear_insert BEFORE INSERT ON order_events "
+        "WHEN NEW.sequence != COALESCE((SELECT MAX(sequence) + 1 FROM order_events "
+        "WHERE order_intent_id = NEW.order_intent_id), 1) OR "
+        "NEW.previous_hash IS NOT (SELECT event_hash FROM order_events "
+        "WHERE order_intent_id = NEW.order_intent_id AND sequence = NEW.sequence - 1) OR "
+        "NEW.event_hash IS NULL OR length(NEW.event_hash) != 64 "
+        "BEGIN SELECT RAISE(ABORT, 'order event chain is invalid'); END",
+        "CREATE TRIGGER trg_ledger_postings_header_absent BEFORE INSERT ON ledger_postings "
+        "WHEN EXISTS (SELECT 1 FROM ledger_transactions WHERE id = NEW.transaction_id) "
+        "BEGIN SELECT RAISE(ABORT, 'ledger transaction is already sealed'); END",
+        "CREATE TRIGGER trg_ledger_transactions_balanced_insert BEFORE INSERT ON "
+        "ledger_transactions WHEN "
+        "(SELECT COUNT(*) FROM ledger_postings WHERE transaction_id = NEW.id) < 2 OR "
+        "COALESCE((SELECT SUM(amount_microdollars) FROM ledger_postings "
+        "WHERE transaction_id = NEW.id), 1) != 0 OR "
+        "NEW.sequence != COALESCE((SELECT MAX(sequence) + 1 FROM ledger_transactions "
+        "WHERE portfolio_id = NEW.portfolio_id), 1) OR "
+        "NEW.previous_hash IS NOT (SELECT transaction_hash FROM ledger_transactions "
+        "WHERE portfolio_id = NEW.portfolio_id AND sequence = NEW.sequence - 1) OR "
+        "NEW.transaction_hash IS NULL OR length(NEW.transaction_hash) != 64 "
+        "BEGIN SELECT RAISE(ABORT, 'ledger transaction is unbalanced or out of sequence'); END",
+    ]
     return tuple(_sqlite_trigger_definition(statement) for statement in statements)
+
+
+def _add_trading_foundations(connection: Connection) -> None:
+    table_names = (
+        "campaign_mandates",
+        "trading_runtime_state",
+        "contract_versions",
+        "universe_decisions",
+        "alpha_signals",
+        "allocation_plans",
+        "risk_decisions",
+        "order_intents",
+        "order_events",
+        "fills",
+        "ledger_transactions",
+        "ledger_postings",
+        "positions",
+        "valuations",
+        "settlement_versions",
+        "reconciliation_runs",
+        "trading_alerts",
+    )
+    for table_name in table_names:
+        Base.metadata.tables[table_name].create(connection, checkfirst=True)
+    if connection.dialect.name == "sqlite":
+        for definition in trading_integrity_sqlite_trigger_definitions():
+            _install_validated_sqlite_trigger(connection, definition)
 
 
 _TERMINAL_RUN_GRAPH_TABLES = (
@@ -1941,9 +1987,7 @@ def _add_immutable_terminal_forecast_run_graphs(connection: Connection) -> None:
     )
     if connection.dialect.name != "sqlite":
         return
-    for definition in terminal_forecast_run_graph_sqlite_trigger_definitions(
-        connection
-    ):
+    for definition in terminal_forecast_run_graph_sqlite_trigger_definitions(connection):
         _install_validated_sqlite_trigger(connection, definition)
 
 
@@ -2002,10 +2046,7 @@ def _terminal_run_graph_tables_for_connection(
     for table_name in _TERMINAL_RUN_GRAPH_TABLES:
         if table_name not in existing_tables:
             continue
-        columns = {
-            str(column["name"])
-            for column in inspector.get_columns(table_name)
-        }
+        columns = {str(column["name"]) for column in inspector.get_columns(table_name)}
         if "run_id" in columns:
             guarded.append(table_name)
     return tuple(guarded)
@@ -2138,6 +2179,7 @@ MIGRATIONS = (
         "provider_attempt_trace_correlation",
         _add_provider_attempt_trace_correlation,
     ),
+    Migration(17, "trading_foundations", _add_trading_foundations),
 )
 
 
