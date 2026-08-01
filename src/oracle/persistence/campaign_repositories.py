@@ -102,6 +102,10 @@ class CampaignMandateRepository:
             raise ValueError("multiple campaign mandates are active")
         return None if not rows else CampaignMandate.model_validate(rows[0].payload)
 
+    def get(self, mandate_id: str) -> CampaignMandate | None:
+        row = self._session.get(CampaignMandateRow, mandate_id)
+        return None if row is None else CampaignMandate.model_validate(row.payload)
+
 
 class CampaignProviderBudgetRepository:
     def __init__(self, session: Session) -> None:

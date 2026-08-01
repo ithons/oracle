@@ -21,6 +21,8 @@ from oracle.persistence.campaign_repositories import (
 from oracle.persistence.models import ContractVersionRow, ForecastJobRow
 from oracle.persistence.repositories import OperationRepository
 from oracle.providers.rate_cards import gemini_36_flash_standard_cost_microdollars
+from oracle.services.campaign_decisions import CampaignDecisionService
+from oracle.services.campaign_paper import CampaignPaperExecutor
 from oracle.services.signal_materialization import CampaignSignalMaterializer
 from oracle.services.universe import UniverseEngine
 
@@ -52,6 +54,8 @@ class CampaignSupervisor:
         clock: Callable[[], datetime] = utc_now,
         scan_interval: timedelta = timedelta(minutes=15),
         signal_materializer: CampaignSignalMaterializer | None = None,
+        decision_service: CampaignDecisionService | None = None,
+        paper_executor: CampaignPaperExecutor | None = None,
     ) -> None:
         if scan_interval.total_seconds() <= 0:
             raise ValueError("campaign scan interval must be positive")
@@ -65,6 +69,8 @@ class CampaignSupervisor:
         self._signal_materializer = signal_materializer or CampaignSignalMaterializer(
             session_factory
         )
+        self._decision_service = decision_service
+        self._paper_executor = paper_executor
 
     def set_dispatcher(self, dispatcher: CampaignForecastDispatcher) -> None:
         if self._dispatcher is not None and self._dispatcher is not dispatcher:
@@ -104,6 +110,45 @@ class CampaignSupervisor:
         dispatcher = self._dispatcher
         if dispatcher is None or self._stop.is_set():
             return
+        with self._session_factory() as session:
+            mandate = CampaignMandateRepository(session).get(mandate_id)
+            succeeded = tuple(
+                running_job.id
+                for running_job in session.execute(
+                    select(ForecastJobRow).where(
+                        ForecastJobRow.mandate_id == mandate_id,
+                        ForecastJobRow.status == "running",
+                    )
+                ).scalars()
+                if (
+                    (operation := OperationRepository(session).get_by_idempotency_key(
+                        _job_idempotency_key(running_job.id)
+                    ))
+                    is not None
+                    and operation.status.value == "succeeded"
+                )
+            )
+        if succeeded and mandate is None:
+            raise ValueError("completed campaign jobs have no active mandate")
+        for job_id in succeeded:
+            signal_ids = self._signal_materializer.materialize(
+                job_id=job_id,
+                idempotency_key=_job_idempotency_key(job_id),
+            )
+            if self._decision_service is not None and mandate is not None:
+                for signal_id in signal_ids:
+                    decision = await self._decision_service.decide(
+                        mandate=mandate,
+                        signal_id=signal_id,
+                    )
+                    if decision is not None and self._paper_executor is not None:
+                        await self._paper_executor.execute(decision)
+            with self._session_factory.begin() as session:
+                session.execute(
+                    update(ForecastJobRow)
+                    .where(ForecastJobRow.id == job_id, ForecastJobRow.status == "running")
+                    .values(status="completed")
+                )
         with self._session_factory.begin() as session:
             running = tuple(
                 session.execute(
@@ -119,15 +164,8 @@ class CampaignSupervisor:
                 )
                 if operation is None:
                     running_job.status = "scheduled"
-                elif operation.status.is_terminal:
-                    if operation.status.value == "succeeded":
-                        self._signal_materializer.materialize(
-                            job_id=running_job.id,
-                            idempotency_key=_job_idempotency_key(running_job.id),
-                        )
-                        running_job.status = "completed"
-                    else:
-                        running_job.status = "failed"
+                elif operation.status.is_terminal and operation.status.value != "succeeded":
+                    running_job.status = "failed"
             active = OperationRepository(session).list_active_operations(limit=1)
             if active:
                 return
@@ -182,15 +220,29 @@ def build_campaign_supervisor(
     *, settings: Settings, session_factory: sessionmaker[Session]
 ) -> CampaignSupervisor:
     envelope = maximum_forecast_envelope(settings)
+    market_client = KalshiClient(
+        settings.kalshi.base_url,
+        timeout_seconds=settings.kalshi.timeout_seconds,
+    )
     universe = UniverseEngine(
         session_factory=session_factory,
-        market_client=KalshiClient(
-            settings.kalshi.base_url,
-            timeout_seconds=settings.kalshi.timeout_seconds,
-        ),
+        market_client=market_client,
         per_forecast_budget=envelope,
     )
-    return CampaignSupervisor(session_factory=session_factory, universe_engine=universe)
+    decisions = CampaignDecisionService(
+        session_factory=session_factory,
+        market_client=market_client,
+    )
+    paper = CampaignPaperExecutor(
+        session_factory=session_factory,
+        market_client=market_client,
+    )
+    return CampaignSupervisor(
+        session_factory=session_factory,
+        universe_engine=universe,
+        decision_service=decisions,
+        paper_executor=paper,
+    )
 
 
 def maximum_forecast_envelope(settings: Settings) -> ProviderBudgetEnvelope:
