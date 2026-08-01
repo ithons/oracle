@@ -6,6 +6,7 @@ import type {
   EvaluationCoverageStatus,
   EvaluationDebtReport,
   EvaluationTargetKind,
+  EmergencyStopRequest,
   ExperimentCatalogResponse,
   ExperimentPreflightRequest,
   ExperimentPreflightResponse,
@@ -45,6 +46,7 @@ import type {
   RunDetail,
   RunListResponse,
   RunView,
+  TradingStatusResponse,
 } from "./contracts";
 
 const API_ROOT = "/api/v1";
@@ -125,6 +127,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function getReadiness(signal?: AbortSignal): Promise<ReadinessResponse> {
   return requestJson("/system/readiness", {}, { signal });
+}
+
+export function getTradingStatus(signal?: AbortSignal): Promise<TradingStatusResponse> {
+  return requestJson("/trading/status", {}, { signal });
+}
+
+export function emergencyStop(
+  request: EmergencyStopRequest,
+  csrfToken: string,
+): Promise<TradingStatusResponse> {
+  return requestJson(
+    "/trading/emergency-stop",
+    { method: "POST", body: JSON.stringify(request) },
+    { csrfToken },
+  );
 }
 
 export function getProviderSummary(signal?: AbortSignal): Promise<ProviderSummaryResponse> {

@@ -5286,3 +5286,66 @@ h3 {
     transition-duration: 0.01ms !important;
   }
 }
+/* Trading safety interlock */
+.trading-status-bar {
+  position: fixed;
+  z-index: 40;
+  inset: 0 0 auto 17.25rem;
+  min-height: 3.65rem;
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  background: #10232b;
+  color: #f4fbfa;
+  border-bottom: 1px solid #29444c;
+}
+
+.trading-mode,
+.trading-status-datum {
+  display: grid;
+  align-content: center;
+  padding: 0.55rem 0.85rem;
+  border-right: 1px solid #29444c;
+  white-space: nowrap;
+}
+
+.trading-mode { min-width: 5.6rem; text-align: center; letter-spacing: 0.12em; }
+.mode-paper .trading-mode { color: #89d8cd; }
+.mode-demo .trading-mode { color: #f0c779; }
+.mode-live .trading-mode { color: #ff938d; }
+.trading-status-datum small { color: #a7bdc1; font: 0.64rem/1.1 var(--font-data); text-transform: uppercase; }
+.trading-status-datum b { font: 0.78rem/1.25 var(--font-data); }
+
+.emergency-stop-button {
+  min-width: 9.5rem;
+  min-height: 44px;
+  margin: 0.4rem 0.55rem 0.4rem auto;
+  border: 1px solid #ff938d;
+  background: #3c1719;
+  color: #fff6f4;
+  font-weight: 750;
+}
+
+.emergency-stop-button:disabled { border-color: #73858a; background: #26373c; color: #c3d0d2; }
+.trading-stop-error { align-self: center; max-width: 15rem; padding-right: 0.5rem; color: #ffc1bd; font-size: 0.75rem; }
+.work-surface { padding-top: 5.1rem; }
+
+@media (max-width: 840px) {
+  .trading-status-bar {
+    position: sticky;
+    inset: 0 auto auto 0;
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .trading-status-datum:nth-of-type(2),
+  .trading-status-datum:nth-of-type(3) { display: none; }
+  .emergency-stop-button { margin: 0.35rem; min-width: 0; }
+  .work-surface { padding-top: 1.5rem; }
+}
+
+@media (max-width: 480px) {
+  .trading-status-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .trading-mode, .trading-status-datum { white-space: normal; min-width: 0; }
+  .emergency-stop-button { grid-column: 1 / -1; }
+}

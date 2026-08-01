@@ -52,6 +52,39 @@ export interface ReadinessResponse {
   readonly checks: readonly ReadinessCheck[];
   readonly csrf_token: string;
   readonly runtime: SystemContext | null;
+  readonly trading?: TradingStatusResponse | null;
+}
+
+export type TradingMode = "DISABLED" | "PAPER" | "DEMO" | "LIVE";
+
+export interface TradingStatusResponse {
+  readonly version: number;
+  readonly forecast_mode: string;
+  readonly trading_mode: TradingMode;
+  readonly account_environment: string;
+  readonly campaign_id: string | null;
+  readonly strategy: string | null;
+  readonly feed_observed_at: string | null;
+  readonly feed_age_seconds: string | null;
+  readonly cash: string | null;
+  readonly reserved_cash: string;
+  readonly open_exposure: string;
+  readonly equity: string | null;
+  readonly drawdown_bps: string;
+  readonly risk_halted: boolean;
+  readonly emergency_stopped: boolean;
+  readonly open_alerts: number;
+  readonly units: {
+    readonly money: "microdollar";
+    readonly money_scale: 1000000;
+    readonly price: "0.0001 USD";
+    readonly quantity: "0.01 contract";
+  };
+}
+
+export interface EmergencyStopRequest {
+  readonly expected_version: number;
+  readonly idempotency_key: string;
 }
 
 export type ProviderName = "vertex" | "firecrawl";

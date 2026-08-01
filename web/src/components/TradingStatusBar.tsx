@@ -1,0 +1,80 @@
+import { useState } from "react";
+
+import { emergencyStop } from "../api/client";
+import type { TradingStatusResponse } from "../api/contracts";
+import { releaseIdempotencyKey, reserveIdempotencyKey } from "../utils/idempotency";
+
+export function TradingStatusBar({
+  status,
+  csrfToken,
+  onStopped,
+}: {
+  readonly status: TradingStatusResponse | null;
+  readonly csrfToken: string | null;
+  readonly onStopped: () => void;
+}) {
+  const [stopping, setStopping] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  async function stopTrading() {
+    if (status === null || csrfToken === null || stopping) return;
+    setStopping(true);
+    setActionError(null);
+    const identity = `runtime-${status.version}`;
+    let key: string | undefined;
+    try {
+      key = await reserveIdempotencyKey("emergency-stop", identity);
+      await emergencyStop(
+        { expected_version: status.version, idempotency_key: key },
+        csrfToken,
+      );
+      releaseIdempotencyKey("emergency-stop", identity, key);
+      onStopped();
+    } catch (error: unknown) {
+      setActionError(
+        error instanceof Error ? error.message : "Emergency stop state is uncertain.",
+      );
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  if (status === null) {
+    return <div className="trading-status-bar status-fault">Trading state unavailable</div>;
+  }
+  const latched = status.emergency_stopped;
+  return (
+    <section
+      className={`trading-status-bar mode-${status.trading_mode.toLowerCase()}`}
+      aria-label="Trading safety status"
+    >
+      <strong className="trading-mode">{status.trading_mode}</strong>
+      <StatusDatum label="Campaign" value={status.campaign_id ?? "No mandate"} />
+      <StatusDatum label="Strategy" value={status.strategy ?? "None"} />
+      <StatusDatum
+        label="Feed age"
+        value={status.feed_age_seconds === null ? "No feed" : `${status.feed_age_seconds}s`}
+      />
+      <StatusDatum label="Cash" value={money(status.cash)} />
+      <StatusDatum label="Exposure" value={money(status.open_exposure)} />
+      <StatusDatum label="Risk" value={status.risk_halted ? "HALTED" : "Open"} />
+      <button
+        type="button"
+        className="emergency-stop-button"
+        disabled={latched || stopping || csrfToken === null}
+        onClick={() => void stopTrading()}
+      >
+        {latched ? "Emergency stop latched" : stopping ? "Stopping" : "Emergency stop"}
+      </button>
+      {actionError !== null && <span className="trading-stop-error" role="alert">{actionError}</span>}
+    </section>
+  );
+}
+
+function StatusDatum({ label, value }: { readonly label: string; readonly value: string }) {
+  return <span className="trading-status-datum"><small>{label}</small><b>{value}</b></span>;
+}
+
+function money(value: string | null): string {
+  return value === null ? "Unavailable" : `$${value}`;
+}

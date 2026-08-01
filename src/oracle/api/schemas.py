@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import AwareDatetime, Field
 
+from oracle.api.trading_schemas import TradingStatusPayload
 from oracle.core.types import JsonValue, OracleModel
 from oracle.evaluation.backtest import BacktestSummary
 from oracle.evaluation.outcome_observations import (
@@ -53,6 +54,7 @@ class ReadinessPayload(OracleModel):
     checks: tuple[ReadinessCheckPayload, ...]
     csrf_token: str
     runtime: SystemContextPayload | None = None
+    trading: TradingStatusPayload | None = None
 
 
 class ForecastStartRequest(OracleModel):

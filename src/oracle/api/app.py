@@ -54,6 +54,7 @@ from oracle.api.schemas import (
 )
 from oracle.api.security import BrowserSecurity, LocalBrowserSecurityMiddleware
 from oracle.api.system_routes import create_system_router
+from oracle.api.trading_routes import create_trading_router, trading_status_payload
 from oracle.config import Settings, load_settings
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
@@ -220,6 +221,9 @@ def create_app(
             runtime_layout=runtime_layout,
         )
     )
+    app.include_router(
+        create_trading_router(lambda: _ready_factory(get_session_factory))
+    )
 
     def require_manager() -> ForecastOperationManager:
         active_manager = getattr(app.state, "operation_manager", None)
@@ -264,6 +268,12 @@ def create_app(
     @app.get("/api/v1/system/readiness")
     async def readiness() -> ReadinessPayload:
         report = ReadinessService(get_settings()).inspect()
+        trading_status = None
+        try:
+            with session_scope(get_session_factory()) as session:
+                trading_status = trading_status_payload(session)
+        except (DatabaseNotReadyError, SQLAlchemyError, ValueError):
+            pass
         checks = (
             *(_readiness_check_payload(check) for check in report.checks),
             _operation_worker_check(app, startup_error),
@@ -285,6 +295,7 @@ def create_app(
                 if runtime_layout is not None
                 else None
             ),
+            trading=trading_status,
         )
 
     @app.get("/api/v1/runs")

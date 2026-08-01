@@ -10,6 +10,7 @@ import {
   useRouter,
 } from "../utils/router";
 import { statusTone } from "./StatusPill";
+import { TradingStatusBar } from "./TradingStatusBar";
 
 const DESTINATIONS = [
   {
@@ -122,6 +123,11 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
       <a className="skip-link" href="#main-content">
         Skip to main content
       </a>
+      <TradingStatusBar
+        status={readiness.status === "ready" ? readiness.data.trading ?? null : null}
+        csrfToken={readiness.status === "ready" ? readiness.data.csrf_token : null}
+        onStopped={readinessRefresh.revalidate}
+      />
       <aside className="lifecycle-rail" aria-label="Forecast lifecycle">
         <div className="rail-identity">
           <AppLink to="/" className="wordmark">
