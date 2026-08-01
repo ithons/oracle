@@ -1,4 +1,5 @@
 import { AppShell } from "./components/AppShell";
+import { CockpitPage } from "./pages/CockpitPage";
 import { ControlRoomPage } from "./pages/ControlRoomPage";
 import { CustodyPage } from "./pages/CustodyPage";
 import { EvaluationDebtPage } from "./pages/EvaluationDebtPage";
@@ -22,6 +23,9 @@ export default function App() {
 
   let page;
   switch (route.page) {
+    case "cockpit":
+      page = <CockpitPage />;
+      break;
     case "control":
       page = <ControlRoomPage />;
       break;

@@ -102,7 +102,7 @@ test("keeps live work disabled when readiness is blocked", async ({ page }) => {
   const externalRequests = captureExternalRequests(page);
   await stubBlockedPreflight(page);
 
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/forecast-evidence/new", { waitUntil: "networkidle" });
   const start = page.getByRole("button", { name: "Start forecast" });
   await expect(page.getByRole("heading", { name: "New forecast", level: 1 })).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Primary navigation" })).toBeVisible();
@@ -138,7 +138,7 @@ test("keeps the preflight record within a mobile viewport", async ({ page }) => 
   await page.setViewportSize({ width: 390, height: 844 });
   await stubBlockedPreflight(page);
 
-  await page.goto("/", { waitUntil: "networkidle" });
+  await page.goto("/forecast-evidence/new", { waitUntil: "networkidle" });
   await page.getByLabel("Kalshi ticker or URL").fill("KXHERMETIC-26DEC31-T1");
   await page.getByRole("button", { name: "Run preflight" }).click();
 
@@ -163,12 +163,18 @@ test("reflows the complete lifecycle navigation at 320 pixels", async ({ page })
 
   const navigation = page.getByRole("navigation", { name: "Primary navigation" });
   await expect(navigation).toBeVisible();
-  await expect(page.getByRole("link", { name: "Forecasts" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Activity" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Outcomes" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Lab" })).toBeVisible();
-  await expect(page.getByRole("link", { name: /System (ready|blocked|degraded)/i })).toBeVisible();
-  const forecastSections = page.getByRole("navigation", { name: "Forecasts sections" });
+  await expect(navigation.getByRole("link", { name: "Cockpit" })).toBeVisible();
+  await expect(navigation.getByRole("link", { name: "Forecast evidence" })).toBeVisible();
+  await expect(navigation.getByRole("link", { name: "Activity" })).toBeVisible();
+  await expect(navigation.getByRole("link", { name: "Outcomes" })).toBeVisible();
+  await expect(navigation.getByRole("link", { name: "Lab" })).toBeVisible();
+  await expect(
+    navigation.getByRole("link", { name: /System (ready|blocked|degraded)/i }),
+  ).toBeVisible();
+  await navigation.getByRole("link", { name: "Forecast evidence" }).click();
+  const forecastSections = page.getByRole("navigation", {
+    name: "Forecast evidence sections",
+  });
   await expect(forecastSections).toBeVisible();
   await expect(forecastSections.getByRole("link", { name: "Run history" })).toBeVisible();
   const bounds = await navigation.evaluate((element) => {

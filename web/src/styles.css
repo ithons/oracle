@@ -5349,3 +5349,118 @@ h3 {
   .trading-mode, .trading-status-datum { white-space: normal; min-width: 0; }
   .emergency-stop-button { grid-column: 1 / -1; }
 }
+
+/* Operator cockpit */
+.cockpit-header { align-items: end; }
+.cockpit-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(18rem, 0.7fr);
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: var(--line);
+}
+
+.cockpit-layout > section {
+  min-width: 0;
+  padding: clamp(1.25rem, 3vw, 2.25rem);
+  background: var(--color-paper);
+}
+
+.cockpit-layout h2 { margin: 0.45rem 0 0.6rem; }
+.panel-index {
+  color: var(--muted);
+  font: 0.68rem/1.2 var(--font-data);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.cockpit-authority { grid-row: span 2; }
+.cockpit-definition-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  margin: 2rem 0 0;
+  background: var(--line);
+}
+
+.cockpit-definition-grid > div,
+.capital-readouts > div {
+  padding: 1rem;
+  background: var(--color-paper);
+}
+
+.cockpit-definition-grid dt,
+.capital-readouts span {
+  color: var(--muted);
+  font: 0.68rem/1.2 var(--font-data);
+  text-transform: uppercase;
+}
+
+.cockpit-definition-grid dd {
+  margin: 0.35rem 0 0;
+  overflow-wrap: anywhere;
+  font: 0.82rem/1.35 var(--font-data);
+}
+
+.capital-readouts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--line);
+}
+
+.capital-readouts strong { display: block; margin-top: 0.35rem; font: 1rem/1.2 var(--font-data); }
+.safety-readouts { margin: 1rem 0 0; padding: 0; list-style: none; }
+.safety-readouts li {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.7rem 0;
+  border-top: 1px solid var(--line);
+}
+
+.safety-readouts b { font: 0.72rem/1.3 var(--font-data); letter-spacing: 0.08em; }
+.safety-clear b { color: var(--color-evidence); }
+.safety-fault b { color: var(--color-fault); }
+.feed-observation { color: var(--muted); font-size: 0.82rem; }
+.cockpit-provenance { grid-column: 1 / -1; }
+.cockpit-provenance ol {
+  display: grid;
+  grid-template-columns: repeat(10, minmax(5rem, 1fr));
+  gap: 0;
+  margin: 1.5rem 0 0;
+  padding: 0;
+  overflow-x: auto;
+  list-style: none;
+}
+
+.cockpit-provenance li {
+  position: relative;
+  padding: 1rem 1.35rem 1rem 0;
+  border-top: 1px solid var(--color-ink);
+  font: 0.7rem/1.25 var(--font-data);
+  white-space: nowrap;
+}
+
+.cockpit-provenance li::before {
+  content: "";
+  position: absolute;
+  top: -0.25rem;
+  left: 0;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--color-ink);
+}
+
+@media (max-width: 840px) {
+  .cockpit-layout { grid-template-columns: 1fr; }
+  .cockpit-authority { grid-row: auto; }
+  .cockpit-provenance { grid-column: auto; }
+}
+
+@media (max-width: 420px) {
+  .cockpit-definition-grid,
+  .capital-readouts { grid-template-columns: 1fr; }
+}

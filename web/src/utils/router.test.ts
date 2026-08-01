@@ -4,7 +4,8 @@ import { canonicalPathname, matchRoute, routeLabel } from "./router";
 
 describe("matchRoute", () => {
   it("matches every workbench route", () => {
-    expect(matchRoute("/")).toEqual({ page: "control" });
+    expect(matchRoute("/")).toEqual({ page: "cockpit" });
+    expect(matchRoute("/forecast-evidence/new")).toEqual({ page: "control" });
     expect(matchRoute("/forecasts/runs")).toEqual({ page: "ledger" });
     expect(matchRoute("/operations")).toEqual({ page: "operations" });
     expect(matchRoute("/outcomes")).toEqual({ page: "outcomes" });

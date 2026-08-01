@@ -14,20 +14,29 @@ import { TradingStatusBar } from "./TradingStatusBar";
 
 const DESTINATIONS = [
   {
-    id: "forecasts",
+    id: "cockpit",
     stage: "01",
-    verb: "Ask",
-    label: "Forecasts",
+    verb: "Control",
+    label: "Cockpit",
     href: "/",
+    description: "See authority, capital, and safety state.",
+    routes: [{ href: "/", label: "Overview" }],
+  },
+  {
+    id: "forecasts",
+    stage: "02",
+    verb: "Inspect",
+    label: "Forecast evidence",
+    href: "/forecast-evidence/new",
     description: "Frame the question and seal the estimate.",
     routes: [
-      { href: "/", label: "New forecast" },
+      { href: "/forecast-evidence/new", label: "New forecast" },
       { href: "/forecasts/runs", label: "Run history" },
     ],
   },
   {
     id: "activity",
-    stage: "02",
+    stage: "03",
     verb: "Observe",
     label: "Activity",
     href: "/operations",
@@ -36,7 +45,7 @@ const DESTINATIONS = [
   },
   {
     id: "outcomes",
-    stage: "03",
+    stage: "04",
     verb: "Resolve",
     label: "Outcomes",
     href: "/outcomes",
@@ -49,7 +58,7 @@ const DESTINATIONS = [
   },
   {
     id: "lab",
-    stage: "04",
+    stage: "05",
     verb: "Test",
     label: "Lab",
     href: "/lab",
@@ -61,7 +70,7 @@ const DESTINATIONS = [
   },
   {
     id: "system",
-    stage: "05",
+    stage: "06",
     verb: "Maintain",
     label: "System",
     href: "/system",
@@ -252,6 +261,8 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
 
 function destinationForRoute(route: RouteMatch): DestinationId | null {
   switch (route.page) {
+    case "cockpit":
+      return "cockpit";
     case "control":
     case "ledger":
     case "market":

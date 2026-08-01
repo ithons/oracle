@@ -26,7 +26,7 @@ describe("AppShell", () => {
       </RouterProvider>,
     );
 
-    await waitFor(() => expect(document.title).toBe("Forecasts | Oracle"));
+    await waitFor(() => expect(document.title).toBe("Cockpit | Oracle"));
     await userEvent.setup().click(screen.getByRole("link", { name: "Activity" }));
 
     const main = screen.getByRole("main");
@@ -36,7 +36,7 @@ describe("AppShell", () => {
     expect(screen.getByRole("heading", { name: "Operations route" })).toBeVisible();
   });
 
-  it("presents the five forecast lifecycle destinations", async () => {
+  it("presents the cockpit and forecast lifecycle destinations", async () => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(readinessResponse())));
     window.history.replaceState(null, "", "/outcomes/evaluation");
     render(
@@ -49,7 +49,8 @@ describe("AppShell", () => {
 
     const lifecycle = screen.getByRole("complementary", { name: "Forecast lifecycle" });
     const navigation = within(lifecycle).getByRole("navigation", { name: "Primary navigation" });
-    expect(within(navigation).getByRole("link", { name: "Forecasts" })).toBeVisible();
+    expect(within(navigation).getByRole("link", { name: "Cockpit" })).toBeVisible();
+    expect(within(navigation).getByRole("link", { name: "Forecast evidence" })).toBeVisible();
     expect(within(navigation).getByRole("link", { name: "Activity" })).toBeVisible();
     expect(within(navigation).getByRole("link", { name: "Outcomes" })).toHaveAttribute(
       "aria-current",
@@ -80,7 +81,7 @@ describe("AppShell", () => {
     expect(within(navigation).getByRole("link", { name: "Data custody" })).toBeVisible();
   });
 
-  it("keeps Forecast and Lab secondary destinations available outside the desktop rail", async () => {
+  it("keeps Forecast evidence and Lab sections available outside the desktop rail", async () => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(readinessResponse())));
     vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
     window.history.replaceState(null, "", "/forecasts/runs");
@@ -92,7 +93,9 @@ describe("AppShell", () => {
       </RouterProvider>,
     );
 
-    const forecastSections = screen.getByRole("navigation", { name: "Forecasts sections" });
+    const forecastSections = screen.getByRole("navigation", {
+      name: "Forecast evidence sections",
+    });
     expect(within(forecastSections).getByRole("link", { name: "New forecast" })).toBeVisible();
     expect(within(forecastSections).getByRole("link", { name: "Run history" })).toHaveAttribute(
       "aria-current",
