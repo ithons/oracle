@@ -21,10 +21,40 @@ _TERMINAL_KINDS = frozenset(
 _ALLOWED_TRANSITIONS = {
     OrderEventKind.CREATED: frozenset(
         {
+            OrderEventKind.SUBMITTED,
             OrderEventKind.PARTIALLY_FILLED,
             OrderEventKind.FILLED,
             OrderEventKind.CANCELLED,
             OrderEventKind.REJECTED,
+        }
+    ),
+    OrderEventKind.SUBMITTED: frozenset(
+        {
+            OrderEventKind.SUBMISSION_UNKNOWN,
+            OrderEventKind.ACKNOWLEDGED,
+            OrderEventKind.REJECTED,
+        }
+    ),
+    OrderEventKind.SUBMISSION_UNKNOWN: frozenset(
+        {
+            OrderEventKind.ACKNOWLEDGED,
+            OrderEventKind.REJECTED,
+        }
+    ),
+    OrderEventKind.ACKNOWLEDGED: frozenset(
+        {
+            OrderEventKind.PARTIALLY_FILLED,
+            OrderEventKind.FILLED,
+            OrderEventKind.CANCEL_REQUESTED,
+            OrderEventKind.CANCELLED,
+            OrderEventKind.REJECTED,
+        }
+    ),
+    OrderEventKind.CANCEL_REQUESTED: frozenset(
+        {
+            OrderEventKind.PARTIALLY_FILLED,
+            OrderEventKind.FILLED,
+            OrderEventKind.CANCELLED,
         }
     ),
     OrderEventKind.PARTIALLY_FILLED: frozenset(
