@@ -141,6 +141,7 @@ export type RouteMatch =
   | { readonly page: "run"; readonly runId: string }
   | { readonly page: "operation"; readonly operationId: string }
   | { readonly page: "system" }
+  | { readonly page: "trading-system" }
   | { readonly page: "providers" }
   | { readonly page: "custody" }
   | { readonly page: "not-found" };
@@ -184,6 +185,9 @@ export function matchRoute(pathname: string): RouteMatch {
   }
   if (pathname === "/system") {
     return { page: "system" };
+  }
+  if (pathname === "/system/trading") {
+    return { page: "trading-system" };
   }
   if (pathname === "/system/providers") {
     return { page: "providers" };
@@ -245,6 +249,8 @@ export function routeLabel(route: RouteMatch): string {
       return `Operation ${route.operationId}`;
     case "system":
       return "System readiness";
+    case "trading-system":
+      return "Trading system";
     case "providers":
       return "Provider truth";
     case "custody":

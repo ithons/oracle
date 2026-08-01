@@ -39,6 +39,24 @@ def test_trading_status_uses_exact_strings_and_emergency_stop_is_versioned() -> 
                 "X-CSRF-Token": "trading-csrf",
             },
         )
+        replayed = client.post(
+            "/api/v1/trading/emergency-stop",
+            json={"expected_version": 1, "idempotency_key": "stop-request-1"},
+            headers={
+                "Origin": "http://testserver",
+                "Sec-Fetch-Site": "same-origin",
+                "X-CSRF-Token": "trading-csrf",
+            },
+        )
+        conflicting_replay = client.post(
+            "/api/v1/trading/emergency-stop",
+            json={"expected_version": 2, "idempotency_key": "stop-request-1"},
+            headers={
+                "Origin": "http://testserver",
+                "Sec-Fetch-Site": "same-origin",
+                "X-CSRF-Token": "trading-csrf",
+            },
+        )
         stale = client.post(
             "/api/v1/trading/emergency-stop",
             json={"expected_version": 1, "idempotency_key": "stop-request-2"},
@@ -48,6 +66,7 @@ def test_trading_status_uses_exact_strings_and_emergency_stop_is_versioned() -> 
                 "X-CSRF-Token": "trading-csrf",
             },
         )
+        events = client.get("/api/v1/trading/events")
 
     assert initial.status_code == 200
     payload = initial.json()
@@ -59,7 +78,13 @@ def test_trading_status_uses_exact_strings_and_emergency_stop_is_versioned() -> 
     assert stopped.json()["version"] == 2
     assert stopped.json()["emergency_stopped"] is True
     assert stopped.json()["risk_halted"] is True
+    assert replayed.status_code == 200
+    assert replayed.json() == stopped.json()
+    assert conflicting_replay.status_code == 409
     assert stale.status_code == 409
+    assert events.status_code == 200
+    assert events.json()["next_cursor"] == "1"
+    assert events.json()["events"][0]["topic"] == "runtime.emergency_stopped"
 
 
 def test_trading_reads_expose_exact_universe_portfolio_and_order_records() -> None:
@@ -70,6 +95,7 @@ def test_trading_reads_expose_exact_universe_portfolio_and_order_records() -> No
         portfolio = client.get("/api/v1/trading/portfolio")
         orders = client.get("/api/v1/trading/orders")
         performance = client.get("/api/v1/trading/performance")
+        system = client.get("/api/v1/trading/system")
 
     assert markets.status_code == 200
     assert markets.json()["decisions"][0] | {
@@ -105,6 +131,13 @@ def test_trading_reads_expose_exact_universe_portfolio_and_order_records() -> No
     assert strategy["valuation_complete"] is True
     assert strategy["reconciliation_status"] == "partial"
     assert strategy["terminal"] is False
+    assert system.status_code == 200
+    assert system.json()["campaign_id"] == "mandate-1"
+    assert system.json()["mandate_hash"] == "m" * 64
+    assert system.json()["latest_scan_at"] == "2026-07-31T12:00:00Z"
+    assert system.json()["latest_valuation_at"] == "2026-07-31T12:00:00Z"
+    assert system.json()["reconciliations"] == []
+    assert system.json()["alerts"] == []
 
 
 def _factory() -> sessionmaker[Session]:

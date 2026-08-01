@@ -18,6 +18,7 @@ import { ReplayLabPage } from "./pages/ReplayLabPage";
 import { ProvidersPage } from "./pages/ProvidersPage";
 import { RunPage } from "./pages/RunPage";
 import { SystemPage } from "./pages/SystemPage";
+import { TradingSystemPage } from "./pages/TradingSystemPage";
 import { matchRoute, useRouter } from "./utils/router";
 
 export default function App() {
@@ -73,6 +74,9 @@ export default function App() {
       break;
     case "system":
       page = <SystemPage />;
+      break;
+    case "trading-system":
+      page = <TradingSystemPage />;
       break;
     case "providers":
       page = <ProvidersPage />;

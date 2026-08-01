@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import AwareDatetime, Field
 
-from oracle.core.types import OracleModel
+from oracle.core.types import JsonValue, OracleModel
 
 
 class TradingUnitsPayload(OracleModel):
@@ -146,6 +146,57 @@ class TradingPerformancePayload(OracleModel):
     generated_at: AwareDatetime
     strategies: tuple[StrategyPerformancePayload, ...]
     units: TradingUnitsPayload = TradingUnitsPayload()
+
+
+class TradingEventPayload(OracleModel):
+    sequence: int = Field(ge=1)
+    topic: str
+    resource_type: str
+    resource_id: str
+    resource_version: int = Field(ge=1)
+    payload: dict[str, JsonValue]
+    created_at: AwareDatetime
+    event_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class TradingEventListPayload(OracleModel):
+    events: tuple[TradingEventPayload, ...]
+    next_cursor: str
+
+
+class TradingAlertPayload(OracleModel):
+    id: str
+    code: str
+    severity: str
+    status: str
+    created_at: AwareDatetime
+    detail: str
+    related_type: str | None
+    related_id: str | None
+    version: int = Field(ge=1)
+
+
+class ReconciliationPayload(OracleModel):
+    broker: str
+    status: str
+    started_at: AwareDatetime
+    completed_at: AwareDatetime | None
+    checked_through: AwareDatetime | None
+
+
+class TradingSystemPayload(OracleModel):
+    runtime_version: int = Field(ge=1)
+    runtime_updated_at: AwareDatetime
+    campaign_id: str | None
+    mandate_hash: str | None
+    mandate_starts_at: AwareDatetime | None
+    mandate_expires_at: AwareDatetime | None
+    latest_scan_at: AwareDatetime | None
+    latest_contract_at: AwareDatetime | None
+    latest_valuation_at: AwareDatetime | None
+    forecast_jobs: dict[str, int]
+    reconciliations: tuple[ReconciliationPayload, ...]
+    alerts: tuple[TradingAlertPayload, ...]
 
 
 class EmergencyStopRequest(OracleModel):

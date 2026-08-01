@@ -74,6 +74,7 @@ describe("AppShell", () => {
 
     const navigation = screen.getByRole("navigation", { name: "Primary navigation" });
     expect(within(navigation).getByRole("link", { name: "Readiness" })).toBeVisible();
+    expect(within(navigation).getByRole("link", { name: "Trading supervisor" })).toBeVisible();
     expect(within(navigation).getByRole("link", { name: "Provider truth" })).toHaveAttribute(
       "aria-current",
       "page",

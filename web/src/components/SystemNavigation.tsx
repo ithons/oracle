@@ -2,6 +2,7 @@ import { AppLink, useRouter } from "../utils/router";
 
 const SYSTEM_ROUTES = [
   { href: "/system", label: "Readiness" },
+  { href: "/system/trading", label: "Trading supervisor" },
   { href: "/system/providers", label: "Provider truth" },
   { href: "/system/custody", label: "Data custody" },
 ] as const;

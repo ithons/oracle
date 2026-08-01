@@ -80,6 +80,7 @@ const DESTINATIONS = [
     description: "Verify providers, custody, and readiness.",
     routes: [
       { href: "/system", label: "Readiness" },
+      { href: "/system/trading", label: "Trading supervisor" },
       { href: "/system/providers", label: "Provider truth" },
       { href: "/system/custody", label: "Data custody" },
     ],
@@ -285,6 +286,7 @@ function destinationForRoute(route: RouteMatch): DestinationId | null {
     case "evaluation-debt":
       return "performance";
     case "system":
+    case "trading-system":
     case "providers":
     case "custody":
       return "system";

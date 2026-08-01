@@ -17,6 +17,7 @@ describe("matchRoute", () => {
     expect(matchRoute("/outcomes/debt")).toEqual({ page: "evaluation-debt" });
     expect(matchRoute("/lab/campaigns")).toEqual({ page: "experiments" });
     expect(matchRoute("/system")).toEqual({ page: "system" });
+    expect(matchRoute("/system/trading")).toEqual({ page: "trading-system" });
     expect(matchRoute("/system/providers")).toEqual({ page: "providers" });
     expect(matchRoute("/system/custody")).toEqual({ page: "custody" });
     expect(matchRoute("/runs/run%2Fone")).toEqual({ page: "run", runId: "run/one" });

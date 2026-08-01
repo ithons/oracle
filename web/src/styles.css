@@ -5557,3 +5557,29 @@ h3 {
 @media (max-width: 420px) {
   .performance-ledger { grid-template-columns: 1fr; }
 }
+
+/* Trading supervisor */
+.trading-system-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.25rem; }
+.system-record { min-width: 0; padding: 1.25rem; border: 1px solid var(--line); background: var(--color-paper); }
+.system-record-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; }
+.system-record-grid > div { min-width: 0; padding: 0.7rem 0; border-top: 1px solid var(--line); }
+.system-record-grid dt { color: var(--muted); font-size: 0.7rem; }
+.system-record-grid dd { margin: 0.25rem 0 0; font: 0.72rem/1.35 var(--font-data); overflow-wrap: anywhere; }
+.system-count-list,
+.system-alerts ul { margin: 0; padding: 0; list-style: none; }
+.system-count-list li { display: flex; justify-content: space-between; padding: 0.7rem 0; border-top: 1px solid var(--line); }
+.system-count-list strong { font: 0.8rem/1.2 var(--font-data); }
+.system-alerts { grid-column: 1 / -1; }
+.system-alerts li { padding: 0.9rem 0; border-top: 1px solid var(--line); }
+.system-alerts li div { display: flex; justify-content: space-between; gap: 1rem; }
+.system-alerts li span { color: var(--color-fault); font: 0.68rem/1.2 var(--font-data); }
+.system-alerts li p { margin: 0.35rem 0 0; color: var(--muted); }
+
+@media (max-width: 720px) {
+  .trading-system-layout { grid-template-columns: 1fr; }
+  .system-alerts { grid-column: auto; }
+}
+
+@media (max-width: 420px) {
+  .system-record-grid { grid-template-columns: 1fr; }
+}

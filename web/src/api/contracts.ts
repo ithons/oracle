@@ -201,6 +201,39 @@ export interface TradingPerformanceResponse {
   readonly units: TradingStatusResponse["units"];
 }
 
+export interface TradingAlertResponse {
+  readonly id: string;
+  readonly code: string;
+  readonly severity: string;
+  readonly status: string;
+  readonly created_at: string;
+  readonly detail: string;
+  readonly related_type: string | null;
+  readonly related_id: string | null;
+  readonly version: number;
+}
+
+export interface TradingSystemResponse {
+  readonly runtime_version: number;
+  readonly runtime_updated_at: string;
+  readonly campaign_id: string | null;
+  readonly mandate_hash: string | null;
+  readonly mandate_starts_at: string | null;
+  readonly mandate_expires_at: string | null;
+  readonly latest_scan_at: string | null;
+  readonly latest_contract_at: string | null;
+  readonly latest_valuation_at: string | null;
+  readonly forecast_jobs: Readonly<Record<string, number>>;
+  readonly reconciliations: readonly {
+    readonly broker: string;
+    readonly status: string;
+    readonly started_at: string;
+    readonly completed_at: string | null;
+    readonly checked_through: string | null;
+  }[];
+  readonly alerts: readonly TradingAlertResponse[];
+}
+
 export type ProviderName = "vertex" | "firecrawl";
 export type ProviderOperation = "generate_content" | "search" | "scrape";
 export type ProviderTerminalStatus = "succeeded" | "error" | "cancelled" | "crashed";

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import cast
 
 from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import func, select
@@ -13,24 +14,39 @@ from oracle.api.trading_schemas import (
     OrderPayload,
     PortfolioPayload,
     PositionPayload,
+    ReconciliationPayload,
     StrategyPerformancePayload,
+    TradingAlertPayload,
+    TradingEventListPayload,
+    TradingEventPayload,
     TradingPerformancePayload,
     TradingStatusPayload,
+    TradingSystemPayload,
     UniverseDecisionPayload,
     UniversePayload,
 )
+from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
+from oracle.core.types import JsonValue
+from oracle.persistence.browser_events import (
+    BrowserActionRepository,
+    TradingEventRecord,
+    TradingEventRepository,
+)
 from oracle.persistence.models import (
     CampaignMandateRow,
     ContractVersionRow,
     FillRow,
+    ForecastJobRow,
     OrderEventRow,
     OrderIntentRow,
     PositionRow,
     ProviderBudgetFinalizationRow,
     ProviderBudgetReservationRow,
+    ReconciliationRunRow,
     SettlementVersionRow,
     TradingAlertRow,
+    TradingRuntimeStateRow,
     UniverseDecisionRow,
     UniverseScanRow,
     ValuationRow,
@@ -76,17 +92,65 @@ def create_trading_router(
         with session_factory_provider().begin() as session:
             return performance_payload(session)
 
+    @router.get("/events")
+    async def events(
+        after_sequence: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> TradingEventListPayload:
+        with session_factory_provider().begin() as session:
+            records = TradingEventRepository(session).list_after(
+                after_sequence=after_sequence,
+                limit=limit,
+            )
+        cursor = records[-1].sequence if records else after_sequence
+        return TradingEventListPayload(
+            events=tuple(_trading_event_payload(record) for record in records),
+            next_cursor=str(cursor),
+        )
+
+    @router.get("/system")
+    async def system() -> TradingSystemPayload:
+        with session_factory_provider().begin() as session:
+            return trading_system_payload(session)
+
     @router.post("/emergency-stop")
     async def emergency_stop(request: EmergencyStopRequest) -> TradingStatusPayload:
-        _ = request.idempotency_key
+        action = "emergency_stop"
+        request_hash = sha256_json({"expected_version": request.expected_version})
         with session_factory_provider().begin() as session:
+            receipts = BrowserActionRepository(session)
+            existing = receipts.get(action=action, idempotency_key=request.idempotency_key)
+            if existing is not None:
+                if existing.request_hash != request_hash:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="idempotency key was already used with a different request",
+                    )
+                return TradingStatusPayload.model_validate(existing.response_payload)
             try:
                 TradingRuntimeRepository(session).emergency_stop(
                     expected_version=request.expected_version
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-            return trading_status_payload(session)
+            response = trading_status_payload(session)
+            response_payload = cast(dict[str, object], response.model_dump(mode="json"))
+            TradingEventRepository(session).append(
+                topic="runtime.emergency_stopped",
+                resource_type="trading_runtime",
+                resource_id="1",
+                resource_version=response.version,
+                payload=response_payload,
+            )
+            receipts.append(
+                action=action,
+                idempotency_key=request.idempotency_key,
+                request_hash=request_hash,
+                resource_version=response.version,
+                status_code=200,
+                response_payload=response_payload,
+            )
+            return response
 
     return router
 
@@ -258,6 +322,73 @@ def performance_payload(session: Session) -> TradingPerformancePayload:
                 outstanding_provider_cost,
             )
             for strategy in _strategies(mandate)
+        ),
+    )
+
+
+def trading_system_payload(session: Session) -> TradingSystemPayload:
+    runtime = TradingRuntimeRepository(session).get_or_create()
+    runtime_row = session.get(TradingRuntimeStateRow, 1)
+    if runtime_row is None:
+        raise RuntimeError("trading runtime state is unavailable")
+    mandate = _active_mandate(session)
+    job_counts = {
+        str(status): int(count)
+        for status, count in session.execute(
+            select(ForecastJobRow.status, func.count()).group_by(ForecastJobRow.status)
+        ).all()
+    }
+    reconciliation_rows = session.execute(
+        select(ReconciliationRunRow).order_by(
+            ReconciliationRunRow.broker,
+            ReconciliationRunRow.started_at.desc(),
+        )
+    ).scalars()
+    latest_reconciliations: dict[str, ReconciliationRunRow] = {}
+    for reconciliation in reconciliation_rows:
+        latest_reconciliations.setdefault(reconciliation.broker, reconciliation)
+    alerts = tuple(
+        session.execute(
+            select(TradingAlertRow)
+            .where(TradingAlertRow.status != "resolved")
+            .order_by(TradingAlertRow.created_at.desc())
+            .limit(100)
+        ).scalars()
+    )
+    return TradingSystemPayload(
+        runtime_version=runtime.version,
+        runtime_updated_at=runtime_row.updated_at,
+        campaign_id=mandate.id if mandate is not None else None,
+        mandate_hash=mandate.mandate_hash if mandate is not None else None,
+        mandate_starts_at=mandate.starts_at if mandate is not None else None,
+        mandate_expires_at=mandate.expires_at if mandate is not None else None,
+        latest_scan_at=session.scalar(select(func.max(UniverseScanRow.completed_at))),
+        latest_contract_at=session.scalar(select(func.max(ContractVersionRow.observed_at))),
+        latest_valuation_at=session.scalar(select(func.max(ValuationRow.valued_at))),
+        forecast_jobs=job_counts,
+        reconciliations=tuple(
+            ReconciliationPayload(
+                broker=row.broker,
+                status=row.status,
+                started_at=row.started_at,
+                completed_at=row.completed_at,
+                checked_through=row.checked_through,
+            )
+            for row in latest_reconciliations.values()
+        ),
+        alerts=tuple(
+            TradingAlertPayload(
+                id=alert.id,
+                code=alert.code,
+                severity=alert.severity,
+                status=alert.status,
+                created_at=alert.created_at,
+                detail=alert.detail,
+                related_type=alert.related_type,
+                related_id=alert.related_id,
+                version=alert.version,
+            )
+            for alert in alerts
         ),
     )
 
@@ -443,6 +574,19 @@ def _basis_points_to_percent(value: int | None) -> str | None:
         return None
     whole, fraction = divmod(value, 100)
     return f"{whole}.{fraction:02d}%"
+
+
+def _trading_event_payload(record: TradingEventRecord) -> TradingEventPayload:
+    return TradingEventPayload(
+        sequence=record.sequence,
+        topic=record.topic,
+        resource_type=record.resource_type,
+        resource_id=record.resource_id,
+        resource_version=record.resource_version,
+        payload=cast(dict[str, JsonValue], record.payload),
+        created_at=record.created_at,
+        event_hash=record.event_hash,
+    )
 
 
 def trading_status_payload(session: Session) -> TradingStatusPayload:
