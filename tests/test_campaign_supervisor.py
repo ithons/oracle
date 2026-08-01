@@ -11,9 +11,16 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.persistence.campaign_repositories import CampaignMandateRepository
 from oracle.persistence.session import create_schema
+from oracle.persistence.trading_repositories import TradingRuntimeRepository
 from oracle.services.campaign_supervisor import CampaignSupervisor, maximum_forecast_envelope
 from oracle.services.universe import UniverseEngine
-from oracle.trading.schemas import CampaignMandate
+from oracle.trading.schemas import (
+    AccountEnvironment,
+    CampaignMandate,
+    ForecastMode,
+    OperatingModes,
+    TradingMode,
+)
 from tests.test_campaign_universe import _NOW, _mandate
 from tests.test_cli_builders import _settings
 
@@ -57,6 +64,16 @@ async def test_campaign_supervisor_scans_active_mandate_once() -> None:
     mandate = _mandate(max_daily_forecasts=1, max_forecasts=1)
     with factory.begin() as session:
         CampaignMandateRepository(session).save(mandate)
+        repository = TradingRuntimeRepository(session)
+        runtime = repository.get_or_create()
+        repository.set_modes(
+            OperatingModes(
+                forecast_mode=ForecastMode.PROVIDER_BACKED,
+                trading_mode=TradingMode.PAPER,
+                account_environment=AccountEnvironment.NONE,
+            ),
+            expected_version=runtime.version,
+        )
     universe = _RecordingUniverseEngine()
     supervisor = CampaignSupervisor(
         session_factory=factory,

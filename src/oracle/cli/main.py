@@ -11,6 +11,7 @@ import typer
 from sqlalchemy.engine import make_url
 
 from oracle.config import Settings, load_runtime_layout
+from oracle.core.time import utc_now
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.session import (
     create_db_engine,
@@ -22,10 +23,17 @@ from oracle.runtime_assets import (
     validated_frontend_dist_dir,
 )
 from oracle.services.campaign_supervisor import build_campaign_supervisor
+from oracle.services.pilot_campaign import (
+    build_pilot_proposal,
+    end_pilot,
+    start_pilot,
+)
 from oracle.services.readiness import ReadinessService
 from oracle.workspace import RuntimeLayout
 
 app = typer.Typer(no_args_is_help=True)
+campaign_app = typer.Typer(no_args_is_help=True)
+app.add_typer(campaign_app, name="campaign")
 
 WorkspaceOption = Annotated[
     Path | None,
@@ -131,6 +139,62 @@ def init_db(workspace: WorkspaceOption = None) -> None:
     database = make_url(settings.database.url).database or settings.database.url
     engine.dispose()
     typer.echo(f"database ready: {database} (schema {version})")
+
+
+@campaign_app.command("report-pilot")
+def report_pilot(workspace: WorkspaceOption = None) -> None:
+    """Print the exact 24-hour pilot mandate before approval."""
+    layout = _load_cli_layout(workspace)
+    _require_current_database(layout.settings)
+    try:
+        proposal = build_pilot_proposal(layout.settings)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(proposal.report)
+
+
+@campaign_app.command("start-pilot")
+def start_pilot_command(
+    approve: Annotated[
+        str,
+        typer.Option("--approve", help="Approval token from a fresh pilot report."),
+    ],
+    workspace: WorkspaceOption = None,
+) -> None:
+    """Start the approved 24-hour paper pilot."""
+    layout = _load_cli_layout(workspace)
+    _require_current_database(layout.settings)
+    engine = create_db_engine(layout.settings.database.url)
+    try:
+        mandate = start_pilot(
+            settings=layout.settings,
+            session_factory=create_session_factory(engine),
+            approval_token=approve,
+            now=utc_now(),
+        )
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    finally:
+        engine.dispose()
+    typer.echo(
+        f"pilot ready: {mandate.id} expires {mandate.expires_at.isoformat()}; "
+        "run `oracle supervisor`"
+    )
+
+
+@campaign_app.command("end-pilot")
+def end_pilot_command(workspace: WorkspaceOption = None) -> None:
+    """Stop new pilot scans and allocations durably."""
+    layout = _load_cli_layout(workspace)
+    _require_current_database(layout.settings)
+    engine = create_db_engine(layout.settings.database.url)
+    try:
+        end_pilot(session_factory=create_session_factory(engine))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    finally:
+        engine.dispose()
+    typer.echo("pilot stopped: no new campaign work will start")
 
 
 def _require_current_database(settings: Settings) -> None:

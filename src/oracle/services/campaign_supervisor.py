@@ -20,6 +20,7 @@ from oracle.persistence.campaign_repositories import (
 )
 from oracle.persistence.models import ContractVersionRow, ForecastJobRow
 from oracle.persistence.repositories import OperationRepository
+from oracle.persistence.trading_repositories import TradingRuntimeRepository
 from oracle.providers.rate_cards import gemini_36_flash_standard_cost_microdollars
 from oracle.services.campaign_decisions import CampaignDecisionService
 from oracle.services.campaign_paper import CampaignPaperExecutor
@@ -95,6 +96,14 @@ class CampaignSupervisor:
     async def run_once(self) -> None:
         now = self._clock()
         with self._session_factory() as session:
+            runtime = TradingRuntimeRepository(session).get_or_create()
+            if (
+                runtime.modes.forecast_mode.value != "provider_backed"
+                or runtime.modes.trading_mode.value != "paper"
+                or runtime.risk_halted
+                or runtime.emergency_stopped
+            ):
+                return
             mandate = CampaignMandateRepository(session).active(at=now)
         if mandate is None:
             return

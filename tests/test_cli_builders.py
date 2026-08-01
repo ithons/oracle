@@ -237,7 +237,13 @@ def test_public_cli_contains_only_owner_runtime_commands() -> None:
     command = cast(TyperGroup, get_command(cli_main.app))
 
     assert result.exit_code == 0
-    assert set(command.commands) == {"doctor", "gui", "init-db", "supervisor"}
+    assert set(command.commands) == {
+        "campaign",
+        "doctor",
+        "gui",
+        "init-db",
+        "supervisor",
+    }
 
 
 def test_real_forecast_mode_reports_missing_runtime_requirements(
