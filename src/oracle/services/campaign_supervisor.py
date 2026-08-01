@@ -21,6 +21,7 @@ from oracle.persistence.campaign_repositories import (
 from oracle.persistence.models import ContractVersionRow, ForecastJobRow
 from oracle.persistence.repositories import OperationRepository
 from oracle.providers.rate_cards import gemini_36_flash_standard_cost_microdollars
+from oracle.services.signal_materialization import CampaignSignalMaterializer
 from oracle.services.universe import UniverseEngine
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ class CampaignSupervisor:
         universe_engine: UniverseEngine,
         clock: Callable[[], datetime] = utc_now,
         scan_interval: timedelta = timedelta(minutes=15),
+        signal_materializer: CampaignSignalMaterializer | None = None,
     ) -> None:
         if scan_interval.total_seconds() <= 0:
             raise ValueError("campaign scan interval must be positive")
@@ -60,6 +62,9 @@ class CampaignSupervisor:
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._dispatcher: CampaignForecastDispatcher | None = None
+        self._signal_materializer = signal_materializer or CampaignSignalMaterializer(
+            session_factory
+        )
 
     def set_dispatcher(self, dispatcher: CampaignForecastDispatcher) -> None:
         if self._dispatcher is not None and self._dispatcher is not dispatcher:
@@ -115,9 +120,14 @@ class CampaignSupervisor:
                 if operation is None:
                     running_job.status = "scheduled"
                 elif operation.status.is_terminal:
-                    running_job.status = (
-                        "completed" if operation.status.value == "succeeded" else "failed"
-                    )
+                    if operation.status.value == "succeeded":
+                        self._signal_materializer.materialize(
+                            job_id=running_job.id,
+                            idempotency_key=_job_idempotency_key(running_job.id),
+                        )
+                        running_job.status = "completed"
+                    else:
+                        running_job.status = "failed"
             active = OperationRepository(session).list_active_operations(limit=1)
             if active:
                 return

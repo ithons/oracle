@@ -1,0 +1,144 @@
+from __future__ import annotations
+
+from sqlalchemy import create_engine, select
+
+from oracle.aggregation.schemas import AggregationResult
+from oracle.core.types import ForecastPhase
+from oracle.persistence.campaign_repositories import (
+    CampaignMandateRepository,
+    ProviderBudgetEnvelope,
+)
+from oracle.persistence.models import (
+    AggregationRow,
+    AlphaSignalRow,
+    ForecastJobRow,
+    ForecastRunRow,
+    MarketRevealRow,
+    MarketRow,
+    OperationKind,
+)
+from oracle.persistence.repositories import OperationRepository
+from oracle.persistence.session import create_schema, create_session_factory
+from oracle.recommendation.schemas import MarketReveal
+from oracle.services.signal_materialization import CampaignSignalMaterializer
+from oracle.services.universe import UniverseEngine
+from tests.test_campaign_universe import _NOW, FakeUniverseClient, _mandate, _market
+
+
+async def test_completed_campaign_forecast_materializes_both_strategy_signals() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    mandate = _mandate(max_daily_forecasts=1, max_forecasts=1)
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    universe = UniverseEngine(
+        session_factory=factory,
+        market_client=FakeUniverseClient(
+            (_market("KX-SIGNAL", category="Economics", volume=200),)
+        ),
+        per_forecast_budget=ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100, 20, 500),
+    )
+    result = await universe.scan(mandate, now=_NOW)
+    job_id = result.scheduled_job_ids[0]
+    run_id = "run-campaign-signal"
+    operation_id = "op-campaign-signal"
+    idempotency_key = "campaign-forecast-signal-test"
+    reveal = MarketReveal(
+        market_ticker="KX-SIGNAL",
+        revealed_at=_NOW,
+        yes_bid=0.39,
+        yes_ask=0.40,
+        no_bid=0.59,
+        no_ask=0.60,
+    )
+    with factory.begin() as session:
+        session.add(MarketRow(ticker="KX-SIGNAL", title="Signal test"))
+        run = ForecastRunRow(
+                id=run_id,
+                requested_market="KX-SIGNAL",
+                market_ticker="KX-SIGNAL",
+                status="running",
+                execution_mode="live",
+                config_hash=mandate.forecast_config_hash,
+                created_at=_NOW,
+                completed_at=None,
+                error_type=None,
+                error_message=None,
+            )
+        session.add(run)
+        repository = OperationRepository(session)
+        repository.submit(
+            operation_id=operation_id,
+            kind=OperationKind.FORECAST,
+            idempotency_key=idempotency_key,
+            request={"market": "KX-SIGNAL"},
+            created_at=_NOW,
+        )
+        repository.claim_next(started_at=_NOW)
+        repository.link_run(operation_id, run_id, linked_at=_NOW)
+        for aggregation in (
+            _aggregation(ForecastPhase.BLIND_REVISION, probability=0.70),
+            _aggregation(ForecastPhase.MARKET_AWARE, probability=0.68),
+        ):
+            session.add(
+                AggregationRow(
+                    run_id=run_id,
+                    phase=aggregation.phase.value,
+                    method=aggregation.method,
+                    probability=aggregation.probability,
+                    interval_lower=aggregation.interval_lower,
+                    interval_upper=aggregation.interval_upper,
+                    weights=aggregation.weights,
+                    diagnostics=aggregation.diagnostics,
+                    payload=aggregation.model_dump(mode="json"),
+                )
+            )
+        session.add(
+            MarketRevealRow(
+                run_id=run_id,
+                purpose="decision",
+                revealed_at=reveal.revealed_at,
+                yes_bid=reveal.yes_bid,
+                yes_ask=reveal.yes_ask,
+                no_bid=reveal.no_bid,
+                no_ask=reveal.no_ask,
+                depth=None,
+                spread=0.01,
+                payload=reveal.model_dump(mode="json"),
+            )
+        )
+        session.flush()
+        run.status = "completed"
+        run.completed_at = _NOW
+        session.flush()
+        repository.mark_succeeded(operation_id, result={"run_id": run_id})
+
+    signal_ids = CampaignSignalMaterializer(factory).materialize(
+        job_id=job_id,
+        idempotency_key=idempotency_key,
+    )
+
+    assert len(signal_ids) == 2
+    with factory() as session:
+        signals = tuple(session.scalars(select(AlphaSignalRow).order_by(AlphaSignalRow.strategy)))
+        assert {signal.strategy for signal in signals} == {
+            "blind_aggregate",
+            "price_aware_aggregate",
+        }
+        assert all(signal.side == "yes" for signal in signals)
+        assert session.get(ForecastJobRow, job_id) is not None
+
+
+def _aggregation(phase: ForecastPhase, *, probability: float) -> AggregationResult:
+    return AggregationResult(
+        method="equal_weight",
+        phase=phase,
+        probability=probability,
+        interval_lower=probability - 0.05,
+        interval_upper=probability + 0.05,
+        weights={"agent": 1.0},
+        disagreement=0.0,
+        consensus_level=0.8,
+        diagnostics={},
+    )
