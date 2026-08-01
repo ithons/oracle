@@ -96,6 +96,7 @@ def test_trading_reads_expose_exact_universe_portfolio_and_order_records() -> No
         orders = client.get("/api/v1/trading/orders")
         performance = client.get("/api/v1/trading/performance")
         system = client.get("/api/v1/trading/system")
+        promotion = client.get("/api/v1/trading/promotion")
 
     assert markets.status_code == 200
     assert markets.json()["decisions"][0] | {
@@ -138,6 +139,8 @@ def test_trading_reads_expose_exact_universe_portfolio_and_order_records() -> No
     assert system.json()["latest_valuation_at"] == "2026-07-31T12:00:00Z"
     assert system.json()["reconciliations"] == []
     assert system.json()["alerts"] == []
+    assert promotion.status_code == 200
+    assert promotion.json() == {"cohorts": []}
 
 
 def _factory() -> sessionmaker[Session]:

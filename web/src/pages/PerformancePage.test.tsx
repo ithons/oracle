@@ -4,12 +4,16 @@ import { afterEach, expect, it, vi } from "vitest";
 import { PerformancePage } from "./PerformancePage";
 
 it("keeps strategy economics isolated and labels open snapshots", async () => {
-  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
-    campaign_id: "mandate-1",
-    generated_at: "2026-07-31T12:00:00Z",
-    strategies: [strategy("blind", "1.250000%"), strategy("price_aware", "0.750000%")],
-    units: { money: "microdollar", money_scale: 1_000_000, price: "0.0001 USD", quantity: "0.01 contract" },
-  }), { status: 200, headers: { "Content-Type": "application/json" } })));
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async (input) => {
+    const url = String(input);
+    const payload = url.endsWith("/trading/promotion") ? { cohorts: [] } : {
+      campaign_id: "mandate-1",
+      generated_at: "2026-07-31T12:00:00Z",
+      strategies: [strategy("blind", "1.250000%"), strategy("price_aware", "0.750000%")],
+      units: { money: "microdollar", money_scale: 1_000_000, price: "0.0001 USD", quantity: "0.01 contract" },
+    };
+    return new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } });
+  }));
 
   render(<PerformancePage />);
 
@@ -20,6 +24,7 @@ it("keeps strategy economics isolated and labels open snapshots", async () => {
   expect(within(cards[1]!).getByRole("heading", { name: "Price aware" })).toBeVisible();
   expect(screen.getAllByText("Open snapshot")).toHaveLength(2);
   expect(screen.getAllByText("Partial reconciliation")).toHaveLength(2);
+  expect(await screen.findByRole("heading", { name: "No registered cohorts" })).toBeVisible();
 });
 
 afterEach(() => vi.unstubAllGlobals());

@@ -201,6 +201,36 @@ export interface TradingPerformanceResponse {
   readonly units: TradingStatusResponse["units"];
 }
 
+export interface PromotionGateResponse {
+  readonly code: string;
+  readonly passed: boolean;
+  readonly observed: string;
+  readonly required: string;
+}
+
+export interface TradingPromotionResponse {
+  readonly cohorts: readonly {
+    readonly cohort_hash: string;
+    readonly strategy: "blind" | "price_aware";
+    readonly campaign_started_at: string;
+    readonly latest_snapshot: {
+      readonly data_through: string;
+      readonly settled_position_count?: number;
+      readonly event_groups: readonly unknown[];
+      readonly maximum_drawdown_bps: number;
+    } | null;
+    readonly latest_report: {
+      readonly eligible: boolean;
+      readonly gates: readonly PromotionGateResponse[];
+      readonly report_hash: string;
+    } | null;
+    readonly certificate: {
+      readonly evidence_only: true;
+      readonly certificate_hash: string;
+    } | null;
+  }[];
+}
+
 export interface TradingAlertResponse {
   readonly id: string;
   readonly code: string;

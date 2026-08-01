@@ -1,0 +1,47 @@
+from __future__ import annotations
+
+import random
+from collections.abc import Sequence
+
+from oracle.evaluation.trading_schemas import BootstrapInterval, ResolvedEventGroup
+
+
+def roi_bps(profit_microdollars: int, starting_bankroll_microdollars: int) -> int:
+    if starting_bankroll_microdollars <= 0:
+        raise ValueError("starting bankroll must be positive")
+    return profit_microdollars * 10_000 // starting_bankroll_microdollars
+
+
+def event_clustered_roi_interval(
+    event_groups: Sequence[ResolvedEventGroup],
+    *,
+    starting_bankroll_microdollars: int,
+    fixed_cost_microdollars: int = 0,
+    seed: int,
+    resamples: int = 10_000,
+) -> BootstrapInterval | None:
+    if resamples < 1:
+        raise ValueError("resamples must be positive")
+    if not event_groups:
+        return None
+    rng = random.Random(seed)
+    count = len(event_groups)
+    samples = sorted(
+        roi_bps(
+            sum(rng.choice(event_groups).trading_pnl_microdollars for _ in range(count))
+            - fixed_cost_microdollars,
+            starting_bankroll_microdollars,
+        )
+        for _ in range(resamples)
+    )
+    return BootstrapInterval(
+        lower_bps=_percentile(samples, 5),
+        median_bps=_percentile(samples, 50),
+        upper_bps=_percentile(samples, 95),
+        resamples=resamples,
+    )
+
+
+def _percentile(sorted_values: Sequence[int], percentile: int) -> int:
+    index = (len(sorted_values) - 1) * percentile // 100
+    return sorted_values[index]

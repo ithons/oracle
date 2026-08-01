@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import cast
+from typing import Literal, cast
 
 from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import func, select
@@ -20,6 +20,8 @@ from oracle.api.trading_schemas import (
     TradingEventListPayload,
     TradingEventPayload,
     TradingPerformancePayload,
+    TradingPromotionCohortPayload,
+    TradingPromotionPayload,
     TradingStatusPayload,
     TradingSystemPayload,
     UniverseDecisionPayload,
@@ -28,12 +30,18 @@ from oracle.api.trading_schemas import (
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
+from oracle.evaluation.trading_schemas import (
+    PromotionCertificate,
+    PromotionReport,
+    TradingEvaluationSnapshot,
+)
 from oracle.persistence.browser_events import (
     BrowserActionRepository,
     TradingEventRecord,
     TradingEventRepository,
 )
 from oracle.persistence.models import (
+    CampaignEvaluationSnapshotRow,
     CampaignMandateRow,
     ContractVersionRow,
     FillRow,
@@ -41,11 +49,14 @@ from oracle.persistence.models import (
     OrderEventRow,
     OrderIntentRow,
     PositionRow,
+    PromotionCertificateRow,
+    PromotionReportRow,
     ProviderBudgetFinalizationRow,
     ProviderBudgetReservationRow,
     ReconciliationRunRow,
     SettlementVersionRow,
     TradingAlertRow,
+    TradingCohortRow,
     TradingRuntimeStateRow,
     UniverseDecisionRow,
     UniverseScanRow,
@@ -91,6 +102,11 @@ def create_trading_router(
     async def performance() -> TradingPerformancePayload:
         with session_factory_provider().begin() as session:
             return performance_payload(session)
+
+    @router.get("/promotion")
+    async def promotion() -> TradingPromotionPayload:
+        with session_factory_provider().begin() as session:
+            return promotion_payload(session)
 
     @router.get("/events")
     async def events(
@@ -251,20 +267,28 @@ def order_list_payload(session: Session, *, limit: int) -> OrderListPayload:
         ).scalars()
     )
     order_ids = [intent.id for intent in intents]
-    events = tuple(
-        session.execute(
-            select(OrderEventRow)
-            .where(OrderEventRow.order_intent_id.in_(order_ids))
-            .order_by(OrderEventRow.order_intent_id, OrderEventRow.sequence.desc())
-        ).scalars()
-    ) if order_ids else ()
-    fills = tuple(
-        session.execute(
-            select(FillRow)
-            .where(FillRow.order_intent_id.in_(order_ids))
-            .order_by(FillRow.filled_at, FillRow.id)
-        ).scalars()
-    ) if order_ids else ()
+    events = (
+        tuple(
+            session.execute(
+                select(OrderEventRow)
+                .where(OrderEventRow.order_intent_id.in_(order_ids))
+                .order_by(OrderEventRow.order_intent_id, OrderEventRow.sequence.desc())
+            ).scalars()
+        )
+        if order_ids
+        else ()
+    )
+    fills = (
+        tuple(
+            session.execute(
+                select(FillRow)
+                .where(FillRow.order_intent_id.in_(order_ids))
+                .order_by(FillRow.filled_at, FillRow.id)
+            ).scalars()
+        )
+        if order_ids
+        else ()
+    )
     latest_events: dict[str, OrderEventRow] = {}
     fills_by_order: dict[str, list[FillRow]] = {}
     for event in events:
@@ -288,8 +312,7 @@ def performance_payload(session: Session) -> TradingPerformancePayload:
             select(func.coalesce(func.sum(ProviderBudgetFinalizationRow.cost_microdollars), 0))
             .join(
                 ProviderBudgetReservationRow,
-                ProviderBudgetReservationRow.id
-                == ProviderBudgetFinalizationRow.reservation_id,
+                ProviderBudgetReservationRow.id == ProviderBudgetFinalizationRow.reservation_id,
             )
             .where(ProviderBudgetReservationRow.mandate_id == mandate.id)
         )
@@ -300,8 +323,7 @@ def performance_payload(session: Session) -> TradingPerformancePayload:
             select(func.coalesce(func.sum(ProviderBudgetReservationRow.cost_microdollars), 0))
             .outerjoin(
                 ProviderBudgetFinalizationRow,
-                ProviderBudgetFinalizationRow.reservation_id
-                == ProviderBudgetReservationRow.id,
+                ProviderBudgetFinalizationRow.reservation_id == ProviderBudgetReservationRow.id,
             )
             .where(
                 ProviderBudgetReservationRow.mandate_id == mandate.id,
@@ -324,6 +346,58 @@ def performance_payload(session: Session) -> TradingPerformancePayload:
             for strategy in _strategies(mandate)
         ),
     )
+
+
+def promotion_payload(session: Session) -> TradingPromotionPayload:
+    cohorts = session.scalars(
+        select(TradingCohortRow).order_by(
+            TradingCohortRow.campaign_started_at,
+            TradingCohortRow.strategy,
+        )
+    ).all()
+    payloads: list[TradingPromotionCohortPayload] = []
+    for cohort in cohorts:
+        snapshot = session.scalars(
+            select(CampaignEvaluationSnapshotRow)
+            .where(CampaignEvaluationSnapshotRow.cohort_id == cohort.id)
+            .order_by(CampaignEvaluationSnapshotRow.data_through.desc())
+            .limit(1)
+        ).first()
+        report = session.scalars(
+            select(PromotionReportRow)
+            .where(PromotionReportRow.cohort_id == cohort.id)
+            .order_by(PromotionReportRow.evaluated_at.desc())
+            .limit(1)
+        ).first()
+        certificate = session.scalars(
+            select(PromotionCertificateRow)
+            .where(PromotionCertificateRow.cohort_id == cohort.id)
+            .order_by(PromotionCertificateRow.issued_at.desc())
+            .limit(1)
+        ).first()
+        if cohort.strategy not in {"blind", "price_aware"}:
+            raise ValueError("stored trading cohort has an invalid strategy")
+        payloads.append(
+            TradingPromotionCohortPayload(
+                cohort_hash=cohort.cohort_hash,
+                strategy=cast(Literal["blind", "price_aware"], cohort.strategy),
+                campaign_started_at=cohort.campaign_started_at,
+                latest_snapshot=(
+                    TradingEvaluationSnapshot.model_validate(snapshot.payload)
+                    if snapshot is not None
+                    else None
+                ),
+                latest_report=(
+                    PromotionReport.model_validate(report.payload) if report is not None else None
+                ),
+                certificate=(
+                    PromotionCertificate.model_validate(certificate.payload)
+                    if certificate is not None
+                    else None
+                ),
+            )
+        )
+    return TradingPromotionPayload(cohorts=tuple(payloads))
 
 
 def trading_system_payload(session: Session) -> TradingSystemPayload:
@@ -500,6 +574,8 @@ def _strategy_performance(
         open_positions=len(positions),
         settled_positions=settled,
     )
+
+
 def _position_payload(
     position: PositionRow,
     contract: ContractVersionRow,
@@ -596,33 +672,38 @@ def trading_status_payload(session: Session) -> TradingStatusPayload:
     strategy = _first_strategy(mandate)
     portfolio_id = None
     if mandate is not None and strategy is not None:
-        portfolio_id = session.scalar(
-            select(PositionRow.portfolio_id)
-            .where(
-                PositionRow.mandate_id == mandate.id,
-                PositionRow.strategy == strategy,
+        portfolio_id = (
+            session.scalar(
+                select(PositionRow.portfolio_id)
+                .where(
+                    PositionRow.mandate_id == mandate.id,
+                    PositionRow.strategy == strategy,
+                )
+                .limit(1)
             )
-            .limit(1)
-        ) or f"{mandate.id}:{strategy}"
+            or f"{mandate.id}:{strategy}"
+        )
     ledger = (
-        TradingLedgerRepository(session).rebuild(portfolio_id)
-        if portfolio_id is not None
-        else None
+        TradingLedgerRepository(session).rebuild(portfolio_id) if portfolio_id is not None else None
     )
     balances = ledger.balances_microdollars if ledger is not None else {}
     reserved = next(
         (value for account, value in balances.items() if account.value == "reserved_cash"),
         0,
     )
-    positions = tuple(
-        session.execute(
-            select(PositionRow).where(
-                PositionRow.mandate_id == mandate.id,
-                PositionRow.strategy == strategy,
-                PositionRow.quantity_units > 0,
-            )
-        ).scalars()
-    ) if mandate is not None and strategy is not None else ()
+    positions = (
+        tuple(
+            session.execute(
+                select(PositionRow).where(
+                    PositionRow.mandate_id == mandate.id,
+                    PositionRow.strategy == strategy,
+                    PositionRow.quantity_units > 0,
+                )
+            ).scalars()
+        )
+        if mandate is not None and strategy is not None
+        else ()
+    )
     exposure = sum(
         position.cost_microdollars + position.fees_microdollars for position in positions
     )
