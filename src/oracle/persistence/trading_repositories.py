@@ -9,6 +9,7 @@ from oracle.core.time import utc_now
 from oracle.persistence.models import (
     LedgerPostingRow,
     LedgerTransactionRow,
+    TradingAlertRow,
     TradingRuntimeStateRow,
 )
 from oracle.trading.schemas import (
@@ -187,6 +188,53 @@ class TradingRuntimeRepository:
         row = self._session.get(TradingRuntimeStateRow, 1)
         if row is None:
             raise RuntimeError("trading runtime state disappeared after emergency stop")
+        self._session.refresh(row)
+        return _runtime_state(row)
+
+    def latch_risk_halt(
+        self,
+        *,
+        expected_version: int,
+        alert_id: str,
+        code: str,
+        detail: str,
+        related_type: str | None = None,
+        related_id: str | None = None,
+    ) -> TradingRuntimeState:
+        now = utc_now()
+        changed_version = self._session.execute(
+            update(TradingRuntimeStateRow)
+            .where(
+                TradingRuntimeStateRow.id == 1,
+                TradingRuntimeStateRow.version == expected_version,
+            )
+            .values(
+                version=expected_version + 1,
+                risk_halted=True,
+                updated_at=now,
+            )
+            .returning(TradingRuntimeStateRow.version)
+        ).scalar_one_or_none()
+        if changed_version is None:
+            raise ValueError("trading runtime version changed")
+        self._session.add(
+            TradingAlertRow(
+                id=alert_id,
+                code=code,
+                severity="critical",
+                status="open",
+                created_at=now,
+                detail=detail,
+                related_type=related_type,
+                related_id=related_id,
+                acknowledged_at=None,
+                resolved_at=None,
+                version=1,
+            )
+        )
+        row = self._session.get(TradingRuntimeStateRow, 1)
+        if row is None:
+            raise RuntimeError("trading runtime state disappeared after risk halt")
         self._session.refresh(row)
         return _runtime_state(row)
 

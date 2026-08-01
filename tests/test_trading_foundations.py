@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.custody import audit_store, provider_journal_integrity_adapter
 from oracle.persistence.migrations import trading_integrity_sqlite_trigger_definitions
-from oracle.persistence.models import LedgerPostingRow, LedgerTransactionRow
+from oracle.persistence.models import LedgerPostingRow, LedgerTransactionRow, TradingAlertRow
 from oracle.persistence.session import create_schema
 from oracle.persistence.trading_repositories import (
     TradingLedgerRepository,
@@ -119,6 +119,30 @@ def test_runtime_modes_are_versioned_and_emergency_stop_survives_restart() -> No
             ),
             expected_version=stopped.version,
         )
+
+
+def test_risk_halt_and_alert_survive_restart() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    with Session(engine) as session, session.begin():
+        repository = TradingRuntimeRepository(session)
+        initial = repository.get_or_create()
+        halted = repository.latch_risk_halt(
+            expected_version=initial.version,
+            alert_id="alert-drawdown",
+            code="drawdown_halt",
+            detail="portfolio drawdown reached its mandate cap",
+            related_type="portfolio",
+            related_id="blind-portfolio",
+        )
+        assert halted.risk_halted
+
+    with Session(engine) as session:
+        assert TradingRuntimeRepository(session).get_or_create().risk_halted
+        alert = session.get(TradingAlertRow, "alert-drawdown")
+        assert alert is not None
+        assert alert.status == "open"
+        assert alert.severity == "critical"
 
 
 def test_fill_principal_must_match_exact_fixed_point_product() -> None:
