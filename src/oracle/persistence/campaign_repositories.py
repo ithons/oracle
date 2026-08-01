@@ -223,6 +223,12 @@ class CampaignProviderBudgetRepository:
         )
         self._session.flush()
 
+    def authority(self, reservation_id: str) -> ProviderBudgetAuthority:
+        row = self._session.get(ProviderBudgetReservationRow, reservation_id)
+        if row is None:
+            raise ValueError(f"unknown provider reservation {reservation_id!r}")
+        return _authority(row)
+
     def _used(self, mandate_id: str, budget_date: date | None) -> ProviderBudgetEnvelope:
         reservation = ProviderBudgetReservationRow
         finalization = ProviderBudgetFinalizationRow

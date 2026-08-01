@@ -24,6 +24,8 @@ from oracle.persistence.trading_repositories import TradingRuntimeRepository
 from oracle.providers.rate_cards import gemini_36_flash_standard_cost_microdollars
 from oracle.services.campaign_decisions import CampaignDecisionService
 from oracle.services.campaign_paper import CampaignPaperExecutor
+from oracle.services.campaign_settlement import CampaignSettlementService
+from oracle.services.campaign_usage import CampaignUsageFinalizer
 from oracle.services.signal_materialization import CampaignSignalMaterializer
 from oracle.services.universe import UniverseEngine
 
@@ -57,6 +59,8 @@ class CampaignSupervisor:
         signal_materializer: CampaignSignalMaterializer | None = None,
         decision_service: CampaignDecisionService | None = None,
         paper_executor: CampaignPaperExecutor | None = None,
+        usage_finalizer: CampaignUsageFinalizer | None = None,
+        settlement_service: CampaignSettlementService | None = None,
     ) -> None:
         if scan_interval.total_seconds() <= 0:
             raise ValueError("campaign scan interval must be positive")
@@ -72,6 +76,8 @@ class CampaignSupervisor:
         )
         self._decision_service = decision_service
         self._paper_executor = paper_executor
+        self._usage_finalizer = usage_finalizer or CampaignUsageFinalizer(session_factory)
+        self._settlement_service = settlement_service
 
     def set_dispatcher(self, dispatcher: CampaignForecastDispatcher) -> None:
         if self._dispatcher is not None and self._dispatcher is not dispatcher:
@@ -97,13 +103,17 @@ class CampaignSupervisor:
         now = self._clock()
         with self._session_factory() as session:
             runtime = TradingRuntimeRepository(session).get_or_create()
-            if (
+            enabled = not (
                 runtime.modes.forecast_mode.value != "provider_backed"
                 or runtime.modes.trading_mode.value != "paper"
                 or runtime.risk_halted
                 or runtime.emergency_stopped
-            ):
-                return
+            )
+        if not enabled:
+            return
+        if self._settlement_service is not None:
+            await self._settlement_service.poll()
+        with self._session_factory() as session:
             mandate = CampaignMandateRepository(session).active(at=now)
         if mandate is None:
             return
@@ -121,22 +131,24 @@ class CampaignSupervisor:
             return
         with self._session_factory() as session:
             mandate = CampaignMandateRepository(session).get(mandate_id)
-            succeeded = tuple(
-                running_job.id
+            terminal = tuple(
+                (running_job.id, operation.run_id, operation.status.value)
                 for running_job in session.execute(
                     select(ForecastJobRow).where(
                         ForecastJobRow.mandate_id == mandate_id,
                         ForecastJobRow.status == "running",
                     )
                 ).scalars()
-                if (
-                    (operation := OperationRepository(session).get_by_idempotency_key(
+                if (operation := OperationRepository(session).get_by_idempotency_key(
                         _job_idempotency_key(running_job.id)
-                    ))
-                    is not None
-                    and operation.status.value == "succeeded"
-                )
+                    )) is not None
+                and operation.status.is_terminal
             )
+        for job_id, run_id, _status in terminal:
+            self._usage_finalizer.finalize(job_id=job_id, run_id=run_id, now=self._clock())
+        succeeded = tuple(
+            job_id for job_id, _run_id, status in terminal if status == "succeeded"
+        )
         if succeeded and mandate is None:
             raise ValueError("completed campaign jobs have no active mandate")
         for job_id in succeeded:
@@ -246,11 +258,16 @@ def build_campaign_supervisor(
         session_factory=session_factory,
         market_client=market_client,
     )
+    settlements = CampaignSettlementService(
+        session_factory=session_factory,
+        market_client=market_client,
+    )
     return CampaignSupervisor(
         session_factory=session_factory,
         universe_engine=universe,
         decision_service=decisions,
         paper_executor=paper,
+        settlement_service=settlements,
     )
 
 

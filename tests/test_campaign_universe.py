@@ -16,12 +16,14 @@ from oracle.persistence.campaign_repositories import (
 )
 from oracle.persistence.models import (
     ForecastJobRow,
+    ProviderBudgetFinalizationRow,
     ProviderBudgetReservationRow,
     UniverseDecisionRow,
     UniverseObservationRow,
     UniverseScanRow,
 )
 from oracle.persistence.session import create_schema, create_session_factory
+from oracle.services.campaign_usage import CampaignUsageFinalizer
 from oracle.services.universe import UniverseEngine, next_scan_time
 from oracle.trading.schemas import (
     CampaignMandate,
@@ -186,6 +188,17 @@ async def test_repeated_scan_does_not_reserve_or_schedule_same_contract_twice() 
         assert (
             session.scalar(select(func.count()).select_from(ProviderBudgetReservationRow)) == 1
         )
+
+    CampaignUsageFinalizer(factory).finalize(
+        job_id=first.scheduled_job_ids[0],
+        run_id=None,
+        now=_NOW + timedelta(minutes=16),
+    )
+    with factory() as session:
+        finalization = session.scalar(select(ProviderBudgetFinalizationRow))
+        assert finalization is not None
+        assert finalization.forecast_count == 1
+        assert finalization.gemini_calls == 0
 
 
 def _mandate(*, max_daily_forecasts: int, max_forecasts: int) -> CampaignMandate:

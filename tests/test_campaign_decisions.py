@@ -8,7 +8,13 @@ from oracle.core.types import JsonValue
 from oracle.market.kalshi_client import parse_kalshi_market
 from oracle.persistence.campaign_repositories import CampaignMandateRepository
 from oracle.persistence.decision_repositories import TradingDecisionRepository
-from oracle.persistence.models import ContractVersionRow, ForecastRunRow, MarketRow
+from oracle.persistence.models import (
+    ContractVersionRow,
+    ForecastRunRow,
+    MarketRow,
+    PositionRow,
+    SettlementVersionRow,
+)
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.persistence.trading_repositories import (
     TradingLedgerRepository,
@@ -16,6 +22,7 @@ from oracle.persistence.trading_repositories import (
 )
 from oracle.services.campaign_decisions import CampaignDecisionService
 from oracle.services.campaign_paper import CampaignPaperExecutor
+from oracle.services.campaign_settlement import CampaignSettlementService
 from oracle.trading.paper import PaperClock
 from oracle.trading.schemas import (
     AccountEnvironment,
@@ -39,6 +46,9 @@ class _BookClient:
     async def get_live_market_payload(self, ticker: str) -> dict[str, JsonValue]:
         assert ticker == "KX-DECIDE"
         return {"market": self.market}
+
+    async def get_market_payload(self, ticker: str) -> dict[str, JsonValue]:
+        return await self.get_live_market_payload(ticker)
 
     async def get_orderbook_payload(
         self, ticker: str, *, depth: int | None = None
@@ -127,12 +137,22 @@ async def test_campaign_decision_allocates_with_isolated_balanced_bankroll() -> 
     ).execute(decision)
     assert execution is not None
     assert sum(fill.quantity_units for fill in execution.fills) == 200
+    market_client.market["result"] = "yes"
+    market_client.market["settlement_ts"] = _NOW.isoformat()
+    settled = await CampaignSettlementService(
+        session_factory=factory,
+        market_client=market_client,
+        clock=lambda: _NOW,
+    ).poll()
+    assert settled == 1
     with factory() as session:
         projection = TradingLedgerRepository(session).rebuild(decision.portfolio_id)
         assert projection.conserved
-        assert 0 < projection.balances_microdollars[LedgerAccount.CASH] < 1_000_000_000
-        assert projection.balances_microdollars[LedgerAccount.POSITION_COST] == 800_000
+        assert projection.balances_microdollars[LedgerAccount.CASH] > 1_000_000_000
+        assert projection.balances_microdollars[LedgerAccount.POSITION_COST] == 0
         assert projection.balances_microdollars[LedgerAccount.CAPITAL] == -1_000_000_000
+        assert session.query(SettlementVersionRow).count() == 1
+        assert session.query(PositionRow).one().quantity_units == 0
 
 
 def _signal(mandate_id: str) -> AlphaSignal:
