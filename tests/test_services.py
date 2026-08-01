@@ -184,7 +184,7 @@ def test_readiness_service_rejects_stale_persistent_database(tmp_path: Path) -> 
 
     checks = {check.name: check for check in report.checks}
     assert checks["database"].status == "fail"
-    assert "schema is version 1, expected 17" in checks["database"].detail
+    assert "schema is version 1, expected 18" in checks["database"].detail
     assert "oracle init-db" in checks["database"].detail
 
 
@@ -198,7 +198,7 @@ def test_readiness_service_accepts_current_persistent_database(tmp_path: Path) -
 
     checks = {check.name: check for check in report.checks}
     assert checks["database"].status == "ok"
-    assert checks["database"].detail.endswith("is ready (schema 17)")
+    assert checks["database"].detail.endswith("is ready (schema 18)")
 
 
 def test_forecast_request_allows_only_explicit_live_or_experiment_modes() -> None:

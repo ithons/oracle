@@ -66,6 +66,14 @@ class KalshiMarket(OracleModel):
     expected_expiration_time: datetime | None = None
     latest_expiration_time: datetime | None = None
     updated_time: datetime | None = None
+    mve_collection_ticker: str | None = None
+    mve_selected_legs: tuple[dict[str, JsonValue], ...] = ()
+    is_provisional: bool = False
+    price_level_structure: str | None = None
+    notional_value: NonNegativeFloat | None = None
+    can_close_early: bool = False
+    early_close_condition: str | None = None
+    volume_24h: NonNegativeFloat | None = None
     status: MarketStatus | None = None
     result: str | None = None
     settlement_ts: datetime | None = None

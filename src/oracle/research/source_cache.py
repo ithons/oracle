@@ -78,15 +78,38 @@ def normalize_source_uri(uri: str) -> str:
     parsed = urlparse(stripped)
     if not parsed.scheme:
         return stripped
-    query = urlencode(sorted(parse_qsl(parsed.query, keep_blank_values=True)))
+    query = urlencode(
+        sorted(
+            (key, value)
+            for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+            if not _is_tracking_parameter(key)
+        )
+    )
+    hostname = parsed.hostname.lower().rstrip(".") if parsed.hostname is not None else ""
+    port = parsed.port
+    default_port = (parsed.scheme.lower() == "http" and port == 80) or (
+        parsed.scheme.lower() == "https" and port == 443
+    )
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = host if port is None or default_port else f"{host}:{port}"
     normalized = parsed._replace(
         scheme=parsed.scheme.lower(),
-        netloc=parsed.netloc.lower(),
+        netloc=netloc,
         path=parsed.path or "/",
         query=query,
         fragment="",
     )
     return urlunparse(normalized)
+
+
+def _is_tracking_parameter(key: str) -> bool:
+    normalized = key.lower()
+    return normalized.startswith("utm_") or normalized in {
+        "fbclid",
+        "gclid",
+        "mc_cid",
+        "mc_eid",
+    }
 
 
 def build_source_id(normalized_uri: str) -> str:

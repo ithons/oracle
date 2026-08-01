@@ -32,6 +32,10 @@ class ResearchGatheringError(RuntimeError):
     pass
 
 
+class InsufficientCleanEvidenceError(ResearchGatheringError):
+    pass
+
+
 @dataclass
 class _RetrievalBudget:
     seen_hosts: set[str] = field(default_factory=set)
@@ -83,8 +87,9 @@ class ResearchDocumentGatherer:
             task_coverage.append(coverage)
         self._coverage = _coverage(tuple(task_coverage))
         if documents:
-            assert_price_blind(documents)
-            return tuple(documents)
+            deduplicated = _deduplicate_documents(tuple(documents))
+            assert_price_blind(deduplicated)
+            return deduplicated
         return self._bootstrap_or_raise(plan)
 
     async def _gather_task(
@@ -343,10 +348,28 @@ class ResearchDocumentGatherer:
             if not result.succeeded or not result.payload.documents
         )
         failure_summary = "; ".join(_tool_failure_summary(result) for result in failures[:8])
+        if _clean_evidence_exhausted(failures):
+            raise InsufficientCleanEvidenceError(
+                "insufficient_clean_evidence: blind-safe alternatives were exhausted"
+            )
         raise ResearchGatheringError(
             "live research produced no source documents"
             + (f": {failure_summary}" if failure_summary else "")
         )
+
+
+def _clean_evidence_exhausted(failures: tuple[ToolExecutionResult, ...]) -> bool:
+    markers = (
+        "insufficientcleanevidence",
+        "blind price quarantine",
+        "no usable price-blind web results",
+        "odds-bearing domains",
+    )
+    return any(
+        result.error is not None
+        and any(marker in result.error.lower() for marker in markers)
+        for result in failures
+    )
 
 
 def bootstrap_documents(plan: ResearchPlan) -> tuple[SourceDocument, ...]:
@@ -363,6 +386,41 @@ def bootstrap_documents(plan: ResearchPlan) -> tuple[SourceDocument, ...]:
             metadata={"task_id": task.task_id, "dedup_key": task.dedup_key},
         )
         for task in plan.tasks
+    )
+
+
+def _deduplicate_documents(
+    documents: tuple[SourceDocument, ...],
+) -> tuple[SourceDocument, ...]:
+    by_content: dict[str, SourceDocument] = {}
+    aliases: dict[str, list[str]] = {}
+    for document in documents:
+        content_hash = sha256_text(document.content)
+        scheme = urlparse(document.uri).scheme.lower()
+        dedup_key = (
+            content_hash
+            if scheme in {"http", "https"}
+            else f"{content_hash}:{document.uri}"
+        )
+        existing = by_content.get(dedup_key)
+        if existing is None:
+            by_content[dedup_key] = document
+            aliases[dedup_key] = [document.uri]
+            continue
+        if document.uri not in aliases[dedup_key]:
+            aliases[dedup_key].append(document.uri)
+    return tuple(
+        document.model_copy(
+            update={
+                "metadata": {
+                    **document.metadata,
+                    "content_hash": content_hash,
+                    "source_aliases": aliases[dedup_key],
+                }
+            }
+        )
+        for dedup_key, document in by_content.items()
+        for content_hash in (sha256_text(document.content),)
     )
 
 

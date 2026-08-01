@@ -1867,6 +1867,7 @@ def core_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition
     return (
         *(tuple(_sqlite_trigger_definition(statement) for statement in statements)),
         *trading_integrity_sqlite_trigger_definitions(),
+        *campaign_integrity_sqlite_trigger_definitions(),
     )
 
 
@@ -1886,6 +1887,12 @@ _IMMUTABLE_TRADING_TABLES = (
     "settlement_versions",
     "reconciliation_runs",
     "trading_alerts",
+)
+
+_IMMUTABLE_CAMPAIGN_TABLES = (
+    "universe_observations",
+    "provider_budget_reservations",
+    "provider_budget_finalizations",
 )
 
 
@@ -1921,6 +1928,14 @@ def trading_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinit
     return tuple(_sqlite_trigger_definition(statement) for statement in statements)
 
 
+def campaign_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
+    return tuple(
+        _sqlite_trigger_definition(_immutable_trigger_sql(table_name, operation))
+        for table_name in _IMMUTABLE_CAMPAIGN_TABLES
+        for operation in ("UPDATE", "DELETE")
+    )
+
+
 def _add_trading_foundations(connection: Connection) -> None:
     table_names = (
         "campaign_mandates",
@@ -1945,6 +1960,20 @@ def _add_trading_foundations(connection: Connection) -> None:
         Base.metadata.tables[table_name].create(connection, checkfirst=True)
     if connection.dialect.name == "sqlite":
         for definition in trading_integrity_sqlite_trigger_definitions():
+            _install_validated_sqlite_trigger(connection, definition)
+
+
+def _add_campaign_universe_engine(connection: Connection) -> None:
+    for table_name in (
+        "universe_scans",
+        "universe_observations",
+        "provider_budget_reservations",
+        "provider_budget_finalizations",
+        "forecast_jobs",
+    ):
+        Base.metadata.tables[table_name].create(connection, checkfirst=True)
+    if connection.dialect.name == "sqlite":
+        for definition in campaign_integrity_sqlite_trigger_definitions():
             _install_validated_sqlite_trigger(connection, definition)
 
 
@@ -2180,6 +2209,7 @@ MIGRATIONS = (
         _add_provider_attempt_trace_correlation,
     ),
     Migration(17, "trading_foundations", _add_trading_foundations),
+    Migration(18, "campaign_universe_engine", _add_campaign_universe_engine),
 )
 
 

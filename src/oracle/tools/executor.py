@@ -8,6 +8,7 @@ from oracle.core.hashing import sha256_json
 from oracle.core.types import ForecastPhase, JsonValue, VisibilityPhase
 from oracle.market.quarantine import PriceLeakageError, assert_price_blind
 from oracle.persistence.provider_receipts import FatalProviderJournalError
+from oracle.research.source_cache import normalize_source_uri
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.registry import ToolRegistry, ToolSpec
 from oracle.tools.schemas import (
@@ -17,6 +18,7 @@ from oracle.tools.schemas import (
     ToolRequest,
     ToolResultPayload,
 )
+from oracle.tools.web import CleanEvidenceRejectedError
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +120,22 @@ class ToolExecutor:
             return result
         except PriceLeakageError:
             raise
+        except CleanEvidenceRejectedError:
+            latency_ms = int((perf_counter() - started) * 1000)
+            error = "InsufficientCleanEvidence: blind-safe source rejected"
+            return ToolExecutionResult(
+                request=request,
+                visibility=visibility,
+                cache_key=cache_key,
+                cached=False,
+                succeeded=False,
+                error=error,
+                latency_ms=latency_ms,
+                artifact_hash=None,
+                payload=ToolResultPayload(
+                    raw_output={"error": error, "tool_id": spec.tool_id}
+                ),
+            )
         except Exception as exc:
             latency_ms = int((perf_counter() - started) * 1000)
             logger.warning(
@@ -202,8 +220,7 @@ def build_tool_cache_key(
     request: ToolRequest,
     visibility: VisibilityPhase,
 ) -> str:
-    digest = sha256_json(
-        {
+    identity: dict[str, JsonValue] = {
             "tool_id": spec.tool_id,
             "tool_version": spec.version,
             "cache_ttl_seconds": spec.cache_ttl_seconds,
@@ -212,8 +229,20 @@ def build_tool_cache_key(
             "query": request.query,
             "parameters": request.parameters,
             "freshness_required": request.freshness_required,
-        }
-    )
+    }
+    if spec.tool_id == "web_fetch":
+        url = request.parameters.get("url")
+        if isinstance(url, str):
+            identity = {
+                "tool_id": spec.tool_id,
+                "tool_version": spec.version,
+                "cache_ttl_seconds": spec.cache_ttl_seconds,
+                "visibility": visibility.value,
+                "phase": request.phase.value,
+                "canonical_url": normalize_source_uri(url),
+                "freshness_required": request.freshness_required,
+            }
+    digest = sha256_json(identity)
     return f"tool_{digest[:40]}"
 
 

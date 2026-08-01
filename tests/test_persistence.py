@@ -167,6 +167,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (15, "immutable_terminal_forecast_run_graphs"),
         (16, "provider_attempt_trace_correlation"),
         (17, "trading_foundations"),
+        (18, "campaign_universe_engine"),
     ]
     assert [row.version for row in first] == list(range(1, len(first) + 1))
 
@@ -480,7 +481,7 @@ def test_schema_ten_hash_chains_existing_operation_events() -> None:
         ).scalar_one()
 
     assert {"previous_hash", "event_hash"} <= columns
-    assert version == 17
+    assert version == 18
     assert "provider_request_count" in {
         column["name"] for column in inspect(engine).get_columns("llm_calls")
     }
@@ -537,7 +538,7 @@ def test_schema_thirteen_appends_canonical_operation_projection_snapshots() -> N
         for operation_id, operation_events in grouped.items()
     }
 
-    assert version == 17
+    assert version == 18
     assert {operation_id: len(rows) for operation_id, rows in snapshots.items()} == {
         "retry-operation": 1,
         "retry-source": 1,

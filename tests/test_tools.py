@@ -41,7 +41,7 @@ from oracle.research.schemas import (
 )
 from oracle.research.source_cache import SourceCache, SourceDocument
 from oracle.tools.cache import LocalToolCache, ToolCacheIntegrityError
-from oracle.tools.executor import ToolExecutor
+from oracle.tools.executor import ToolExecutor, build_tool_cache_key
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolPermissionError, ToolRegistry, ToolSpec
 from oracle.tools.schemas import (
@@ -53,6 +53,36 @@ from oracle.tools.schemas import (
 )
 from oracle.tools.web import FirecrawlScrapeTool, FirecrawlSearchTool, WebToolError
 from tests.support.research_tool import SyntheticResearchTool
+
+
+def test_web_fetch_cache_identity_reuses_canonical_url_across_markets() -> None:
+    spec = ToolSpec(
+        tool_id="web_fetch",
+        domain="general",
+        aliases=("web_fetch",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+        version="1",
+    )
+    first = ToolRequest(
+        request_id="request-1",
+        tool_id="web_fetch",
+        phase=ForecastPhase.BLIND,
+        query="Question one",
+        parameters={"url": "https://EXAMPLE.com:443/report?utm_source=x", "market_ticker": "A"},
+    )
+    second = first.model_copy(
+        update={
+            "request_id": "request-2",
+            "query": "Question two",
+            "parameters": {"url": "https://example.com/report", "market_ticker": "B"},
+        }
+    )
+
+    assert build_tool_cache_key(spec, first, VisibilityPhase.PRIVATE) == (
+        build_tool_cache_key(spec, second, VisibilityPhase.PRIVATE)
+    )
 
 
 def test_tool_registry_loads_config_and_enforces_visibility() -> None:
@@ -872,8 +902,18 @@ async def test_firecrawl_search_executor_maps_blind_results_and_costs() -> None:
             "highlights": True,
             "ignoreInvalidURLs": True,
             "excludeDomains": [
+                "actionnetwork.com",
+                "bet365.com",
+                "betfair.com",
+                "betmgm.com",
+                "bovada.lv",
+                "draftkings.com",
+                "espnbet.com",
+                "fanduel.com",
                 "kalshi.com",
                 "manifold.markets",
+                "oddschecker.com",
+                "pinnacle.com",
                 "polymarket.com",
                 "predictit.org",
             ],
@@ -1164,7 +1204,7 @@ async def test_firecrawl_scrape_rejects_blocked_final_url() -> None:
             client=client,
             provider_journal=RecordingProviderJournal(),
         )
-        with pytest.raises(WebToolError, match="prediction-market domains"):
+        with pytest.raises(WebToolError, match="odds-bearing domain"):
             await tool.run(
                 ToolRequest(
                     request_id="fetch_redirect",

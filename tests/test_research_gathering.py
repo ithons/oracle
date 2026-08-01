@@ -4,7 +4,11 @@ from collections.abc import Callable
 
 import pytest
 
-from oracle.research.gathering import ResearchDocumentGatherer, ResearchGatheringError
+from oracle.research.gathering import (
+    InsufficientCleanEvidenceError,
+    ResearchDocumentGatherer,
+    ResearchGatheringError,
+)
 from oracle.research.schemas import (
     ResearchPlan,
     ResearchTask,
@@ -15,7 +19,7 @@ from oracle.research.source_cache import SourceDocument
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.registry import ToolRegistry, ToolSpec
 from oracle.tools.schemas import ToolRequest, ToolResultPayload
-from oracle.tools.web import FIRECRAWL_SEARCH_QUERY_MAX_CHARACTERS
+from oracle.tools.web import FIRECRAWL_SEARCH_QUERY_MAX_CHARACTERS, CleanEvidenceRejectedError
 
 
 async def test_gatherer_fetches_ranked_urls_without_exposing_search_excerpts() -> None:
@@ -305,6 +309,20 @@ async def test_gatherer_preserves_failed_fetch_and_reports_failed_coverage() -> 
     assert coverage.errors == ("web_fetch failed with RuntimeError: tool execution failed",)
 
 
+async def test_gatherer_reports_exhausted_price_blind_evidence() -> None:
+    search_spec = _search_spec()
+    gatherer = ResearchDocumentGatherer(
+        ToolExecutor(
+            registry=ToolRegistry((search_spec,)),
+            tools=(_RejectedCleanEvidenceTool(search_spec),),
+        ),
+        allow_bootstrap_fallback=False,
+    )
+
+    with pytest.raises(InsufficientCleanEvidenceError, match="insufficient_clean_evidence"):
+        await gatherer.gather_documents(_plan(_task("task", SourcePriority.PRIMARY)))
+
+
 async def test_gatherer_caps_scraped_content_at_eighty_thousand_characters() -> None:
     search_spec = _search_spec()
     fetch_spec = _fetch_spec()
@@ -333,8 +351,12 @@ async def test_gatherer_caps_scraped_content_at_eighty_thousand_characters() -> 
     documents = await gatherer.gather_documents(_plan(*tasks))
 
     assert len(fetch_tool.requests) == 3
-    assert [len(document.content) for document in documents] == [35_000, 35_000, 10_000]
-    assert sum(len(document.content) for document in documents) == 80_000
+    assert [len(document.content) for document in documents] == [35_000, 10_000]
+    assert documents[0].metadata["source_aliases"] == [
+        "https://content-0.example/report",
+        "https://content-1.example/report",
+    ]
+    assert sum(len(document.content) for document in documents) == 45_000
     assert documents[-1].metadata["gathering_truncated"] is True
     fetch_results = tuple(
         result for result in gatherer.tool_results if result.request.tool_id == "web_fetch"
@@ -421,6 +443,15 @@ class _FailingFetchTool:
     async def run(self, request: ToolRequest) -> ToolResultPayload:
         del request
         raise RuntimeError("scrape unavailable")
+
+
+class _RejectedCleanEvidenceTool:
+    def __init__(self, spec: ToolSpec) -> None:
+        self.spec = spec
+
+    async def run(self, request: ToolRequest) -> ToolResultPayload:
+        del request
+        raise CleanEvidenceRejectedError("provider returned market odds")
 
 
 def _search_excerpt(url: str, *, rank: int) -> SourceDocument:

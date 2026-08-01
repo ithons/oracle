@@ -220,7 +220,7 @@ def test_custody_audit_includes_trading_tables_and_ledger_conservation(tmp_path:
     )
 
     assert audit.ok
-    assert audit.schema_version == 17
+    assert audit.schema_version == 18
     assert "ledger.conservation" in audit.integrity_checks
     assert {count.table for count in audit.table_counts} >= {
         "campaign_mandates",
@@ -251,6 +251,11 @@ def test_schema_seventeen_upgrades_a_version_sixteen_store_idempotently() -> Non
         "settlement_versions",
         "reconciliation_runs",
         "trading_alerts",
+        "universe_scans",
+        "universe_observations",
+        "provider_budget_reservations",
+        "provider_budget_finalizations",
+        "forecast_jobs",
     )
     with engine.begin() as connection:
         connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
@@ -258,7 +263,7 @@ def test_schema_seventeen_upgrades_a_version_sixteen_store_idempotently() -> Non
             connection.exec_driver_sql(f"DROP TRIGGER {definition.name}")
         for table_name in reversed(trading_tables):
             connection.exec_driver_sql(f"DROP TABLE {table_name}")
-        connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version = 17")
+        connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version >= 17")
         connection.exec_driver_sql("PRAGMA foreign_keys=ON")
 
     create_schema(engine)
@@ -275,7 +280,7 @@ def test_schema_seventeen_upgrades_a_version_sixteen_store_idempotently() -> Non
                 "SELECT name FROM sqlite_master WHERE type = 'trigger'"
             )
         }
-    assert version == 17
+    assert version == 18
     assert set(trading_tables) <= tables
     assert {definition.name for definition in trading_integrity_sqlite_trigger_definitions()} <= (
         triggers

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -9,6 +10,68 @@ from oracle.core.types import VisibilityPhase
 from oracle.market.kalshi_client import KalshiClient, KalshiClientError
 from oracle.market.live_client import LiveKalshiMarketClient, RecommendationMarketRefresher
 from oracle.persistence.blob_store import BlobStore
+
+
+async def test_kalshi_market_pagination_uses_close_window_without_open_status() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        cursor = request.url.params.get("cursor")
+        return httpx.Response(
+            200,
+            json={
+                "markets": [{"ticker": "A" if cursor is None else "B"}],
+                "cursor": "next" if cursor is None else "",
+            },
+        )
+
+    client = KalshiClient(
+        base_url="https://kalshi.test/trade-api/v2",
+        transport=httpx.MockTransport(handler),
+    )
+    start = datetime(2026, 7, 31, 14, 0, tzinfo=UTC)
+    end = datetime(2026, 8, 7, 12, 0, tzinfo=UTC)
+
+    markets = [
+        market
+        async for market in client.iter_markets(
+            min_close_ts=start,
+            max_close_ts=end,
+            mve_filter="exclude",
+        )
+    ]
+
+    assert [market["ticker"] for market in markets] == ["A", "B"]
+    assert requests[0].url.params.get("status") is None
+    assert requests[0].url.params["min_close_ts"] == str(int(start.timestamp()))
+    assert requests[0].url.params["max_close_ts"] == str(int(end.timestamp()))
+    assert requests[0].url.params["mve_filter"] == "exclude"
+    assert requests[1].url.params["cursor"] == "next"
+
+
+async def test_kalshi_market_pagination_rejects_repeated_cursor() -> None:
+    client = KalshiClient(
+        base_url="https://kalshi.test/trade-api/v2",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, json={"markets": [], "cursor": "same"})
+        ),
+    )
+
+    with pytest.raises(KalshiClientError, match="repeated"):
+        _ = [market async for market in client.iter_markets()]
+
+
+async def test_kalshi_market_close_filters_reject_open_status_and_naive_time() -> None:
+    client = KalshiClient(base_url="https://kalshi.test/trade-api/v2")
+
+    with pytest.raises(ValueError, match="incompatible"):
+        await client.get_markets_payload(
+            status="open",
+            min_close_ts=datetime(2026, 7, 31, tzinfo=UTC),
+        )
+    with pytest.raises(ValueError, match="UTC offset"):
+        await client.get_markets_payload(min_close_ts=datetime(2026, 7, 31))
 
 
 async def test_live_kalshi_market_client_reveals_prices_after_market_fetch(

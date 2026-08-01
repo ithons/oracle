@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Callable
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, cast
@@ -94,7 +95,20 @@ class KalshiClient:
         series_ticker: str | None = None,
         limit: int | None = None,
         cursor: str | None = None,
+        event_ticker: str | None = None,
+        tickers: tuple[str, ...] = (),
+        min_close_ts: datetime | None = None,
+        max_close_ts: datetime | None = None,
+        mve_filter: str | None = None,
     ) -> dict[str, JsonValue]:
+        if limit is not None and not 1 <= limit <= 1_000:
+            raise ValueError("Kalshi market page limit must be between 1 and 1000")
+        if mve_filter not in {None, "only", "exclude"}:
+            raise ValueError("Kalshi MVE filter must be 'only' or 'exclude'")
+        if status in {"unopened", "open", "paused"} and (
+            min_close_ts is not None or max_close_ts is not None
+        ):
+            raise ValueError("Kalshi close-time filters are incompatible with open statuses")
         params: QueryParams = {}
         if status is not None:
             params["status"] = status
@@ -104,7 +118,57 @@ class KalshiClient:
             params["limit"] = limit
         if cursor is not None:
             params["cursor"] = cursor
+        if event_ticker is not None:
+            params["event_ticker"] = event_ticker
+        if tickers:
+            params["tickers"] = ",".join(tickers)
+        if min_close_ts is not None:
+            params["min_close_ts"] = _unix_timestamp(min_close_ts)
+        if max_close_ts is not None:
+            params["max_close_ts"] = _unix_timestamp(max_close_ts)
+        if mve_filter is not None:
+            params["mve_filter"] = mve_filter
         return await self._get_json("/markets", params=params)
+
+    async def iter_markets(
+        self,
+        *,
+        limit: int = 1_000,
+        min_close_ts: datetime | None = None,
+        max_close_ts: datetime | None = None,
+        mve_filter: str | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+        max_pages: int = 100,
+    ) -> AsyncIterator[dict[str, JsonValue]]:
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        for _ in range(max_pages):
+            if is_cancelled is not None and is_cancelled():
+                return
+            payload = await self.get_markets_payload(
+                limit=limit,
+                cursor=cursor,
+                min_close_ts=min_close_ts,
+                max_close_ts=max_close_ts,
+                mve_filter=mve_filter,
+            )
+            markets = payload.get("markets")
+            if not isinstance(markets, list):
+                raise KalshiClientError("Kalshi market listing returned a malformed market list")
+            for market in markets:
+                if not isinstance(market, dict):
+                    raise KalshiClientError("Kalshi market listing contained a malformed market")
+                yield market
+            next_cursor = payload.get("cursor")
+            if next_cursor in {None, ""}:
+                return
+            if not isinstance(next_cursor, str):
+                raise KalshiClientError("Kalshi market listing returned a malformed cursor")
+            if next_cursor in seen_cursors:
+                raise KalshiClientError("Kalshi market listing repeated its pagination cursor")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        raise KalshiClientError("Kalshi market listing exceeded its bounded page limit")
 
     async def _get_json(
         self,
@@ -198,6 +262,14 @@ def parse_kalshi_market(payload: dict[str, Any]) -> KalshiMarket:
         expected_expiration_time=_optional_datetime(payload, "expected_expiration_time"),
         latest_expiration_time=_optional_datetime(payload, "latest_expiration_time"),
         updated_time=_optional_datetime(payload, "updated_time"),
+        mve_collection_ticker=_optional_str(payload, "mve_collection_ticker"),
+        mve_selected_legs=_object_tuple(payload.get("mve_selected_legs")),
+        is_provisional=payload.get("is_provisional") is True,
+        price_level_structure=_optional_str(payload, "price_level_structure"),
+        notional_value=_first_float(payload, "notional_value_dollars", "notional_value"),
+        can_close_early=payload.get("can_close_early") is True,
+        early_close_condition=_optional_str(payload, "early_close_condition"),
+        volume_24h=_first_float(payload, "volume_24h_fp", "volume_24h"),
         status=_optional_market_status(payload),
         result=_optional_str(payload, "result"),
         settlement_ts=_optional_datetime(payload, "settlement_ts"),
@@ -331,10 +403,31 @@ def _optional_market_status(payload: dict[str, Any]) -> MarketStatus | None:
         return None
     if not isinstance(value, str):
         raise KalshiClientError("Kalshi market payload has a non-string status")
+    normalized = value.strip().lower()
+    aliases = {
+        "unopened": MarketStatus.INITIALIZED,
+        "open": MarketStatus.ACTIVE,
+        "paused": MarketStatus.INACTIVE,
+        "settled": MarketStatus.FINALIZED,
+    }
     try:
-        return MarketStatus(value.strip().lower())
+        return aliases[normalized] if normalized in aliases else MarketStatus(normalized)
     except ValueError as exc:
         raise KalshiClientError(f"Kalshi market payload has unknown status: {value}") from exc
+
+
+def _unix_timestamp(value: datetime) -> int:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("Kalshi timestamp filters must include a UTC offset")
+    return int(value.timestamp())
+
+
+def _object_tuple(value: object) -> tuple[dict[str, JsonValue], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+        raise KalshiClientError("Kalshi MVE selected legs must be a list of objects")
+    return tuple(cast(dict[str, JsonValue], item) for item in value)
 
 
 def _parse_orderbook_levels(

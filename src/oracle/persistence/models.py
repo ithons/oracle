@@ -807,6 +807,138 @@ class UniverseDecisionRow(Base):
     decided_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
 
 
+class UniverseScanRow(Base):
+    __tablename__ = "universe_scans"
+    __table_args__ = (
+        CheckConstraint("page_count >= 0", name="ck_universe_scan_page_count"),
+        CheckConstraint(
+            "status IN ('running', 'completed', 'failed', 'cancelled')",
+            name="ck_universe_scan_status",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    mandate_id: Mapped[str] = mapped_column(ForeignKey("campaign_mandates.id"), index=True)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    min_close_time: Mapped[datetime] = mapped_column(UTCDateTime())
+    max_close_time: Mapped[datetime] = mapped_column(UTCDateTime())
+    page_count: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+
+
+class UniverseObservationRow(Base):
+    __tablename__ = "universe_observations"
+    __table_args__ = (
+        UniqueConstraint("scan_id", "ordinal", name="uq_universe_observation_ordinal"),
+        CheckConstraint("ordinal > 0", name="ck_universe_observation_ordinal"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    scan_id: Mapped[str] = mapped_column(ForeignKey("universe_scans.id"), index=True)
+    ordinal: Mapped[int] = mapped_column(Integer)
+    ticker: Mapped[str | None] = mapped_column(String(128), index=True)
+    observed_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    payload_hash: Mapped[str] = mapped_column(String(64))
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+    parse_error_code: Mapped[str | None] = mapped_column(String(64))
+
+
+class ProviderBudgetReservationRow(Base):
+    __tablename__ = "provider_budget_reservations"
+    __table_args__ = (
+        UniqueConstraint("mandate_id", "job_id", name="uq_provider_budget_job"),
+        CheckConstraint("forecast_count > 0", name="ck_provider_budget_forecasts"),
+        CheckConstraint("gemini_calls >= 0", name="ck_provider_budget_gemini"),
+        CheckConstraint("provider_attempts >= 0", name="ck_provider_budget_attempts"),
+        CheckConstraint("firecrawl_searches >= 0", name="ck_provider_budget_searches"),
+        CheckConstraint("firecrawl_scrapes >= 0", name="ck_provider_budget_scrapes"),
+        CheckConstraint("firecrawl_credits >= 0", name="ck_provider_budget_credits"),
+        CheckConstraint("input_tokens >= 0", name="ck_provider_budget_input_tokens"),
+        CheckConstraint("output_tokens >= 0", name="ck_provider_budget_output_tokens"),
+        CheckConstraint("cost_microdollars >= 0", name="ck_provider_budget_cost"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    mandate_id: Mapped[str] = mapped_column(ForeignKey("campaign_mandates.id"), index=True)
+    mandate_hash: Mapped[str] = mapped_column(String(64))
+    job_id: Mapped[str] = mapped_column(String(128))
+    budget_date: Mapped[str] = mapped_column(String(10), index=True)
+    reserved_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    forecast_count: Mapped[int] = mapped_column(Integer)
+    gemini_calls: Mapped[int] = mapped_column(Integer)
+    provider_attempts: Mapped[int] = mapped_column(Integer)
+    firecrawl_searches: Mapped[int] = mapped_column(Integer)
+    firecrawl_scrapes: Mapped[int] = mapped_column(Integer)
+    firecrawl_credits: Mapped[int] = mapped_column(Integer)
+    input_tokens: Mapped[int] = mapped_column(BigInteger)
+    output_tokens: Mapped[int] = mapped_column(BigInteger)
+    cost_microdollars: Mapped[int] = mapped_column(BigInteger)
+    reservation_hash: Mapped[str] = mapped_column(String(64), unique=True)
+
+
+class ProviderBudgetFinalizationRow(Base):
+    __tablename__ = "provider_budget_finalizations"
+    __table_args__ = (
+        CheckConstraint("forecast_count >= 0", name="ck_provider_final_forecasts"),
+        CheckConstraint("gemini_calls >= 0", name="ck_provider_final_gemini"),
+        CheckConstraint("provider_attempts >= 0", name="ck_provider_final_attempts"),
+        CheckConstraint("firecrawl_searches >= 0", name="ck_provider_final_searches"),
+        CheckConstraint("firecrawl_scrapes >= 0", name="ck_provider_final_scrapes"),
+        CheckConstraint("firecrawl_credits >= 0", name="ck_provider_final_credits"),
+        CheckConstraint("input_tokens >= 0", name="ck_provider_final_input_tokens"),
+        CheckConstraint("output_tokens >= 0", name="ck_provider_final_output_tokens"),
+        CheckConstraint("cost_microdollars >= 0", name="ck_provider_final_cost"),
+    )
+
+    reservation_id: Mapped[str] = mapped_column(
+        ForeignKey("provider_budget_reservations.id"), primary_key=True
+    )
+    finalized_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    forecast_count: Mapped[int] = mapped_column(Integer)
+    gemini_calls: Mapped[int] = mapped_column(Integer)
+    provider_attempts: Mapped[int] = mapped_column(Integer)
+    firecrawl_searches: Mapped[int] = mapped_column(Integer)
+    firecrawl_scrapes: Mapped[int] = mapped_column(Integer)
+    firecrawl_credits: Mapped[int] = mapped_column(Integer)
+    input_tokens: Mapped[int] = mapped_column(BigInteger)
+    output_tokens: Mapped[int] = mapped_column(BigInteger)
+    cost_microdollars: Mapped[int] = mapped_column(BigInteger)
+    finalization_hash: Mapped[str] = mapped_column(String(64), unique=True)
+
+
+class ForecastJobRow(Base):
+    __tablename__ = "forecast_jobs"
+    __table_args__ = (
+        UniqueConstraint(
+            "mandate_id",
+            "contract_version_id",
+            name="uq_forecast_job_contract",
+        ),
+        CheckConstraint(
+            "status IN ('scheduled', 'running', 'completed', 'failed', 'cancelled', 'invalidated')",
+            name="ck_forecast_job_status",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    mandate_id: Mapped[str] = mapped_column(ForeignKey("campaign_mandates.id"), index=True)
+    scan_id: Mapped[str] = mapped_column(ForeignKey("universe_scans.id"), index=True)
+    universe_decision_id: Mapped[str] = mapped_column(
+        ForeignKey("universe_decisions.id"), unique=True
+    )
+    contract_version_id: Mapped[str] = mapped_column(
+        ForeignKey("contract_versions.id"), index=True
+    )
+    provider_reservation_id: Mapped[str] = mapped_column(
+        ForeignKey("provider_budget_reservations.id"), unique=True
+    )
+    scheduled_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    rank: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16), index=True)
+
+
 class AlphaSignalRow(Base):
     __tablename__ = "alpha_signals"
     __table_args__ = (

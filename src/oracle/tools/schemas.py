@@ -61,6 +61,10 @@ class ToolCostCeilingError(ToolProviderResponseError):
     fatal = True
 
 
+class CleanEvidenceRejectedError(ValueError):
+    """A source was rejected because blind-safe evidence could not be extracted."""
+
+
 class ToolRequest(OracleModel):
     request_id: str
     tool_id: str

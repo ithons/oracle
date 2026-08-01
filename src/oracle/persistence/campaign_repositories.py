@@ -1,0 +1,339 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from typing import cast
+
+from sqlalchemy import Connection, func, select
+from sqlalchemy.orm import Session
+
+from oracle.core.hashing import sha256_json
+from oracle.core.types import JsonValue
+from oracle.persistence.models import (
+    CampaignMandateRow,
+    ProviderBudgetFinalizationRow,
+    ProviderBudgetReservationRow,
+)
+from oracle.trading.schemas import CampaignMandate
+
+
+class CampaignBudgetExceededError(ValueError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderBudgetEnvelope:
+    forecast_count: int
+    gemini_calls: int
+    provider_attempts: int
+    firecrawl_searches: int
+    firecrawl_scrapes: int
+    firecrawl_credits: int
+    input_tokens: int
+    output_tokens: int
+    cost_microdollars: int
+
+    def __post_init__(self) -> None:
+        if any(value < 0 for value in self.as_tuple()):
+            raise ValueError("provider budget envelope values must be nonnegative")
+
+    def as_tuple(self) -> tuple[int, ...]:
+        return (
+            self.forecast_count,
+            self.gemini_calls,
+            self.provider_attempts,
+            self.firecrawl_searches,
+            self.firecrawl_scrapes,
+            self.firecrawl_credits,
+            self.input_tokens,
+            self.output_tokens,
+            self.cost_microdollars,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderBudgetAuthority:
+    reservation_id: str
+    mandate_id: str
+    mandate_hash: str
+    job_id: str
+    budget_date: date
+    envelope: ProviderBudgetEnvelope
+    reservation_hash: str
+
+
+class CampaignMandateRepository:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def save(self, mandate: CampaignMandate) -> CampaignMandate:
+        existing = self._session.get(CampaignMandateRow, mandate.id)
+        if existing is not None:
+            stored = CampaignMandate.model_validate(existing.payload)
+            if stored != mandate:
+                raise ValueError(f"campaign mandate {mandate.id!r} already differs")
+            return stored
+        self._session.add(
+            CampaignMandateRow(
+                id=mandate.id,
+                version=mandate.version,
+                created_at=mandate.created_at,
+                starts_at=mandate.starts_at,
+                expires_at=mandate.expires_at,
+                bankroll_microdollars=mandate.bankroll_microdollars,
+                mandate_hash=mandate.mandate_hash,
+                payload=mandate.model_dump(mode="json"),
+            )
+        )
+        self._session.flush()
+        return mandate
+
+
+class CampaignProviderBudgetRepository:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def reserve_forecast(
+        self,
+        *,
+        reservation_id: str,
+        mandate: CampaignMandate,
+        job_id: str,
+        envelope: ProviderBudgetEnvelope,
+        now: datetime,
+    ) -> ProviderBudgetAuthority:
+        _require_aware(now)
+        connection = self._session.connection()
+        if connection.dialect.name == "sqlite":
+            _materialize_sqlite_transaction(connection)
+        stored = self._session.get(CampaignMandateRow, mandate.id)
+        if stored is None or stored.mandate_hash != mandate.mandate_hash:
+            raise ValueError("provider reservation mandate is not durably registered")
+        if not mandate.starts_at <= now <= mandate.expires_at:
+            raise ValueError("provider reservation mandate is not active")
+        budget_date = now.astimezone(UTC).date()
+        reservation_hash = _reservation_hash(
+            reservation_id=reservation_id,
+            mandate=mandate,
+            job_id=job_id,
+            budget_date=budget_date,
+            envelope=envelope,
+        )
+        existing = self._session.execute(
+            select(ProviderBudgetReservationRow).where(
+                ProviderBudgetReservationRow.mandate_id == mandate.id,
+                ProviderBudgetReservationRow.job_id == job_id,
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            if existing.reservation_hash != reservation_hash:
+                raise ValueError("forecast job already has a different budget reservation")
+            return _authority(existing)
+
+        campaign_used = self._used(mandate.id, budget_date=None)
+        daily_used = self._used(mandate.id, budget_date=budget_date)
+        _require_capacity(
+            campaign_used,
+            envelope,
+            _campaign_limits(mandate),
+            scope="campaign",
+        )
+        _require_capacity(
+            daily_used,
+            envelope,
+            _daily_limits(mandate),
+            scope="UTC day",
+        )
+        row = ProviderBudgetReservationRow(
+            id=reservation_id,
+            mandate_id=mandate.id,
+            mandate_hash=mandate.mandate_hash,
+            job_id=job_id,
+            budget_date=budget_date.isoformat(),
+            reserved_at=now,
+            **_envelope_values(envelope),
+            reservation_hash=reservation_hash,
+        )
+        self._session.add(row)
+        self._session.flush()
+        return _authority(row)
+
+    def finalize(
+        self,
+        authority: ProviderBudgetAuthority,
+        *,
+        consumed: ProviderBudgetEnvelope,
+        now: datetime,
+    ) -> None:
+        _require_aware(now)
+        reservation = self._session.get(
+            ProviderBudgetReservationRow,
+            authority.reservation_id,
+        )
+        if reservation is None or reservation.reservation_hash != authority.reservation_hash:
+            raise ValueError("provider budget authority is not durably registered")
+        if any(
+            actual > reserved
+            for actual, reserved in zip(
+                consumed.as_tuple(),
+                authority.envelope.as_tuple(),
+                strict=True,
+            )
+        ):
+            raise ValueError("provider budget consumption exceeds its reservation")
+        payload: dict[str, JsonValue] = {
+            "reservation_id": authority.reservation_id,
+            "finalized_at": now.isoformat(),
+            "consumed": list(consumed.as_tuple()),
+        }
+        digest = sha256_json(payload)
+        existing = self._session.get(
+            ProviderBudgetFinalizationRow,
+            authority.reservation_id,
+        )
+        if existing is not None:
+            if existing.finalization_hash != digest:
+                raise ValueError("provider budget reservation already has a different finalization")
+            return
+        self._session.add(
+            ProviderBudgetFinalizationRow(
+                reservation_id=authority.reservation_id,
+                finalized_at=now,
+                **_envelope_values(consumed),
+                finalization_hash=digest,
+            )
+        )
+        self._session.flush()
+
+    def _used(self, mandate_id: str, budget_date: date | None) -> ProviderBudgetEnvelope:
+        reservation = ProviderBudgetReservationRow
+        finalization = ProviderBudgetFinalizationRow
+        columns = tuple(
+            func.coalesce(
+                func.sum(func.coalesce(getattr(finalization, field), getattr(reservation, field))),
+                0,
+            )
+            for field in _ENVELOPE_FIELDS
+        )
+        statement = (
+            select(*columns)
+            .select_from(reservation)
+            .outerjoin(finalization, finalization.reservation_id == reservation.id)
+            .where(reservation.mandate_id == mandate_id)
+        )
+        if budget_date is not None:
+            statement = statement.where(reservation.budget_date == budget_date.isoformat())
+        return ProviderBudgetEnvelope(*map(int, self._session.execute(statement).one()))
+
+
+_ENVELOPE_FIELDS = (
+    "forecast_count",
+    "gemini_calls",
+    "provider_attempts",
+    "firecrawl_searches",
+    "firecrawl_scrapes",
+    "firecrawl_credits",
+    "input_tokens",
+    "output_tokens",
+    "cost_microdollars",
+)
+
+
+def _envelope_values(envelope: ProviderBudgetEnvelope) -> dict[str, int]:
+    return dict(zip(_ENVELOPE_FIELDS, envelope.as_tuple(), strict=True))
+
+
+def _campaign_limits(mandate: CampaignMandate) -> ProviderBudgetEnvelope:
+    limits = mandate.provider_limits
+    return ProviderBudgetEnvelope(
+        limits.max_forecasts,
+        limits.max_gemini_calls,
+        limits.max_provider_attempts,
+        limits.max_firecrawl_searches,
+        limits.max_firecrawl_scrapes,
+        limits.max_firecrawl_credits,
+        limits.max_input_tokens,
+        limits.max_output_tokens,
+        limits.max_cost_microdollars,
+    )
+
+
+def _daily_limits(mandate: CampaignMandate) -> ProviderBudgetEnvelope:
+    limits = mandate.provider_limits
+    return ProviderBudgetEnvelope(
+        limits.max_daily_forecasts,
+        limits.max_daily_gemini_calls,
+        limits.max_daily_provider_attempts,
+        limits.max_daily_firecrawl_searches,
+        limits.max_daily_firecrawl_scrapes,
+        limits.max_daily_firecrawl_credits,
+        limits.max_daily_input_tokens,
+        limits.max_daily_output_tokens,
+        limits.max_daily_cost_microdollars,
+    )
+
+
+def _require_capacity(
+    used: ProviderBudgetEnvelope,
+    requested: ProviderBudgetEnvelope,
+    limits: ProviderBudgetEnvelope,
+    *,
+    scope: str,
+) -> None:
+    for field, current, addition, limit in zip(
+        _ENVELOPE_FIELDS,
+        used.as_tuple(),
+        requested.as_tuple(),
+        limits.as_tuple(),
+        strict=True,
+    ):
+        if current + addition > limit:
+            raise CampaignBudgetExceededError(f"{scope} {field} budget would be exceeded")
+
+
+def _reservation_hash(
+    *,
+    reservation_id: str,
+    mandate: CampaignMandate,
+    job_id: str,
+    budget_date: date,
+    envelope: ProviderBudgetEnvelope,
+) -> str:
+    return sha256_json(
+        cast(
+            JsonValue,
+            {
+                "reservation_id": reservation_id,
+                "mandate_id": mandate.id,
+                "mandate_hash": mandate.mandate_hash,
+                "job_id": job_id,
+                "budget_date": budget_date.isoformat(),
+                "envelope": list(envelope.as_tuple()),
+            },
+        )
+    )
+
+
+def _authority(row: ProviderBudgetReservationRow) -> ProviderBudgetAuthority:
+    return ProviderBudgetAuthority(
+        reservation_id=row.id,
+        mandate_id=row.mandate_id,
+        mandate_hash=row.mandate_hash,
+        job_id=row.job_id,
+        budget_date=date.fromisoformat(row.budget_date),
+        envelope=ProviderBudgetEnvelope(
+            *(int(getattr(row, field)) for field in _ENVELOPE_FIELDS)
+        ),
+        reservation_hash=row.reservation_hash,
+    )
+
+
+def _materialize_sqlite_transaction(connection: Connection) -> None:
+    driver_connection = connection.connection.driver_connection
+    if getattr(driver_connection, "in_transaction", None) is False:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
+def _require_aware(value: datetime) -> None:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("campaign budget timestamps must include a UTC offset")

@@ -34,7 +34,9 @@ from oracle.research.source_cache import SourceCache, SourceDocument, normalize_
 
 def test_normalize_source_uri_sorts_query_and_strips_fragment() -> None:
     assert (
-        normalize_source_uri("HTTPS://Example.COM/path?b=2&a=1#section")
+        normalize_source_uri(
+            "HTTPS://Example.COM:443/path?b=2&utm_source=x&a=1&fbclid=y#section"
+        )
         == "https://example.com/path?a=1&b=2"
     )
 

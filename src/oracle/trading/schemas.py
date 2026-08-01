@@ -171,6 +171,15 @@ class ProviderLimits(OracleModel):
     max_input_tokens: int = Field(ge=0)
     max_output_tokens: int = Field(ge=0)
     max_cost_microdollars: NonNegativeMicrodollars
+    max_daily_forecasts: int = Field(ge=0)
+    max_daily_gemini_calls: int = Field(ge=0)
+    max_daily_provider_attempts: int = Field(ge=0)
+    max_daily_firecrawl_searches: int = Field(ge=0)
+    max_daily_firecrawl_scrapes: int = Field(ge=0)
+    max_daily_firecrawl_credits: int = Field(ge=0)
+    max_daily_input_tokens: int = Field(ge=0)
+    max_daily_output_tokens: int = Field(ge=0)
+    max_daily_cost_microdollars: NonNegativeMicrodollars
 
 
 class CampaignMandate(OracleModel):
@@ -215,7 +224,8 @@ class ContractVersion(OracleModel):
     @model_validator(mode="after")
     def valid_contract(self) -> ContractVersion:
         _require_aware(self.close_time, self.observed_at)
-        _require_hash(self, "content_hash")
+        if self.content_hash != contract_content_hash(self):
+            raise ValueError("content_hash does not match material contract terms")
         return self
 
 
@@ -559,6 +569,20 @@ def hash_model(model: OracleModel, hash_field: str) -> str:
     payload = model.model_dump(mode="json")
     payload.pop(hash_field)
     return sha256_json(payload)
+
+
+def contract_content_hash(contract: ContractVersion) -> str:
+    return sha256_json(
+        {
+            "ticker": contract.ticker,
+            "event_ticker": contract.event_ticker,
+            "category": contract.category,
+            "title": contract.title,
+            "rules": contract.rules,
+            "close_time": contract.close_time.isoformat(),
+            "settlement_terms": contract.settlement_terms,
+        }
+    )
 
 
 def _require_hash(model: OracleModel, hash_field: str) -> None:

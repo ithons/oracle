@@ -29,6 +29,9 @@ from oracle.providers.runtime import ProviderAttemptJournal, require_provider_jo
 from oracle.research.source_cache import SourceDocument
 from oracle.tools.registry import ToolSpec
 from oracle.tools.schemas import (
+    CleanEvidenceRejectedError as CleanEvidenceRejectedMarker,
+)
+from oracle.tools.schemas import (
     ToolCostCeilingError,
     ToolProviderResponseError,
     ToolRequest,
@@ -52,9 +55,28 @@ _PREDICTION_MARKET_DOMAINS = (
     "polymarket.com",
     "predictit.org",
 )
+_BOOKMAKER_AND_ODDS_DOMAINS = (
+    "actionnetwork.com",
+    "bet365.com",
+    "betfair.com",
+    "betmgm.com",
+    "bovada.lv",
+    "draftkings.com",
+    "espnbet.com",
+    "fanduel.com",
+    "oddschecker.com",
+    "pinnacle.com",
+)
+_BLIND_RESEARCH_BLOCKED_DOMAINS = tuple(
+    sorted((*_PREDICTION_MARKET_DOMAINS, *_BOOKMAKER_AND_ODDS_DOMAINS))
+)
 
 
 class WebToolError(ValueError):
+    pass
+
+
+class CleanEvidenceRejectedError(CleanEvidenceRejectedMarker, WebToolError):
     pass
 
 
@@ -90,7 +112,7 @@ class FirecrawlSearchTool:
             "country": "US",
             "highlights": True,
             "ignoreInvalidURLs": True,
-            "excludeDomains": list(_PREDICTION_MARKET_DOMAINS),
+            "excludeDomains": list(_BLIND_RESEARCH_BLOCKED_DOMAINS),
             "timeout": _FIRECRAWL_SERVER_TIMEOUT_MS,
         }
         journal = require_provider_journal(self._provider_journal)
@@ -540,7 +562,7 @@ def _search_result_from_payload(
         else:
             discarded_count += 1
     if not documents:
-        raise WebToolError("Firecrawl search returned no usable price-blind web results")
+        raise CleanEvidenceRejectedError("no usable price-blind web results")
 
     warning, warning_redacted = _safe_provider_warning(payload.get("warning"))
     fetched_at = utc_now().isoformat()
@@ -605,9 +627,7 @@ def _scrape_result_from_payload(
     try:
         assert_price_blind(document)
     except PriceLeakageError as exc:
-        raise WebToolError(
-            "Firecrawl scrape content was rejected by the blind price quarantine"
-        ) from exc
+        raise CleanEvidenceRejectedError("blind price quarantine rejected page content") from exc
 
     return ToolResultPayload(
         documents=(document,),
@@ -711,8 +731,8 @@ def _validate_scrape_url(value: str) -> str:
     url = _validate_public_http_url(value)
     parsed = urlparse(url)
     host = parsed.hostname or ""
-    if _is_prediction_market_host(host):
-        raise WebToolError("Firecrawl scrape refuses prediction-market domains")
+    if _blocked_research_host_reason(host) is not None:
+        raise CleanEvidenceRejectedError("blocked odds-bearing domain")
     if parsed.path.lower().endswith(".pdf"):
         raise WebToolError("Firecrawl scrape refuses automatic PDF retrieval")
     return url
@@ -799,8 +819,9 @@ def _search_document(
     except WebToolError:
         return None, "invalid_url"
     host = _hostname(url)
-    if _is_prediction_market_host(host):
-        return None, "prediction_market_domain"
+    blocked_reason = _blocked_research_host_reason(host)
+    if blocked_reason is not None:
+        return None, blocked_reason
     provider_metadata = _optional_object(raw_result.get("metadata"))
     description = _first_text(raw_result, ("description",)) or _first_text(
         provider_metadata,
@@ -903,12 +924,19 @@ def _hostname(url: str) -> str:
     return (urlparse(url).hostname or "").lower().rstrip(".")
 
 
-def _is_prediction_market_host(host: str) -> bool:
+def _blocked_research_host_reason(host: str) -> str | None:
     normalized = host.lower().rstrip(".")
-    return any(
+    if any(
         normalized == domain or normalized.endswith(f".{domain}")
         for domain in _PREDICTION_MARKET_DOMAINS
-    )
+    ):
+        return "prediction_market_domain"
+    if any(
+        normalized == domain or normalized.endswith(f".{domain}")
+        for domain in _BOOKMAKER_AND_ODDS_DOMAINS
+    ):
+        return "bookmaker_or_odds_domain"
+    return None
 
 
 def _required_object(value: object, name: str) -> dict[object, object]:
