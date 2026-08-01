@@ -199,6 +199,9 @@ def test_gui_binds_api_to_the_validated_precompiled_frontend(
     _write_compiled_frontend(dist)
     application = object()
     runtime_layout = SimpleNamespace(settings=object())
+    database_engine = SimpleNamespace(dispose=lambda: None)
+    session_factory = object()
+    campaign_supervisor = object()
     create_arguments: dict[str, object] = {}
     server_arguments: dict[str, object] = {}
     loaded_workspace: Path | None = None
@@ -211,6 +214,18 @@ def test_gui_binds_api_to_the_validated_precompiled_frontend(
     monkeypatch.setattr(cli_main, "_load_cli_layout", load_layout)
     monkeypatch.setattr(cli_main, "_require_current_database", lambda _settings: None)
     monkeypatch.setattr(cli_main, "validated_frontend_dist_dir", lambda: dist)
+    monkeypatch.setattr(cli_main, "create_db_engine", lambda _url: database_engine)
+    monkeypatch.setattr(
+        cli_main,
+        "create_session_factory",
+        lambda _engine: session_factory,
+    )
+    monkeypatch.setattr(
+        cli_main,
+        "build_campaign_supervisor",
+        lambda **_kwargs: campaign_supervisor,
+    )
+    runtime_layout.settings = SimpleNamespace(database=SimpleNamespace(url="sqlite://"))
 
     def create_app(**kwargs: object) -> object:
         create_arguments.update(kwargs)
@@ -231,8 +246,10 @@ def test_gui_binds_api_to_the_validated_precompiled_frontend(
     assert result.exit_code == 0
     assert loaded_workspace == tmp_path
     assert create_arguments == {
+        "session_factory": session_factory,
         "runtime_layout": runtime_layout,
         "frontend_dir": dist,
+        "campaign_supervisor": campaign_supervisor,
     }
     assert server_arguments["app"] is application
     assert server_arguments["host"] == "127.0.0.1"

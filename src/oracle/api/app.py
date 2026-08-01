@@ -72,6 +72,7 @@ from oracle.persistence.repositories import (
 )
 from oracle.persistence.session import create_db_engine, create_session_factory, session_scope
 from oracle.runtime_assets import frontend_dist_dir, runtime_asset_root
+from oracle.services.campaign_supervisor import CampaignSupervisor
 from oracle.services.execution import OperationBusyError
 from oracle.services.experiments import (
     ExperimentCatalogError,
@@ -107,6 +108,7 @@ def create_app(
     repository_root: Path | None = None,
     workspace_root: Path | None = None,
     frontend_dir: Path | None = None,
+    campaign_supervisor: CampaignSupervisor | None = None,
 ) -> FastAPI:
     if runtime_layout is not None and settings is not None and settings != runtime_layout.settings:
         raise ValueError("runtime_layout and settings must describe the same configuration")
@@ -166,6 +168,8 @@ def create_app(
                     workspace_root=workspace_root,
                 )
             await manager.start()
+            if campaign_supervisor is not None:
+                await campaign_supervisor.start()
             application.state.operation_manager = manager
         except (
             DatabaseNotReadyError,
@@ -179,6 +183,8 @@ def create_app(
         try:
             yield
         finally:
+            if campaign_supervisor is not None:
+                await campaign_supervisor.stop()
             active_manager = application.state.operation_manager
             if isinstance(active_manager, ForecastOperationManager):
                 await active_manager.stop()

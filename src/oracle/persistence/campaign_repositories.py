@@ -88,6 +88,20 @@ class CampaignMandateRepository:
         self._session.flush()
         return mandate
 
+    def active(self, *, at: datetime) -> CampaignMandate | None:
+        _require_aware(at)
+        rows = tuple(
+            self._session.execute(
+                select(CampaignMandateRow).where(
+                    CampaignMandateRow.starts_at <= at,
+                    CampaignMandateRow.expires_at > at,
+                )
+            ).scalars()
+        )
+        if len(rows) > 1:
+            raise ValueError("multiple campaign mandates are active")
+        return None if not rows else CampaignMandate.model_validate(rows[0].payload)
+
 
 class CampaignProviderBudgetRepository:
     def __init__(self, session: Session) -> None:

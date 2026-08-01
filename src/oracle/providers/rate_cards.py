@@ -8,6 +8,9 @@ from pydantic import Field, model_validator
 from oracle.core.hashing import sha256_json
 from oracle.core.types import OracleModel
 
+GEMINI_36_FLASH_STANDARD_INPUT_MICRODOLLARS_PER_MILLION = 1_500_000
+GEMINI_36_FLASH_STANDARD_OUTPUT_MICRODOLLARS_PER_MILLION = 7_500_000
+
 
 class ProviderRateUnit(StrEnum):
     INPUT_TOKEN = "input_token"
@@ -79,3 +82,23 @@ def build_rate_card(
     payload = candidate.model_dump(mode="json")
     payload["rate_card_hash"] = candidate.computed_hash()
     return ProviderRateCard.model_validate(payload)
+
+
+def gemini_36_flash_standard_cost_microdollars(
+    *, input_tokens: int, output_tokens: int
+) -> int:
+    input_rate = ProviderRate(
+        unit=ProviderRateUnit.INPUT_TOKEN,
+        microdollars_per_million_units=(
+            GEMINI_36_FLASH_STANDARD_INPUT_MICRODOLLARS_PER_MILLION
+        ),
+    )
+    output_rate = ProviderRate(
+        unit=ProviderRateUnit.OUTPUT_TOKEN,
+        microdollars_per_million_units=(
+            GEMINI_36_FLASH_STANDARD_OUTPUT_MICRODOLLARS_PER_MILLION
+        ),
+    )
+    return input_rate.cost_microdollars(input_tokens) + output_rate.cost_microdollars(
+        output_tokens
+    )

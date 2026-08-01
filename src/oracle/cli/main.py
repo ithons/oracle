@@ -15,11 +15,13 @@ from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.session import (
     create_db_engine,
     create_schema,
+    create_session_factory,
 )
 from oracle.runtime_assets import (
     RuntimeAssetError,
     validated_frontend_dist_dir,
 )
+from oracle.services.campaign_supervisor import build_campaign_supervisor
 from oracle.services.readiness import ReadinessService
 from oracle.workspace import RuntimeLayout
 
@@ -45,19 +47,7 @@ def doctor(workspace: WorkspaceOption = None) -> None:
         raise typer.Exit(1)
 
 
-@app.command("gui")
-def gui(
-    port: Annotated[
-        int,
-        typer.Option("--port", min=1024, max=65535, help="Loopback browser port."),
-    ] = 8765,
-    no_open: Annotated[
-        bool,
-        typer.Option("--no-open", help="Start the server without opening a browser."),
-    ] = False,
-    workspace: WorkspaceOption = None,
-) -> None:
-    """Serve the local Oracle forecasting workbench."""
+def _serve_workbench(*, port: int, no_open: bool, workspace: Path | None) -> None:
     layout = _load_cli_layout(workspace)
     _require_current_database(layout.settings)
     try:
@@ -72,21 +62,58 @@ def gui(
             daemon=True,
             name="oracle-browser-launcher",
         ).start()
-    typer.echo(f"Oracle workbench: {url}")
+    typer.echo(f"Oracle supervisor: {url}")
     import uvicorn
 
     from oracle.api.app import create_app
 
-    uvicorn.run(
-        create_app(
-            runtime_layout=layout,
-            frontend_dir=frontend_dir,
-        ),
-        host="127.0.0.1",
-        port=port,
-        reload=False,
-        workers=1,
+    engine = create_db_engine(layout.settings.database.url)
+    session_factory = create_session_factory(engine)
+    campaign_supervisor = build_campaign_supervisor(
+        settings=layout.settings,
+        session_factory=session_factory,
     )
+    try:
+        uvicorn.run(
+            create_app(
+                session_factory=session_factory,
+                runtime_layout=layout,
+                frontend_dir=frontend_dir,
+                campaign_supervisor=campaign_supervisor,
+            ),
+            host="127.0.0.1",
+            port=port,
+            reload=False,
+            workers=1,
+        )
+    finally:
+        engine.dispose()
+
+
+@app.command("supervisor")
+def supervisor(
+    port: Annotated[
+        int,
+        typer.Option("--port", min=1024, max=65535, help="Loopback browser port."),
+    ] = 8765,
+    no_open: Annotated[
+        bool,
+        typer.Option("--no-open", help="Start the server without opening a browser."),
+    ] = False,
+    workspace: WorkspaceOption = None,
+) -> None:
+    """Run Oracle's persistent local supervisor and browser cockpit."""
+    _serve_workbench(port=port, no_open=no_open, workspace=workspace)
+
+
+@app.command("gui", hidden=True)
+def gui(
+    port: Annotated[int, typer.Option("--port", min=1024, max=65535)] = 8765,
+    no_open: Annotated[bool, typer.Option("--no-open")] = False,
+    workspace: WorkspaceOption = None,
+) -> None:
+    """Compatibility alias for the Oracle supervisor."""
+    _serve_workbench(port=port, no_open=no_open, workspace=workspace)
 
 
 @app.command("init-db")
