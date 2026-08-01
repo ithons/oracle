@@ -79,7 +79,7 @@ def test_recommend_no_edge_when_uncertainty_blocks_trade() -> None:
     assert audit["primary_blocked_side"] == "YES"
     candidate = cast(dict[str, object], result.diagnostics["trade_candidate"])
     assert candidate["action"] == "BUY YES"
-    assert candidate["paper_trade"] is True
+    assert candidate["uncertainty_rejected_counterfactual"] is True
     assert candidate["point_edge"] == pytest.approx(0.04)
     assert candidate["conservative_shortfall"] == pytest.approx(0.05)
 

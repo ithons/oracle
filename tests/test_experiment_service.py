@@ -31,6 +31,7 @@ from oracle.experiments.edge_audit import (
 from oracle.llm.gemini import ADCCredentialBinding
 from oracle.llm.provider import LLMCallRecord
 from oracle.market.compiler import MarketCompiler
+from oracle.market.quarantine import PriceLeakageError
 from oracle.market.schemas import KalshiMarket, PriceSnapshot
 from oracle.observability.telemetry import InMemoryTelemetrySink, StageTelemetryEvent
 from oracle.orchestration.local import (
@@ -59,6 +60,7 @@ from oracle.persistence.session import (
     create_session_factory,
     session_scope,
 )
+from oracle.research.gathering import ResearchGatheringError
 from oracle.research.source_cache import SourceCache
 from oracle.runtime_inputs import RuntimeInputs, capture_runtime_inputs
 from oracle.services import forecasting as forecasting_service
@@ -74,6 +76,7 @@ from oracle.services.experiments import (
     ExperimentProviderContractError,
     ExperimentRunUsageTrace,
     ForecastServiceMarketRunner,
+    _public_market_failure_message,
     _usage_from_persisted_rows,
     experiment_incomplete_usage_receipt,
 )
@@ -91,6 +94,43 @@ from oracle.tools.schemas import (
 )
 
 _CREATED_AT = datetime(2026, 7, 31, 12, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("cause", "expected"),
+    (
+        (
+            PriceLeakageError("raw provider output contained yes_bid=63"),
+            "failed the blind price quarantine",
+        ),
+        (
+            ResearchGatheringError("live research produced no source documents: secret-token"),
+            "could not gather sufficient clean evidence",
+        ),
+    ),
+)
+def test_public_market_failure_message_classifies_safe_research_failures(
+    cause: Exception,
+    expected: str,
+) -> None:
+    wrapped = RuntimeError("internal path /private/provider-output")
+    wrapped.__cause__ = cause
+
+    message = _public_market_failure_message(wrapped)
+
+    assert expected in message
+    assert "yes_bid" not in message
+    assert "secret-token" not in message
+    assert "/private" not in message
+
+
+def test_public_market_failure_message_is_actionable_for_unknown_failures() -> None:
+    message = _public_market_failure_message(RuntimeError("credential secret"))
+
+    assert message == (
+        "Market execution failed safely (RuntimeError). No recommendation was produced."
+    )
+    assert "credential secret" not in message
 
 
 @pytest.fixture(autouse=True)

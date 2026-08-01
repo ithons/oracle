@@ -121,7 +121,10 @@ class TradeCandidate(OracleModel):
     uncertainty_gap: float
     break_even_probability: float
     actionable_probability: float
-    paper_trade: bool = True
+    uncertainty_rejected_counterfactual: bool = Field(
+        default=True,
+        validation_alias="paper_trade",
+    )
     note: str
 
 

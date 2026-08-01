@@ -36,6 +36,7 @@ from oracle.forecasting.schemas import AgentSpec
 from oracle.market.compiler import MarketCompiler
 from oracle.market.kalshi_client import parse_kalshi_market
 from oracle.market.liveness import MarketLivenessError, require_active_market
+from oracle.market.quarantine import PriceLeakageError
 from oracle.market.schemas import ForecastQuestion
 from oracle.observability.telemetry import TelemetrySink
 from oracle.orchestration.workflow import RunExecutionMode
@@ -51,6 +52,7 @@ from oracle.persistence.session import (
 from oracle.research.gathering import (
     MAX_SCRAPE_REQUESTS_PER_RUN,
     MAX_SEARCH_REQUESTS_PER_RUN,
+    ResearchGatheringError,
 )
 from oracle.runtime_assets import runtime_asset_root
 from oracle.runtime_inputs import RuntimeInputs, capture_runtime_inputs
@@ -1390,7 +1392,32 @@ def _public_market_failure_message(exc: Exception) -> str:
         return message[:500]
     if message.startswith("experiment runner returned a forecast for "):
         return message[:500]
-    return "Market execution failed. Inspect the local Oracle process for details."
+    causes = tuple(_exception_chain(exc))
+    if any(isinstance(cause, PriceLeakageError) for cause in causes):
+        return (
+            "Forecast skipped because research evidence failed the blind price quarantine. "
+            "No recommendation was produced."
+        )
+    if any(isinstance(cause, ResearchGatheringError) for cause in causes):
+        return (
+            "Forecast skipped because Oracle could not gather sufficient clean evidence. "
+            "No recommendation was produced."
+        )
+    if any(isinstance(cause, ToolCostCeilingError) for cause in causes):
+        return (
+            "Forecast skipped because the authorized provider budget was exhausted. "
+            "No recommendation was produced."
+        )
+    return f"Market execution failed safely ({type(exc).__name__}). No recommendation was produced."
+
+
+def _exception_chain(exc: BaseException) -> tuple[BaseException, ...]:
+    causes: list[BaseException] = []
+    current: BaseException | None = exc
+    while current is not None and current not in causes:
+        causes.append(current)
+        current = current.__cause__ or current.__context__
+    return tuple(causes)
 
 
 def _availability_blocker(exc: Exception) -> str:

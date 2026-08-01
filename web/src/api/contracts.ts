@@ -784,7 +784,7 @@ export interface ExperimentTradeCandidate {
   readonly uncertainty_gap: number;
   readonly break_even_probability: number;
   readonly actionable_probability: number;
-  readonly paper_trade: boolean;
+  readonly uncertainty_rejected_counterfactual: boolean;
   readonly note: string;
 }
 
