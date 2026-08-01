@@ -2001,6 +2001,20 @@ def _add_trading_promotion_evidence(connection: Connection) -> None:
         _install_validated_sqlite_trigger(connection, definition)
 
 
+def _add_immutable_provider_rate_cards(connection: Connection) -> None:
+    Base.metadata.tables["provider_rate_cards"].create(connection, checkfirst=True)
+    if connection.dialect.name == "sqlite":
+        for definition in provider_rate_card_sqlite_trigger_definitions():
+            _install_validated_sqlite_trigger(connection, definition)
+
+
+def provider_rate_card_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
+    return tuple(
+        _sqlite_trigger_definition(_immutable_trigger_sql("provider_rate_cards", operation))
+        for operation in ("UPDATE", "DELETE")
+    )
+
+
 def trading_promotion_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
     return tuple(
         _sqlite_trigger_definition(_immutable_trigger_sql(table_name, operation))
@@ -2257,6 +2271,7 @@ MIGRATIONS = (
     Migration(18, "campaign_universe_engine", _add_campaign_universe_engine),
     Migration(19, "durable_trading_browser_events", _add_durable_trading_browser_events),
     Migration(20, "immutable_trading_promotion_evidence", _add_trading_promotion_evidence),
+    Migration(21, "immutable_provider_rate_cards", _add_immutable_provider_rate_cards),
 )
 
 

@@ -51,6 +51,7 @@ from oracle.persistence.migrations import (
     core_integrity_sqlite_trigger_definitions,
     normalize_sqlite_ddl,
     provider_journal_sqlite_trigger_definitions,
+    provider_rate_card_sqlite_trigger_definitions,
     terminal_forecast_run_graph_sqlite_trigger_definitions,
     trading_browser_event_sqlite_trigger_definitions,
     trading_promotion_sqlite_trigger_definitions,
@@ -1363,6 +1364,7 @@ def _trigger_findings(
         *terminal_forecast_run_graph_sqlite_trigger_definitions(connection),
         *trading_browser_event_sqlite_trigger_definitions(),
         *trading_promotion_sqlite_trigger_definitions(),
+        *provider_rate_card_sqlite_trigger_definitions(),
     )
     for expected_definition in exact_definitions:
         _merge_trigger_requirement(

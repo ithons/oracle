@@ -1296,6 +1296,21 @@ class TradingCohortRow(Base):
     identity_payload: Mapped[dict[str, object]] = mapped_column(JSON)
 
 
+class ProviderRateCardRow(Base):
+    __tablename__ = "provider_rate_cards"
+    __table_args__ = (
+        CheckConstraint("length(rate_card_hash) = 64", name="ck_provider_rate_card_hash"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(64), index=True)
+    service: Mapped[str] = mapped_column(String(128), index=True)
+    effective_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    captured_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    rate_card_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
 class CampaignEvaluationSnapshotRow(Base):
     __tablename__ = "campaign_evaluation_snapshots"
     __table_args__ = (

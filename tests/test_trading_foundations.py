@@ -247,7 +247,7 @@ def test_custody_audit_includes_trading_tables_and_ledger_conservation(tmp_path:
     )
 
     assert audit.ok
-    assert audit.schema_version == 20
+    assert audit.schema_version == 21
     assert "ledger.conservation" in audit.integrity_checks
     assert {count.table for count in audit.table_counts} >= {
         "campaign_mandates",
@@ -289,6 +289,7 @@ def test_schema_seventeen_upgrades_a_version_sixteen_store_idempotently() -> Non
         "campaign_evaluation_snapshots",
         "promotion_reports",
         "promotion_certificates",
+        "provider_rate_cards",
     )
     with engine.begin() as connection:
         connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
@@ -313,7 +314,7 @@ def test_schema_seventeen_upgrades_a_version_sixteen_store_idempotently() -> Non
                 "SELECT name FROM sqlite_master WHERE type = 'trigger'"
             )
         }
-    assert version == 20
+    assert version == 21
     assert set(trading_tables) <= tables
     assert {definition.name for definition in trading_integrity_sqlite_trigger_definitions()} <= (
         triggers
