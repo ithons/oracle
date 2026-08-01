@@ -13,6 +13,7 @@ import { OperationPage } from "./pages/OperationPage";
 import { OperationsPage } from "./pages/OperationsPage";
 import { OutcomesPage } from "./pages/OutcomesPage";
 import { PortfolioPage } from "./pages/PortfolioPage";
+import { PerformancePage } from "./pages/PerformancePage";
 import { ReplayLabPage } from "./pages/ReplayLabPage";
 import { ProvidersPage } from "./pages/ProvidersPage";
 import { RunPage } from "./pages/RunPage";
@@ -36,6 +37,9 @@ export default function App() {
       break;
     case "portfolio":
       page = <PortfolioPage />;
+      break;
+    case "performance":
+      page = <PerformancePage />;
       break;
     case "ledger":
       page = <LedgerPage />;

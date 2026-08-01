@@ -27,7 +27,7 @@ class TradingStatusPayload(OracleModel):
     reserved_cash: str
     open_exposure: str
     equity: str | None
-    drawdown_bps: str
+    drawdown_bps: str | None
     risk_halted: bool
     emergency_stopped: bool
     open_alerts: int = Field(ge=0)
@@ -110,6 +110,41 @@ class OrderPayload(OracleModel):
 
 class OrderListPayload(OracleModel):
     orders: tuple[OrderPayload, ...]
+    units: TradingUnitsPayload = TradingUnitsPayload()
+
+
+class StrategyPerformancePayload(OracleModel):
+    mandate_id: str
+    strategy: str
+    starting_bankroll: str
+    cash: str
+    reserved_cash: str
+    open_exposure: str
+    equity: str
+    gross_realized_pnl: str
+    realized_pnl: str
+    unrealized_pnl: str
+    fees: str
+    provider_cost_finalized: str
+    provider_cost_outstanding: str
+    provider_cost_status: Literal["finalized", "provisional"]
+    trading_pnl: str
+    all_in_pnl: str
+    conservative_all_in_pnl: str
+    trading_roi: str
+    all_in_roi: str
+    conservative_all_in_roi: str
+    valuation_complete: bool
+    reconciliation_status: Literal["complete", "partial"]
+    terminal: bool
+    open_positions: int = Field(ge=0)
+    settled_positions: int = Field(ge=0)
+
+
+class TradingPerformancePayload(OracleModel):
+    campaign_id: str | None
+    generated_at: AwareDatetime
+    strategies: tuple[StrategyPerformancePayload, ...]
     units: TradingUnitsPayload = TradingUnitsPayload()
 
 

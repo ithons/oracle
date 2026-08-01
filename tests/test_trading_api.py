@@ -69,6 +69,7 @@ def test_trading_reads_expose_exact_universe_portfolio_and_order_records() -> No
         markets = client.get("/api/v1/trading/markets")
         portfolio = client.get("/api/v1/trading/portfolio")
         orders = client.get("/api/v1/trading/orders")
+        performance = client.get("/api/v1/trading/performance")
 
     assert markets.status_code == 200
     assert markets.json()["decisions"][0] | {
@@ -96,6 +97,14 @@ def test_trading_reads_expose_exact_universe_portfolio_and_order_records() -> No
     assert order["quantity"] == "2.00"
     assert order["fills"][0]["principal"] == "0.250000"
     assert order["fills"][0]["fee"] == "0.001250"
+    strategy = performance.json()["strategies"][0]
+    assert strategy["starting_bankroll"] == "1000.000000"
+    assert strategy["equity"] == "1000.562500"
+    assert strategy["trading_roi"] == "0.056250%"
+    assert strategy["provider_cost_status"] == "finalized"
+    assert strategy["valuation_complete"] is True
+    assert strategy["reconciliation_status"] == "partial"
+    assert strategy["terminal"] is False
 
 
 def _factory() -> sessionmaker[Session]:

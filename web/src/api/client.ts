@@ -49,6 +49,7 @@ import type {
   RunListResponse,
   RunView,
   TradingStatusResponse,
+  TradingPerformanceResponse,
   UniverseResponse,
 } from "./contracts";
 
@@ -146,6 +147,10 @@ export function getTradingPortfolio(signal?: AbortSignal): Promise<PortfolioResp
 
 export function getTradingOrders(signal?: AbortSignal): Promise<OrderListResponse> {
   return requestJson("/trading/orders", {}, { signal });
+}
+
+export function getTradingPerformance(signal?: AbortSignal): Promise<TradingPerformanceResponse> {
+  return requestJson("/trading/performance", {}, { signal });
 }
 
 export function emergencyStop(

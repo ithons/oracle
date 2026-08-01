@@ -70,7 +70,7 @@ export interface TradingStatusResponse {
   readonly reserved_cash: string;
   readonly open_exposure: string;
   readonly equity: string | null;
-  readonly drawdown_bps: string;
+  readonly drawdown_bps: string | null;
   readonly risk_halted: boolean;
   readonly emergency_stopped: boolean;
   readonly open_alerts: number;
@@ -163,6 +163,41 @@ export interface OrderResponse {
 
 export interface OrderListResponse {
   readonly orders: readonly OrderResponse[];
+  readonly units: TradingStatusResponse["units"];
+}
+
+export interface StrategyPerformanceResponse {
+  readonly mandate_id: string;
+  readonly strategy: string;
+  readonly starting_bankroll: string;
+  readonly cash: string;
+  readonly reserved_cash: string;
+  readonly open_exposure: string;
+  readonly equity: string;
+  readonly gross_realized_pnl: string;
+  readonly realized_pnl: string;
+  readonly unrealized_pnl: string;
+  readonly fees: string;
+  readonly provider_cost_finalized: string;
+  readonly provider_cost_outstanding: string;
+  readonly provider_cost_status: "finalized" | "provisional";
+  readonly trading_pnl: string;
+  readonly all_in_pnl: string;
+  readonly conservative_all_in_pnl: string;
+  readonly trading_roi: string;
+  readonly all_in_roi: string;
+  readonly conservative_all_in_roi: string;
+  readonly valuation_complete: boolean;
+  readonly reconciliation_status: "complete" | "partial";
+  readonly terminal: boolean;
+  readonly open_positions: number;
+  readonly settled_positions: number;
+}
+
+export interface TradingPerformanceResponse {
+  readonly campaign_id: string | null;
+  readonly generated_at: string;
+  readonly strategies: readonly StrategyPerformanceResponse[];
   readonly units: TradingStatusResponse["units"];
 }
 

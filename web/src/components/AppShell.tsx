@@ -48,9 +48,10 @@ const DESTINATIONS = [
     stage: "04",
     verb: "Measure",
     label: "Performance",
-    href: "/outcomes/evaluation",
+    href: "/performance",
     description: "Review outcomes, calibration, and debt.",
     routes: [
+      { href: "/performance", label: "Strategy economics" },
       { href: "/outcomes/evaluation", label: "Evaluation" },
       { href: "/outcomes", label: "Outcome register" },
       { href: "/outcomes/debt", label: "Evaluation debt" },
@@ -279,6 +280,7 @@ function destinationForRoute(route: RouteMatch): DestinationId | null {
     case "operation":
       return "portfolio";
     case "outcomes":
+    case "performance":
     case "evaluation":
     case "evaluation-debt":
       return "performance";

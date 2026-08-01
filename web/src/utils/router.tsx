@@ -129,6 +129,7 @@ export type RouteMatch =
   | { readonly page: "control" }
   | { readonly page: "markets" }
   | { readonly page: "portfolio" }
+  | { readonly page: "performance" }
   | { readonly page: "ledger" }
   | { readonly page: "operations" }
   | { readonly page: "outcomes" }
@@ -156,6 +157,9 @@ export function matchRoute(pathname: string): RouteMatch {
   }
   if (pathname === "/portfolio") {
     return { page: "portfolio" };
+  }
+  if (pathname === "/performance") {
+    return { page: "performance" };
   }
   if (pathname === "/forecasts/runs") {
     return { page: "ledger" };
@@ -217,6 +221,8 @@ export function routeLabel(route: RouteMatch): string {
       return "Markets";
     case "portfolio":
       return "Portfolio";
+    case "performance":
+      return "Performance";
     case "ledger":
       return "Forecast history";
     case "operations":

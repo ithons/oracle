@@ -364,7 +364,7 @@ test("presents evaluation evidence as an accessible chart and table on mobile", 
   await expect(page.getByRole("heading", { name: "Evaluation evidence", level: 1 })).toBeVisible();
   await expect(page.getByRole("link", { name: "Performance" })).toHaveAttribute(
     "aria-current",
-    "page",
+    "location",
   );
   await expect(
     page.getByRole("img", { name: /Calibration plot for agent:base-rate:blind/ }),

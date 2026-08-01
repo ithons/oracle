@@ -54,7 +54,7 @@ describe("AppShell", () => {
     expect(within(navigation).getByRole("link", { name: "Portfolio" })).toBeVisible();
     expect(within(navigation).getByRole("link", { name: "Performance" })).toHaveAttribute(
       "aria-current",
-      "page",
+      "location",
     );
     expect(within(navigation).getByRole("link", { name: "Evaluation debt" })).toBeVisible();
     expect(within(navigation).getByRole("link", { name: "Forecast evidence" })).toBeVisible();
