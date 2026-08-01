@@ -1977,6 +1977,23 @@ def _add_campaign_universe_engine(connection: Connection) -> None:
             _install_validated_sqlite_trigger(connection, definition)
 
 
+def _add_durable_trading_browser_events(connection: Connection) -> None:
+    for table_name in ("browser_action_receipts", "trading_events"):
+        Base.metadata.tables[table_name].create(connection, checkfirst=True)
+    if connection.dialect.name != "sqlite":
+        return
+    for definition in trading_browser_event_sqlite_trigger_definitions():
+        _install_validated_sqlite_trigger(connection, definition)
+
+
+def trading_browser_event_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
+    return tuple(
+        _sqlite_trigger_definition(_immutable_trigger_sql(table_name, operation))
+        for table_name in ("browser_action_receipts", "trading_events")
+        for operation in ("UPDATE", "DELETE")
+    )
+
+
 _TERMINAL_RUN_GRAPH_TABLES = (
     "run_stages",
     "source_fetches",
@@ -2210,6 +2227,7 @@ MIGRATIONS = (
     ),
     Migration(17, "trading_foundations", _add_trading_foundations),
     Migration(18, "campaign_universe_engine", _add_campaign_universe_engine),
+    Migration(19, "durable_trading_browser_events", _add_durable_trading_browser_events),
 )
 
 

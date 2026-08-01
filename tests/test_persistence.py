@@ -168,8 +168,33 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (16, "provider_attempt_trace_correlation"),
         (17, "trading_foundations"),
         (18, "campaign_universe_engine"),
+        (19, "durable_trading_browser_events"),
     ]
     assert [row.version for row in first] == list(range(1, len(first) + 1))
+
+
+def test_trading_browser_receipts_and_events_are_append_only() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO browser_action_receipts VALUES "
+            "('receipt-1', 'emergency_stop', ?, ?, 2, 200, '{}', ?)",
+            ("a" * 64, "b" * 64, "2026-07-31 00:00:00"),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO trading_events "
+            "(topic, resource_type, resource_id, resource_version, payload, created_at, "
+            "previous_hash, event_hash) VALUES ('runtime.changed', 'runtime', '1', 2, '{}', "
+            "?, NULL, ?)",
+            ("2026-07-31 00:00:00", "c" * 64),
+        )
+
+    for table_name in ("browser_action_receipts", "trading_events"):
+        with pytest.raises(DatabaseError, match="append-only"), engine.begin() as connection:
+            connection.exec_driver_sql(f"UPDATE {table_name} SET rowid = rowid")
+        with pytest.raises(DatabaseError, match="append-only"), engine.begin() as connection:
+            connection.exec_driver_sql(f"DELETE FROM {table_name}")
 
 
 def test_create_schema_migrates_existing_market_reveals_to_forecast_purpose() -> None:
@@ -481,7 +506,7 @@ def test_schema_ten_hash_chains_existing_operation_events() -> None:
         ).scalar_one()
 
     assert {"previous_hash", "event_hash"} <= columns
-    assert version == 18
+    assert version == 19
     assert "provider_request_count" in {
         column["name"] for column in inspect(engine).get_columns("llm_calls")
     }
@@ -538,7 +563,7 @@ def test_schema_thirteen_appends_canonical_operation_projection_snapshots() -> N
         for operation_id, operation_events in grouped.items()
     }
 
-    assert version == 18
+    assert version == 19
     assert {operation_id: len(rows) for operation_id, rows in snapshots.items()} == {
         "retry-operation": 1,
         "retry-source": 1,

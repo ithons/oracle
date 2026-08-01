@@ -1231,6 +1231,47 @@ class TradingAlertRow(Base):
     version: Mapped[int] = mapped_column(Integer)
 
 
+class BrowserActionReceiptRow(Base):
+    __tablename__ = "browser_action_receipts"
+    __table_args__ = (
+        CheckConstraint("length(idempotency_key_hash) = 64", name="ck_browser_action_key_hash"),
+        CheckConstraint("length(request_hash) = 64", name="ck_browser_action_request_hash"),
+        CheckConstraint("resource_version > 0", name="ck_browser_action_resource_version"),
+        UniqueConstraint("action", "idempotency_key_hash", name="uq_browser_action_key"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    action: Mapped[str] = mapped_column(String(64), index=True)
+    idempotency_key_hash: Mapped[str] = mapped_column(String(64))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    resource_version: Mapped[int] = mapped_column(Integer)
+    status_code: Mapped[int] = mapped_column(Integer)
+    response_payload: Mapped[dict[str, object]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+
+
+class TradingEventRow(Base):
+    __tablename__ = "trading_events"
+    __table_args__ = (
+        CheckConstraint("resource_version > 0", name="ck_trading_event_resource_version"),
+        CheckConstraint(
+            "previous_hash IS NULL OR length(previous_hash) = 64",
+            name="ck_trading_event_previous_hash",
+        ),
+        CheckConstraint("length(event_hash) = 64", name="ck_trading_event_hash"),
+    )
+
+    sequence: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    topic: Mapped[str] = mapped_column(String(64), index=True)
+    resource_type: Mapped[str] = mapped_column(String(64), index=True)
+    resource_id: Mapped[str] = mapped_column(String(128), index=True)
+    resource_version: Mapped[int] = mapped_column(Integer)
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    previous_hash: Mapped[str | None] = mapped_column(String(64))
+    event_hash: Mapped[str] = mapped_column(String(64), unique=True)
+
+
 class OutcomeObservationRow(Base):
     __tablename__ = "outcome_observations"
     __table_args__ = (
