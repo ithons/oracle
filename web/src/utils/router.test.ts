@@ -6,6 +6,8 @@ describe("matchRoute", () => {
   it("matches every workbench route", () => {
     expect(matchRoute("/")).toEqual({ page: "cockpit" });
     expect(matchRoute("/forecast-evidence/new")).toEqual({ page: "control" });
+    expect(matchRoute("/markets")).toEqual({ page: "markets" });
+    expect(matchRoute("/portfolio")).toEqual({ page: "portfolio" });
     expect(matchRoute("/forecasts/runs")).toEqual({ page: "ledger" });
     expect(matchRoute("/operations")).toEqual({ page: "operations" });
     expect(matchRoute("/outcomes")).toEqual({ page: "outcomes" });

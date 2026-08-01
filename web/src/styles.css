@@ -5464,3 +5464,59 @@ h3 {
   .cockpit-definition-grid,
   .capital-readouts { grid-template-columns: 1fr; }
 }
+
+/* Trading records */
+.universe-funnel {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(6rem, 1fr)) minmax(12rem, 1.5fr);
+  gap: 1px;
+  margin-bottom: 1.5rem;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: var(--line);
+}
+
+.universe-funnel > div {
+  display: grid;
+  gap: 0.35rem;
+  align-content: center;
+  min-height: 5.5rem;
+  padding: 1rem;
+  background: var(--color-paper);
+}
+
+.universe-funnel span { color: var(--muted); font: 0.68rem/1.2 var(--font-data); text-transform: uppercase; }
+.universe-funnel strong { font: 1.1rem/1.2 var(--font-data); }
+.universe-scan-time strong { font-size: 0.78rem; }
+.record-panel {
+  margin-bottom: 1.5rem;
+  padding: clamp(1rem, 2vw, 1.5rem);
+  border: 1px solid var(--line);
+  background: var(--color-paper);
+}
+
+.trading-record-table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+.trading-record-table th,
+.trading-record-table td {
+  padding: 0.75rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.trading-record-table thead th {
+  color: var(--muted);
+  font: 0.65rem/1.2 var(--font-data);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.decision-included,
+.decision-excluded { font: 0.68rem/1.2 var(--font-data); font-weight: 700; text-transform: uppercase; }
+.decision-included { color: var(--color-evidence); }
+.decision-excluded { color: var(--muted); }
+
+@media (max-width: 720px) {
+  .universe-funnel { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .universe-scan-time { grid-column: 1 / -1; }
+}

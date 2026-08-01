@@ -127,6 +127,8 @@ export function AppLink({
 export type RouteMatch =
   | { readonly page: "cockpit" }
   | { readonly page: "control" }
+  | { readonly page: "markets" }
+  | { readonly page: "portfolio" }
   | { readonly page: "ledger" }
   | { readonly page: "operations" }
   | { readonly page: "outcomes" }
@@ -148,6 +150,12 @@ export function matchRoute(pathname: string): RouteMatch {
   }
   if (pathname === "/forecast-evidence/new") {
     return { page: "control" };
+  }
+  if (pathname === "/markets") {
+    return { page: "markets" };
+  }
+  if (pathname === "/portfolio") {
+    return { page: "portfolio" };
   }
   if (pathname === "/forecasts/runs") {
     return { page: "ledger" };
@@ -205,6 +213,10 @@ export function routeLabel(route: RouteMatch): string {
       return "Cockpit";
     case "control":
       return "New forecast evidence";
+    case "markets":
+      return "Markets";
+    case "portfolio":
+      return "Portfolio";
     case "ledger":
       return "Forecast history";
     case "operations":

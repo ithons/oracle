@@ -23,47 +23,49 @@ const DESTINATIONS = [
     routes: [{ href: "/", label: "Overview" }],
   },
   {
-    id: "forecasts",
+    id: "markets",
     stage: "02",
-    verb: "Inspect",
-    label: "Forecast evidence",
-    href: "/forecast-evidence/new",
-    description: "Frame the question and seal the estimate.",
+    verb: "Select",
+    label: "Markets",
+    href: "/markets",
+    description: "Audit discovery and contract selection.",
+    routes: [{ href: "/markets", label: "Discovery funnel" }],
+  },
+  {
+    id: "portfolio",
+    stage: "03",
+    verb: "Account",
+    label: "Portfolio",
+    href: "/portfolio",
+    description: "Inspect positions, orders, and fills.",
     routes: [
-      { href: "/forecast-evidence/new", label: "New forecast" },
-      { href: "/forecasts/runs", label: "Run history" },
+      { href: "/portfolio", label: "Positions and orders" },
+      { href: "/operations", label: "Operation log" },
     ],
   },
   {
-    id: "activity",
-    stage: "03",
-    verb: "Observe",
-    label: "Activity",
-    href: "/operations",
-    description: "Follow work, retries, and failures.",
-    routes: [{ href: "/operations", label: "Operations" }],
-  },
-  {
-    id: "outcomes",
+    id: "performance",
     stage: "04",
-    verb: "Resolve",
-    label: "Outcomes",
-    href: "/outcomes",
-    description: "Accept truth and measure calibration.",
+    verb: "Measure",
+    label: "Performance",
+    href: "/outcomes/evaluation",
+    description: "Review outcomes, calibration, and debt.",
     routes: [
-      { href: "/outcomes", label: "Outcome register" },
       { href: "/outcomes/evaluation", label: "Evaluation" },
+      { href: "/outcomes", label: "Outcome register" },
       { href: "/outcomes/debt", label: "Evaluation debt" },
     ],
   },
   {
-    id: "lab",
+    id: "forecasts",
     stage: "05",
-    verb: "Test",
-    label: "Lab",
-    href: "/lab",
-    description: "Replay evidence and compare campaigns.",
+    verb: "Inspect",
+    label: "Forecast evidence",
+    href: "/forecast-evidence/new",
+    description: "Trace questions, evidence, and forecasts.",
     routes: [
+      { href: "/forecast-evidence/new", label: "New forecast" },
+      { href: "/forecasts/runs", label: "Run history" },
       { href: "/lab", label: "Replay" },
       { href: "/lab/campaigns", label: "Campaigns" },
     ],
@@ -104,7 +106,7 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
   const destinationId = destinationForRoute(route);
   const currentDestination = DESTINATIONS.find((destination) => destination.id === destinationId);
   const mobileSubroutes =
-    currentDestination?.id === "forecasts" || currentDestination?.id === "lab"
+    currentDestination?.routes !== undefined && currentDestination.routes.length > 1
       ? currentDestination
       : undefined;
   const readinessRefresh = useRevalidationKey("shell-readiness");
@@ -265,19 +267,21 @@ function destinationForRoute(route: RouteMatch): DestinationId | null {
       return "cockpit";
     case "control":
     case "ledger":
-    case "market":
     case "run":
+    case "lab":
+    case "experiments":
       return "forecasts";
+    case "markets":
+    case "market":
+      return "markets";
+    case "portfolio":
     case "operations":
     case "operation":
-      return "activity";
+      return "portfolio";
     case "outcomes":
     case "evaluation":
     case "evaluation-debt":
-      return "outcomes";
-    case "lab":
-    case "experiments":
-      return "lab";
+      return "performance";
     case "system":
     case "providers":
     case "custody":

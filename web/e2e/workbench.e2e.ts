@@ -164,10 +164,10 @@ test("reflows the complete lifecycle navigation at 320 pixels", async ({ page })
   const navigation = page.getByRole("navigation", { name: "Primary navigation" });
   await expect(navigation).toBeVisible();
   await expect(navigation.getByRole("link", { name: "Cockpit" })).toBeVisible();
+  await expect(navigation.getByRole("link", { name: "Markets" })).toBeVisible();
+  await expect(navigation.getByRole("link", { name: "Portfolio" })).toBeVisible();
+  await expect(navigation.getByRole("link", { name: "Performance" })).toBeVisible();
   await expect(navigation.getByRole("link", { name: "Forecast evidence" })).toBeVisible();
-  await expect(navigation.getByRole("link", { name: "Activity" })).toBeVisible();
-  await expect(navigation.getByRole("link", { name: "Outcomes" })).toBeVisible();
-  await expect(navigation.getByRole("link", { name: "Lab" })).toBeVisible();
   await expect(
     navigation.getByRole("link", { name: /System (ready|blocked|degraded)/i }),
   ).toBeVisible();
@@ -186,14 +186,12 @@ test("reflows the complete lifecycle navigation at 320 pixels", async ({ page })
   expect(bounds.bottom).toBeLessThanOrEqual(720);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
 
-  await page.getByRole("link", { name: "Lab" }).click();
-  const labSections = page.getByRole("navigation", { name: "Lab sections" });
-  await expect(labSections).toBeVisible();
-  await expect(labSections.getByRole("link", { name: "Campaigns" })).toBeVisible();
+  await forecastSections.getByRole("link", { name: "Replay" }).click();
+  await expect(forecastSections.getByRole("link", { name: "Campaigns" })).toBeVisible();
 
-  await page.getByRole("link", { name: "Activity" }).click();
-  await expect(page).toHaveURL(/\/operations(?:\?.*)?$/);
-  await expect(page.getByRole("link", { name: "Activity" })).toHaveAttribute(
+  await navigation.getByRole("link", { name: "Portfolio" }).click();
+  await expect(page).toHaveURL(/\/portfolio$/);
+  await expect(navigation.getByRole("link", { name: "Portfolio" })).toHaveAttribute(
     "aria-current",
     "page",
   );
@@ -221,9 +219,9 @@ test("keeps the complete operation ledger contained on mobile", async ({ page })
 
   await expect(page.getByRole("heading", { name: "Operation ledger", level: 1 })).toBeVisible();
   await expect(page.getByRole("heading", { name: "No operations yet" })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Activity" })).toHaveAttribute(
+  await expect(page.getByRole("link", { name: "Portfolio" })).toHaveAttribute(
     "aria-current",
-    "page",
+    "location",
   );
   const documentWidth = await page.evaluate(() => document.documentElement.scrollWidth);
   expect(documentWidth).toBeLessThanOrEqual(390);
@@ -275,9 +273,9 @@ test("presents accepted outcomes and provider provenance on mobile", async ({ pa
   await expect(page.getByText("YES", { exact: true })).toBeVisible();
   await expect(page.getByText(OUTCOME_ARTIFACT_HASH).first()).toBeVisible();
   await expect(page.getByRole("button", { name: "Start outcome sync" })).toBeEnabled();
-  await expect(page.getByRole("link", { name: "Outcomes" })).toHaveAttribute(
+  await expect(page.getByRole("link", { name: "Performance" })).toHaveAttribute(
     "aria-current",
-    "page",
+    "location",
   );
   const recordBounds = await page.locator(".outcome-market-record").evaluate((element) => {
     const rectangle = element.getBoundingClientRect();
@@ -364,9 +362,9 @@ test("presents evaluation evidence as an accessible chart and table on mobile", 
   await page.goto("/outcomes/evaluation", { waitUntil: "networkidle" });
 
   await expect(page.getByRole("heading", { name: "Evaluation evidence", level: 1 })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Outcomes" })).toHaveAttribute(
+  await expect(page.getByRole("link", { name: "Performance" })).toHaveAttribute(
     "aria-current",
-    "location",
+    "page",
   );
   await expect(
     page.getByRole("img", { name: /Calibration plot for agent:base-rate:blind/ }),

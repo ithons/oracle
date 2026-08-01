@@ -87,6 +87,85 @@ export interface EmergencyStopRequest {
   readonly idempotency_key: string;
 }
 
+export interface UniverseDecisionResponse {
+  readonly id: string;
+  readonly ticker: string;
+  readonly event_ticker: string;
+  readonly category: string;
+  readonly close_time: string;
+  readonly included: boolean;
+  readonly reason_code: string;
+  readonly reason_detail: string | null;
+  readonly score: string | null;
+  readonly decided_at: string;
+  readonly contract_hash: string;
+}
+
+export interface UniverseResponse {
+  readonly scan_id: string | null;
+  readonly status: string | null;
+  readonly started_at: string | null;
+  readonly completed_at: string | null;
+  readonly page_count: number;
+  readonly included_count: number;
+  readonly excluded_count: number;
+  readonly decisions: readonly UniverseDecisionResponse[];
+}
+
+export interface PositionResponse {
+  readonly id: string;
+  readonly portfolio_id: string;
+  readonly mandate_id: string;
+  readonly strategy: string;
+  readonly ticker: string;
+  readonly event_ticker: string;
+  readonly category: string;
+  readonly side: string;
+  readonly quantity: string;
+  readonly cost: string;
+  readonly fees: string;
+  readonly market_value: string | null;
+  readonly unrealized_pnl: string | null;
+  readonly executable_exit_price: string | null;
+  readonly valued_at: string | null;
+  readonly version: number;
+}
+
+export interface PortfolioResponse {
+  readonly positions: readonly PositionResponse[];
+  readonly units: TradingStatusResponse["units"];
+}
+
+export interface FillResponse {
+  readonly id: string;
+  readonly quantity: string;
+  readonly price: string;
+  readonly principal: string;
+  readonly fee: string;
+  readonly filled_at: string;
+}
+
+export interface OrderResponse {
+  readonly id: string;
+  readonly client_order_id: string;
+  readonly mandate_id: string;
+  readonly strategy: string;
+  readonly ticker: string;
+  readonly side: string;
+  readonly quantity: string;
+  readonly limit_price: string;
+  readonly broker: string;
+  readonly created_at: string;
+  readonly latest_state: string;
+  readonly latest_state_at: string;
+  readonly fills: readonly FillResponse[];
+}
+
+export interface OrderListResponse {
+  readonly orders: readonly OrderResponse[];
+  readonly units: TradingStatusResponse["units"];
+}
+
 export type ProviderName = "vertex" | "firecrawl";
 export type ProviderOperation = "generate_content" | "search" | "scrape";
 export type ProviderTerminalStatus = "succeeded" | "error" | "cancelled" | "crashed";

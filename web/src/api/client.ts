@@ -26,6 +26,7 @@ import type {
   OperationRetryResponse,
   OperationSummary,
   OperationStatus,
+  OrderListResponse,
   OutcomeHistoryResponse,
   OutcomeStatusListResponse,
   OutcomeSyncRequest,
@@ -36,6 +37,7 @@ import type {
   ProviderSummaryResponse,
   ProviderTerminalStatus,
   ProviderUsageStatus,
+  PortfolioResponse,
   ReadinessResponse,
   ReplayCatalogResponse,
   ReplayPreflightRequest,
@@ -47,6 +49,7 @@ import type {
   RunListResponse,
   RunView,
   TradingStatusResponse,
+  UniverseResponse,
 } from "./contracts";
 
 const API_ROOT = "/api/v1";
@@ -131,6 +134,18 @@ export function getReadiness(signal?: AbortSignal): Promise<ReadinessResponse> {
 
 export function getTradingStatus(signal?: AbortSignal): Promise<TradingStatusResponse> {
   return requestJson("/trading/status", {}, { signal });
+}
+
+export function getTradingMarkets(signal?: AbortSignal): Promise<UniverseResponse> {
+  return requestJson("/trading/markets", {}, { signal });
+}
+
+export function getTradingPortfolio(signal?: AbortSignal): Promise<PortfolioResponse> {
+  return requestJson("/trading/portfolio", {}, { signal });
+}
+
+export function getTradingOrders(signal?: AbortSignal): Promise<OrderListResponse> {
+  return requestJson("/trading/orders", {}, { signal });
 }
 
 export function emergencyStop(

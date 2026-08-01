@@ -27,13 +27,13 @@ describe("AppShell", () => {
     );
 
     await waitFor(() => expect(document.title).toBe("Cockpit | Oracle"));
-    await userEvent.setup().click(screen.getByRole("link", { name: "Activity" }));
+    await userEvent.setup().click(screen.getByRole("link", { name: "Portfolio" }));
 
     const main = screen.getByRole("main");
     await waitFor(() => expect(main).toHaveFocus());
-    expect(document.title).toBe("Activity | Oracle");
-    expect(screen.getByRole("status")).toHaveTextContent("Activity page 1 loaded.");
-    expect(screen.getByRole("heading", { name: "Operations route" })).toBeVisible();
+    expect(document.title).toBe("Portfolio | Oracle");
+    expect(screen.getByRole("status")).toHaveTextContent("Portfolio loaded.");
+    expect(screen.getByRole("heading", { name: "Forecast route" })).toBeVisible();
   });
 
   it("presents the cockpit and forecast lifecycle destinations", async () => {
@@ -50,14 +50,14 @@ describe("AppShell", () => {
     const lifecycle = screen.getByRole("complementary", { name: "Forecast lifecycle" });
     const navigation = within(lifecycle).getByRole("navigation", { name: "Primary navigation" });
     expect(within(navigation).getByRole("link", { name: "Cockpit" })).toBeVisible();
-    expect(within(navigation).getByRole("link", { name: "Forecast evidence" })).toBeVisible();
-    expect(within(navigation).getByRole("link", { name: "Activity" })).toBeVisible();
-    expect(within(navigation).getByRole("link", { name: "Outcomes" })).toHaveAttribute(
+    expect(within(navigation).getByRole("link", { name: "Markets" })).toBeVisible();
+    expect(within(navigation).getByRole("link", { name: "Portfolio" })).toBeVisible();
+    expect(within(navigation).getByRole("link", { name: "Performance" })).toHaveAttribute(
       "aria-current",
-      "location",
+      "page",
     );
     expect(within(navigation).getByRole("link", { name: "Evaluation debt" })).toBeVisible();
-    expect(within(navigation).getByRole("link", { name: "Lab" })).toBeVisible();
+    expect(within(navigation).getByRole("link", { name: "Forecast evidence" })).toBeVisible();
     expect(await within(navigation).findByRole("link", { name: /System ready/i })).toBeVisible();
   });
 
@@ -81,7 +81,7 @@ describe("AppShell", () => {
     expect(within(navigation).getByRole("link", { name: "Data custody" })).toBeVisible();
   });
 
-  it("keeps Forecast evidence and Lab sections available outside the desktop rail", async () => {
+  it("keeps Forecast evidence sections available outside the desktop rail", async () => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(readinessResponse())));
     vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
     window.history.replaceState(null, "", "/forecasts/runs");
@@ -102,14 +102,14 @@ describe("AppShell", () => {
       "page",
     );
 
-    await userEvent.setup().click(screen.getByRole("link", { name: "Lab" }));
+    await userEvent.setup().click(within(forecastSections).getByRole("link", { name: "Replay" }));
 
-    const labSections = screen.getByRole("navigation", { name: "Lab sections" });
-    expect(within(labSections).getByRole("link", { name: "Replay" })).toHaveAttribute(
+    const replaySections = screen.getByRole("navigation", { name: "Forecast evidence sections" });
+    expect(within(replaySections).getByRole("link", { name: "Replay" })).toHaveAttribute(
       "aria-current",
       "page",
     );
-    expect(within(labSections).getByRole("link", { name: "Campaigns" })).toBeVisible();
+    expect(within(replaySections).getByRole("link", { name: "Campaigns" })).toBeVisible();
   });
 
   it("replaces legacy locations while preserving query and fragment", () => {

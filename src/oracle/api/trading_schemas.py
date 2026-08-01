@@ -34,6 +34,85 @@ class TradingStatusPayload(OracleModel):
     units: TradingUnitsPayload = TradingUnitsPayload()
 
 
+class UniverseDecisionPayload(OracleModel):
+    id: str
+    ticker: str
+    event_ticker: str
+    category: str
+    close_time: AwareDatetime
+    included: bool
+    reason_code: str
+    reason_detail: str | None
+    score: str | None
+    decided_at: AwareDatetime
+    contract_hash: str
+
+
+class UniversePayload(OracleModel):
+    scan_id: str | None
+    status: str | None
+    started_at: AwareDatetime | None
+    completed_at: AwareDatetime | None
+    page_count: int = Field(ge=0)
+    included_count: int = Field(ge=0)
+    excluded_count: int = Field(ge=0)
+    decisions: tuple[UniverseDecisionPayload, ...]
+
+
+class PositionPayload(OracleModel):
+    id: str
+    portfolio_id: str
+    mandate_id: str
+    strategy: str
+    ticker: str
+    event_ticker: str
+    category: str
+    side: str
+    quantity: str
+    cost: str
+    fees: str
+    market_value: str | None
+    unrealized_pnl: str | None
+    executable_exit_price: str | None
+    valued_at: AwareDatetime | None
+    version: int = Field(ge=1)
+
+
+class PortfolioPayload(OracleModel):
+    positions: tuple[PositionPayload, ...]
+    units: TradingUnitsPayload = TradingUnitsPayload()
+
+
+class FillPayload(OracleModel):
+    id: str
+    quantity: str
+    price: str
+    principal: str
+    fee: str
+    filled_at: AwareDatetime
+
+
+class OrderPayload(OracleModel):
+    id: str
+    client_order_id: str
+    mandate_id: str
+    strategy: str
+    ticker: str
+    side: str
+    quantity: str
+    limit_price: str
+    broker: str
+    created_at: AwareDatetime
+    latest_state: str
+    latest_state_at: AwareDatetime
+    fills: tuple[FillPayload, ...]
+
+
+class OrderListPayload(OracleModel):
+    orders: tuple[OrderPayload, ...]
+    units: TradingUnitsPayload = TradingUnitsPayload()
+
+
 class EmergencyStopRequest(OracleModel):
     expected_version: int = Field(ge=1)
     idempotency_key: str = Field(min_length=8, max_length=128)

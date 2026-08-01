@@ -7,10 +7,12 @@ import { EvaluationPage } from "./pages/EvaluationPage";
 import { ExperimentsPage } from "./pages/ExperimentsPage";
 import { LedgerPage } from "./pages/LedgerPage";
 import { MarketPage } from "./pages/MarketPage";
+import { MarketsPage } from "./pages/MarketsPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { OperationPage } from "./pages/OperationPage";
 import { OperationsPage } from "./pages/OperationsPage";
 import { OutcomesPage } from "./pages/OutcomesPage";
+import { PortfolioPage } from "./pages/PortfolioPage";
 import { ReplayLabPage } from "./pages/ReplayLabPage";
 import { ProvidersPage } from "./pages/ProvidersPage";
 import { RunPage } from "./pages/RunPage";
@@ -28,6 +30,12 @@ export default function App() {
       break;
     case "control":
       page = <ControlRoomPage />;
+      break;
+    case "markets":
+      page = <MarketsPage />;
+      break;
+    case "portfolio":
+      page = <PortfolioPage />;
       break;
     case "ledger":
       page = <LedgerPage />;
