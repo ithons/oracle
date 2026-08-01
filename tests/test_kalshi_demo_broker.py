@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
+from oracle.config import KalshiSettings
 from oracle.persistence.models import (
     AllocationPlanRow,
     CampaignMandateRow,
@@ -20,7 +21,11 @@ from oracle.persistence.models import (
 )
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.trading.demo_execution import DemoExecutionService
-from oracle.trading.kalshi_auth import KalshiCredentialError, KalshiCredentials
+from oracle.trading.kalshi_auth import (
+    KalshiCredentialError,
+    KalshiCredentials,
+    demo_credentials_from_settings,
+)
 from oracle.trading.kalshi_demo import KalshiDemoBroker, SubmissionUnknownError
 from oracle.trading.schemas import (
     BrokerId,
@@ -61,6 +66,25 @@ def test_credentials_reject_group_readable_key(tmp_path: Path) -> None:
 
     with pytest.raises(KalshiCredentialError, match="owner-only"):
         KalshiCredentials("key-id", key_path).load_signer()
+
+
+def test_demo_credentials_resolve_key_id_from_environment_only(tmp_path: Path) -> None:
+    _, key_path = _private_key(tmp_path)
+    settings = KalshiSettings(
+        base_url="https://external-api.kalshi.com/trade-api/v2",
+        demo_base_url="https://external-api.demo.kalshi.co/trade-api/v2",
+        demo_credentials_path=key_path,
+    )
+
+    credentials = demo_credentials_from_settings(
+        settings,
+        {"ORACLE_KALSHI_DEMO_API_KEY_ID": "key-id"},
+    )
+
+    assert credentials.api_key_id == "key-id"
+    assert credentials.private_key_path == key_path
+    with pytest.raises(KalshiCredentialError, match="missing"):
+        demo_credentials_from_settings(settings, {})
 
 
 @pytest.mark.asyncio

@@ -45,6 +45,10 @@ class KalshiSettings(OracleModel):
     base_url: str
     demo_base_url: str
     timeout_seconds: PositiveFloat = 20.0
+    demo_api_key_id_env: str = "ORACLE_KALSHI_DEMO_API_KEY_ID"
+    demo_credentials_path: Path = Path("~/.config/oracle/kalshi-demo.key")
+    production_api_key_id_env: str = "ORACLE_KALSHI_PRODUCTION_API_KEY_ID"
+    production_credentials_path: Path = Path("~/.config/oracle/kalshi-production.key")
 
 
 class LLMSettings(OracleModel):

@@ -12,9 +12,13 @@ live_web_enabled = true
 firecrawl_api_key_env = "FIRECRAWL_API_KEY"
 
 [kalshi]
-base_url = "https://api.elections.kalshi.com/trade-api/v2"
-demo_base_url = "https://demo-api.kalshi.co/trade-api/v2"
+base_url = "https://external-api.kalshi.com/trade-api/v2"
+demo_base_url = "https://external-api.demo.kalshi.co/trade-api/v2"
 timeout_seconds = 20
+demo_api_key_id_env = "ORACLE_KALSHI_DEMO_API_KEY_ID"
+demo_credentials_path = "~/.config/oracle/kalshi-demo.key"
+production_api_key_id_env = "ORACLE_KALSHI_PRODUCTION_API_KEY_ID"
+production_credentials_path = "~/.config/oracle/kalshi-production.key"
 
 [llm]
 provider = "vertex"

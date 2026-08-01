@@ -67,9 +67,14 @@ def test_build_settings_snapshot_redacts_database_url_and_keeps_env_names(
     payload = build_settings_snapshot(settings)
     database_payload = payload["database"]
     llm_payload = payload["llm"]
+    kalshi_payload = payload["kalshi"]
 
     assert isinstance(database_payload, dict)
     assert isinstance(llm_payload, dict)
+    assert isinstance(kalshi_payload, dict)
     assert database_payload["url"] == "<redacted>"
     assert llm_payload["vertex_project_env"] == "GOOGLE_VERTEX_PROJECT"
     assert llm_payload["vertex_location_env"] == "GOOGLE_VERTEX_LOCATION"
+    assert kalshi_payload["demo_api_key_id_env"] == "ORACLE_KALSHI_DEMO_API_KEY_ID"
+    assert kalshi_payload["demo_credentials_path"] == "<redacted>"
+    assert kalshi_payload["production_credentials_path"] == "<redacted>"

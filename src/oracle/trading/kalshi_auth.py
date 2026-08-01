@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import base64
 import stat
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+from oracle.config import KalshiSettings
 
 
 class KalshiCredentialError(RuntimeError):
@@ -65,3 +68,18 @@ class KalshiRequestSigner:
             "KALSHI-ACCESS-TIMESTAMP": str(timestamp_ms),
             "KALSHI-ACCESS-SIGNATURE": base64.b64encode(signature).decode("ascii"),
         }
+
+
+def demo_credentials_from_settings(
+    settings: KalshiSettings,
+    environment: Mapping[str, str],
+) -> KalshiCredentials:
+    key_id = environment.get(settings.demo_api_key_id_env, "")
+    if not key_id:
+        raise KalshiCredentialError(
+            f"Kalshi demo key ID is missing from {settings.demo_api_key_id_env}"
+        )
+    return KalshiCredentials(
+        api_key_id=key_id,
+        private_key_path=settings.demo_credentials_path.expanduser(),
+    )

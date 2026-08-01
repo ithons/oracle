@@ -18,6 +18,7 @@ from oracle.persistence.session import create_db_engine
 from oracle.runtime_assets import resolve_runtime_path
 from oracle.services.runtime import build_research_tools
 from oracle.tools.registry import ToolRegistry
+from oracle.trading.kalshi_auth import KalshiCredentialError, demo_credentials_from_settings
 
 ReadinessStatus = Literal["ok", "warn", "fail"]
 
@@ -98,6 +99,7 @@ def readiness_checks(settings: Settings) -> tuple[ReadinessCheck, ...]:
     checks = list(_llm_checks(settings))
     checks.append(_implementation_check())
     checks.append(_credentials_check())
+    checks.append(_kalshi_demo_credentials_check(settings))
     checks.extend(_tool_checks(settings))
     checks.append(_database_check(settings))
     checks.append(
@@ -157,11 +159,22 @@ def _credentials_check() -> ReadinessCheck:
     )
 
 
+def _kalshi_demo_credentials_check(settings: Settings) -> ReadinessCheck:
+    try:
+        credentials = demo_credentials_from_settings(settings.kalshi, os.environ)
+        credentials.load_signer()
+    except KalshiCredentialError as exc:
+        return ReadinessCheck("kalshi demo credentials", "warn", str(exc))
+    return ReadinessCheck(
+        "kalshi demo credentials",
+        "ok",
+        "demo RSA signing credential is locally valid",
+    )
+
+
 def _has_live_research_tool(settings: Settings) -> bool:
     try:
-        registry = ToolRegistry.from_toml(
-            resolve_runtime_path(settings.tools.registry_path)
-        )
+        registry = ToolRegistry.from_toml(resolve_runtime_path(settings.tools.registry_path))
         specs = registry.allowed_for_phase(ForecastPhase.BLIND)
         tool_ids = {
             tool.spec.tool_id
@@ -178,9 +191,7 @@ def _has_live_research_tool(settings: Settings) -> bool:
 
 def _tool_checks(settings: Settings) -> tuple[ReadinessCheck, ...]:
     try:
-        registry = ToolRegistry.from_toml(
-            resolve_runtime_path(settings.tools.registry_path)
-        )
+        registry = ToolRegistry.from_toml(resolve_runtime_path(settings.tools.registry_path))
         specs = registry.allowed_for_phase(ForecastPhase.BLIND)
         tools = build_research_tools(
             settings,
