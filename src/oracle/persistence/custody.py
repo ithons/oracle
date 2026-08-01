@@ -53,6 +53,7 @@ from oracle.persistence.migrations import (
     provider_journal_sqlite_trigger_definitions,
     terminal_forecast_run_graph_sqlite_trigger_definitions,
     trading_browser_event_sqlite_trigger_definitions,
+    trading_promotion_sqlite_trigger_definitions,
 )
 from oracle.persistence.models import (
     ArtifactRow,
@@ -1361,6 +1362,7 @@ def _trigger_findings(
         *provider_journal_sqlite_trigger_definitions(),
         *terminal_forecast_run_graph_sqlite_trigger_definitions(connection),
         *trading_browser_event_sqlite_trigger_definitions(),
+        *trading_promotion_sqlite_trigger_definitions(),
     )
     for expected_definition in exact_definitions:
         _merge_trigger_requirement(

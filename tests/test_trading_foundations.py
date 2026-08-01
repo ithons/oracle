@@ -11,7 +11,10 @@ from sqlalchemy.orm import Session
 
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.custody import audit_store, provider_journal_integrity_adapter
-from oracle.persistence.migrations import trading_integrity_sqlite_trigger_definitions
+from oracle.persistence.migrations import (
+    trading_integrity_sqlite_trigger_definitions,
+    trading_promotion_sqlite_trigger_definitions,
+)
 from oracle.persistence.models import LedgerPostingRow, LedgerTransactionRow, TradingAlertRow
 from oracle.persistence.session import create_schema
 from oracle.persistence.trading_repositories import (
@@ -244,7 +247,7 @@ def test_custody_audit_includes_trading_tables_and_ledger_conservation(tmp_path:
     )
 
     assert audit.ok
-    assert audit.schema_version == 19
+    assert audit.schema_version == 20
     assert "ledger.conservation" in audit.integrity_checks
     assert {count.table for count in audit.table_counts} >= {
         "campaign_mandates",
@@ -282,6 +285,10 @@ def test_schema_seventeen_upgrades_a_version_sixteen_store_idempotently() -> Non
         "forecast_jobs",
         "browser_action_receipts",
         "trading_events",
+        "trading_cohorts",
+        "campaign_evaluation_snapshots",
+        "promotion_reports",
+        "promotion_certificates",
     )
     with engine.begin() as connection:
         connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
@@ -306,9 +313,12 @@ def test_schema_seventeen_upgrades_a_version_sixteen_store_idempotently() -> Non
                 "SELECT name FROM sqlite_master WHERE type = 'trigger'"
             )
         }
-    assert version == 19
+    assert version == 20
     assert set(trading_tables) <= tables
     assert {definition.name for definition in trading_integrity_sqlite_trigger_definitions()} <= (
+        triggers
+    )
+    assert {definition.name for definition in trading_promotion_sqlite_trigger_definitions()} <= (
         triggers
     )
 

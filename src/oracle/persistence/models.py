@@ -1272,6 +1272,79 @@ class TradingEventRow(Base):
     event_hash: Mapped[str] = mapped_column(String(64), unique=True)
 
 
+class TradingCohortRow(Base):
+    __tablename__ = "trading_cohorts"
+    __table_args__ = (
+        CheckConstraint("strategy IN ('blind', 'price_aware')", name="ck_trading_cohort_strategy"),
+        CheckConstraint("length(cohort_hash) = 64", name="ck_trading_cohort_hash"),
+        CheckConstraint("length(mandate_hash) = 64", name="ck_trading_cohort_mandate_hash"),
+        UniqueConstraint(
+            "mandate_id",
+            "strategy",
+            "cohort_hash",
+            name="uq_trading_cohort_identity",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    mandate_id: Mapped[str] = mapped_column(ForeignKey("campaign_mandates.id"), index=True)
+    mandate_hash: Mapped[str] = mapped_column(String(64), index=True)
+    strategy: Mapped[str] = mapped_column(String(32), index=True)
+    cohort_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    registered_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    campaign_started_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    identity_payload: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
+class CampaignEvaluationSnapshotRow(Base):
+    __tablename__ = "campaign_evaluation_snapshots"
+    __table_args__ = (
+        CheckConstraint("length(snapshot_hash) = 64", name="ck_campaign_snapshot_hash"),
+        CheckConstraint("bootstrap_seed >= 0", name="ck_campaign_snapshot_seed"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    cohort_id: Mapped[str] = mapped_column(ForeignKey("trading_cohorts.id"), index=True)
+    evaluated_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    data_through: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    bootstrap_seed: Mapped[int] = mapped_column(BigInteger)
+    snapshot_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
+class PromotionReportRow(Base):
+    __tablename__ = "promotion_reports"
+    __table_args__ = (
+        CheckConstraint("eligible IN (0, 1)", name="ck_promotion_report_eligible"),
+        CheckConstraint("length(report_hash) = 64", name="ck_promotion_report_hash"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    cohort_id: Mapped[str] = mapped_column(ForeignKey("trading_cohorts.id"), index=True)
+    snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("campaign_evaluation_snapshots.id"), index=True
+    )
+    evaluated_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    eligible: Mapped[bool] = mapped_column(Boolean, index=True)
+    report_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
+class PromotionCertificateRow(Base):
+    __tablename__ = "promotion_certificates"
+    __table_args__ = (
+        CheckConstraint("length(certificate_hash) = 64", name="ck_promotion_certificate_hash"),
+        UniqueConstraint("cohort_id", "report_id", name="uq_promotion_certificate_report"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    cohort_id: Mapped[str] = mapped_column(ForeignKey("trading_cohorts.id"), index=True)
+    report_id: Mapped[str] = mapped_column(ForeignKey("promotion_reports.id"), index=True)
+    issued_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    certificate_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
 class OutcomeObservationRow(Base):
     __tablename__ = "outcome_observations"
     __table_args__ = (

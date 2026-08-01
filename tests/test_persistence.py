@@ -169,6 +169,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (17, "trading_foundations"),
         (18, "campaign_universe_engine"),
         (19, "durable_trading_browser_events"),
+        (20, "immutable_trading_promotion_evidence"),
     ]
     assert [row.version for row in first] == list(range(1, len(first) + 1))
 
@@ -195,6 +196,53 @@ def test_trading_browser_receipts_and_events_are_append_only() -> None:
             connection.exec_driver_sql(f"UPDATE {table_name} SET rowid = rowid")
         with pytest.raises(DatabaseError, match="append-only"), engine.begin() as connection:
             connection.exec_driver_sql(f"DELETE FROM {table_name}")
+
+
+def test_trading_promotion_evidence_tables_are_append_only() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO campaign_mandates VALUES "
+            "('mandate-1', 1, ?, ?, ?, 1000000000, ?, '{}')",
+            (
+                "2026-07-31 00:00:00",
+                "2026-07-31 00:00:00",
+                "2026-09-25 00:00:00",
+                "a" * 64,
+            ),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO trading_cohorts VALUES "
+            "('cohort-1', 'mandate-1', ?, 'blind', ?, ?, ?, '{}')",
+            (
+                "a" * 64,
+                "b" * 64,
+                "2026-07-31 00:00:00",
+                "2026-07-31 00:00:00",
+            ),
+        )
+
+    with engine.connect() as connection:
+        trigger_names = {
+            name
+            for (name,) in connection.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+            )
+        }
+    for table_name in (
+        "trading_cohorts",
+        "campaign_evaluation_snapshots",
+        "promotion_reports",
+        "promotion_certificates",
+    ):
+        assert f"trg_{table_name}_no_update" in trigger_names
+        assert f"trg_{table_name}_no_delete" in trigger_names
+
+    with pytest.raises(DatabaseError, match="append-only"), engine.begin() as connection:
+        connection.exec_driver_sql("UPDATE trading_cohorts SET strategy = 'price_aware'")
+    with pytest.raises(DatabaseError, match="append-only"), engine.begin() as connection:
+        connection.exec_driver_sql("DELETE FROM trading_cohorts")
 
 
 def test_create_schema_migrates_existing_market_reveals_to_forecast_purpose() -> None:
@@ -506,7 +554,7 @@ def test_schema_ten_hash_chains_existing_operation_events() -> None:
         ).scalar_one()
 
     assert {"previous_hash", "event_hash"} <= columns
-    assert version == 19
+    assert version == 20
     assert "provider_request_count" in {
         column["name"] for column in inspect(engine).get_columns("llm_calls")
     }
@@ -563,7 +611,7 @@ def test_schema_thirteen_appends_canonical_operation_projection_snapshots() -> N
         for operation_id, operation_events in grouped.items()
     }
 
-    assert version == 19
+    assert version == 20
     assert {operation_id: len(rows) for operation_id, rows in snapshots.items()} == {
         "retry-operation": 1,
         "retry-source": 1,
