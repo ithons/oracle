@@ -11,6 +11,7 @@ from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
 from oracle.market.kalshi_client import KalshiClientError, parse_kalshi_market
 from oracle.persistence.campaign_repositories import (
+    CampaignBudgetExceededError,
     CampaignProviderBudgetRepository,
     ProviderBudgetEnvelope,
 )
@@ -178,18 +179,26 @@ class UniverseEngine:
             scheduled: list[str] = []
             budget_repository = CampaignProviderBudgetRepository(session)
             for rank, candidate in enumerate(selected, start=1):
+                if repository.has_job(
+                    mandate_id=mandate.id,
+                    contract_version_id=candidate.contract.id,
+                ):
+                    continue
                 job_digest = sha256_json(
                     {"mandate": mandate.id, "contract": candidate.contract.id}
                 )
                 job_id = f"job_{job_digest[:32]}"
                 reservation_id = f"budget_{sha256_json({'job': job_id})[:32]}"
-                authority = budget_repository.reserve_forecast(
-                    reservation_id=reservation_id,
-                    mandate=mandate,
-                    job_id=job_id,
-                    envelope=self._per_forecast_budget,
-                    now=now,
-                )
+                try:
+                    authority = budget_repository.reserve_forecast(
+                        reservation_id=reservation_id,
+                        mandate=mandate,
+                        job_id=job_id,
+                        envelope=self._per_forecast_budget,
+                        now=now,
+                    )
+                except CampaignBudgetExceededError:
+                    break
                 repository.schedule_job(
                     job_id=job_id,
                     mandate_id=mandate.id,

@@ -16,6 +16,7 @@ from oracle.persistence.campaign_repositories import (
 )
 from oracle.persistence.models import (
     ForecastJobRow,
+    ProviderBudgetReservationRow,
     UniverseDecisionRow,
     UniverseObservationRow,
     UniverseScanRow,
@@ -158,6 +159,33 @@ def test_next_scan_never_catches_up_missed_intervals() -> None:
         hours=7,
         minutes=15,
     )
+
+
+async def test_repeated_scan_does_not_reserve_or_schedule_same_contract_twice() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    mandate = _mandate(max_daily_forecasts=2, max_forecasts=2)
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    service = UniverseEngine(
+        session_factory=factory,
+        market_client=FakeUniverseClient(
+            (_market("KX-REPEAT", category="Economics", volume=200),)
+        ),
+        per_forecast_budget=ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100, 20, 500),
+    )
+
+    first = await service.scan(mandate, now=_NOW)
+    second = await service.scan(mandate, now=_NOW + timedelta(minutes=15))
+
+    assert len(first.scheduled_job_ids) == 1
+    assert second.scheduled_job_ids == ()
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(ForecastJobRow)) == 1
+        assert (
+            session.scalar(select(func.count()).select_from(ProviderBudgetReservationRow)) == 1
+        )
 
 
 def _mandate(*, max_daily_forecasts: int, max_forecasts: int) -> CampaignMandate:

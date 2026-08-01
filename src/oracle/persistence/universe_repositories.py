@@ -187,6 +187,17 @@ class UniverseRepository:
         )
         self._session.flush()
 
+    def has_job(self, *, mandate_id: str, contract_version_id: str) -> bool:
+        return (
+            self._session.scalar(
+                select(ForecastJobRow.id).where(
+                    ForecastJobRow.mandate_id == mandate_id,
+                    ForecastJobRow.contract_version_id == contract_version_id,
+                )
+            )
+            is not None
+        )
+
     def finish_scan(
         self,
         scan_id: str,

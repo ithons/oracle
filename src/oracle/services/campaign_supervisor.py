@@ -5,16 +5,21 @@ import logging
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timedelta
+from typing import Protocol
 
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.config import Settings
+from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.market.kalshi_client import KalshiClient
 from oracle.persistence.campaign_repositories import (
     CampaignMandateRepository,
     ProviderBudgetEnvelope,
 )
+from oracle.persistence.models import ContractVersionRow, ForecastJobRow
+from oracle.persistence.repositories import OperationRepository
 from oracle.providers.rate_cards import gemini_36_flash_standard_cost_microdollars
 from oracle.services.universe import UniverseEngine
 
@@ -24,6 +29,17 @@ _GEMINI_CALLS_PER_FORECAST = 26
 _FIRECRAWL_SEARCHES_PER_FORECAST = 4
 _FIRECRAWL_SCRAPES_PER_FORECAST = 6
 _FIRECRAWL_CREDITS_PER_FORECAST = 14
+
+
+class CampaignForecastDispatcher(Protocol):
+    async def submit_campaign_forecast(
+        self,
+        *,
+        job_id: str,
+        market: str,
+        expected_config_fingerprint: str,
+    ) -> object:
+        raise NotImplementedError
 
 
 class CampaignSupervisor:
@@ -43,6 +59,12 @@ class CampaignSupervisor:
         self._scan_interval = scan_interval
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._dispatcher: CampaignForecastDispatcher | None = None
+
+    def set_dispatcher(self, dispatcher: CampaignForecastDispatcher) -> None:
+        if self._dispatcher is not None and self._dispatcher is not dispatcher:
+            raise ValueError("campaign forecast dispatcher is already attached")
+        self._dispatcher = dispatcher
 
     async def start(self) -> None:
         if self._task is not None:
@@ -65,11 +87,69 @@ class CampaignSupervisor:
             mandate = CampaignMandateRepository(session).active(at=now)
         if mandate is None:
             return
+        await self._reconcile_and_dispatch(mandate.id, mandate.forecast_config_hash)
         await self._universe_engine.scan(
             mandate,
             now=now,
             is_cancelled=self._stop.is_set,
         )
+        await self._reconcile_and_dispatch(mandate.id, mandate.forecast_config_hash)
+
+    async def _reconcile_and_dispatch(self, mandate_id: str, config_hash: str) -> None:
+        dispatcher = self._dispatcher
+        if dispatcher is None or self._stop.is_set():
+            return
+        with self._session_factory.begin() as session:
+            running = tuple(
+                session.execute(
+                    select(ForecastJobRow).where(
+                        ForecastJobRow.mandate_id == mandate_id,
+                        ForecastJobRow.status == "running",
+                    )
+                ).scalars()
+            )
+            for running_job in running:
+                operation = OperationRepository(session).get_by_idempotency_key(
+                    _job_idempotency_key(running_job.id)
+                )
+                if operation is None:
+                    running_job.status = "scheduled"
+                elif operation.status.is_terminal:
+                    running_job.status = (
+                        "completed" if operation.status.value == "succeeded" else "failed"
+                    )
+            active = OperationRepository(session).list_active_operations(limit=1)
+            if active:
+                return
+            selected = session.execute(
+                select(ForecastJobRow, ContractVersionRow.ticker)
+                .join(
+                    ContractVersionRow,
+                    ContractVersionRow.id == ForecastJobRow.contract_version_id,
+                )
+                .where(
+                    ForecastJobRow.mandate_id == mandate_id,
+                    ForecastJobRow.status == "scheduled",
+                )
+                .order_by(ForecastJobRow.scheduled_at, ForecastJobRow.rank, ForecastJobRow.id)
+                .limit(1)
+            ).one_or_none()
+            if selected is None:
+                return
+            job_row = selected[0]
+            job_id = job_row.id
+            ticker = selected[1]
+        await dispatcher.submit_campaign_forecast(
+            job_id=job_id,
+            market=ticker,
+            expected_config_fingerprint=config_hash,
+        )
+        with self._session_factory.begin() as session:
+            session.execute(
+                update(ForecastJobRow)
+                .where(ForecastJobRow.id == job_id, ForecastJobRow.status == "scheduled")
+                .values(status="running")
+            )
 
     async def _run(self) -> None:
         while not self._stop.is_set():
@@ -120,3 +200,7 @@ def maximum_forecast_envelope(settings: Settings) -> ProviderBudgetEnvelope:
             output_tokens=output_tokens,
         ),
     )
+
+
+def _job_idempotency_key(job_id: str) -> str:
+    return f"campaign-forecast-{sha256_json(job_id)[:32]}"

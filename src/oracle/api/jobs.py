@@ -332,6 +332,37 @@ class ForecastOperationManager:
         self._wake.set()
         return operation
 
+    async def submit_campaign_forecast(
+        self,
+        *,
+        job_id: str,
+        market: str,
+        expected_config_fingerprint: str,
+    ) -> OperationRecord:
+        _require_bounded_string(job_id, label="campaign job ID", minimum=1, maximum=128)
+        _require_sha256(
+            expected_config_fingerprint,
+            label="campaign forecast config fingerprint",
+        )
+        preflight = await self._forecast_preflight_service.inspect(market)
+        if not preflight.ready:
+            detail = "; ".join(preflight.blockers) or "validation failed"
+            raise OperationStateError(f"campaign forecast preflight is blocked: {detail}")
+        if preflight.config_fingerprint != expected_config_fingerprint:
+            raise OperationStateError("campaign forecast configuration differs from its mandate")
+        if preflight.authorization_fingerprint is None:
+            raise OperationStateError(
+                "campaign forecast preflight has no authorization fingerprint"
+            )
+        return await self.submit_forecast(
+            market=market,
+            expected_config_fingerprint=expected_config_fingerprint,
+            expected_authorization_fingerprint=preflight.authorization_fingerprint,
+            expected_preflight_hash=sha256_json(preflight.model_dump(mode="json")),
+            idempotency_key=f"campaign-forecast-{sha256_json(job_id)[:32]}",
+            confirm_live_cost=True,
+        )
+
     def submit_outcome_sync(
         self,
         *,

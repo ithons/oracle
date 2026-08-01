@@ -169,6 +169,7 @@ def create_app(
                 )
             await manager.start()
             if campaign_supervisor is not None:
+                campaign_supervisor.set_dispatcher(manager)
                 await campaign_supervisor.start()
             application.state.operation_manager = manager
         except (
