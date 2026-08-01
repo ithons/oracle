@@ -26,6 +26,7 @@ from oracle.services.campaign_decisions import CampaignDecisionService
 from oracle.services.campaign_paper import CampaignPaperExecutor
 from oracle.services.campaign_settlement import CampaignSettlementService
 from oracle.services.campaign_usage import CampaignUsageFinalizer
+from oracle.services.campaign_valuation import CampaignValuationService
 from oracle.services.signal_materialization import CampaignSignalMaterializer
 from oracle.services.universe import UniverseEngine
 
@@ -61,6 +62,7 @@ class CampaignSupervisor:
         paper_executor: CampaignPaperExecutor | None = None,
         usage_finalizer: CampaignUsageFinalizer | None = None,
         settlement_service: CampaignSettlementService | None = None,
+        valuation_service: CampaignValuationService | None = None,
     ) -> None:
         if scan_interval.total_seconds() <= 0:
             raise ValueError("campaign scan interval must be positive")
@@ -78,6 +80,7 @@ class CampaignSupervisor:
         self._paper_executor = paper_executor
         self._usage_finalizer = usage_finalizer or CampaignUsageFinalizer(session_factory)
         self._settlement_service = settlement_service
+        self._valuation_service = valuation_service
 
     def set_dispatcher(self, dispatcher: CampaignForecastDispatcher) -> None:
         if self._dispatcher is not None and self._dispatcher is not dispatcher:
@@ -113,6 +116,8 @@ class CampaignSupervisor:
             return
         if self._settlement_service is not None:
             await self._settlement_service.poll()
+        if self._valuation_service is not None:
+            await self._valuation_service.poll()
         with self._session_factory() as session:
             mandate = CampaignMandateRepository(session).active(at=now)
         if mandate is None:
@@ -262,12 +267,17 @@ def build_campaign_supervisor(
         session_factory=session_factory,
         market_client=market_client,
     )
+    valuations = CampaignValuationService(
+        session_factory=session_factory,
+        market_client=market_client,
+    )
     return CampaignSupervisor(
         session_factory=session_factory,
         universe_engine=universe,
         decision_service=decisions,
         paper_executor=paper,
         settlement_service=settlements,
+        valuation_service=valuations,
     )
 
 

@@ -14,6 +14,7 @@ from oracle.persistence.models import (
     MarketRow,
     PositionRow,
     SettlementVersionRow,
+    ValuationRow,
 )
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.persistence.trading_repositories import (
@@ -23,6 +24,7 @@ from oracle.persistence.trading_repositories import (
 from oracle.services.campaign_decisions import CampaignDecisionService
 from oracle.services.campaign_paper import CampaignPaperExecutor
 from oracle.services.campaign_settlement import CampaignSettlementService
+from oracle.services.campaign_valuation import CampaignValuationService
 from oracle.trading.paper import PaperClock
 from oracle.trading.schemas import (
     AccountEnvironment,
@@ -137,6 +139,16 @@ async def test_campaign_decision_allocates_with_isolated_balanced_bankroll() -> 
     ).execute(decision)
     assert execution is not None
     assert sum(fill.quantity_units for fill in execution.fills) == 200
+    valued = await CampaignValuationService(
+        session_factory=factory,
+        market_client=market_client,
+        clock=lambda: _NOW,
+    ).poll()
+    assert valued == 1
+    with factory() as session:
+        valuation = session.query(ValuationRow).one()
+        assert valuation.market_value_microdollars == 0
+        assert valuation.executable_exit_price_units is None
     market_client.market["result"] = "yes"
     market_client.market["settlement_ts"] = _NOW.isoformat()
     settled = await CampaignSettlementService(

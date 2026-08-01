@@ -17,6 +17,7 @@ from oracle.persistence.models import (
     ContractVersionRow,
     OrderIntentRow,
     PositionRow,
+    ValuationRow,
 )
 from oracle.persistence.trading_repositories import (
     TradingLedgerRepository,
@@ -120,6 +121,18 @@ class CampaignDecisionService:
             repository = TradingDecisionRepository(session)
             repository.save_allocation(plan)
             repository.save_risk_decision(risk)
+            if any(violation.code == "drawdown_halt" for violation in risk.violations):
+                runtime_repository = TradingRuntimeRepository(session)
+                runtime = runtime_repository.get_or_create()
+                if not runtime.risk_halted:
+                    runtime_repository.latch_risk_halt(
+                        expected_version=runtime.version,
+                        alert_id=f"alert_{sha256_json({'risk': risk.id})[:32]}",
+                        code="drawdown_halt",
+                        detail="portfolio drawdown reached the immutable campaign limit",
+                        related_type="risk_decision",
+                        related_id=risk.id,
+                    )
         return CampaignDecision(plan, risk, intent, portfolio_id)
 
 
@@ -172,19 +185,31 @@ def _risk_state(
     market: dict[str, int] = {}
     event: dict[str, int] = {}
     category: dict[str, int] = {}
+    marked_value = 0
     for position, contract in positions:
         exposure = position.cost_microdollars + position.fees_microdollars
         market[contract.ticker] = market.get(contract.ticker, 0) + exposure
         event[contract.event_ticker] = event.get(contract.event_ticker, 0) + exposure
         category[contract.category] = category.get(contract.category, 0) + exposure
+        latest_valuation = session.execute(
+            select(ValuationRow)
+            .where(ValuationRow.position_id == position.id)
+            .order_by(ValuationRow.valued_at.desc(), ValuationRow.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        marked_value += (
+            latest_valuation.market_value_microdollars
+            if latest_valuation is not None
+            else 0
+        )
     balances = projection.balances_microdollars
     equity = (
         balances.get(LedgerAccount.CASH, 0)
         + balances.get(LedgerAccount.RESERVED_CASH, 0)
-        + balances.get(LedgerAccount.POSITION_COST, 0)
+        + marked_value
     )
     return PortfolioRiskState(
-        version=max(1, projection.as_of_sequence),
+        version=runtime.version,
         bankroll_microdollars=mandate.bankroll_microdollars,
         available_cash_microdollars=balances.get(LedgerAccount.CASH, 0),
         peak_equity_microdollars=mandate.bankroll_microdollars,
