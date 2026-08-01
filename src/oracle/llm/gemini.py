@@ -484,6 +484,8 @@ class VertexGeminiStructuredClient:
         timeout_seconds: float = 120.0,
         max_retries: int = 2,
         retry_base_delay_seconds: float = 0.5,
+        max_input_bytes: int = 200_000,
+        max_output_tokens: int = 8_192,
         token_provider: AccessTokenProvider | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         provider_journal: ProviderAttemptJournal | None = None,
@@ -502,6 +504,12 @@ class VertexGeminiStructuredClient:
         self._timeout = httpx.Timeout(timeout_seconds)
         self._max_retries = max(0, max_retries)
         self._retry_base_delay_seconds = max(0.0, retry_base_delay_seconds)
+        if not 1 <= max_input_bytes <= 200_000:
+            raise GeminiClientError("Gemini input byte limit must be between 1 and 200000")
+        if not 1 <= max_output_tokens <= 65_536:
+            raise GeminiClientError("Gemini output token limit must be between 1 and 65536")
+        self._max_input_bytes = max_input_bytes
+        self._max_output_tokens = max_output_tokens
         self._token_provider = token_provider or GCloudADCAccessTokenProvider()
         self._transport = transport
         self._provider_journal = provider_journal
@@ -537,6 +545,8 @@ class VertexGeminiStructuredClient:
             timeout_seconds=settings.timeout_seconds,
             max_retries=settings.max_retries,
             retry_base_delay_seconds=settings.retry_base_delay_seconds,
+            max_input_bytes=settings.max_input_bytes,
+            max_output_tokens=settings.max_output_tokens,
             token_provider=token_provider,
             transport=transport,
             provider_journal=provider_journal,
@@ -798,15 +808,23 @@ class VertexGeminiStructuredClient:
         messages: tuple[str, ...],
         response_model: type[BaseModel],
     ) -> JsonValue:
+        prompt = "\n\n".join(messages)
+        prompt_bytes = len(prompt.encode("utf-8"))
+        if prompt_bytes > self._max_input_bytes:
+            raise GeminiClientError(
+                "Gemini input exceeds the authorized byte ceiling: "
+                f"{prompt_bytes} > {self._max_input_bytes}"
+            )
         return {
             "contents": [
                 {
                     "role": "user",
-                    "parts": [{"text": "\n\n".join(messages)}],
+                    "parts": [{"text": prompt}],
                 },
             ],
             "generationConfig": {
                 "thinkingConfig": {"thinkingLevel": GEMINI_THINKING_LEVEL.upper()},
+                "maxOutputTokens": self._max_output_tokens,
                 "responseMimeType": "application/json",
                 "responseSchema": _sanitize_schema(response_model.model_json_schema()),
             },

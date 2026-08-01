@@ -114,6 +114,7 @@ async def test_vertex_gemini_client_posts_generate_content_request() -> None:
     assert payload["contents"][0]["parts"][0]["text"] == "Return JSON."
     assert payload["generationConfig"]["responseMimeType"] == "application/json"
     assert payload["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "HIGH"}
+    assert payload["generationConfig"]["maxOutputTokens"] == 8_192
     assert "temperature" not in payload["generationConfig"]
     assert "topP" not in payload["generationConfig"]
     assert "topK" not in payload["generationConfig"]
@@ -141,6 +142,33 @@ async def test_vertex_gemini_client_posts_generate_content_request() -> None:
         "phase": "blind",
         "provider_thinking_level": GEMINI_THINKING_LEVEL,
     }
+
+
+async def test_vertex_gemini_client_rejects_oversized_input_before_dispatch() -> None:
+    dispatched = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal dispatched
+        dispatched = True
+        return httpx.Response(status_code=500)
+
+    client = VertexGeminiStructuredClient(
+        project="test-project",
+        max_input_bytes=8,
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(GeminiClientError, match="authorized byte ceiling: 9 > 8"):
+        await client.complete_schema(
+            prompt_name="blind_forecast",
+            prompt_version="1",
+            messages=("123456789",),
+            response_model=ForecastDraft,
+            metadata={},
+        )
+
+    assert dispatched is False
 
 
 async def test_vertex_gemini_client_uses_global_host_for_global_location() -> None:
