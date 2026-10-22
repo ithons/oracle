@@ -1,6 +1,8 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
 
+import type { TradingStatusResponse } from "../src/api/contracts";
+
 const SEEDED_RUN_ID = "run-e2e-seeded";
 const PREFLIGHT_CONFIRMATION =
   "This run can make 26 Gemini logical generation calls (78 provider HTTP attempts including retries), 4 Firecrawl searches, and 6 Firecrawl scrapes, using at most 14 Firecrawl credits before cache hits.";
@@ -58,7 +60,7 @@ async function stubBlockedPreflight(page: Page): Promise<void> {
         config_fingerprint: "a".repeat(64),
         authorization_fingerprint: null,
         provider: "vertex",
-        model: "gemini-3.6-flash",
+        model: "gemini-3.8-flash",
         thinking_level: "high",
         agent_count: 6,
         agent_roster_fingerprint: "b".repeat(64),
@@ -102,22 +104,25 @@ async function stubTradingShell(
   });
 }
 
-function tradingStatusFixture(stopped = false) {
+function tradingStatusFixture(stopped = false): TradingStatusResponse {
   return {
     version: stopped ? 2 : 1,
     forecast_mode: "provider_backed",
     trading_mode: stopped ? "DISABLED" : "PAPER",
     account_environment: "none",
     campaign_id: "campaign-e2e",
+    campaign_active: true,
     strategy: "blind",
     feed_observed_at: "2026-07-31T11:59:48Z",
     feed_age_seconds: "12",
+    feed_stale: false,
     cash: "900.000000",
     reserved_cash: "0.000000",
     open_exposure: "100.000000",
     equity: "1000.000000",
     drawdown_bps: null,
     risk_halted: stopped,
+    halted_strategies: [],
     emergency_stopped: stopped,
     open_alerts: 0,
     units: {
@@ -126,7 +131,7 @@ function tradingStatusFixture(stopped = false) {
       price: "0.0001 USD",
       quantity: "0.01 contract",
     },
-  } as const;
+  };
 }
 
 test("serves a seeded run at a direct browser route", async ({ page }) => {
@@ -163,7 +168,7 @@ test("keeps live work disabled when readiness is blocked", async ({ page }) => {
   await expect(
     preflightRecord.getByText("KXHERMETIC-26DEC31-T1", { exact: true }),
   ).toBeVisible();
-  await expect(page.getByText("Gemini 3.6 Flash")).toBeVisible();
+  await expect(page.getByText("Gemini 3.8 Flash")).toBeVisible();
   await expect(page.getByText("High thinking")).toBeVisible();
   await expect(page.getByText("4 requests")).toBeVisible();
   await expect(page.getByText("6 requests")).toBeVisible();
@@ -781,7 +786,7 @@ function experimentPreflightFixture(entry: ReturnType<typeof experimentCatalogFi
     authorization_fingerprint: "b".repeat(64),
     runtime_config_fingerprint: "9".repeat(64),
     provider: "vertex",
-    model: "gemini-3.6-flash",
+    model: "gemini-3.8-flash",
     thinking_level: "high",
     agent_count: 6,
     agent_roster_fingerprint: "d".repeat(64),

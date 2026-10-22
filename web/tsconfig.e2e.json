@@ -12,5 +12,5 @@
     "exactOptionalPropertyTypes": true,
     "types": ["@playwright/test"]
   },
-  "include": ["e2e", "playwright.config.ts"]
+  "include": ["e2e", "playwright.config.ts", "src/api/contracts.ts"]
 }
