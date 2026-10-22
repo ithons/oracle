@@ -22,6 +22,12 @@ from oracle.evidence.schemas import (
 from oracle.research.schemas import ResearchPlan, SourcePriority
 
 RESEARCH_QUALITY_VERSION: Literal[1] = 1
+# One unverifiable excerpt among otherwise verified claims degrades the run
+# (which still blocks live recommendations and campaign signals) instead of
+# failing it. Any second unverified excerpt, or too few verified claims, is a
+# systematic provenance problem and fails the run.
+MAX_TOLERATED_UNVERIFIED_EXCERPTS = 1
+MIN_VERIFIED_CLAIMS_FOR_TOLERANCE = 4
 
 
 class ResearchQualityStatus(StrEnum):
@@ -127,6 +133,7 @@ def evaluate_research_quality(
             )
         )
 
+    unverified_severity = _unverified_excerpt_severity(evidence.claims)
     eligible_claims: list[EvidenceClaim] = []
     for claim in evidence.claims:
         fetch = fetches.get(claim.fetch_id) if claim.fetch_id is not None else None
@@ -137,7 +144,7 @@ def evaluate_research_quality(
             issues.append(
                 _issue(
                     ResearchQualityIssueCode.EXCERPT_UNVERIFIED,
-                    ResearchQualityStatus.FAIL,
+                    unverified_severity,
                     "The supporting excerpt was not found in the declared cached fetch.",
                     claim_id=claim.claim_id,
                     source_id=claim.source_id,
@@ -253,6 +260,19 @@ def missing_research_quality_report(
     )
     issues = _deduplicate_issues((missing, *evaluated.issues))
     return evaluated.model_copy(update={"status": ResearchQualityStatus.FAIL, "issues": issues})
+
+
+def _unverified_excerpt_severity(
+    claims: tuple[EvidenceClaim, ...],
+) -> ResearchQualityStatus:
+    unverified = sum(not claim.excerpt_verified for claim in claims)
+    verified = len(claims) - unverified
+    if (
+        unverified <= MAX_TOLERATED_UNVERIFIED_EXCERPTS
+        and verified >= MIN_VERIFIED_CLAIMS_FOR_TOLERANCE
+    ):
+        return ResearchQualityStatus.DEGRADED
+    return ResearchQualityStatus.FAIL
 
 
 def _claim_provenance_issue(

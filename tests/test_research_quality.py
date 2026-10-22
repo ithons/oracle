@@ -379,3 +379,84 @@ def _market() -> KalshiMarket:
 
 def _issue_codes(report: ResearchQualityReport) -> set[ResearchQualityIssueCode]:
     return {issue.code for issue in report.issues}
+
+
+def test_excerpt_verification_tolerates_markdown_link_and_emphasis_syntax(
+    tmp_path: Path,
+) -> None:
+    cached = SourceCache(BlobStore(tmp_path)).put(
+        SourceDocument(
+            uri="https://example.com/report",
+            content=(
+                "The [House](https://house.gov/vote) passed the **bill** on Friday.\n\n"
+                "| Vote | 218 |"
+            ),
+        )
+    )
+
+    def verified(excerpt: str) -> bool:
+        return verify_supporting_excerpt(
+            source_id=cached.source.source_id,
+            fetch_id=cached.fetch.fetch_id,
+            supporting_excerpt=excerpt,
+            documents=(cached,),
+        ).verified
+
+    assert verified("The House passed the bill on Friday.")
+    assert verified("Vote 218")
+    assert not verified("The Senate passed the bill on Friday.")
+    assert not verified("house.gov/vote passed")
+
+
+def test_single_unverified_excerpt_among_verified_claims_degrades(tmp_path: Path) -> None:
+    plan = _plan(task_count=4)
+    graph = _with_unverified_claims(
+        _live_graph(tmp_path, plan=plan, publisher_count=2),
+        count=1,
+    )
+
+    report = evaluate_research_quality(plan=plan, evidence=graph)
+
+    assert report.status is ResearchQualityStatus.DEGRADED
+    unverified = [
+        issue
+        for issue in report.issues
+        if issue.code is ResearchQualityIssueCode.EXCERPT_UNVERIFIED
+    ]
+    assert [issue.severity for issue in unverified] == [ResearchQualityStatus.DEGRADED]
+
+
+@pytest.mark.parametrize(("task_count", "unverified_count"), [(4, 2), (3, 1), (8, 4)])
+def test_systematically_unverified_excerpts_fail(
+    tmp_path: Path,
+    task_count: int,
+    unverified_count: int,
+) -> None:
+    plan = _plan(task_count=task_count)
+    graph = _with_unverified_claims(
+        _live_graph(tmp_path, plan=plan, publisher_count=2),
+        count=unverified_count,
+    )
+
+    report = evaluate_research_quality(plan=plan, evidence=graph)
+
+    assert report.status is ResearchQualityStatus.FAIL
+    assert {
+        issue.severity
+        for issue in report.issues
+        if issue.code is ResearchQualityIssueCode.EXCERPT_UNVERIFIED
+    } == {ResearchQualityStatus.FAIL}
+
+
+def _with_unverified_claims(graph: EvidenceGraph, *, count: int) -> EvidenceGraph:
+    unverified = tuple(
+        claim.model_copy(
+            update={
+                "claim_id": f"{claim.claim_id}-unverified",
+                "supporting_excerpt": "A sentence the source never contained.",
+                "excerpt_verified": False,
+            }
+        )
+        for claim in graph.claims[:count]
+    )
+    return graph.model_copy(update={"claims": (*graph.claims, *unverified)})
