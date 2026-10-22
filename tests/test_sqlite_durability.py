@@ -7,7 +7,12 @@ import pytest
 from sqlalchemy import Connection, inspect, text
 
 from oracle.persistence import migrations
-from oracle.persistence.migrations import MIGRATIONS, Migration, current_schema_version
+from oracle.persistence.migrations import (
+    MIGRATIONS,
+    Migration,
+    SchemaMigrationError,
+    current_schema_version,
+)
 from oracle.persistence.session import SQLITE_BUSY_TIMEOUT_MS, create_db_engine, create_schema
 
 
@@ -94,3 +99,17 @@ def test_failing_migration_on_current_store_leaves_schema_unchanged(
         assert current_schema_version(connection) == MIGRATIONS[-1].version
     engine.dispose()
     assert after == before
+
+
+def test_current_store_still_rejects_unknown_recorded_versions(tmp_path: Path) -> None:
+    engine = create_db_engine(_database_url(tmp_path / "oracle.sqlite3"))
+    create_schema(engine)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO schema_migrations (version, name, applied_at) "
+            "VALUES (999, 'from_the_future', '2026-10-22 00:00:00')"
+        )
+
+    with pytest.raises(SchemaMigrationError, match="unknown schema versions"):
+        create_schema(engine)
+    engine.dispose()

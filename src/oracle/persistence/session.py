@@ -68,14 +68,17 @@ def _migrate_sqlite_atomically(connection: Connection) -> None:
     driver = connection.connection.driver_connection
     if driver is None or getattr(driver, "in_transaction", True):
         raise SchemaMigrationError("schema migration requires an idle SQLite connection")
+    if not has_pending_migrations(connection):
+        # Validate the recorded history without taking a write lock.
+        migrate_schema(connection)
+        return
     connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
     try:
         connection.exec_driver_sql("BEGIN IMMEDIATE")
         try:
-            if has_pending_migrations(connection):
-                before = _foreign_key_violations(connection)
-                migrate_schema(connection)
-                _require_no_new_violations(before, _foreign_key_violations(connection))
+            before = _foreign_key_violations(connection)
+            migrate_schema(connection)
+            _require_no_new_violations(before, _foreign_key_violations(connection))
         except BaseException:
             connection.exec_driver_sql("ROLLBACK")
             raise
