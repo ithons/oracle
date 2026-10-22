@@ -411,6 +411,13 @@ class ConfigSnapshotRepository:
         return _verified_config_snapshot_payload(row) if row is not None else None
 
 
+_CLAIM_STATUSES = (
+    OperationStatus.QUEUED,
+    OperationStatus.RUNNING,
+    OperationStatus.CANCEL_REQUESTED,
+)
+
+
 class OperationRepository:
     """Durable state for one local worker.
 
@@ -616,7 +623,7 @@ class OperationRepository:
         )
         status_filter = set(statuses) if statuses is not None else None
         kind_filter = set(kinds) if kinds is not None else None
-        records = self._records_at(snapshot)
+        records = self._records_at(snapshot, statuses=statuses, kinds=kinds)
         selected = (
             record
             for record in records
@@ -644,7 +651,7 @@ class OperationRepository:
         )
         status_filter = set(statuses) if statuses is not None else None
         kind_filter = set(kinds) if kinds is not None else None
-        records = self._records_at(snapshot)
+        records = self._records_at(snapshot, statuses=statuses, kinds=kinds)
         return sum(
             (status_filter is None or record.status in status_filter)
             and (kind_filter is None or record.kind in kind_filter)
@@ -654,8 +661,20 @@ class OperationRepository:
     def _records_at(
         self,
         snapshot: datetime | None,
+        *,
+        statuses: tuple[OperationStatus, ...] | None = None,
+        kinds: tuple[OperationKind, ...] | None = None,
     ) -> tuple[OperationRecord, ...]:
-        rows = self._session.scalars(select(OperationRow)).all()
+        # Only candidate rows are hash-verified here; tampering with rows a query
+        # cannot select is caught by the custody audit, not by every read.
+        statement = select(OperationRow)
+        if kinds is not None:
+            statement = statement.where(OperationRow.kind.in_([kind.value for kind in kinds]))
+        if snapshot is None and statuses is not None:
+            statement = statement.where(
+                OperationRow.status.in_([status.value for status in statuses])
+            )
+        rows = self._session.scalars(statement).all()
         records: list[OperationRecord] = []
         for row in rows:
             current = self._record(row)
@@ -701,7 +720,11 @@ class OperationRepository:
 
     def claim_next(self, *, started_at: datetime | None = None) -> OperationRecord | None:
         while True:
-            rows = self._session.scalars(select(OperationRow)).all()
+            rows = self._session.scalars(
+                select(OperationRow).where(
+                    OperationRow.status.in_([status.value for status in _CLAIM_STATUSES])
+                )
+            ).all()
             timestamp = started_at or utc_now()
             for candidate in rows:
                 projection = self._projection(candidate)
@@ -1187,12 +1210,16 @@ class OperationRepository:
         return pending or self._session.get(OperationRow, operation_id)
 
     def _verified_operation_for_idempotency_key(self, key: str) -> OperationRow | None:
-        rows = self._session.scalars(select(OperationRow)).all()
-        for row in rows:
-            record = self._record(row)
-            if record.idempotency_key == key:
-                return row
-        return None
+        row = self._session.scalars(
+            select(OperationRow).where(OperationRow.idempotency_key == key)
+        ).one_or_none()
+        if row is None:
+            return None
+        if self._record(row).idempotency_key != key:
+            raise OperationStateError(
+                f"operation {row.id!r} failed its stored integrity check: idempotency key"
+            )
+        return row
 
     def _retry_for_operation_id(self, operation_id: str) -> OperationRow | None:
         source = self._operation_for_id(operation_id)
