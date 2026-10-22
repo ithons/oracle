@@ -63,7 +63,11 @@ from oracle.services.forecasting import (
     ValidatedPaidOperation,
     start_persisted_run,
 )
-from oracle.services.readiness import ReadinessService
+from oracle.services.readiness import (
+    ReadinessCheck,
+    ReadinessService,
+    application_default_credentials_path,
+)
 from oracle.tools.schemas import ToolExecutionResult, ToolRequest, ToolResultPayload
 
 
@@ -184,7 +188,7 @@ def test_readiness_service_rejects_stale_persistent_database(tmp_path: Path) -> 
 
     checks = {check.name: check for check in report.checks}
     assert checks["database"].status == "fail"
-    assert "schema is version 1, expected 23" in checks["database"].detail
+    assert "schema is version 1, expected 24" in checks["database"].detail
     assert "oracle init-db" in checks["database"].detail
 
 
@@ -199,6 +203,50 @@ def test_readiness_service_accepts_current_persistent_database(tmp_path: Path) -
     checks = {check.name: check for check in report.checks}
     assert checks["database"].status == "ok"
     assert checks["database"].detail.endswith("is ready (schema 24)")
+
+
+def test_readiness_fails_paid_work_without_application_default_credentials(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    monkeypatch.setattr("oracle.services.readiness.shutil.which", lambda _name: "/bin/gcloud")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "missing.json"))
+
+    missing = _checks_by_name(ReadinessService(_settings(tmp_path)))
+    (tmp_path / "missing.json").write_text("{}", encoding="utf-8")
+    present = _checks_by_name(ReadinessService(_settings(tmp_path)))
+
+    assert missing["credentials"].status == "fail"
+    assert "application-default login" in missing["credentials"].detail
+    assert present["credentials"].status == "ok"
+
+
+def _checks_by_name(service: ReadinessService) -> dict[str, ReadinessCheck]:
+    return {check.name: check for check in service.inspect().checks}
+
+
+def test_application_default_credentials_resolve_like_google_clients(tmp_path: Path) -> None:
+    explicit = application_default_credentials_path(
+        {"GOOGLE_APPLICATION_CREDENTIALS": str(tmp_path / "key.json")}
+    )
+    configured = application_default_credentials_path({"CLOUDSDK_CONFIG": str(tmp_path)})
+
+    assert explicit == tmp_path / "key.json"
+    assert configured == tmp_path / "application_default_credentials.json"
+
+
+def test_deep_readiness_reports_custody_and_campaign_pin(tmp_path: Path) -> None:
+    settings = _persistent_settings(tmp_path)
+    engine = create_db_engine(settings.database.url)
+    create_schema(engine)
+    engine.dispose()
+
+    shallow = {check.name for check in ReadinessService(settings).inspect().checks}
+    deep = {check.name: check for check in ReadinessService(settings).inspect(deep=True).checks}
+
+    assert "custody" not in shallow
+    assert deep["custody"].status == "ok"
+    assert deep["campaign mandate"].status == "ok"
+    assert deep["campaign mandate"].detail == "no active campaign mandate"
 
 
 def test_forecast_request_allows_only_explicit_live_or_experiment_modes() -> None:

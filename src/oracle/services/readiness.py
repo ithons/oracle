@@ -2,18 +2,24 @@ from __future__ import annotations
 
 import os
 import shutil
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from oracle.config import Settings
+from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase
 from oracle.llm.gemini import vertex_project_from_settings
+from oracle.persistence.campaign_repositories import CampaignMandateRepository
+from oracle.persistence.custody import CustodyError, custody_health
 from oracle.persistence.manifest import check_implementation_identity
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
+from oracle.persistence.models import CampaignSupervisorStateRow
 from oracle.persistence.session import create_db_engine
 from oracle.runtime_assets import resolve_runtime_path
 from oracle.services.runtime import build_research_tools
@@ -47,8 +53,16 @@ class ReadinessService:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
 
-    def inspect(self) -> ReadinessReport:
-        return ReadinessReport(checks=readiness_checks(self._settings))
+    def inspect(self, *, deep: bool = False) -> ReadinessReport:
+        """Paid-work checks; ``deep`` adds operator checks too slow for every dispatch."""
+        checks = readiness_checks(self._settings)
+        if deep:
+            checks = (
+                *checks,
+                _custody_check(self._settings),
+                _campaign_mandate_check(self._settings),
+            )
+        return ReadinessReport(checks=checks)
 
     def real_forecast_blockers(self) -> tuple[str, ...]:
         return real_forecast_mode_blockers(settings=self._settings)
@@ -152,11 +166,97 @@ def _llm_checks(settings: Settings) -> tuple[ReadinessCheck, ...]:
 def _credentials_check() -> ReadinessCheck:
     if shutil.which("gcloud") is None:
         return ReadinessCheck("credentials", "fail", "gcloud executable was not found")
+    adc_path = application_default_credentials_path(os.environ)
+    if not adc_path.is_file():
+        return ReadinessCheck(
+            "credentials",
+            "fail",
+            f"Application Default Credentials are missing at {adc_path}; run "
+            "`gcloud auth application-default login`",
+        )
     return ReadinessCheck(
         "credentials",
-        "warn",
-        "gcloud is available; ADC token retrieval is not exercised by doctor",
+        "ok",
+        f"gcloud and Application Default Credentials at {adc_path}; the token is "
+        "bound at campaign start and before each paid forecast",
     )
+
+
+def application_default_credentials_path(environ: Mapping[str, str]) -> Path:
+    """Where Google client libraries look for ADC, resolved without running gcloud."""
+    configured = environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    config_dir = environ.get("CLOUDSDK_CONFIG", "").strip()
+    if config_dir:
+        base = Path(config_dir).expanduser()
+    elif os.name == "nt" and environ.get("APPDATA"):
+        base = Path(environ["APPDATA"]) / "gcloud"
+    else:
+        base = Path.home() / ".config" / "gcloud"
+    return base / "application_default_credentials.json"
+
+
+def _sqlite_database_file(settings: Settings) -> Path | None:
+    try:
+        url = make_url(settings.database.url)
+    except ValueError:
+        return None
+    if not url.drivername.startswith("sqlite") or url.database in {None, "", ":memory:"}:
+        return None
+    path = Path(str(url.database))
+    return path if path.is_file() else None
+
+
+def _campaign_mandate_check(settings: Settings) -> ReadinessCheck:
+    """Report a mandate pin mismatch the supervisor observed at its last dispatch."""
+    if _sqlite_database_file(settings) is None:
+        return ReadinessCheck("campaign mandate", "ok", "no persistent campaign database")
+    engine = create_db_engine(settings.database.url)
+    try:
+        with Session(engine) as session:
+            mandate = CampaignMandateRepository(session).active(at=utc_now())
+            state = session.get(CampaignSupervisorStateRow, 1)
+    except (OSError, SQLAlchemyError, ValueError) as exc:
+        return ReadinessCheck("campaign mandate", "warn", f"could not read campaign state: {exc}")
+    finally:
+        engine.dispose()
+    if mandate is None:
+        return ReadinessCheck("campaign mandate", "ok", "no active campaign mandate")
+    if state is None or state.mandate_id != mandate.id or state.pin_status == "unchecked":
+        return ReadinessCheck(
+            "campaign mandate", "ok", f"{mandate.id} is active; its pin is checked at dispatch"
+        )
+    if state.pin_status == "match":
+        return ReadinessCheck("campaign mandate", "ok", f"{mandate.id} matches its pin")
+    # Manual forecasts stay available; only campaign dispatch is blocked.
+    return ReadinessCheck(
+        "campaign mandate",
+        "warn",
+        f"campaign dispatch is BLOCKED for {mandate.id}: {state.pin_detail or state.pin_status}",
+    )
+
+
+def _custody_check(settings: Settings) -> ReadinessCheck:
+    if _sqlite_database_file(settings) is None:
+        return ReadinessCheck("custody", "warn", "custody health needs a SQLite database file")
+    engine = create_db_engine(settings.database.url)
+    try:
+        health = custody_health(engine)
+    except (CustodyError, OSError, SQLAlchemyError) as exc:
+        return ReadinessCheck("custody", "fail", f"custody health check failed: {exc}")
+    finally:
+        engine.dispose()
+    if not health.quick_check_ok:
+        return ReadinessCheck("custody", "fail", "SQLite quick_check reported corruption")
+    if health.untraced_terminal_attempt_ids:
+        count = len(health.untraced_terminal_attempt_ids)
+        return ReadinessCheck(
+            "custody",
+            "warn",
+            f"{count} billed provider attempts have no call trace; run the custody audit",
+        )
+    return ReadinessCheck("custody", "ok", "page structure and billed-attempt traces are intact")
 
 
 def _kalshi_demo_credentials_check(settings: Settings) -> ReadinessCheck:

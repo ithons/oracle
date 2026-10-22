@@ -276,7 +276,8 @@ def create_app(
 
     @app.get("/api/v1/system/readiness")
     async def readiness() -> ReadinessPayload:
-        report = ReadinessService(get_settings()).inspect()
+        settings = get_settings()
+        report = await asyncio.to_thread(lambda: ReadinessService(settings).inspect(deep=True))
         trading_status = None
         try:
             with session_scope(get_session_factory()) as session:
@@ -964,6 +965,8 @@ def _readiness_label(name: str) -> str:
         "database": "Database",
         "prompts": "Prompts",
         "agent roster": "Agent roster",
+        "custody": "Custody health",
+        "campaign mandate": "Campaign mandate",
     }
     return labels.get(name, name.capitalize())
 
@@ -974,6 +977,7 @@ def _readiness_action(name: str) -> str | None:
         "credentials": "Run gcloud auth application-default login.",
         "web search": "Set FIRECRAWL_API_KEY, then reload this page.",
         "database": "Run oracle init-db.",
+        "custody": "Run the custody audit from the System page before paid work.",
         "operation worker": "Close the other Oracle process or use its browser window.",
     }
     return actions.get(name)

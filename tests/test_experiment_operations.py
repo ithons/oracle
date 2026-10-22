@@ -71,6 +71,14 @@ from oracle.services.experiments import (
 from oracle.services.readiness import ReadinessService
 
 _CSRF_TOKEN = "experiment-operation-csrf-token"
+
+
+@pytest.fixture(autouse=True)
+def _application_default_credentials(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    # Readiness fails paid work without an ADC file; these tests never bind it.
+    credentials = tmp_path / "application_default_credentials.json"
+    credentials.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(credentials))
 _CATALOG_ID = "experiment_test_catalog"
 _CONFIG_FINGERPRINT = "a" * 64
 _RUNTIME_CONFIG_FINGERPRINT = "e" * 64
