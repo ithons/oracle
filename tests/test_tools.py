@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -9,6 +10,7 @@ import pytest
 
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, VisibilityPhase
+from oracle.evidence.schemas import ResearchCoverage, ResearchTaskCoverage
 from oracle.market.kalshi_client import KalshiClient
 from oracle.market.quarantine import PriceLeakageError, assert_price_blind
 from oracle.observability.provider_receipts import (
@@ -32,7 +34,13 @@ from oracle.persistence.provider_receipts import (
     ProviderDispatchAuthority,
 )
 from oracle.providers.runtime import ProviderJournalRequiredError
+from oracle.research.extraction import DeterministicEvidenceExtractor
 from oracle.research.gathering import ResearchDocumentGatherer, ResearchGatheringError
+from oracle.research.quality import (
+    ResearchQualityIssueCode,
+    ResearchQualityStatus,
+    evaluate_research_quality,
+)
 from oracle.research.schemas import (
     ResearchPlan,
     ResearchTask,
@@ -802,6 +810,180 @@ async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metada
     assert receipt.observed_usage.firecrawl_reported_credits == 1
     assert receipt.observed_usage.firecrawl_unresolved_credits_min == 0
     assert receipt.observed_usage.firecrawl_unresolved_credits_max == 0
+
+
+_PUBLISHED_PAGE_METADATA: dict[str, dict[str, object]] = {
+    "https://agency.example/report": {
+        "publishedTime": "2026-07-29T14:00:00Z",
+        "modifiedTime": "2026-07-30T09:00:00Z",
+    },
+    "https://newsroom.example/story": {
+        "article:published_time": ["2026-07-28T08:00:00-04:00"],
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("metadata_by_url", "expected_status"),
+    (
+        (_PUBLISHED_PAGE_METADATA, ResearchQualityStatus.PASS),
+        ({url: {} for url in _PUBLISHED_PAGE_METADATA}, ResearchQualityStatus.DEGRADED),
+    ),
+)
+async def test_firecrawl_publication_metadata_makes_fresh_research_verifiable(
+    tmp_path: Path,
+    metadata_by_url: dict[str, dict[str, object]],
+    expected_status: ResearchQualityStatus,
+) -> None:
+    spec = ToolSpec(
+        tool_id="web_fetch",
+        domain="retrieval",
+        aliases=("fetch",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = json.loads(request.content)["url"]
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "markdown": f"The official record at {url} documents the event state.",
+                    "metadata": {
+                        "title": "Record",
+                        "url": url,
+                        "statusCode": 200,
+                        "contentType": "text/html",
+                        **metadata_by_url[url],
+                    },
+                },
+            },
+        )
+
+    tasks = tuple(
+        ResearchTask(
+            task_id=f"task-{index}",
+            question=f"Find the current state for task {index}.",
+            priority=SourcePriority.PRIMARY,
+            tool_domains=("web",),
+            freshness_required=True,
+            dedup_key=f"market:task-{index}",
+        )
+        for index in range(len(metadata_by_url))
+    )
+    plan = ResearchPlan(market_ticker="KXDATE-26", tasks=tasks)
+    documents: list[SourceDocument] = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        tool = FirecrawlScrapeTool(
+            spec,
+            api_key="test-key",
+            endpoint="https://firecrawl.test/v2/scrape",
+            client=client,
+            provider_journal=RecordingProviderJournal(),
+        )
+        for task, url in zip(tasks, metadata_by_url, strict=True):
+            result = await tool.run(
+                ToolRequest(
+                    request_id=f"fetch-{task.task_id}",
+                    tool_id="web_fetch",
+                    phase=ForecastPhase.BLIND,
+                    query=task.question,
+                    parameters={"url": url},
+                )
+            )
+            assert_price_blind(result)
+            documents.extend(
+                document.model_copy(
+                    update={"metadata": {**document.metadata, "task_id": task.task_id}}
+                )
+                for document in result.documents
+            )
+
+    cached = SourceCache(BlobStore(tmp_path)).put_many(tuple(documents))
+    coverage = ResearchCoverage(
+        tasks=tuple(
+            ResearchTaskCoverage(
+                task_id=task.task_id,
+                status=ResearchTaskStatus.COMPLETED,
+                attempted_tool_ids=("web_fetch",),
+                successful_tool_ids=("web_fetch",),
+                document_count=1,
+            )
+            for task in tasks
+        ),
+        degraded=False,
+    )
+    graph = DeterministicEvidenceExtractor().extract(
+        plan=plan,
+        documents=cached,
+        coverage=coverage,
+    )
+    report = evaluate_research_quality(plan=plan, evidence=graph)
+
+    assert report.status is expected_status
+    if expected_status is ResearchQualityStatus.PASS:
+        assert report.issues == ()
+        assert {fetch.published_at for fetch in graph.fetches} == {
+            datetime(2026, 7, 29, 14, 0, tzinfo=UTC),
+            datetime(2026, 7, 28, 12, 0, tzinfo=UTC),
+        }
+        assert documents[0].metadata["published_at_source"] == "publishedTime"
+        assert documents[0].metadata["provider_modified_at"] == "2026-07-30T09:00:00+00:00"
+    else:
+        assert {issue.code for issue in report.issues} == {
+            ResearchQualityIssueCode.FRESHNESS_UNVERIFIED
+        }
+
+
+@pytest.mark.parametrize(
+    "published",
+    ("2999-01-01T00:00:00Z", "1970-01-01", "next Tuesday", 20260101),
+)
+async def test_firecrawl_scrape_ignores_implausible_publication_dates(published: object) -> None:
+    spec = ToolSpec(
+        tool_id="web_fetch",
+        domain="retrieval",
+        aliases=("fetch",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "markdown": "Evidence text.",
+                    "metadata": {"url": "https://example.test/report", "publishedTime": published},
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await FirecrawlScrapeTool(
+            spec,
+            api_key="test-key",
+            endpoint="https://firecrawl.test/v2/scrape",
+            client=client,
+            provider_journal=RecordingProviderJournal(),
+        ).run(
+            ToolRequest(
+                request_id="fetch_1",
+                tool_id="web_fetch",
+                phase=ForecastPhase.BLIND,
+                query="Fetch report",
+                parameters={"url": "https://example.test/report"},
+            )
+        )
+
+    assert result.documents[0].published_at is None
+    assert "published_at_source" not in result.documents[0].metadata
 
 
 @pytest.mark.parametrize(

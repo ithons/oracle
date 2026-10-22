@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from urllib.parse import urlparse
 
@@ -70,6 +70,31 @@ _BOOKMAKER_AND_ODDS_DOMAINS = (
 _BLIND_RESEARCH_BLOCKED_DOMAINS = tuple(
     sorted((*_PREDICTION_MARKET_DOMAINS, *_BOOKMAKER_AND_ODDS_DOMAINS))
 )
+# Firecrawl copies article:published_time into publishedTime and Dublin Core
+# dates into dc* keys, and passes every other <meta> tag through under its own
+# name, property or itemprop. Only tags that declare publication are trusted;
+# modification times are recorded separately and never treated as publication.
+_PUBLICATION_DATE_KEYS = (
+    "publishedTime",
+    "article:published_time",
+    "og:article:published_time",
+    "datePublished",
+    "dcTermsCreated",
+    "dcterms.created",
+    "dcterms.issued",
+    "dcDateCreated",
+    "dc.date.created",
+    "dc.date.issued",
+    "dcDate",
+    "dc.date",
+    "citation_publication_date",
+    "parsely-pub-date",
+    "sailthru.date",
+    "pubdate",
+)
+_MODIFICATION_DATE_KEYS = ("modifiedTime", "article:modified_time", "dateModified")
+_PUBLICATION_CLOCK_SKEW = timedelta(minutes=5)
+_EARLIEST_PUBLICATION_YEAR = 1990
 
 
 class WebToolError(ValueError):
@@ -614,12 +639,19 @@ def _scrape_result_from_payload(
         warning_redacted=warning_redacted,
     )
     fetched_at = utc_now()
+    published = _metadata_datetime(metadata, _PUBLICATION_DATE_KEYS, not_after=fetched_at)
+    modified = _metadata_datetime(metadata, _MODIFICATION_DATE_KEYS, not_after=fetched_at)
+    if published is not None:
+        document_metadata["published_at_source"] = published[0]
+    if modified is not None:
+        document_metadata["provider_modified_at"] = modified[1].isoformat()
     document = SourceDocument(
         uri=final_url,
         title=_first_text(metadata, ("title",)),
         publisher=_hostname(final_url),
         content=content,
         content_type="text/markdown",
+        published_at=published[1] if published is not None else None,
         fetched_at=fetched_at,
         credibility=0.5,
         metadata=document_metadata,
@@ -890,6 +922,49 @@ def _scrape_metadata(
     _copy_int(metadata, "provider_num_pages", provider_metadata.get("numPages"))
     _copy_int(metadata, "provider_total_pages", provider_metadata.get("totalPages"))
     return metadata
+
+
+def _metadata_datetime(
+    metadata: dict[object, object],
+    keys: tuple[str, ...],
+    *,
+    not_after: datetime,
+) -> tuple[str, datetime] | None:
+    for key in keys:
+        for candidate in _metadata_text_values(metadata.get(key)):
+            parsed = _parse_metadata_datetime(candidate)
+            if parsed is not None and _plausible_publication_time(parsed, not_after=not_after):
+                return key, parsed
+    return None
+
+
+def _metadata_text_values(value: object) -> tuple[str, ...]:
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, list):
+        return tuple(item for item in value if isinstance(item, str))
+    return ()
+
+
+def _parse_metadata_datetime(value: str) -> datetime | None:
+    text = value.strip()
+    if not text or len(text) > 64:
+        return None
+    if len(text) == 10 and text[4] == "/" and text[7] == "/":
+        text = text.replace("/", "-")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    # A date without an offset carries no zone; UTC is the documented reading.
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _plausible_publication_time(value: datetime, *, not_after: datetime) -> bool:
+    return (
+        value.year >= _EARLIEST_PUBLICATION_YEAR
+        and value <= not_after + _PUBLICATION_CLOCK_SKEW
+    )
 
 
 def _validate_public_http_url(value: str) -> str:
