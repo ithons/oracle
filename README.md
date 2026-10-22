@@ -46,7 +46,7 @@ Keep all credentials outside the repository.
 ```bash
 uv run oracle campaign scan --dry-run          # live universe funnel; no database, no providers
 uv run oracle campaign report                  # mandate, expected cost, hard ceiling, approval token
-uv run oracle campaign start --approve <token> # same flags as the report
+uv run oracle campaign start --approve <token> # the exact command the report prints
 uv run oracle supervisor                       # persistent supervisor and browser cockpit
 uv run oracle campaign report-pnl              # per-strategy PnL with fees and gross/net provider cost
 uv run oracle campaign end                     # stop new work; open positions keep settling
@@ -54,7 +54,8 @@ uv run oracle campaign end                     # stop new work; open positions k
 
 `report` defaults to 10 forecasts per day for 14 days with $1,000 per strategy. Flags set the
 size, bankroll, research-quality floor (`--min-research-quality pass|degraded`), close window, and
-category or series filters; the approval token binds every flag and the configuration pin. The
+category or series filters; the approval token binds every flag, the configuration pin and the
+latest mandate, so it starts one campaign only. The
 pin covers code, configuration, prompts, roster, project, and principal, so any code or config
 change during a campaign blocks dispatch until the campaign is ended and a new one is approved.
 Signals trade only when the run's research quality meets the mandate floor. Settlement and

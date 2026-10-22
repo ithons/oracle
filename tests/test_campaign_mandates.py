@@ -25,6 +25,7 @@ from oracle.services.campaign_mandates import (
     build_campaign_proposal,
     end_campaign,
     start_campaign,
+    start_command,
 )
 from oracle.services.campaign_reporting import mandate_for_reporting, mandate_pnl
 from oracle.services.campaign_supervisor import maximum_forecast_envelope
@@ -111,6 +112,30 @@ def test_approval_token_binds_every_parameter_but_not_the_clock(tmp_path: Path) 
     assert later.approval_token == token
     assert token not in others
     assert len(others) == len(variants)
+
+
+def test_the_report_prints_the_start_command_that_accepts_its_token(
+    tmp_path: Path,
+) -> None:
+    settings = _campaign_settings(tmp_path)
+    pilot = build_campaign_proposal(settings, PILOT_TERMS, now=_NOW)
+    custom_terms = CampaignTerms(
+        forecasts_per_day=3,
+        days=5,
+        bankroll_per_strategy_microdollars=250_500_000,
+        universe_rules=UniverseRules(
+            min_close_seconds=5_400, include_categories=("Sports", "Pop culture")
+        ),
+    )
+    custom = build_campaign_proposal(settings, custom_terms, now=_NOW)
+
+    assert f"oracle campaign start-pilot --approve {pilot.approval_token}" in pilot.report
+    assert start_command(custom_terms, custom.approval_token) == (
+        f"oracle campaign start --approve {custom.approval_token} --forecasts-per-day 3 "
+        "--days 5 --bankroll-per-strategy 250.5 --min-close-hours 1.5 "
+        "--include-category Sports --include-category 'Pop culture'"
+    )
+    assert start_command(custom_terms, custom.approval_token) in custom.report
 
 
 def test_campaign_terms_reject_out_of_range_values() -> None:
@@ -209,11 +234,23 @@ def test_ending_a_campaign_frees_the_slot_and_keeps_it_reportable(
     )
 
     ending = end_campaign(session_factory=factory, now=_NOW + timedelta(hours=1))
+    # A token starts one campaign; replaying it from shell history is refused.
+    with pytest.raises(ValueError, match="starts one campaign only"):
+        start_campaign(
+            settings=settings,
+            session_factory=factory,
+            terms=PILOT_TERMS,
+            approval_token=token,
+            now=_NOW + timedelta(hours=2),
+        )
+    fresh = build_campaign_proposal(
+        settings, PILOT_TERMS, now=_NOW, previous_mandate_id=first.id
+    ).approval_token
     second = start_campaign(
         settings=settings,
         session_factory=factory,
         terms=PILOT_TERMS,
-        approval_token=token,
+        approval_token=fresh,
         now=_NOW + timedelta(hours=2),
     )
 

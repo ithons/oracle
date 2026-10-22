@@ -1,15 +1,19 @@
 """Operator-approved paper campaign mandates: report, start, end.
 
 The approval token is a digest of every mandate parameter, the per-forecast
-envelope, the rate terms and the credential-free configuration pin. A token
-printed by ``report`` only starts the identical campaign.
+envelope, the rate terms, the credential-free configuration pin and the most
+recent mandate. A token printed by ``report`` only starts the identical
+campaign, and only once: starting it makes a new mandate the most recent one.
 """
 
 from __future__ import annotations
 
+import shlex
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from decimal import Decimal
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.config import GEMINI_MODEL, Settings
@@ -25,6 +29,7 @@ from oracle.persistence.manifest import (
     current_mandate_fingerprint,
     mandate_config_fingerprint,
 )
+from oracle.persistence.models import CampaignMandateRow
 from oracle.persistence.rate_cards import ProviderRateCardRepository
 from oracle.persistence.trading_repositories import (
     TradingLedgerRepository,
@@ -129,7 +134,9 @@ def build_campaign_proposal(
     terms: CampaignTerms,
     *,
     now: datetime,
+    previous_mandate_id: str | None = None,
 ) -> CampaignProposal:
+    """Price a campaign; ``previous_mandate_id`` is the latest mandate already started."""
     _require_aware(now)
     config_pin = _credential_free_pin(settings)
     envelope = maximum_forecast_envelope(settings)
@@ -142,6 +149,8 @@ def build_campaign_proposal(
         "model": GEMINI_MODEL,
         "model_rates": _rate_terms(model_card),
         "firecrawl_monetary_cost_microdollars": 0,
+        # Binds the token to one start: after it, the latest mandate differs.
+        "previous_mandate_id": previous_mandate_id,
     }
     approval_token = sha256_json(payload)
     expected_gross = MEASURED_GROSS_COST_PER_FORECAST_MICRODOLLARS * terms.total_forecasts
@@ -178,11 +187,16 @@ def start_campaign(
     approval_token: str,
     now: datetime,
 ) -> CampaignMandate:
-    proposal = build_campaign_proposal(settings, terms, now=now)
+    with session_factory() as session:
+        previous = latest_mandate_id(session)
+    proposal = build_campaign_proposal(
+        settings, terms, now=now, previous_mandate_id=previous
+    )
     if approval_token != proposal.approval_token:
         raise ValueError(
-            "approval token does not match these campaign terms and the current build; "
-            "run `oracle campaign report` with the same flags"
+            "approval token does not match these campaign terms, the current build, or the "
+            "latest campaign (a token starts one campaign only); run `oracle campaign report` "
+            "with the same flags for a fresh token"
         )
     blockers = ReadinessService(settings).paid_forecast_blockers()
     if blockers:
@@ -204,6 +218,8 @@ def start_campaign(
         mandates = CampaignMandateRepository(session)
         if mandates.active(at=now) is not None:
             raise ValueError("another campaign mandate is already active")
+        if latest_mandate_id(session) != previous:
+            raise ValueError("another campaign started while this one was being approved")
         ProviderRateCardRepository(session).add(model_card)
         ProviderRateCardRepository(session).add(firecrawl_card)
         mandates.save(mandate)
@@ -219,6 +235,15 @@ def start_campaign(
             expected_version=runtime.version,
         )
     return mandate
+
+
+def latest_mandate_id(session: Session) -> str | None:
+    """The most recently created mandate, whatever its state."""
+    return session.scalar(
+        select(CampaignMandateRow.id)
+        .order_by(CampaignMandateRow.created_at.desc(), CampaignMandateRow.id.desc())
+        .limit(1)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,9 +455,58 @@ def _report(
         "",
         f"Configuration pin (credentials excluded): {config_pin}",
         f"Approval token: {approval_token}",
-        "Start with the same flags: oracle campaign start --approve <token>",
+        f"Start it with: {start_command(terms, approval_token)}",
+        "The token starts this campaign once; report again for any later campaign.",
     )
     return "\n".join(lines) + "\n"
+
+
+def start_command(terms: CampaignTerms, approval_token: str) -> str:
+    """The exact CLI invocation whose flags rebuild these terms."""
+    if terms == PILOT_TERMS:
+        return f"oracle campaign start-pilot --approve {approval_token}"
+    defaults = CampaignTerms()
+    rules = terms.universe_rules
+    default_rules = defaults.universe_rules
+    flags: list[str] = []
+    for flag, value, default in (
+        ("--forecasts-per-day", terms.forecasts_per_day, defaults.forecasts_per_day),
+        ("--days", terms.days, defaults.days),
+        (
+            "--bankroll-per-strategy",
+            terms.bankroll_per_strategy_microdollars,
+            defaults.bankroll_per_strategy_microdollars,
+        ),
+        (
+            "--min-research-quality",
+            terms.min_research_quality,
+            defaults.min_research_quality,
+        ),
+        ("--min-close-hours", rules.min_close_seconds, default_rules.min_close_seconds),
+        ("--max-close-hours", rules.max_close_seconds, default_rules.max_close_seconds),
+        ("--max-events", rules.max_expanded_events, default_rules.max_expanded_events),
+    ):
+        if value != default:
+            flags.append(f"{flag} {_flag_value(flag, value)}")
+    for flag, values in (
+        ("--include-category", rules.include_categories),
+        ("--exclude-category", rules.exclude_categories),
+        ("--include-series", rules.include_series),
+        ("--exclude-series", rules.exclude_series),
+    ):
+        flags.extend(f"{flag} {shlex.quote(value)}" for value in values)
+    return " ".join(("oracle campaign start", f"--approve {approval_token}", *flags))
+
+
+def _flag_value(flag: str, value: object) -> str:
+    if flag == "--bankroll-per-strategy" and isinstance(value, int):
+        return format(Decimal(value) / 1_000_000, "f").rstrip("0").rstrip(".")
+    if flag.endswith("-close-hours") and isinstance(value, int):
+        return format(value / 3_600, ".12g")
+    if isinstance(value, ResearchQualityFloor):
+        return value.value
+    return str(value)
+
 
 
 def _filters(rules: UniverseRules) -> str:

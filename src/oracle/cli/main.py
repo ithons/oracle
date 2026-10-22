@@ -32,6 +32,7 @@ from oracle.services.campaign_mandates import (
     CampaignTerms,
     build_campaign_proposal,
     end_campaign,
+    latest_mandate_id,
     start_campaign,
 )
 from oracle.services.campaign_reporting import (
@@ -385,10 +386,17 @@ def end_pilot_command(workspace: WorkspaceOption = None) -> None:
 def _print_campaign_report(terms: CampaignTerms, workspace: Path | None) -> None:
     layout = _load_cli_layout(workspace)
     _require_current_database(layout.settings)
+    engine = create_db_engine(layout.settings.database.url)
     try:
-        proposal = build_campaign_proposal(layout.settings, terms, now=utc_now())
+        with create_session_factory(engine)() as session:
+            previous = latest_mandate_id(session)
+        proposal = build_campaign_proposal(
+            layout.settings, terms, now=utc_now(), previous_mandate_id=previous
+        )
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
+    finally:
+        engine.dispose()
     typer.echo(proposal.report)
 
 
@@ -538,6 +546,13 @@ _PNL_ROWS: tuple[tuple[str, Callable[[StrategyPnl], str]], ...] = (
     ("Provider credit", lambda item: _money(item.provider.credit_microdollars)),
     ("Provider cost net", lambda item: _money(item.provider.net_microdollars)),
     ("Provider reserved, open", lambda item: _money(item.provider.outstanding_microdollars)),
+    (
+        "Provider overrun (in gross)",
+        lambda item: (
+            f"{_money(item.provider.overrun_microdollars)} "
+            f"({item.provider.overrun_jobs} jobs)"
+        ),
+    ),
     ("All-in PnL (net cost)", lambda item: _money(item.all_in_pnl_microdollars)),
     (
         "Conservative all-in PnL",
@@ -549,18 +564,15 @@ _PNL_ROWS: tuple[tuple[str, Callable[[StrategyPnl], str]], ...] = (
         lambda item: _roi(item.conservative_all_in_pnl_microdollars, item.bankroll_microdollars),
     ),
     ("Drawdown from peak", lambda item: f"{item.drawdown_bps / 100:.2f}%"),
+    ("Peak equity", lambda item: _money(item.peak_equity_microdollars)),
     (
-        "Peak equity",
+        "Drawdown halt",
         lambda item: (
-            _money(item.equity_mark.peak_equity_microdollars)
-            if item.equity_mark is not None
-            else _money(item.bankroll_microdollars)
+            f"halted {_iso(item.risk_halt.halted_at)}" if item.risk_halt is not None else "no"
         ),
     ),
-    (
-        "Fallback-marked positions",
-        lambda item: str(item.equity_mark.fallback_marked_positions if item.equity_mark else 0),
-    ),
+    # Valued at the last executable mark, else cost, exactly as the risk engine does.
+    ("Fallback-marked positions", lambda item: str(item.fallback_marked_positions)),
     ("Open positions", lambda item: str(item.open_positions)),
     ("Settled positions", lambda item: str(item.settled_positions)),
     ("Marks complete", lambda item: "yes" if item.valuation_complete else "no"),
