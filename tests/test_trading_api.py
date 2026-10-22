@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from fastapi.testclient import TestClient
@@ -24,6 +25,7 @@ from oracle.persistence.models import (
     ForecastJobRow,
     OrderEventRow,
     OrderIntentRow,
+    PortfolioEquityMarkRow,
     ProviderBudgetFinalizationRow,
     ProviderBudgetReservationRow,
     RiskDecisionRow,
@@ -35,6 +37,7 @@ from oracle.persistence.portfolio_repositories import PortfolioRepository, Settl
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.persistence.trading_repositories import TradingLedgerRepository
 from oracle.services.campaign_decisions import _portfolio_id
+from oracle.services.campaign_reporting import mandate_for_reporting, mandate_pnl
 from oracle.trading.accounting import (
     fill_transaction,
     opening_balance_transaction,
@@ -245,6 +248,38 @@ def test_settled_lots_are_realized_and_leave_the_open_portfolio() -> None:
     assert performance["campaign_active"] is True
     assert status["campaign_active"] is True
     assert status["feed_stale"] is False
+
+
+def test_drawdown_follows_the_equity_high_water_mark() -> None:
+    factory = _factory()
+    _seed_trading_reads(factory)
+    with factory.begin() as session:
+        session.add(
+            PortfolioEquityMarkRow(
+                id="equity-mark-1",
+                portfolio_id=campaign_portfolio_id("mandate-1", _BLIND),
+                sequence=1,
+                marked_at=_NOW,
+                equity_microdollars=959_500_000,
+                peak_equity_microdollars=1_010_000_000,
+                drawdown_bps=500,
+                fallback_marked_positions=1,
+            )
+        )
+    with _client(factory) as client:
+        blind = client.get("/api/v1/trading/performance").json()["strategies"][0]
+        status = client.get("/api/v1/trading/status").json()
+    with factory() as session:
+        summary = mandate_for_reporting(session, now=_NOW)
+        assert summary is not None
+        settled_only = replace(mandate_pnl(session, summary)[0], open_positions=0)
+
+    assert blind["drawdown_bps"] == 500
+    assert blind["peak_equity"] == "1010.000000"
+    assert blind["fallback_marked_positions"] == 1
+    assert status["drawdown_bps"] == "500"
+    # With every lot settled, ledger equity is measured against the recorded peak.
+    assert settled_only.drawdown_bps == 9_631_450 * 10_000 // 1_010_000_000
 
 
 def test_campaign_portfolio_id_matches_the_decision_ledger() -> None:

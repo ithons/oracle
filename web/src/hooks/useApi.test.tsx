@@ -58,4 +58,18 @@ it("refreshes only while the payload is live and keeps it on screen meanwhile", 
   expect(loader).toHaveBeenCalledTimes(3);
 });
 
+it("keeps polling a live payload through a failed refresh", async () => {
+  let calls = 0;
+  const loader = vi.fn(async () => {
+    calls += 1;
+    if (calls === 2) throw new Error("supervisor restarting");
+    return { live: calls < 4, calls };
+  });
+  const { result } = renderHook(() =>
+    useLiveApi(loader, "campaign-recovery", (data) => data.live, 20),
+  );
+
+  await waitFor(() => expect(result.current).toEqual({ status: "ready", data: { live: false, calls: 4 } }));
+});
+
 afterEach(() => vi.restoreAllMocks());

@@ -18,6 +18,7 @@ from oracle.forecasting.roster import parse_agent_roster
 from oracle.market.kalshi_client import KalshiClient
 from oracle.persistence.campaign_repositories import (
     CampaignMandateRepository,
+    CampaignProviderBudgetRepository,
     ProviderBudgetEnvelope,
 )
 from oracle.persistence.models import (
@@ -165,16 +166,20 @@ class CampaignSupervisor:
         if self._valuation_service is not None:
             await self._step("valuation", self._valuation_service.poll)
         await self._step("reconcile", lambda: self._reconcile_all(now))
-        mandate = self._authorized_mandate(now)
-        if mandate is not None:
-            await self._step("expire", lambda: self._expire_stale_jobs(mandate, now))
-            await self._step("dispatch", lambda: self._dispatch(mandate))
-            if not self._stop.is_set():
-                await self._step("scan", lambda: self._scan(mandate, now))
-            await self._step("dispatch", lambda: self._dispatch(mandate))
+        authorized: list[CampaignMandate] = []
+        await self._step("authority", lambda: self._load_authority(now, authorized))
+        if authorized:
+            await self._advance_campaign(authorized[0], now)
         await self._step("outcome_sync", lambda: self._schedule_outcome_sync(now))
         self._record_tick(now)
         return self._step_failures
+
+    async def _advance_campaign(self, mandate: CampaignMandate, now: datetime) -> None:
+        await self._step("expire", lambda: self._expire_stale_jobs(mandate, now))
+        await self._step("dispatch", lambda: self._dispatch(mandate))
+        if not self._stop.is_set():
+            await self._step("scan", lambda: self._scan(mandate, now))
+        await self._step("dispatch", lambda: self._dispatch(mandate))
 
     async def _step(self, name: str, work: Callable[[], Awaitable[object]]) -> None:
         if self._stop.is_set():
@@ -199,6 +204,11 @@ class CampaignSupervisor:
     async def _scan(self, mandate: CampaignMandate, now: datetime) -> None:
         await self._universe_engine.scan(mandate, now=now, is_cancelled=self._stop.is_set)
 
+    async def _load_authority(self, now: datetime, into: list[CampaignMandate]) -> None:
+        mandate = self._authorized_mandate(now)
+        if mandate is not None:
+            into.append(mandate)
+
     def _authorized_mandate(self, now: datetime) -> CampaignMandate | None:
         """The mandate allowed to start new paid work and trades at ``now``."""
         with self._session_factory() as session:
@@ -211,6 +221,47 @@ class CampaignSupervisor:
         for job in self._terminal_jobs():
             await self._reconcile_job(job, now)
         self._settle_orphaned_jobs(now)
+        self._finalize_unpriced_jobs(now)
+
+    def _finalize_unpriced_jobs(self, now: datetime) -> None:
+        """Price or release every ended job whose reservation is still open.
+
+        Status changes and reservation releases commit separately, so a crash or a
+        failed release between them must not leave a reservation outstanding forever.
+        """
+        with self._session_factory() as session:
+            budgets = CampaignProviderBudgetRepository(session)
+            operations = OperationRepository(session)
+            pending = tuple(
+                (job.id, operation)
+                for job in session.scalars(
+                    select(ForecastJobRow).where(
+                        ForecastJobRow.status.in_(("cancelled", "failed", "completed"))
+                    )
+                )
+                if budgets.finalization(job.provider_reservation_id) is None
+                for operation in (
+                    operations.get_by_idempotency_key(job_idempotency_key(job.id)),
+                )
+            )
+        for job_id, operation in pending:
+            try:
+                if operation is None:
+                    self._usage_finalizer.release(job_id=job_id, now=now)
+                elif operation.status.is_terminal:
+                    self._usage_finalizer.finalize(
+                        job_id=job_id, run_id=operation.run_id, now=now
+                    )
+            except Exception as exc:
+                logger.exception("campaign job %s reservation is still open", job_id)
+                self._alert(
+                    code="campaign_reservation_open",
+                    severity=AlertSeverity.WARNING,
+                    detail=f"job {job_id}: {type(exc).__name__}: {exc}",
+                    related_type="forecast_job",
+                    related_id=job_id,
+                    dedupe_key=now.date().isoformat(),
+                )
 
     def _terminal_jobs(self) -> tuple[_TerminalJob, ...]:
         with self._session_factory() as session:

@@ -10,6 +10,10 @@ interface KeyedLoadable<T> {
   readonly value: Loadable<T>;
 }
 
+interface LiveLoadable<T> extends KeyedLoadable<T> {
+  readonly live: boolean;
+}
+
 interface RevalidationKey {
   readonly key: string;
   readonly revalidate: () => void;
@@ -69,27 +73,33 @@ export function useLiveApi<T>(
   intervalMs: number = LIVE_REFRESH_MS,
 ): Loadable<T> {
   const [generation, setGeneration] = useState(0);
-  const [state, setState] = useState<KeyedLoadable<T>>({ key, value: { status: "loading" } });
+  const [state, setState] = useState<LiveLoadable<T>>({
+    key,
+    value: { status: "loading" },
+    live: false,
+  });
 
   useEffect(() => {
     const controller = new AbortController();
     void loader(controller.signal)
-      .then((data) => setState({ key, value: { status: "ready", data } }))
+      .then((data) => setState({ key, value: { status: "ready", data }, live: isLive(data) }))
       .catch((error: unknown) => {
         if (error instanceof DOMException && error.name === "AbortError") return;
-        setState({
+        // A failed refresh of a live campaign keeps polling so the page recovers.
+        setState((current) => ({
           key,
           value: {
             status: "error",
             error: error instanceof Error ? error : new Error("Unknown local service error."),
           },
-        });
+          live: current.key === key && current.live,
+        }));
       });
     return () => controller.abort();
   }, [key, generation]);
 
   const value: Loadable<T> = state.key === key ? state.value : { status: "loading" };
-  const live = value.status === "ready" && isLive(value.data);
+  const live = state.key === key && state.live;
   useEffect(() => {
     if (!live) return undefined;
     const timer = window.setInterval(() => setGeneration((current) => current + 1), intervalMs);

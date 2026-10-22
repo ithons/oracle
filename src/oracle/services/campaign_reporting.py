@@ -162,14 +162,18 @@ class StrategyPnl:
 
     @property
     def drawdown_bps(self) -> int:
-        """Peak-to-mark drawdown as the risk engine last measured it.
+        """Drawdown from the high-water mark (the bankroll before any equity mark).
 
-        Before the first equity mark the bankroll is the peak.
+        With open positions the risk engine's latest mark is authoritative, since it
+        values thin books at their last executable mark. Once every lot has settled,
+        equity is pure ledger cash and is measured against the recorded peak directly.
         """
-        if self.equity_mark is not None:
+        if self.equity_mark is not None and self.open_positions:
             return self.equity_mark.drawdown_bps
-        loss = max(0, self.bankroll_microdollars - self.equity_microdollars)
-        return loss * 10_000 // self.bankroll_microdollars
+        recorded = self.equity_mark.peak_equity_microdollars if self.equity_mark else 0
+        peak = max(self.bankroll_microdollars, recorded, self.equity_microdollars)
+        loss = max(0, peak - self.equity_microdollars)
+        return min(10_000, loss * 10_000 // peak)
 
     @property
     def terminal(self) -> bool:

@@ -555,6 +555,36 @@ async def test_ending_a_campaign_cancels_scheduled_work_and_releases_it() -> Non
     assert _released(factory, job_ids[0])
 
 
+async def test_open_reservations_of_ended_jobs_are_swept_every_tick() -> None:
+    factory = _factory()
+    _mandate_row, job_ids = await _campaign(factory, ("KX-A", "KX-B"))
+    tickers = _ticker_by_job(factory)
+    dispatched = next(job for job in job_ids if tickers[job] == "KX-A")
+    undispatched = next(job for job in job_ids if tickers[job] == "KX-B")
+    supervisor, _universe = _supervisor(factory)
+    supervisor.set_dispatcher(_FakeDispatcher(factory))
+    await supervisor.run_once()
+    _finish(factory, dispatched, succeeded=False)
+    # Simulate crashes between a status change and its reservation release.
+    with factory.begin() as session:
+        for job_id, status in ((dispatched, "failed"), (undispatched, "cancelled")):
+            job = session.get(ForecastJobRow, job_id)
+            assert job is not None
+            job.status = status
+
+    await supervisor.run_once()
+
+    assert _released(factory, undispatched)
+    with factory() as session:
+        job = session.get(ForecastJobRow, dispatched)
+        assert job is not None
+        finalization = CampaignProviderBudgetRepository(session).finalization(
+            job.provider_reservation_id
+        )
+    assert finalization is not None
+    assert finalization.consumed.forecast_count == 1
+
+
 async def test_outcome_sync_is_scheduled_once_per_interval() -> None:
     factory = _factory()
     clock_value = [_NOW]
