@@ -18,10 +18,13 @@ from oracle.evidence.schemas import (
     SourceFetch,
 )
 from oracle.forecasting.drafts import CritiqueDraft, ForecastDraft
-from oracle.forecasting.llm_engine import ForecastEvidenceError, StructuredLLMForecastingEngine
+from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
 from oracle.forecasting.schemas import AgentRole, AgentSpec, GenerationMode
+from oracle.llm.gemini import GeminiClientError
 from oracle.llm.prompts import PromptRegistry, PromptRenderError
+from oracle.market.quarantine import PriceLeakageError
 from oracle.market.schemas import ForecastQuestion
+from oracle.observability.provider_receipts import ProviderErrorCode
 from oracle.recommendation.schemas import MarketReveal
 
 T = TypeVar("T", bound=BaseModel)
@@ -272,7 +275,7 @@ async def test_forecasting_engine_falls_back_when_critique_call_fails() -> None:
     assert revisions[0].phase is ForecastPhase.BLIND_REVISION
 
 
-async def test_forecasting_engine_rejects_unknown_evidence_references() -> None:
+async def test_forecasting_engine_drops_unknown_evidence_references() -> None:
     engine = StructuredLLMForecastingEngine(
         client=UnknownEvidenceLLMClient(),
         prompts=PromptRegistry.from_dir(Path("prompts")),
@@ -285,17 +288,93 @@ async def test_forecasting_engine_rejects_unknown_evidence_references() -> None:
         ),
     )
 
-    with pytest.raises(ForecastEvidenceError, match="unknown evidence claims: missing_claim"):
-        await engine.blind_forecasts(
-            ForecastQuestion(
-                market_ticker="KXABC-26DEC31-T1",
-                title="Will the event happen?",
-                proposition="Will the event happen?",
-                resolution_criteria="Resolves Yes if the event happens.",
-                settlement_sources=("Official source",),
-            ),
-            _evidence_graph(),
-        )
+    (forecast,) = await engine.blind_forecasts(_question(), _evidence_graph())
+
+    assert forecast.evidence_ids == ()
+    assert forecast.evidence_source_ids == ()
+    assert "missing_claim" not in forecast.model_dump_json()
+    assert forecast.reasoning_summary.endswith(
+        "Engine removed 1 cited evidence ID(s) that are not in the evidence graph."
+    )
+
+
+async def test_critique_drops_unknown_missed_evidence_references() -> None:
+    engine = StructuredLLMForecastingEngine(
+        client=UnknownCritiqueEvidenceLLMClient(),
+        prompts=PromptRegistry.from_dir(Path("prompts")),
+        agents=(_agent(),),
+    )
+    evidence = _evidence_graph()
+    blind = await engine.blind_forecasts(_question(), evidence)
+
+    (critique,) = await engine.critiques(_question(), evidence, blind)
+    revisions = await engine.blind_revisions(_question(), evidence, blind, (critique,))
+
+    assert critique.missed_evidence_ids == ("claim_2",)
+    assert critique.issues[-1].startswith("Engine removed 1 cited evidence ID(s)")
+    assert len(revisions) == 1
+
+
+async def test_blind_forecast_retries_once_after_quarantined_text() -> None:
+    client = LeakingThenCleanLLMClient(leaks=1)
+    engine = StructuredLLMForecastingEngine(
+        client=client,
+        prompts=PromptRegistry.from_dir(Path("prompts")),
+        agents=(_agent(),),
+    )
+
+    (forecast,) = await engine.blind_forecasts(_question(), _evidence_graph())
+
+    assert forecast.reasoning_summary == "Concise summary."
+    assert [call.metadata.get("retry_reason") for call in client.calls] == [
+        None,
+        "blind_text_quarantine",
+    ]
+
+
+async def test_blind_forecast_fails_closed_when_retry_also_leaks() -> None:
+    engine = StructuredLLMForecastingEngine(
+        client=LeakingThenCleanLLMClient(leaks=2),
+        prompts=PromptRegistry.from_dir(Path("prompts")),
+        agents=(_agent(),),
+    )
+
+    with pytest.raises(PriceLeakageError):
+        await engine.blind_forecasts(_question(), _evidence_graph())
+
+
+async def test_forecast_retries_once_after_invalid_structured_response() -> None:
+    client = InvalidThenValidLLMClient()
+    engine = StructuredLLMForecastingEngine(
+        client=client,
+        prompts=PromptRegistry.from_dir(Path("prompts")),
+        agents=(_agent(),),
+    )
+
+    (forecast,) = await engine.blind_forecasts(_question(), _evidence_graph())
+
+    assert forecast.probability == 0.52
+    assert [call.metadata.get("retry_reason") for call in client.calls] == [
+        "invalid_structured_response",
+    ]
+
+
+def _agent() -> AgentSpec:
+    return AgentSpec(
+        agent_id="base_rate",
+        name="Base-rate forecaster",
+        role=AgentRole.BASE_RATE,
+    )
+
+
+def _question() -> ForecastQuestion:
+    return ForecastQuestion(
+        market_ticker="KXABC-26DEC31-T1",
+        title="Will the event happen?",
+        proposition="Will the event happen?",
+        resolution_criteria="Resolves Yes if the event happens.",
+        settlement_sources=("Official source",),
+    )
 
 
 class FakeStructuredLLMClient:
@@ -447,6 +526,97 @@ class UnknownEvidenceLLMClient(FakeStructuredLLMClient):
                     reasoning_summary="Cites a missing claim.",
                     evidence_ids=("missing_claim",),
                 ),
+            )
+        return await super().complete_schema(
+            prompt_name=prompt_name,
+            prompt_version=prompt_version,
+            messages=messages,
+            response_model=response_model,
+            metadata=metadata,
+        )
+
+
+class UnknownCritiqueEvidenceLLMClient(FakeStructuredLLMClient):
+    async def complete_schema(
+        self,
+        *,
+        prompt_name: str,
+        prompt_version: str,
+        messages: tuple[str, ...],
+        response_model: type[T],
+        metadata: Mapping[str, JsonValue],
+    ) -> T:
+        if response_model is CritiqueDraft:
+            return cast(
+                T,
+                CritiqueDraft(
+                    issues=("Potential overconfidence.",),
+                    missed_evidence_ids=("claim_2", "invented_claim"),
+                    overconfidence_risk=0.7,
+                    settlement_rule_risk=0.2,
+                    recommended_revision="Widen interval.",
+                ),
+            )
+        return await super().complete_schema(
+            prompt_name=prompt_name,
+            prompt_version=prompt_version,
+            messages=messages,
+            response_model=response_model,
+            metadata=metadata,
+        )
+
+
+class LeakingThenCleanLLMClient(FakeStructuredLLMClient):
+    def __init__(self, *, leaks: int) -> None:
+        super().__init__()
+        self._leaks = leaks
+
+    async def complete_schema(
+        self,
+        *,
+        prompt_name: str,
+        prompt_version: str,
+        messages: tuple[str, ...],
+        response_model: type[T],
+        metadata: Mapping[str, JsonValue],
+    ) -> T:
+        draft = await super().complete_schema(
+            prompt_name=prompt_name,
+            prompt_version=prompt_version,
+            messages=messages,
+            response_model=response_model,
+            metadata=metadata,
+        )
+        if response_model is ForecastDraft and self._leaks > 0:
+            self._leaks -= 1
+            return cast(
+                T,
+                cast(ForecastDraft, draft).model_copy(
+                    update={"reasoning_summary": "Sportsbook odds sit near 60%."}
+                ),
+            )
+        return draft
+
+
+class InvalidThenValidLLMClient(FakeStructuredLLMClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self._failed = False
+
+    async def complete_schema(
+        self,
+        *,
+        prompt_name: str,
+        prompt_version: str,
+        messages: tuple[str, ...],
+        response_model: type[T],
+        metadata: Mapping[str, JsonValue],
+    ) -> T:
+        if not self._failed:
+            self._failed = True
+            raise GeminiClientError(
+                "Gemini response did not match the schema",
+                provider_error_code=ProviderErrorCode.INVALID_RESPONSE,
             )
         return await super().complete_schema(
             prompt_name=prompt_name,
