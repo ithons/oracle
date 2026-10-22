@@ -82,7 +82,8 @@ KALSHI_FEE_SCHEDULE_2026_02_05 = KalshiFeeSchedule(
     effective_date=date(2026, 2, 5),
     taker_coefficient=Decimal("0.07"),
     maker_coefficient=Decimal("0.0175"),
-    trade_fee_quantum=Decimal("0.0001"),
+    # docs.kalshi.com/getting_started/fee_rounding: the model fee is rounded up to $0.000001.
+    trade_fee_quantum=Decimal("0.000001"),
     direct_balance_quantum=Decimal("0.0001"),
     non_direct_balance_quantum=Decimal("0.01"),
 )
