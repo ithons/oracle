@@ -460,3 +460,42 @@ def _with_unverified_claims(graph: EvidenceGraph, *, count: int) -> EvidenceGrap
         for claim in graph.claims[:count]
     )
     return graph.model_copy(update={"claims": (*graph.claims, *unverified)})
+
+
+@pytest.mark.parametrize(
+    ("hosts", "expected_publishers"),
+    [
+        (("www.cnn.com", "edition.cnn.com", "cnn.com"), 1),
+        (("news.bbc.co.uk", "www.bbc.co.uk"), 1),
+        (("appropriations.house.gov", "congress.gov"), 2),
+        (("www.bbc.co.uk", "www.abc.net.au"), 2),
+    ],
+)
+def test_publisher_diversity_counts_registrable_domains(
+    tmp_path: Path,
+    hosts: tuple[str, ...],
+    expected_publishers: int,
+) -> None:
+    plan = _plan(task_count=len(hosts))
+    documents = tuple(
+        SourceDocument(
+            uri=f"https://{host}/report-{index}",
+            publisher=host,
+            content=f"Official report {index} records the current event state.",
+            published_at=datetime(2026, 7, 30, tzinfo=UTC),
+            metadata={"task_id": task.task_id},
+        )
+        for index, (host, task) in enumerate(zip(hosts, plan.tasks, strict=True))
+    )
+    graph = DeterministicEvidenceExtractor().extract(
+        plan=plan,
+        documents=SourceCache(BlobStore(tmp_path)).put_many(documents),
+        coverage=_complete_coverage(plan),
+    )
+
+    report = evaluate_research_quality(plan=plan, evidence=graph)
+
+    assert report.metrics.independent_publisher_count == expected_publishers
+    assert (
+        ResearchQualityIssueCode.INSUFFICIENT_PUBLISHER_DIVERSITY in _issue_codes(report)
+    ) is (expected_publishers < 2)

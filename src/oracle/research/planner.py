@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from oracle.core.hashing import sha256_text
 from oracle.market.schemas import ForecastQuestion
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
@@ -161,12 +163,19 @@ def expand_tool_domains_for_text(
     return (*base, *tuple(sorted(inferred - set(base))))
 
 
+def _keyword_pattern(keywords: tuple[str, ...]) -> re.Pattern[str]:
+    alternatives = "|".join(re.escape(keyword) for keyword in keywords)
+    # Whole words only, so "rain" never matches "Ukraine"; plurals still count.
+    return re.compile(rf"\b(?:{alternatives})(?:e?s)?\b")
+
+
+_DOMAIN_PATTERNS = {
+    domain: _keyword_pattern(keywords) for domain, keywords in DOMAIN_KEYWORDS.items()
+}
+
+
 def _domains_for_text(text: str) -> set[str]:
-    inferred: set[str] = set()
-    for domain, keywords in DOMAIN_KEYWORDS.items():
-        if any(keyword in text for keyword in keywords):
-            inferred.add(domain)
-    return inferred
+    return {domain for domain, pattern in _DOMAIN_PATTERNS.items() if pattern.search(text)}
 
 
 def _task_question(text: str, question: ForecastQuestion) -> str:

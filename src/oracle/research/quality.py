@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import unicodedata
 from collections.abc import Iterable
 from datetime import datetime
@@ -356,15 +357,44 @@ def _fetch_is_truncated(fetch: SourceFetch) -> bool:
     )
 
 
+# Second-level labels that registries sell under country codes (bbc.co.uk,
+# abc.net.au). Without a bundled public-suffix list this keeps the common cases
+# from collapsing every publisher in a country into one identity.
+_COUNTRY_SECOND_LEVEL_LABELS = frozenset(
+    {"ac", "co", "com", "edu", "gov", "govt", "ltd", "net", "nic", "org", "plc", "sch"}
+)
+
+
+def registrable_domain(host: str) -> str | None:
+    """Map a hostname to the domain one publisher controls (edition.cnn.com -> cnn.com)."""
+    normalized = host.casefold().rstrip(".")
+    try:
+        ipaddress.ip_address(normalized)
+    except ValueError:
+        pass
+    else:
+        return normalized
+    labels = [label for label in normalized.split(".") if label]
+    if not labels:
+        return None
+    if len(labels) <= 2:
+        return ".".join(labels)
+    if len(labels[-1]) == 2 and labels[-2] in _COUNTRY_SECOND_LEVEL_LABELS:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
 def _publisher_identity(source: Source) -> str | None:
     if source.publisher:
         normalized = unicodedata.normalize("NFKC", source.publisher).casefold()
         collapsed = " ".join(normalized.split())
+        if collapsed and " " not in collapsed and "." in collapsed:
+            return registrable_domain(collapsed)
         return collapsed or None
     host = urlparse(source.uri).hostname
     if host is None:
         return None
-    return host.casefold().removeprefix("www.").rstrip(".") or None
+    return registrable_domain(host)
 
 
 def _issue(
