@@ -2312,6 +2312,13 @@ def migrate_schema(connection: Connection) -> None:
         )
 
 
+def has_pending_migrations(connection: Connection) -> bool:
+    if _SCHEMA_MIGRATIONS.name not in inspect(connection).get_table_names():
+        return True
+    applied = set(connection.execute(select(_SCHEMA_MIGRATIONS.c.version)).scalars())
+    return any(migration.version not in applied for migration in MIGRATIONS)
+
+
 def current_schema_version(connection: Connection) -> int:
     if _SCHEMA_MIGRATIONS.name not in inspect(connection).get_table_names():
         return 0

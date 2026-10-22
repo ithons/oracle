@@ -2599,6 +2599,8 @@ def _online_sqlite_backup(source: Path, destination: Path) -> None:
         ):
             source_connection.execute("PRAGMA query_only=ON")
             source_connection.backup(destination_connection)
+            # The bundle must be one self-contained file even when the live store uses WAL.
+            destination_connection.execute("PRAGMA journal_mode=DELETE")
             destination_connection.execute("PRAGMA foreign_keys=ON")
             destination_connection.commit()
     except sqlite3.Error as exc:
