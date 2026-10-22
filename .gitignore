@@ -22,3 +22,5 @@ AGENTS.md
 
 # Local Claude Code worktrees
 .claude/worktrees/
+.claude/STATE.md
+.claude/.state-fingerprint
