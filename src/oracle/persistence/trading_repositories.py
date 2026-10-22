@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from sqlalchemy import func, insert, select, update
 from sqlalchemy.orm import Session
 
+from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.persistence.models import (
     LedgerPostingRow,
@@ -14,6 +16,7 @@ from oracle.persistence.models import (
 )
 from oracle.trading.schemas import (
     AccountEnvironment,
+    AlertSeverity,
     ForecastMode,
     LedgerAccount,
     LedgerTransaction,
@@ -237,6 +240,48 @@ class TradingRuntimeRepository:
             raise RuntimeError("trading runtime state disappeared after risk halt")
         self._session.refresh(row)
         return _runtime_state(row)
+
+
+def record_trading_alert(
+    session: Session,
+    *,
+    code: str,
+    severity: AlertSeverity,
+    detail: str,
+    related_type: str | None,
+    related_id: str | None,
+    dedupe_key: str,
+    now: datetime,
+) -> bool:
+    """Append one alert per (code, subject, dedupe key); alerts are immutable history."""
+    digest = sha256_json(
+        {
+            "code": code,
+            "related_type": related_type,
+            "related_id": related_id,
+            "dedupe": dedupe_key,
+        }
+    )
+    alert_id = f"alert_{digest[:32]}"
+    if session.get(TradingAlertRow, alert_id) is not None:
+        return False
+    session.add(
+        TradingAlertRow(
+            id=alert_id,
+            code=code,
+            severity=severity.value,
+            status="open",
+            created_at=now,
+            detail=detail,
+            related_type=related_type,
+            related_id=related_id,
+            acknowledged_at=None,
+            resolved_at=None,
+            version=1,
+        )
+    )
+    session.flush()
+    return True
 
 
 def _runtime_state(row: TradingRuntimeStateRow) -> TradingRuntimeState:

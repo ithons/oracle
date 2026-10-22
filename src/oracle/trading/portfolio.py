@@ -10,6 +10,11 @@ from oracle.trading.paper import exact_orderbook
 from oracle.trading.schemas import OutcomeSide, Position, Valuation
 
 
+def campaign_portfolio_id(mandate_id: str, strategy: str) -> str:
+    """Ledger portfolio of one mandate strategy; must match campaign decisions."""
+    return f"portfolio_{mandate_id}_{strategy}"
+
+
 def executable_exit_valuation(
     position: Position,
     *,
@@ -29,7 +34,16 @@ def executable_exit_valuation(
         if remaining == 0:
             break
     snapshot_hash = sha256_json(orderbook_payload)
-    valuation_id = f"valuation_{sha256_json({'position': position.id, 'book': snapshot_hash})[:32]}"
+    # Time is part of the identity: an unchanged book on the next poll is a new
+    # observation, not a conflicting rewrite of the previous one.
+    valuation_id = "valuation_" + sha256_json(
+        {
+            "position": position.id,
+            "position_version": position.version,
+            "book": snapshot_hash,
+            "valued_at": valued_at.isoformat(),
+        }
+    )[:32]
     if remaining:
         return Valuation(
             id=valuation_id,

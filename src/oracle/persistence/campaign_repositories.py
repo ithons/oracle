@@ -52,6 +52,14 @@ class ProviderBudgetEnvelope:
 
 
 @dataclass(frozen=True, slots=True)
+class ProviderBudgetFinalization:
+    reservation_id: str
+    finalized_at: datetime
+    consumed: ProviderBudgetEnvelope
+    credit_microdollars: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderBudgetAuthority:
     reservation_id: str
     mandate_id: str
@@ -182,7 +190,9 @@ class CampaignProviderBudgetRepository:
         *,
         consumed: ProviderBudgetEnvelope,
         now: datetime,
-    ) -> None:
+        credit_microdollars: int | None = None,
+    ) -> ProviderBudgetFinalization:
+        """Record consumption once; a retry with the same usage returns the stored row."""
         _require_aware(now)
         reservation = self._session.get(
             ProviderBudgetReservationRow,
@@ -199,29 +209,57 @@ class CampaignProviderBudgetRepository:
             )
         ):
             raise ValueError("provider budget consumption exceeds its reservation")
+        if credit_microdollars is not None and not (
+            0 <= credit_microdollars <= consumed.cost_microdollars
+        ):
+            raise ValueError("provider credit must lie between zero and the gross cost")
+        existing = self.finalization(authority.reservation_id)
+        if existing is not None:
+            # The finalization time is not part of the identity: a supervisor retry
+            # after a later failure must not wedge on its own earlier record.
+            if existing.consumed != consumed:
+                raise ValueError(
+                    "provider budget reservation already has a different finalization"
+                )
+            return existing
         payload: dict[str, JsonValue] = {
             "reservation_id": authority.reservation_id,
             "finalized_at": now.isoformat(),
             "consumed": list(consumed.as_tuple()),
         }
-        digest = sha256_json(payload)
-        existing = self._session.get(
-            ProviderBudgetFinalizationRow,
-            authority.reservation_id,
-        )
-        if existing is not None:
-            if existing.finalization_hash != digest:
-                raise ValueError("provider budget reservation already has a different finalization")
-            return
+        if credit_microdollars is not None:
+            payload["credit_microdollars"] = credit_microdollars
         self._session.add(
             ProviderBudgetFinalizationRow(
                 reservation_id=authority.reservation_id,
                 finalized_at=now,
                 **_envelope_values(consumed),
-                finalization_hash=digest,
+                finalization_hash=sha256_json(payload),
+                credit_microdollars=credit_microdollars,
             )
         )
         self._session.flush()
+        return ProviderBudgetFinalization(
+            reservation_id=authority.reservation_id,
+            finalized_at=now,
+            consumed=consumed,
+            credit_microdollars=credit_microdollars,
+        )
+
+    def finalization(self, reservation_id: str) -> ProviderBudgetFinalization | None:
+        row = self._session.get(ProviderBudgetFinalizationRow, reservation_id)
+        if row is None:
+            return None
+        return ProviderBudgetFinalization(
+            reservation_id=row.reservation_id,
+            finalized_at=row.finalized_at,
+            consumed=ProviderBudgetEnvelope(
+                *(int(getattr(row, field)) for field in _ENVELOPE_FIELDS)
+            ),
+            credit_microdollars=(
+                None if row.credit_microdollars is None else int(row.credit_microdollars)
+            ),
+        )
 
     def authority(self, reservation_id: str) -> ProviderBudgetAuthority:
         row = self._session.get(ProviderBudgetReservationRow, reservation_id)

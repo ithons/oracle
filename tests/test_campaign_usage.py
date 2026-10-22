@@ -9,9 +9,14 @@ from oracle.config import GEMINI_MODEL
 from oracle.core.hashing import sha256_json
 from oracle.persistence.campaign_repositories import (
     CampaignMandateRepository,
+    CampaignProviderBudgetRepository,
     ProviderBudgetEnvelope,
 )
-from oracle.persistence.models import ProviderAttemptReceiptRow, ProviderAttemptRow
+from oracle.persistence.models import (
+    ForecastJobRow,
+    ProviderAttemptReceiptRow,
+    ProviderAttemptRow,
+)
 from oracle.persistence.rate_cards import ProviderRateCardRepository
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.providers.rate_cards import (
@@ -196,6 +201,52 @@ async def test_finalizer_prices_a_run_against_the_bound_cards() -> None:
     )
 
     assert cost == CampaignRunCost(0, 0, 0, 0)
+    retried = CampaignUsageFinalizer(factory).finalize(
+        job_id=scan.scheduled_job_ids[0],
+        run_id="run-without-provider-attempts",
+        now=_CAPTURED + timedelta(hours=3),
+    )
+    assert retried == cost
+
+
+async def test_budget_finalization_is_idempotent_and_keeps_the_credit() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    mandate = _mandate("credited", "f" * 64)
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    scan = await UniverseEngine(
+        session_factory=factory,
+        market_client=FakeUniverseClient(
+            (_market("KX-CREDIT", category="Economics", volume=200),)
+        ),
+        per_forecast_budget=ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100, 20, 500),
+    ).scan(mandate, now=_CAPTURED + timedelta(minutes=1))
+    consumed = ProviderBudgetEnvelope(1, 3, 3, 1, 1, 3, 90, 10, 400)
+    with factory.begin() as session:
+        job = session.get(ForecastJobRow, scan.scheduled_job_ids[0])
+        assert job is not None
+        repository = CampaignProviderBudgetRepository(session)
+        authority = repository.authority(job.provider_reservation_id)
+        first = repository.finalize(
+            authority, consumed=consumed, now=_CAPTURED, credit_microdollars=200
+        )
+        again = repository.finalize(
+            authority, consumed=consumed, now=_CAPTURED + timedelta(days=1)
+        )
+        with pytest.raises(ValueError, match="different finalization"):
+            repository.finalize(
+                authority,
+                consumed=ProviderBudgetEnvelope(1, 4, 4, 1, 1, 3, 90, 10, 400),
+                now=_CAPTURED,
+            )
+
+    assert again == first
+    assert first.credit_microdollars == 200
+    assert CampaignUsageFinalizer(factory).finalize(
+        job_id=scan.scheduled_job_ids[0], run_id="any", now=_CAPTURED
+    ) == CampaignRunCost(400, 200, 200, 0)
 
 
 def _mandate(mandate_id: str, rate_card_hash: str) -> CampaignMandate:

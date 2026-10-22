@@ -12,6 +12,7 @@ from oracle.persistence.campaign_repositories import (
     CampaignMandateRepository,
     CampaignProviderBudgetRepository,
     ProviderBudgetEnvelope,
+    ProviderBudgetFinalization,
 )
 from oracle.persistence.models import (
     ForecastJobRow,
@@ -57,12 +58,16 @@ class CampaignUsageFinalizer:
     def finalize(
         self, *, job_id: str, run_id: str | None, now: datetime
     ) -> CampaignRunCost:
+        """Price a terminal job once; later calls return the persisted result."""
         with self._session_factory.begin() as session:
             job = session.get(ForecastJobRow, job_id)
             if job is None:
                 raise ValueError(f"unknown forecast job {job_id!r}")
             repository = CampaignProviderBudgetRepository(session)
             authority = repository.authority(job.provider_reservation_id)
+            existing = repository.finalization(authority.reservation_id)
+            if existing is not None:
+                return _stored_cost(existing)
             if run_id is None:
                 consumed = _failed_before_run_usage()
                 cost = CampaignRunCost(0, 0, 0, 0)
@@ -71,7 +76,12 @@ class CampaignUsageFinalizer:
                 consumed, cost = _consumed_usage(
                     session, run_id=run_id, reserved=authority.envelope, cards=cards
                 )
-            repository.finalize(authority, consumed=consumed, now=now)
+            repository.finalize(
+                authority,
+                consumed=consumed,
+                now=now,
+                credit_microdollars=cost.credit_microdollars,
+            )
         if cost.estimated_attempts:
             logger.warning(
                 "campaign job %s charged %d provider attempts at their reserved maximum",
@@ -79,6 +89,34 @@ class CampaignUsageFinalizer:
                 cost.estimated_attempts,
             )
         return cost
+
+    def release(self, *, job_id: str, now: datetime) -> None:
+        """Return an undispatched job's whole reservation, including its forecast slot."""
+        with self._session_factory.begin() as session:
+            job = session.get(ForecastJobRow, job_id)
+            if job is None:
+                raise ValueError(f"unknown forecast job {job_id!r}")
+            repository = CampaignProviderBudgetRepository(session)
+            authority = repository.authority(job.provider_reservation_id)
+            if repository.finalization(authority.reservation_id) is not None:
+                return
+            repository.finalize(
+                authority,
+                consumed=ProviderBudgetEnvelope(0, 0, 0, 0, 0, 0, 0, 0, 0),
+                now=now,
+                credit_microdollars=0,
+            )
+
+
+def _stored_cost(finalization: ProviderBudgetFinalization) -> CampaignRunCost:
+    gross = finalization.consumed.cost_microdollars
+    credit = finalization.credit_microdollars or 0
+    return CampaignRunCost(
+        gross_microdollars=gross,
+        credit_microdollars=credit,
+        net_microdollars=gross - credit,
+        estimated_attempts=0,
+    )
 
 
 def _mandate_rate_cards(session: Session, mandate_id: str) -> _MandateRateCards:

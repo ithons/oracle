@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from oracle.core.hashing import sha256_json
 from oracle.persistence.models import (
     FillRow,
+    ForecastJobRow,
     LedgerTransactionRow,
     OrderIntentRow,
     PositionRow,
@@ -62,6 +63,12 @@ class PortfolioRepository:
                 LedgerTransactionRow.portfolio_id == portfolio_id
             )
         )
+        research_quality = self._session.scalar(
+            select(ForecastJobRow.research_quality).where(
+                ForecastJobRow.mandate_id == mandate_id,
+                ForecastJobRow.contract_version_id == contract_version_id,
+            )
+        )
         position_digest = sha256_json(
             {
                 "portfolio": portfolio_id,
@@ -81,6 +88,7 @@ class PortfolioRepository:
             "cost_microdollars": int(cost),
             "fees_microdollars": int(fees),
             "as_of_ledger_sequence": int(ledger_sequence or 0),
+            "research_quality": research_quality,
         }
         if existing is None:
             existing = PositionRow(id=position_id, version=1, **values)
