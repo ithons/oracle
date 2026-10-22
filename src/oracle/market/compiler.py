@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from oracle.market.quarantine import assert_price_blind
 from oracle.market.schemas import ForecastQuestion, KalshiMarket
 
@@ -7,9 +9,9 @@ from oracle.market.schemas import ForecastQuestion, KalshiMarket
 class MarketCompiler:
     def compile_question(self, market: KalshiMarket) -> ForecastQuestion:
         resolution_parts = [
-            part
+            stripped
             for part in (market.rules_primary, market.rules_secondary)
-            if part is not None and part.strip()
+            if part is not None and (stripped := strip_rules_boilerplate(part))
         ]
         resolution = "\n\n".join(resolution_parts) if resolution_parts else market.title
         domain_tags = tuple(sorted(_domain_tags(market.category)))
@@ -33,6 +35,21 @@ class MarketCompiler:
         )
         assert_price_blind(question)
         return question
+
+
+# Kalshi's trademark disclaimer names Kalshi beside settlement payouts such as
+# "resolve to $0.50", which the blind detector reads as a quote. The span after
+# "connected with" excludes digits, periods, newlines and pipes, so this can
+# never remove a number or reach past the one sentence.
+_TRADEMARK_DISCLAIMER = re.compile(
+    r"Kalshi is not affiliated, associated, authorized, endorsed by, or in any way "
+    r"officially connected with [^.\n|0-9]{1,120}\."
+)
+
+
+def strip_rules_boilerplate(rules: str) -> str:
+    """Remove the trademark disclaimer from a market's own rules text."""
+    return _TRADEMARK_DISCLAIMER.sub("", rules).strip()
 
 
 def _proposition(market: KalshiMarket) -> str:

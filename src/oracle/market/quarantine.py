@@ -49,24 +49,13 @@ _MARKET_SIGNAL = (
     r"contract[ _-]*(?:probability|price|chance))"
 )
 _SPECIFIC_SERIALIZED_PRICE_FIELD = (
-    r"(?:yes|no)[ _-]*(?:bid|ask|price)|last[_-]?price|market[_-]?price|"
+    r"(?:yes|no)[ _-]*(?:bid|ask|price)|last[_-]*price|market[_-]*price|"
     r"implied[ _-]*probability|open[ _-]*interest|order[ _-]*book"
 )
-# In prose, "last price" and "market price" usually quote the underlying asset
-# ("last price: $67,000"); only contract-scale values count as leakage there.
-_PROSE_PRICE_FIELD = r"(?:last|market)\s+price"
+_PROSE_PRICE_FIELD = r"(?:last|market)[_-]*\s[ _-]*price"
 _CONTRACT_SCALE_VALUE = (
     r"(?:\$\s*)?(?:0?\.\d{1,4}\b|1\.0{1,4}\b)|"
     r"\d{1,3}(?:\.\d+)?\s*(?:%|¢|cents?\b|percent\b)"
-)
-# Standard Kalshi rules boilerplate: settlement payouts and the trademark
-# disclaimer name dollar amounts and Kalshi without quoting any market price.
-_NON_QUOTE_CLAUSES = (
-    re.compile(r"\bKalshi is not affiliated[^.]*\.?", re.IGNORECASE),
-    re.compile(
-        r"\bresolve[sd]?\s+(?:to|at)\s+(?:\$\s*)?\d+(?:\.\d+)?\b",
-        re.IGNORECASE,
-    ),
 )
 _GENERIC_SERIALIZED_PRICE_FIELD = (
     r"(?:bid|ask|price|odds|probability|volume|liquidity|depth|spread|trade)"
@@ -93,6 +82,17 @@ _SEMANTIC_PRICE_PATTERNS = (
 )
 
 
+# Prose "last price" / "market price" with any number, as the serialized field
+# pattern matched before the underlying-asset carve-out.
+_PROSE_PRICE_QUOTE = re.compile(
+    rf"\b{_PROSE_PRICE_FIELD}\b(?:\\*[\"']?)?\s*[:=]\s*(?:\\*[\"']?)?"
+    r"[+-]?(?P<dollar>\$\s*)?(?P<number>\d[\d,.]*)",
+    re.IGNORECASE,
+)
+_MARKET_SIGNAL_NEARBY = re.compile(rf"\b{_MARKET_SIGNAL}\b", re.IGNORECASE)
+_THOUSANDS_FORMATTED = re.compile(r"[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?")
+
+
 def normalize_key(key: object) -> str:
     return "".join(char for char in str(key).lower() if char.isalnum())
 
@@ -117,9 +117,37 @@ def find_price_leaks(value: object, path: str = "$") -> tuple[str, ...]:
 
 def contains_semantic_price_signal(value: str) -> bool:
     compact = " ".join(value.split())
-    for clause in _NON_QUOTE_CLAUSES:
-        compact = clause.sub(" ", compact)
-    return any(pattern.search(compact) is not None for pattern in _SEMANTIC_PRICE_PATTERNS)
+    if any(pattern.search(compact) is not None for pattern in _SEMANTIC_PRICE_PATTERNS):
+        return True
+    return any(
+        _could_be_contract_quote(match["dollar"], match["number"])
+        or _MARKET_SIGNAL_NEARBY.search(
+            compact,
+            max(match.start() - 80, 0),
+            match.end() + 80,
+        )
+        is not None
+        for match in _PROSE_PRICE_QUOTE.finditer(compact)
+    )
+
+
+def _could_be_contract_quote(dollar: str | None, number: str) -> bool:
+    """Contracts trade between 0 and 100 cents, or $0 and $1.00.
+
+    A prose quote outside that range ("last price: $67,000") names the underlying
+    asset, so it is the only kind exempt from the serialized-field rule.
+    """
+    digits = number.rstrip(".,")
+    if _THOUSANDS_FORMATTED.fullmatch(digits):
+        return False
+    if "," in digits:
+        return True
+    try:
+        amount = float(digits)
+    except ValueError:
+        return True
+    limit = 1.0 if dollar else 100.0
+    return amount <= limit
 
 
 def _is_price_key(key: object) -> bool:

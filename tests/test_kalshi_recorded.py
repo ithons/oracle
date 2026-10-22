@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import DatabaseError
 
 from oracle.core.types import ForecastPhase, JsonValue
-from oracle.market.compiler import MarketCompiler
+from oracle.market.compiler import MarketCompiler, strip_rules_boilerplate
 from oracle.market.kalshi_client import (
     KalshiClient,
     enrich_market_payload,
@@ -133,12 +133,39 @@ def test_compiled_recorded_question_is_blind_and_names_the_leg() -> None:
 
     assert question.proposition == "Cleveland wins"
     assert leg.proposition == "Who wins Cleveland vs Philadelphia?: Philadelphia"
-    assert "Kalshi is not affiliated" in question.resolution_criteria
+    assert "Kalshi is not affiliated" not in question.resolution_criteria
+    assert "remain open and resolve based on the official final result" in (
+        question.resolution_criteria
+    )
 
 
 @pytest.mark.parametrize("text", _LIVE_SETTLEMENT_RULES)
-def test_live_settlement_boilerplate_is_not_price_leakage(text: str) -> None:
-    assert not contains_semantic_price_signal(text)
+def test_live_settlement_rules_compile_without_the_disclaimer(text: str) -> None:
+    parsed = parse_kalshi_market(cast(dict[str, Any], recorded_market("market_nba_game.json")))
+    with_rules = parsed.model_copy(update={"rules_secondary": text})
+
+    question = MarketCompiler().compile_question(with_rules)
+
+    assert contains_semantic_price_signal(text)
+    assert "resolve to $0.50" in question.resolution_criteria
+    assert "Kalshi is not affiliated" not in question.resolution_criteria
+    assert not contains_semantic_price_signal(question.resolution_criteria)
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        "Kalshi is not affiliated with 62% of traders.",
+        "Kalshi is not affiliated, associated, authorized, endorsed by, or in any way "
+        "officially connected with the NFL\n| Yes | 62¢ |",
+        "Kalshi is not affiliated, associated, authorized, endorsed by, or in any way "
+        "officially connected with the 62¢ Yes side.",
+        "Kalshi is not affiliated, associated, authorized, endorsed by, or in any way "
+        "officially connected with the NFL, Kalshi traders give 62% chance.",
+    ),
+)
+def test_rules_boilerplate_strip_never_removes_a_quote(text: str) -> None:
+    assert strip_rules_boilerplate(text) == text
 
 
 @pytest.mark.parametrize(
@@ -162,6 +189,28 @@ def test_underlying_asset_prices_are_not_price_leakage(text: str) -> None:
         '{"last_price": 63}',
         "lastPrice=0.63",
         "Kalshi traders have it at 63% and it will resolve to $1.00 on a win.",
+        # Rules boilerplate never exempts a quote outside the compiler.
+        "Kalshi is not affiliated with the NFL\n\nWill Chiefs win?\n| Yes | 62¢ |\n| No | 39¢ |",
+        "Kalshi is not affiliated with the NFL, Kalshi traders give 62% chance",
+        "Kalshi is not affiliated\n62% chance per prediction market traders",
+        "Kalshi is not affiliated with the NFL. Kalshi traders give 62% chance",
+        "The market resolves to 62% Yes price",
+        "Kalshi yes contract resolves at 62 cents",
+        _LIVE_SETTLEMENT_RULES[0],
+        # Prose fields with a bare contract-scale integer, as main caught them.
+        "Last price: 62",
+        "last price: 62",
+        "Market price = 45",
+        "Kalshi last price: 62",
+        "Kalshi YES contract last price: 62",
+        "last price: 62.5",
+        "last price: 100",
+        "market price: $1.00",
+        "Last price: .62",
+        "last price: 0,62",
+        # Out-of-range values still leak beside a market signal.
+        "Kalshi last price: 150",
+        "Kalshi last price: $67,000",
     ),
 )
 def test_contract_price_leakage_is_still_caught(text: str) -> None:
