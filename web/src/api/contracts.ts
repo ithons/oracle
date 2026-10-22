@@ -103,6 +103,29 @@ export interface UniverseDecisionResponse {
   readonly contract_hash: string;
 }
 
+export interface UniverseSampleResponse {
+  readonly ticker: string;
+  readonly event_ticker: string | null;
+  readonly category: string | null;
+  readonly included: boolean;
+  readonly scheduled: boolean;
+  readonly reason_code: string;
+  readonly reason_detail: string | null;
+  readonly score: string | null;
+  readonly horizon_time: string | null;
+}
+
+export interface UniverseFunnelResponse {
+  readonly observed: number;
+  readonly eligible: number;
+  readonly scheduled: number;
+  readonly already_scheduled: number;
+  readonly budget_exhausted: boolean;
+  readonly market_reasons: Readonly<Record<string, number>>;
+  readonly event_counts: Readonly<Record<string, number>>;
+  readonly sample: readonly UniverseSampleResponse[];
+}
+
 export interface UniverseResponse {
   readonly scan_id: string | null;
   readonly status: string | null;
@@ -112,6 +135,7 @@ export interface UniverseResponse {
   readonly included_count: number;
   readonly excluded_count: number;
   readonly decisions: readonly UniverseDecisionResponse[];
+  readonly funnel: UniverseFunnelResponse | null;
 }
 
 export interface PositionResponse {

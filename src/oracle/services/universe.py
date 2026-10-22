@@ -19,7 +19,7 @@ from oracle.market.kalshi_client import (
     enrich_market_payload,
     parse_kalshi_market,
 )
-from oracle.market.schemas import MarketStatus
+from oracle.market.schemas import KalshiMarket, MarketStatus
 from oracle.persistence.campaign_repositories import (
     CampaignBudgetExceededError,
     CampaignProviderBudgetRepository,
@@ -32,6 +32,7 @@ from oracle.persistence.universe_repositories import (
 from oracle.trading.schemas import CampaignMandate, UniverseRules
 from oracle.trading.universe import (
     RankedCandidate,
+    UniverseAssessment,
     UniverseReason,
     assess_market,
     build_contract_version,
@@ -104,6 +105,21 @@ class EventHorizonCache:
         return True, entry[1]
 
 
+# The scan row keeps a bounded sample, never per-market rows: a full scan assesses thousands.
+FUNNEL_SAMPLE_PER_REASON = 5
+FUNNEL_SAMPLE_LIMIT = 40
+FUNNEL_ELIGIBLE_SAMPLE = 25
+
+
+@dataclass(frozen=True, slots=True)
+class FunnelOutcome:
+    """What scheduling did with the ranked candidates of one scan."""
+
+    scheduled: tuple[RankedCandidate, ...] = ()
+    already_scheduled: int = 0
+    budget_exhausted: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class UniverseFunnel:
     event_counts: dict[str, int]
@@ -111,16 +127,54 @@ class UniverseFunnel:
     candidates: tuple[RankedCandidate, ...]
     index_pages: int
     expansion_requests: int
+    excluded_sample: tuple[dict[str, JsonValue], ...] = ()
 
-    def as_json(self, *, selected: tuple[RankedCandidate, ...] = ()) -> dict[str, JsonValue]:
+    def as_json(self, outcome: FunnelOutcome | None = None) -> dict[str, JsonValue]:
+        outcome = outcome or FunnelOutcome()
+        scheduled = {candidate.market.ticker for candidate in outcome.scheduled}
+        eligible_sample = [
+            _sample_entry(candidate, scheduled=candidate.market.ticker in scheduled)
+            for candidate in self.candidates[:FUNNEL_ELIGIBLE_SAMPLE]
+        ]
+        eligible_sample.extend(
+            _sample_entry(candidate, scheduled=True)
+            for candidate in outcome.scheduled
+            if candidate not in self.candidates[:FUNNEL_ELIGIBLE_SAMPLE]
+        )
         return {
             "events": cast(JsonValue, dict(sorted(self.event_counts.items()))),
             "markets": cast(JsonValue, dict(sorted(self.market_counts.items()))),
+            "observed": sum(self.market_counts.values()),
             "eligible": len(self.candidates),
-            "selected": [candidate.market.ticker for candidate in selected],
+            "selected": [candidate.market.ticker for candidate in outcome.scheduled],
+            "already_scheduled": outcome.already_scheduled,
+            "budget_exhausted": outcome.budget_exhausted,
             "index_pages": self.index_pages,
             "expansion_requests": self.expansion_requests,
+            "sample": cast(JsonValue, [*eligible_sample, *self.excluded_sample]),
         }
+
+
+def _sample_entry(candidate: RankedCandidate, *, scheduled: bool) -> dict[str, JsonValue]:
+    return {
+        **_market_entry(candidate.market, candidate.assessment),
+        "scheduled": scheduled,
+    }
+
+
+def _market_entry(market: KalshiMarket, assessment: UniverseAssessment) -> dict[str, JsonValue]:
+    horizon = horizon_time(market)
+    return {
+        "ticker": market.ticker,
+        "event_ticker": market.event_ticker,
+        "category": market.category,
+        "included": assessment.included,
+        "reason_code": assessment.reason.value,
+        "reason_detail": assessment.detail,
+        "score_bps": assessment.score_bps,
+        "horizon_time": horizon.isoformat() if horizon is not None else None,
+        "scheduled": False,
+    }
 
 
 @dataclass(slots=True)
@@ -128,8 +182,17 @@ class _FunnelBuilder:
     events: Counter[str] = field(default_factory=Counter)
     markets: Counter[str] = field(default_factory=Counter)
     candidates: list[RankedCandidate] = field(default_factory=list)
+    excluded_sample: list[dict[str, JsonValue]] = field(default_factory=list)
     index_events: int = 0
     expansion_requests: int = 0
+
+    def sample_exclusion(self, market: KalshiMarket, assessment: UniverseAssessment) -> None:
+        reason = assessment.reason.value
+        if (
+            len(self.excluded_sample) < FUNNEL_SAMPLE_LIMIT
+            and self.markets[reason] <= FUNNEL_SAMPLE_PER_REASON
+        ):
+            self.excluded_sample.append(_market_entry(market, assessment))
 
 
 async def collect_universe(
@@ -168,6 +231,7 @@ async def collect_universe(
         candidates=tuple(ranked),
         index_pages=max(1, -(-builder.index_events // MAX_EVENT_PAGE)),
         expansion_requests=builder.expansion_requests,
+        excluded_sample=tuple(builder.excluded_sample),
     )
 
 
@@ -286,6 +350,8 @@ async def _assess_event(
         if assessment.included:
             contract = build_contract_version(market, observed_at=now)
             builder.candidates.append(RankedCandidate(market, contract, assessment))
+        else:
+            builder.sample_exclusion(market, assessment)
     ticker = _text(event.get("event_ticker"))
     if ticker is not None:
         cache.record(ticker, earliest, now=now)
@@ -475,12 +541,17 @@ class UniverseEngine:
                 now=now,
                 selected=selected,
             )
+            outcome = FunnelOutcome(
+                scheduled=selected[: len(scheduled)],
+                already_scheduled=len(funnel.candidates) - len(fresh),
+                budget_exhausted=len(scheduled) < len(selected),
+            )
             repository.finish_scan(
                 scan_id,
                 completed_at=now,
                 page_count=funnel.index_pages,
                 status="cancelled" if cancelled else "completed",
-                funnel=funnel.as_json(selected=selected),
+                funnel=funnel.as_json(outcome),
             )
         return scheduled
 

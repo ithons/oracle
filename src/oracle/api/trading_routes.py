@@ -30,7 +30,9 @@ from oracle.api.trading_schemas import (
     TradingStatusPayload,
     TradingSystemPayload,
     UniverseDecisionPayload,
+    UniverseFunnelPayload,
     UniversePayload,
+    UniverseSamplePayload,
 )
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
@@ -188,8 +190,11 @@ def create_trading_router(
 
 
 def universe_payload(session: Session, *, limit: int) -> UniversePayload:
+    # A scan in flight has no funnel yet; show the latest finished one while it runs.
     scan = session.execute(
-        select(UniverseScanRow).order_by(UniverseScanRow.started_at.desc()).limit(1)
+        select(UniverseScanRow)
+        .order_by((UniverseScanRow.status == "running").asc(), UniverseScanRow.started_at.desc())
+        .limit(1)
     ).scalar_one_or_none()
     if scan is None:
         return UniversePayload(
@@ -222,14 +227,18 @@ def universe_payload(session: Session, *, limit: int) -> UniversePayload:
         .select_from(UniverseDecisionRow)
         .where(UniverseDecisionRow.scan_id == scan.id, UniverseDecisionRow.included.is_(False))
     )
+    funnel = _universe_funnel(scan.funnel)
     return UniversePayload(
         scan_id=scan.id,
         status=scan.status,
         started_at=scan.started_at,
         completed_at=scan.completed_at,
         page_count=scan.page_count,
-        included_count=int(included_count or 0),
-        excluded_count=int(excluded_count or 0),
+        included_count=funnel.eligible if funnel is not None else int(included_count or 0),
+        excluded_count=(
+            funnel.observed - funnel.eligible if funnel is not None else int(excluded_count or 0)
+        ),
+        funnel=funnel,
         decisions=tuple(
             UniverseDecisionPayload(
                 id=decision.id,
@@ -247,6 +256,58 @@ def universe_payload(session: Session, *, limit: int) -> UniversePayload:
             for decision, contract in rows
         ),
     )
+
+
+def _universe_funnel(raw: dict[str, object] | None) -> UniverseFunnelPayload | None:
+    if raw is None:
+        return None
+    markets = _count_map(raw.get("markets"))
+    selected = raw.get("selected")
+    sample = raw.get("sample")
+    return UniverseFunnelPayload(
+        observed=_count(raw.get("observed"), default=sum(markets.values())),
+        eligible=_count(raw.get("eligible")),
+        scheduled=len(selected) if isinstance(selected, list) else 0,
+        already_scheduled=_count(raw.get("already_scheduled")),
+        budget_exhausted=raw.get("budget_exhausted") is True,
+        market_reasons=markets,
+        event_counts=_count_map(raw.get("events")),
+        sample=tuple(
+            UniverseSamplePayload(
+                ticker=str(entry["ticker"]),
+                event_ticker=_optional_text(entry.get("event_ticker")),
+                category=_optional_text(entry.get("category")),
+                included=entry.get("included") is True,
+                scheduled=entry.get("scheduled") is True,
+                reason_code=str(entry.get("reason_code")),
+                reason_detail=_optional_text(entry.get("reason_detail")),
+                score=_basis_points_to_percent(
+                    score if isinstance(score := entry.get("score_bps"), int) else None
+                ),
+                horizon_time=_optional_text(entry.get("horizon_time")),
+            )
+            for entry in (sample if isinstance(sample, list) else [])
+            if isinstance(entry, dict) and isinstance(entry.get("ticker"), str)
+        ),
+    )
+
+
+def _count_map(value: object) -> dict[str, int]:
+    if not isinstance(value, dict):
+        return {}
+    return {str(key): count for key, count in value.items() if _is_count(count)}
+
+
+def _count(value: object, *, default: int = 0) -> int:
+    return value if isinstance(value, int) and _is_count(value) else default
+
+
+def _is_count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _optional_text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 def portfolio_payload(

@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
+from oracle.api.trading_routes import universe_payload
 from oracle.core.types import JsonValue
 from oracle.market.kalshi_client import KalshiClient, KalshiPageLimitError, parse_kalshi_market
 from oracle.persistence.campaign_repositories import (
@@ -29,8 +30,11 @@ from oracle.persistence.models import (
 from oracle.persistence.session import create_db_engine, create_schema, create_session_factory
 from oracle.services.campaign_usage import CampaignUsageFinalizer
 from oracle.services.universe import (
+    FUNNEL_SAMPLE_LIMIT,
+    FUNNEL_SAMPLE_PER_REASON,
     EventHorizonCache,
     UniverseEngine,
+    _FunnelBuilder,
     collect_universe,
     next_scan_time,
 )
@@ -47,6 +51,7 @@ from oracle.trading.schemas import (
 )
 from oracle.trading.universe import (
     RankedCandidate,
+    UniverseAssessment,
     UniverseReason,
     assess_market,
     build_contract_version,
@@ -230,6 +235,58 @@ async def test_universe_engine_persists_funnel_and_schedules_diverse_candidates(
         assert session.scalar(select(func.count()).select_from(UniverseObservationRow)) == 2
         assert session.scalar(select(func.count()).select_from(UniverseDecisionRow)) == 2
         assert session.scalar(select(func.count()).select_from(ForecastJobRow)) == 2
+
+
+async def test_markets_payload_shows_a_truthful_funnel_after_the_daily_cap() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    mandate = _mandate(max_daily_forecasts=1, max_forecasts=10)
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    client = FakeUniverseClient(
+        (
+            _market("KX-ECON", category="Economics", volume=200),
+            _market("KX-WEATHER", category="Weather", volume=100),
+            _market("KX-MVE", category="Economics", volume=500, mve=True),
+        )
+    )
+    service = UniverseEngine(
+        session_factory=factory, market_client=client, per_forecast_budget=_FORECAST_BUDGET
+    )
+
+    await service.scan(mandate, now=_NOW)
+    capped = await service.scan(mandate, now=_NOW + timedelta(minutes=15))
+
+    assert capped.scheduled_job_ids == ()
+    with factory() as session:
+        payload = universe_payload(session, limit=50)
+        assert session.scalar(select(func.count()).select_from(UniverseObservationRow)) == 1
+    funnel = payload.funnel
+    assert funnel is not None
+    assert payload.scan_id == capped.scan_id
+    assert (payload.included_count, payload.excluded_count) == (2, 1)
+    assert (funnel.observed, funnel.eligible, funnel.scheduled) == (3, 2, 0)
+    assert funnel.already_scheduled == 1
+    assert funnel.budget_exhausted
+    assert funnel.market_reasons == {"included": 2, "multivariate": 1}
+    by_ticker = {entry.ticker: entry for entry in funnel.sample}
+    assert by_ticker["KX-MVE"].reason_code == "multivariate"
+    assert not by_ticker["KX-MVE"].included
+    assert by_ticker["KX-WEATHER"].included
+    assert not by_ticker["KX-WEATHER"].scheduled
+
+
+def test_funnel_sample_is_bounded_per_reason_and_overall() -> None:
+    builder = _FunnelBuilder()
+    market = parse_kalshi_market(_enriched_recorded_market())
+    for reason in (UniverseReason.MULTIVARIATE, UniverseReason.PROVISIONAL):
+        assessment = UniverseAssessment(False, reason, "excluded", None)
+        for _ in range(FUNNEL_SAMPLE_LIMIT):
+            builder.markets[reason.value] += 1
+            builder.sample_exclusion(market, assessment)
+
+    assert len(builder.excluded_sample) == 2 * FUNNEL_SAMPLE_PER_REASON
 
 
 async def test_universe_engine_does_not_schedule_after_cancellation() -> None:
