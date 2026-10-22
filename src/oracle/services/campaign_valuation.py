@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from datetime import datetime
+from decimal import Decimal
 from typing import Protocol
 
 from sqlalchemy import select
@@ -10,16 +11,23 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
+from oracle.persistence.campaign_repositories import CampaignMandateRepository
 from oracle.persistence.models import ContractVersionRow, PositionRow, ValuationRow
 from oracle.persistence.portfolio_repositories import PortfolioRepository
 from oracle.persistence.trading_repositories import record_trading_alert
+from oracle.services.campaign_decisions import (
+    FeeMetadataClient,
+    _risk_state,
+    resolve_fee_policy,
+)
+from oracle.trading.fees import UnsupportedFeePolicyError
 from oracle.trading.portfolio import executable_exit_valuation
 from oracle.trading.schemas import AlertSeverity, OutcomeSide, Position, StrategyId, Valuation
 
 logger = logging.getLogger(__name__)
 
 
-class ValuationMarketClient(Protocol):
+class ValuationMarketClient(FeeMetadataClient, Protocol):
     async def get_orderbook_payload(
         self, ticker: str, *, depth: int | None = None
     ) -> dict[str, JsonValue]:
@@ -43,7 +51,7 @@ class CampaignValuationService:
         with self._session_factory() as session:
             positions = tuple(
                 session.execute(
-                    select(PositionRow, ContractVersionRow.ticker)
+                    select(PositionRow, ContractVersionRow.ticker, ContractVersionRow.event_ticker)
                     .join(
                         ContractVersionRow,
                         ContractVersionRow.id == PositionRow.contract_version_id,
@@ -52,9 +60,15 @@ class CampaignValuationService:
                 ).all()
             )
         books: dict[str, dict[str, JsonValue]] = {}
+        multipliers: dict[str, Decimal | None] = {}
         recorded = 0
-        for row, ticker in positions:
+        for row, ticker, event_ticker in positions:
             try:
+                if event_ticker not in multipliers:
+                    multipliers[event_ticker] = await self._exit_fee_multiplier(event_ticker)
+                fee_multiplier = multipliers[event_ticker]
+                if fee_multiplier is None:
+                    continue
                 book = books.get(ticker)
                 if book is None:
                     book = await self._market_client.get_orderbook_payload(ticker, depth=None)
@@ -63,11 +77,16 @@ class CampaignValuationService:
                     _position(row),
                     orderbook_payload=book,
                     valued_at=self._clock(),
+                    fee_multiplier=fee_multiplier,
                 )
                 recorded += self._save_if_changed(valuation)
             except Exception as exc:
                 logger.exception("valuation poll failed for %s", ticker)
-                self._alert(row.id, f"{ticker}: {type(exc).__name__}: {exc}")
+                detail = f"{ticker}: {type(exc).__name__}: {exc}"
+                self._alert("valuation_poll_failed", "position", row.id, detail)
+        self._mark_equity(
+            {(row.mandate_id, row.strategy, row.portfolio_id) for row, _, _ in positions}
+        )
         return recorded
 
     def _save_if_changed(self, valuation: Valuation) -> bool:
@@ -83,22 +102,53 @@ class CampaignValuationService:
             PortfolioRepository(session).save_valuation(valuation)
         return True
 
-    def _alert(self, position_id: str, detail: str) -> None:
+    def _mark_equity(self, portfolios: set[tuple[str, str, str]]) -> None:
+        """Track the drawdown high-water mark between decisions, not only at them."""
+        for mandate_id, strategy, portfolio_id in sorted(portfolios):
+            try:
+                with self._session_factory.begin() as session:
+                    mandate = CampaignMandateRepository(session).get(mandate_id)
+                    if mandate is None:
+                        raise ValueError(f"position mandate {mandate_id!r} is missing")
+                    # The risk state is the single definition of marked equity, and
+                    # building it appends the equity mark.
+                    _risk_state(
+                        session,
+                        mandate,
+                        StrategyId(strategy),
+                        portfolio_id,
+                        now=self._clock(),
+                    )
+            except Exception as exc:
+                logger.exception("equity mark failed for %s", portfolio_id)
+                self._alert(
+                    "equity_mark_failed", "portfolio", portfolio_id, f"{type(exc).__name__}: {exc}"
+                )
+
+    async def _exit_fee_multiplier(self, event_ticker: str) -> Decimal | None:
+        try:
+            return (await resolve_fee_policy(self._market_client, event_ticker)).taker_multiplier
+        except UnsupportedFeePolicyError as exc:
+            # Risk falls back to the last executable mark for positions it cannot value.
+            logger.warning("Positions on %s cannot be marked: %s", event_ticker, exc)
+            return None
+
+    def _alert(self, code: str, subject_type: str, subject_id: str, detail: str) -> None:
         now = self._clock()
         try:
             with self._session_factory.begin() as session:
                 record_trading_alert(
                     session,
-                    code="valuation_poll_failed",
+                    code=code,
                     severity=AlertSeverity.WARNING,
                     detail=detail,
-                    related_type="position",
-                    related_id=position_id,
+                    related_type=subject_type,
+                    related_id=subject_id,
                     dedupe_key=now.date().isoformat(),
                     now=now,
                 )
         except Exception:
-            logger.exception("could not record valuation alert for %s", position_id)
+            logger.exception("could not record valuation alert for %s", subject_id)
 
 
 def _same_mark(latest: ValuationRow, valuation: Valuation) -> bool:

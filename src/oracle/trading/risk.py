@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 
 from oracle.core.hashing import sha256_json
+from oracle.trading.fees import taker_order_cost_microdollars
 from oracle.trading.schemas import (
+    AllocationLine,
     AllocationPlan,
     RiskCaps,
     RiskDecision,
@@ -21,6 +25,31 @@ class RiskLineContext:
     event_id: str
     category: str
     active_order: bool = False
+    ladder: tuple[tuple[int, int], ...] = ()
+    """Executable (offer price_units, quantity_units) levels, best first, for exact pricing."""
+    fee_multiplier: Decimal = Decimal(1)
+
+    def order_cost(self, quantity_units: int) -> int | None:
+        """Principal plus net fees of crossing the ladder for `quantity_units` as one order."""
+        fills = take_ladder(self.ladder, quantity_units)
+        if fills is None:
+            return None
+        return taker_order_cost_microdollars(fills, fee_multiplier=self.fee_multiplier)
+
+
+def take_ladder(
+    ladder: tuple[tuple[int, int], ...],
+    quantity_units: int,
+) -> tuple[tuple[int, int], ...] | None:
+    remaining = quantity_units
+    fills: list[tuple[int, int]] = []
+    for price_units, available in ladder:
+        if remaining == 0:
+            break
+        taken = min(remaining, available)
+        fills.append((price_units, taken))
+        remaining -= taken
+    return tuple(fills) if remaining == 0 and fills else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +65,8 @@ class PortfolioRiskState:
     category_exposure_microdollars: dict[str, int]
     risk_halted: bool = False
     emergency_stopped: bool = False
+    fallback_marked_positions: int = 0
+    """Open positions valued at a fallback mark because no executable exit price exists."""
 
     @property
     def drawdown_bps(self) -> int:
@@ -71,13 +102,6 @@ def evaluate_risk(
                     detail=f"signal {line.signal_id} has no risk context",
                 )
             )
-        if line.worst_case_loss_microdollars % line.quantity_units:
-            violations.append(
-                RiskViolation(
-                    code="indivisible_reservation",
-                    detail=f"signal {line.signal_id} reservation is not quantity-exact",
-                )
-            )
     if violations:
         return _decision(plan, state, decided_at, 0, 0, violations)
 
@@ -107,7 +131,6 @@ def evaluate_risk(
                 )
             )
             continue
-        unit_capital = line.worst_case_loss_microdollars // line.quantity_units
         market_remaining = max(
             0,
             market_cap
@@ -126,15 +149,24 @@ def evaluate_risk(
             - state.category_exposure_microdollars.get(context.category, 0)
             - category_added.get(context.category, 0),
         )
-        quantity = min(
-            line.quantity_units,
-            cash // unit_capital,
-            total_remaining // unit_capital,
-            market_remaining // unit_capital,
-            event_remaining // unit_capital,
-            category_remaining // unit_capital,
+        budget = min(
+            cash, total_remaining, market_remaining, event_remaining, category_remaining
         )
-        capital = quantity * unit_capital
+        cost = _line_cost(line, context)
+        quantity = _largest_affordable_quantity(line.quantity_units, budget, cost)
+        capital = cost(quantity) if quantity else 0
+        if quantity and capital >= quantity * _conservative_payout_per_unit(line):
+            violations.append(
+                RiskViolation(
+                    code="fees_exceed_edge",
+                    observed_microdollars=capital,
+                    detail=(
+                        f"signal {line.signal_id} costs more than its conservative payout "
+                        "once order-level fee rounding is included"
+                    ),
+                )
+            )
+            continue
         approved_quantity += quantity
         approved_reservation += capital
         cash -= capital
@@ -165,6 +197,51 @@ def evaluate_risk(
         approved_reservation,
         violations,
     )
+
+
+def _line_cost(line: AllocationLine, context: RiskLineContext) -> Callable[[int], int]:
+    if context.ladder:
+        def exact(quantity: int) -> int:
+            cost = context.order_cost(quantity)
+            if cost is None:
+                raise RuntimeError("risk clipping exceeded the executable ladder")
+            return cost
+
+        return exact
+    # Without a ladder, the worst per-unit capital bounds every unit of the line.
+    unit_capital = -(-line.worst_case_loss_microdollars // line.quantity_units)
+    return lambda quantity: quantity * unit_capital
+
+
+def _largest_affordable_quantity(
+    requested: int,
+    budget: int,
+    cost: Callable[[int], int],
+) -> int:
+    """Binary search for the largest quantity whose exact cost fits the budget.
+
+    Order-level cent rounding makes cost slightly non-linear, so every answer is re-checked.
+    """
+    if budget <= 0:
+        return 0
+    if cost(requested) <= budget:
+        return requested
+    low, high = 0, requested
+    while low < high:
+        middle = (low + high + 1) // 2
+        if cost(middle) <= budget:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def _conservative_payout_per_unit(line: AllocationLine) -> int:
+    # Every block of a signal shares one conservative probability, so the line's conservative
+    # profit plus its capital is exactly quantity * conservative_probability_bps.
+    return (
+        line.conservative_profit_microdollars + line.worst_case_loss_microdollars
+    ) // line.quantity_units
 
 
 def _decision(

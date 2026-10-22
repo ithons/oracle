@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Sequence
+from decimal import ROUND_HALF_EVEN, Decimal
 
 from oracle.evaluation.trading_schemas import BootstrapInterval, ResolvedEventGroup
 
@@ -9,7 +10,9 @@ from oracle.evaluation.trading_schemas import BootstrapInterval, ResolvedEventGr
 def roi_bps(profit_microdollars: int, starting_bankroll_microdollars: int) -> int:
     if starting_bankroll_microdollars <= 0:
         raise ValueError("starting bankroll must be positive")
-    return profit_microdollars * 10_000 // starting_bankroll_microdollars
+    # Floor division skewed every negative sample down by up to 1 bps.
+    ratio = Decimal(profit_microdollars * 10_000) / Decimal(starting_bankroll_microdollars)
+    return int(ratio.quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
 
 
 def event_clustered_roi_interval(

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+import logging
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from datetime import datetime
 from decimal import Decimal
 from typing import Protocol
 
@@ -9,13 +11,17 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.core.hashing import sha256_json
+from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
+from oracle.market.kalshi_client import KalshiClientError
 from oracle.persistence.decision_repositories import TradingDecisionRepository
 from oracle.persistence.models import (
     AllocationPlanRow,
     AlphaSignalRow,
     ContractVersionRow,
+    OrderEventRow,
     OrderIntentRow,
+    PortfolioEquityMarkRow,
     PositionRow,
     ValuationRow,
 )
@@ -23,9 +29,15 @@ from oracle.persistence.trading_repositories import (
     TradingLedgerRepository,
     TradingRuntimeRepository,
 )
+from oracle.services.paper_execution import reject_interrupted_intent
 from oracle.trading.accounting import opening_balance_transaction
 from oracle.trading.allocation import AllocationCapacity, MarginalBlock, allocate_blocks
-from oracle.trading.fees import incremental_taker_fees_microdollars
+from oracle.trading.fees import (
+    FeePolicy,
+    UnsupportedFeePolicyError,
+    fee_policy_from_metadata,
+    taker_trade_fee_per_unit_microdollars,
+)
 from oracle.trading.paper import exact_orderbook
 from oracle.trading.risk import (
     PortfolioRiskState,
@@ -38,6 +50,7 @@ from oracle.trading.schemas import (
     BrokerId,
     CampaignMandate,
     LedgerAccount,
+    OrderEventKind,
     OrderIntent,
     OutcomeSide,
     RiskDecision,
@@ -47,11 +60,35 @@ from oracle.trading.schemas import (
     hash_model,
 )
 
+logger = logging.getLogger(__name__)
 
-class DecisionMarketClient(Protocol):
+
+class FeeMetadataClient(Protocol):
+    async def get_event_metadata(self, event_ticker: str) -> dict[str, JsonValue]: ...
+
+    async def get_series_metadata(self, series_ticker: str) -> dict[str, JsonValue]: ...
+
+
+class DecisionMarketClient(FeeMetadataClient, Protocol):
     async def get_orderbook_payload(
         self, ticker: str, *, depth: int | None = None
     ) -> dict[str, JsonValue]: ...
+
+
+async def resolve_fee_policy(client: FeeMetadataClient, event_ticker: str) -> FeePolicy:
+    """Current fee policy for an event's markets: event override, then series, then general."""
+    event = await client.get_event_metadata(event_ticker)
+    series_ticker = event.get("series_ticker")
+    if not isinstance(series_ticker, str) or not series_ticker:
+        return fee_policy_from_metadata(event, None)
+    try:
+        series = await client.get_series_metadata(series_ticker)
+    except KalshiClientError as exc:
+        if exc.status_code != 404:
+            raise
+        logger.warning("Kalshi series %s is missing; using the general fee schedule", series_ticker)
+        return fee_policy_from_metadata(event, None)
+    return fee_policy_from_metadata(event, series)
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,9 +105,11 @@ class CampaignDecisionService:
         *,
         session_factory: sessionmaker[Session],
         market_client: DecisionMarketClient,
+        clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._session_factory = session_factory
         self._market_client = market_client
+        self._clock = clock
 
     async def decide(
         self,
@@ -82,14 +121,26 @@ class CampaignDecisionService:
             signal = _load_signal(session, signal_id)
             if signal.mandate_id != mandate.id:
                 raise ValueError("signal belongs to a different campaign mandate")
-            if _signal_already_ordered(session, signal.id):
+            ordered = _signal_intent_ids(session, signal.id)
+            if ordered:
+                # A dispatch that died after reserving leaves its intent at CREATED; the
+                # supervisor re-decides the job after a restart, which is where it is released.
+                for intent_id in ordered:
+                    reject_interrupted_intent(
+                        session,
+                        order_intent_id=intent_id,
+                        portfolio_id=_portfolio_id(mandate.id, signal.strategy),
+                        now=self._clock(),
+                    )
                 return None
             contract = session.get(ContractVersionRow, signal.contract_version_id)
             if contract is None:
                 raise ValueError("signal contract version is missing")
             portfolio_id = _portfolio_id(mandate.id, signal.strategy)
             _ensure_opening_balance(session, mandate, portfolio_id)
-            state = _risk_state(session, mandate, signal.strategy, portfolio_id)
+            state = _risk_state(
+                session, mandate, signal.strategy, portfolio_id, now=self._clock()
+            )
             context = RiskLineContext(
                 signal_id=signal.id,
                 ticker=contract.ticker,
@@ -100,7 +151,14 @@ class CampaignDecisionService:
                 ),
             )
         orderbook = await self._market_client.get_orderbook_payload(contract.ticker, depth=None)
-        blocks = _blocks(signal, context, orderbook)
+        fee_multiplier = await self._taker_fee_multiplier(contract.event_ticker)
+        ladder = _ladder(signal, orderbook) if fee_multiplier is not None else ()
+        context = replace(
+            context,
+            ladder=ladder,
+            fee_multiplier=Decimal(1) if fee_multiplier is None else fee_multiplier,
+        )
+        blocks = _blocks(signal, context)
         capacity = _capacity(mandate, state, context)
         plan = allocate_blocks(
             mandate_id=mandate.id,
@@ -134,6 +192,14 @@ class CampaignDecisionService:
                         related_id=risk.id,
                     )
         return CampaignDecision(plan, risk, intent, portfolio_id)
+
+    async def _taker_fee_multiplier(self, event_ticker: str) -> Decimal | None:
+        try:
+            policy = await resolve_fee_policy(self._market_client, event_ticker)
+            return policy.taker_multiplier
+        except UnsupportedFeePolicyError as exc:
+            logger.warning("Campaign signal on %s is not tradeable: %s", event_ticker, exc)
+            return None
 
 
 def _load_signal(session: Session, signal_id: str) -> AlphaSignal:
@@ -169,6 +235,8 @@ def _risk_state(
     mandate: CampaignMandate,
     strategy: StrategyId,
     portfolio_id: str,
+    *,
+    now: datetime,
 ) -> PortfolioRiskState:
     projection = TradingLedgerRepository(session).rebuild(portfolio_id)
     runtime = TradingRuntimeRepository(session).get_or_create()
@@ -186,33 +254,34 @@ def _risk_state(
     event: dict[str, int] = {}
     category: dict[str, int] = {}
     marked_value = 0
+    fallbacks = 0
     for position, contract in positions:
         exposure = position.cost_microdollars + position.fees_microdollars
         market[contract.ticker] = market.get(contract.ticker, 0) + exposure
         event[contract.event_ticker] = event.get(contract.event_ticker, 0) + exposure
         category[contract.category] = category.get(contract.category, 0) + exposure
-        latest_valuation = session.execute(
-            select(ValuationRow)
-            .where(ValuationRow.position_id == position.id)
-            .order_by(ValuationRow.valued_at.desc(), ValuationRow.id.desc())
-            .limit(1)
-        ).scalar_one_or_none()
-        marked_value += (
-            latest_valuation.market_value_microdollars
-            if latest_valuation is not None
-            else 0
-        )
+        value, executable = _position_mark(session, position)
+        marked_value += value
+        fallbacks += 0 if executable else 1
     balances = projection.balances_microdollars
     equity = (
         balances.get(LedgerAccount.CASH, 0)
         + balances.get(LedgerAccount.RESERVED_CASH, 0)
         + marked_value
     )
+    peak = record_equity_mark(
+        session,
+        portfolio_id=portfolio_id,
+        bankroll_microdollars=mandate.bankroll_microdollars,
+        equity_microdollars=equity,
+        fallback_marked_positions=fallbacks,
+        marked_at=now,
+    ).peak_equity_microdollars
     return PortfolioRiskState(
         version=runtime.version,
         bankroll_microdollars=mandate.bankroll_microdollars,
         available_cash_microdollars=balances.get(LedgerAccount.CASH, 0),
-        peak_equity_microdollars=mandate.bankroll_microdollars,
+        peak_equity_microdollars=peak,
         equity_microdollars=equity,
         total_open_exposure_microdollars=sum(market.values()),
         market_exposure_microdollars=market,
@@ -221,7 +290,81 @@ def _risk_state(
         risk_halted=runtime.risk_halted,
         emergency_stopped=runtime.emergency_stopped
         or runtime.modes.trading_mode is not TradingMode.PAPER,
+        fallback_marked_positions=fallbacks,
     )
+
+
+def _position_mark(session: Session, position: PositionRow) -> tuple[int, bool]:
+    """Value one open position for drawdown, returning (value, executable).
+
+    The executable exit mark fails closed to 0 when the book is thin, empty, or the market has
+    closed awaiting settlement. Counting that as a total loss latched the drawdown halt with no
+    realized loss, so such positions keep their last executable mark, or their entry principal
+    before any exists, and are reported as fallback-marked.
+    """
+    latest = session.execute(
+        select(ValuationRow)
+        .where(ValuationRow.position_id == position.id)
+        .order_by(ValuationRow.valued_at.desc(), ValuationRow.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if latest is not None and latest.executable_exit_price_units is not None:
+        return latest.market_value_microdollars, True
+    last_executable = session.execute(
+        select(ValuationRow.market_value_microdollars)
+        .where(
+            ValuationRow.position_id == position.id,
+            ValuationRow.executable_exit_price_units.is_not(None),
+        )
+        .order_by(ValuationRow.valued_at.desc(), ValuationRow.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if last_executable is not None:
+        return int(last_executable), False
+    return position.cost_microdollars, False
+
+
+def record_equity_mark(
+    session: Session,
+    *,
+    portfolio_id: str,
+    bankroll_microdollars: int,
+    equity_microdollars: int,
+    fallback_marked_positions: int,
+    marked_at: datetime,
+) -> PortfolioEquityMarkRow:
+    """Append an equity observation and carry the running peak (initially the bankroll)."""
+    previous = latest_equity_mark(session, portfolio_id)
+    peak = max(
+        bankroll_microdollars,
+        previous.peak_equity_microdollars if previous is not None else 0,
+        equity_microdollars,
+    )
+    sequence = previous.sequence + 1 if previous is not None else 1
+    loss = max(0, peak - equity_microdollars)
+    row = PortfolioEquityMarkRow(
+        id=f"equity_{sha256_json({'portfolio': portfolio_id, 'sequence': sequence})[:32]}",
+        portfolio_id=portfolio_id,
+        sequence=sequence,
+        marked_at=marked_at,
+        equity_microdollars=equity_microdollars,
+        peak_equity_microdollars=peak,
+        drawdown_bps=min(10_000, loss * 10_000 // peak) if peak > 0 else 10_000,
+        fallback_marked_positions=fallback_marked_positions,
+    )
+    session.add(row)
+    session.flush()
+    return row
+
+
+def latest_equity_mark(session: Session, portfolio_id: str) -> PortfolioEquityMarkRow | None:
+    """The newest drawdown observation for a portfolio, for status reporting."""
+    return session.execute(
+        select(PortfolioEquityMarkRow)
+        .where(PortfolioEquityMarkRow.portfolio_id == portfolio_id)
+        .order_by(PortfolioEquityMarkRow.sequence.desc())
+        .limit(1)
+    ).scalar_one_or_none()
 
 
 def _capacity(
@@ -256,13 +399,24 @@ def _capacity(
     )
 
 
+def _ladder(
+    signal: AlphaSignal,
+    orderbook: dict[str, JsonValue],
+) -> tuple[tuple[int, int], ...]:
+    """Executable offers at or inside the limit, best first, exactly as the paper broker crosses."""
+    yes_bids, no_bids = exact_orderbook(orderbook)
+    opposing = no_bids if signal.side is OutcomeSide.YES else yes_bids
+    return tuple(
+        (10_000 - bid, quantity)
+        for bid, quantity in sorted(opposing, reverse=True)
+        if 10_000 - bid <= signal.limit_price_units
+    )
+
+
 def _blocks(
     signal: AlphaSignal,
     context: RiskLineContext,
-    orderbook: dict[str, JsonValue],
 ) -> tuple[MarginalBlock, ...]:
-    yes_bids, no_bids = exact_orderbook(orderbook)
-    opposing = no_bids if signal.side is OutcomeSide.YES else yes_bids
     point = (
         signal.probability_bps
         if signal.side is OutcomeSide.YES
@@ -274,15 +428,12 @@ def _blocks(
         else 10_000 - signal.interval_upper_bps
     )
     blocks: list[MarginalBlock] = []
-    for bid, quantity in sorted(opposing, reverse=True):
-        offer = 10_000 - bid
-        if offer > signal.limit_price_units:
+    for offer, quantity in context.ladder:
+        # The marginal fee excludes order-level cent rounding, which risk prices exactly on the
+        # whole ladder; amortizing it per level made dust levels raise and mis-sized partial takes.
+        fee_per_unit = taker_trade_fee_per_unit_microdollars(offer, context.fee_multiplier)
+        if conservative - offer - fee_per_unit <= 0:
             continue
-        level_fee = incremental_taker_fees_microdollars(
-            ((offer, quantity),),
-            fee_multiplier=Decimal(1),
-        )[0]
-        fee_per_unit = (level_fee + quantity - 1) // quantity
         blocks.append(
             MarginalBlock(
                 signal_id=signal.id,
@@ -331,7 +482,7 @@ def _intent(
     )
 
 
-def _signal_already_ordered(session: Session, signal_id: str) -> bool:
+def _signal_intent_ids(session: Session, signal_id: str) -> tuple[str, ...]:
     plans = session.execute(select(AllocationPlanRow)).scalars()
     plan_ids = {
         plan.id
@@ -342,12 +493,11 @@ def _signal_already_ordered(session: Session, signal_id: str) -> bool:
         )
     }
     if not plan_ids:
-        return False
-    return (
-        session.scalar(
+        return ()
+    return tuple(
+        session.execute(
             select(OrderIntentRow.id).where(OrderIntentRow.allocation_plan_id.in_(plan_ids))
-        )
-        is not None
+        ).scalars()
     )
 
 
@@ -356,16 +506,34 @@ def _lines(payload: Mapping[str, object]) -> tuple[object, ...]:
     return tuple(value) if isinstance(value, list) else ()
 
 
+_TERMINAL_EVENT_KINDS = frozenset(
+    kind.value
+    for kind in (OrderEventKind.FILLED, OrderEventKind.CANCELLED, OrderEventKind.REJECTED)
+)
+
+
 def _has_active_order(
     session: Session, mandate_id: str, strategy: StrategyId, ticker: str
 ) -> bool:
-    return (
-        session.scalar(
-            select(OrderIntentRow.id).where(
-                OrderIntentRow.mandate_id == mandate_id,
-                OrderIntentRow.strategy == strategy.value,
-                OrderIntentRow.ticker == ticker,
-            )
+    """Whether an order on this ticker is still working.
+
+    Rejected and IOC-cancelled intents are finished and must not bar re-entry; the exposure caps
+    already bound adding to a filled position.
+    """
+    intent_ids = session.execute(
+        select(OrderIntentRow.id).where(
+            OrderIntentRow.mandate_id == mandate_id,
+            OrderIntentRow.strategy == strategy.value,
+            OrderIntentRow.ticker == ticker,
         )
-        is not None
-    )
+    ).scalars()
+    for intent_id in intent_ids:
+        latest = session.execute(
+            select(OrderEventRow.kind)
+            .where(OrderEventRow.order_intent_id == intent_id)
+            .order_by(OrderEventRow.sequence.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if latest not in _TERMINAL_EVENT_KINDS:
+            return True
+    return False

@@ -11,7 +11,11 @@ from oracle.core.types import JsonValue
 from oracle.market.kalshi_client import KalshiClientError, parse_kalshi_market
 from oracle.market.orderbook import OrderbookDepth, parse_exact_orderbook
 from oracle.market.schemas import KalshiMarket, MarketStatus
-from oracle.trading.fees import incremental_taker_fees_microdollars
+from oracle.trading.fees import (
+    incremental_taker_fees_microdollars,
+    taker_order_cost_microdollars,
+)
+from oracle.trading.risk import take_ladder
 from oracle.trading.schemas import (
     BrokerId,
     Fill,
@@ -44,6 +48,10 @@ class PaperMarketClient(Protocol):
     ) -> dict[str, JsonValue]: ...
 
 
+class ExchangeStatusClient(Protocol):
+    async def get_exchange_status_payload(self) -> dict[str, JsonValue]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class PaperExecutionResult:
     intent: OrderIntent
@@ -66,6 +74,7 @@ class PaperBroker:
         clock: PaperClock,
         risk_is_approved: Callable[[], bool],
         dispatch_delay_seconds: int = 2,
+        exchange_status: ExchangeStatusClient | None = None,
     ) -> None:
         if dispatch_delay_seconds < 0:
             raise ValueError("paper dispatch delay cannot be negative")
@@ -73,6 +82,7 @@ class PaperBroker:
         self._clock = clock
         self._risk_is_approved = risk_is_approved
         self._dispatch_delay_seconds = dispatch_delay_seconds
+        self._exchange_status = exchange_status
 
     async def execute(
         self,
@@ -80,6 +90,7 @@ class PaperBroker:
         *,
         expected_contract_hash: str,
         fee_multiplier: Decimal = Decimal(1),
+        max_cost_microdollars: int | None = None,
     ) -> PaperExecutionResult:
         if intent.broker is not BrokerId.PAPER:
             raise PaperOrderRejectedError("paper broker accepts only paper order intents")
@@ -90,11 +101,24 @@ class PaperBroker:
         now = self._clock.now()
         market = await self._current_market(intent.ticker)
         _revalidate_market(market, expected_contract_hash=expected_contract_hash, now=now)
+        if self._exchange_status is not None:
+            status = await self._exchange_status.get_exchange_status_payload()
+            exchange_index = market_exchange_index(market)
+            if not exchange_trading_active(status, exchange_index):
+                raise PaperOrderRejectedError(
+                    f"Kalshi exchange index {exchange_index} is not trading"
+                )
         if not self._risk_is_approved():
             raise PaperOrderRejectedError("risk approval changed during dispatch")
         payload = await self._market_client.get_orderbook_payload(intent.ticker, depth=None)
         orderbook_hash = sha256_json(cast(JsonValue, payload))
         crossed = cross_orderbook(intent, payload)
+        if max_cost_microdollars is not None:
+            crossed = fit_order_cost(
+                crossed,
+                max_cost_microdollars=max_cost_microdollars,
+                fee_multiplier=fee_multiplier,
+            )
         fees = incremental_taker_fees_microdollars(
             tuple((price, quantity) for price, quantity in crossed),
             fee_multiplier=fee_multiplier,
@@ -194,6 +218,58 @@ def cross_orderbook(
         if remaining == 0:
             break
     return tuple(crossed)
+
+
+def market_exchange_index(market: KalshiMarket) -> int:
+    value = market.raw.get("exchange_index")
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise PaperOrderRejectedError(f"market exchange_index is malformed: {value!r}")
+    return value
+
+
+def exchange_trading_active(payload: dict[str, JsonValue], exchange_index: int) -> bool:
+    """Whether Kalshi permits trading on one shard (GET /exchange/status).
+
+    The top-level flags describe shard 0 only; they stand in for other shards only when Kalshi
+    omits the per-index breakdown.
+    """
+    statuses = payload.get("exchange_index_statuses")
+    if isinstance(statuses, list):
+        for entry in statuses:
+            if isinstance(entry, dict) and entry.get("exchange_index") == exchange_index:
+                return entry.get("exchange_active") is True and entry.get("trading_active") is True
+        return False
+    return payload.get("exchange_active") is True and payload.get("trading_active") is True
+
+
+def fit_order_cost(
+    crossed: tuple[tuple[int, int], ...],
+    *,
+    max_cost_microdollars: int,
+    fee_multiplier: Decimal,
+) -> tuple[tuple[int, int], ...]:
+    """Trim an IOC cross so principal plus fees stay within the approved reservation.
+
+    The book can move between decision and dispatch; a capped fill is what a max-cost order
+    would do, where rejecting after the simulated fill would bias the paper sample.
+    """
+    def cost(quantity: int) -> int:
+        fills = take_ladder(crossed, quantity)
+        return taker_order_cost_microdollars(fills, fee_multiplier=fee_multiplier) if fills else 0
+
+    total = sum(quantity for _, quantity in crossed)
+    if cost(total) <= max_cost_microdollars:
+        return crossed
+    low, high = 0, total
+    while low < high:
+        middle = (low + high + 1) // 2
+        if cost(middle) <= max_cost_microdollars:
+            low = middle
+        else:
+            high = middle - 1
+    return take_ladder(crossed, low) or ()
 
 
 def exact_orderbook(

@@ -20,7 +20,7 @@ from oracle.persistence.models import (
 from oracle.persistence.repositories import ConfigSnapshotRepository, OperationRepository
 from oracle.recommendation.schemas import MarketReveal
 from oracle.research.quality import ResearchQualityStatus
-from oracle.trading.fees import incremental_taker_fees_microdollars
+from oracle.trading.fees import taker_trade_fee_microdollars
 from oracle.trading.schemas import ResearchQualityFloor, StrategyId
 from oracle.trading.signals import SignalEdgePolicy, materialize_signal
 
@@ -76,12 +76,10 @@ class CampaignSignalMaterializer:
                 return ()
             yes_price, no_price = prices
             fee_multiplier = Decimal(str(reveal.fee_multiplier))
-            yes_fee = incremental_taker_fees_microdollars(
-                ((yes_price, 100),), fee_multiplier=fee_multiplier
-            )[0]
-            no_fee = incremental_taker_fees_microdollars(
-                ((no_price, 100),), fee_multiplier=fee_multiplier
-            )[0]
+            # The gate uses the per-contract model fee. A one-contract fill's cent rounding is
+            # an order-level cost that allocation and risk price exactly on the real quantity.
+            yes_fee = taker_trade_fee_microdollars(yes_price, 100, fee_multiplier)
+            no_fee = taker_trade_fee_microdollars(no_price, 100, fee_multiplier)
             quote_reference = sha256_json(reveal.model_dump(mode="json"))
             strategy_phases = (
                 (StrategyId.BLIND_AGGREGATE, ForecastPhase.BLIND_REVISION.value),

@@ -1228,6 +1228,27 @@ class ValuationRow(Base):
     source_snapshot_hash: Mapped[str] = mapped_column(String(64))
 
 
+class PortfolioEquityMarkRow(Base):
+    """Append-only equity observations; the running peak is the drawdown high-water mark."""
+
+    __tablename__ = "portfolio_equity_marks"
+    __table_args__ = (
+        CheckConstraint("peak_equity_microdollars >= equity_microdollars", name="ck_equity_peak"),
+        CheckConstraint("drawdown_bps BETWEEN 0 AND 10000", name="ck_equity_drawdown"),
+        CheckConstraint("fallback_marked_positions >= 0", name="ck_equity_fallbacks"),
+        UniqueConstraint("portfolio_id", "sequence", name="uq_equity_mark_sequence"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    portfolio_id: Mapped[str] = mapped_column(String(128), index=True)
+    sequence: Mapped[int] = mapped_column(Integer)
+    marked_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    equity_microdollars: Mapped[int] = mapped_column(BigInteger)
+    peak_equity_microdollars: Mapped[int] = mapped_column(BigInteger)
+    drawdown_bps: Mapped[int] = mapped_column(Integer)
+    fallback_marked_positions: Mapped[int] = mapped_column(Integer)
+
+
 class SettlementVersionRow(Base):
     __tablename__ = "settlement_versions"
     __table_args__ = (

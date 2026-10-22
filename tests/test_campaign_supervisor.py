@@ -26,6 +26,7 @@ from oracle.persistence.models import (
     ForecastRunRow,
     MarketRow,
     OperationKind,
+    PortfolioEquityMarkRow,
     ResearchQualityReportRow,
     TradingAlertRow,
     ValuationRow,
@@ -598,6 +599,12 @@ async def test_valuation_polls_record_time_and_skip_unchanged_marks() -> None:
             del ticker, depth
             return book
 
+        async def get_event_metadata(self, event_ticker: str) -> dict[str, JsonValue]:
+            return {"event_ticker": event_ticker, "series_ticker": ""}
+
+        async def get_series_metadata(self, series_ticker: str) -> dict[str, JsonValue]:
+            raise AssertionError(f"no series lookup expected for {series_ticker}")
+
     clock_value = [_NOW]
     service = CampaignValuationService(
         session_factory=factory, market_client=_Books(), clock=lambda: clock_value[0]
@@ -616,7 +623,11 @@ async def test_valuation_polls_record_time_and_skip_unchanged_marks() -> None:
     assert (first, unchanged, changed) == (1, 0, 1)
     with factory() as session:
         times = sorted(row.valued_at for row in session.scalars(select(ValuationRow)))
+        marks = tuple(session.scalars(select(PortfolioEquityMarkRow)))
     assert times[-1] == _NOW + timedelta(minutes=30)
+    # Every poll records the portfolio's equity so peak drawdown tracks rises.
+    assert len(marks) == 3
+    assert _alert_codes(factory) == []
 
 
 async def test_campaign_supervisor_stops_while_waiting() -> None:

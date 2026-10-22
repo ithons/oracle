@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal
@@ -17,7 +18,9 @@ from oracle.trading.accounting import (
     reservation_transaction,
 )
 from oracle.trading.paper import PaperBroker, PaperExecutionResult, order_event
-from oracle.trading.schemas import OrderEventKind, OrderIntent
+from oracle.trading.schemas import LedgerAccount, OrderEventKind, OrderIntent
+
+logger = logging.getLogger(__name__)
 
 
 class PaperExecutionService:
@@ -54,8 +57,11 @@ class PaperExecutionService:
                 intent,
                 expected_contract_hash=expected_contract_hash,
                 fee_multiplier=fee_multiplier,
+                max_cost_microdollars=reservation_microdollars,
             )
-        except Exception as exc:
+        # BaseException: a supervisor stop cancels this await, and a cancelled dispatch must
+        # not strand its reservation.
+        except BaseException as exc:
             self._persist_rejection_and_release(
                 intent,
                 portfolio_id=portfolio_id,
@@ -198,3 +204,60 @@ class PaperExecutionService:
             if release is None:
                 raise RuntimeError("positive paper reservation produced no release")
             ledger.append(release)
+
+
+def reject_interrupted_intent(
+    session: Session,
+    *,
+    order_intent_id: str,
+    portfolio_id: str,
+    now: datetime,
+) -> bool:
+    """Reject a paper intent whose dispatch died after its reservation committed.
+
+    Such an intent ends at CREATED with reserved cash and no fills. It is rejected rather than
+    re-driven because its quote is stale. Returns whether anything was recovered.
+    """
+    orders = OrderRepository(session)
+    latest = orders.latest_event(order_intent_id)
+    if latest is None or latest.kind != OrderEventKind.CREATED.value:
+        return False
+    orders.append_event(
+        order_event(
+            order_intent_id,
+            latest.sequence + 1,
+            OrderEventKind.REJECTED,
+            now,
+            detail="paper dispatch interrupted before a broker result was recorded",
+            previous_hash=latest.event_hash,
+        )
+    )
+    outstanding = int(
+        session.scalar(
+            select(func.coalesce(func.sum(LedgerPostingRow.amount_microdollars), 0)).where(
+                LedgerPostingRow.reference_type == "order_intent",
+                LedgerPostingRow.reference_id == order_intent_id,
+                LedgerPostingRow.account == LedgerAccount.RESERVED_CASH.value,
+            )
+        )
+        or 0
+    )
+    if outstanding > 0:
+        ledger = TradingLedgerRepository(session)
+        projection = ledger.rebuild(portfolio_id)
+        release = release_transaction(
+            portfolio_id=portfolio_id,
+            order_intent_id=order_intent_id,
+            amount_microdollars=outstanding,
+            sequence=projection.as_of_sequence + 1,
+            occurred_at=now,
+            previous_hash=projection.as_of_transaction_hash,
+        )
+        if release is not None:
+            ledger.append(release)
+    logger.warning(
+        "Rejected interrupted paper intent %s and released %d microdollars",
+        order_intent_id,
+        outstanding,
+    )
+    return True

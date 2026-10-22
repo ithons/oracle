@@ -1880,7 +1880,22 @@ def core_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition
         *trading_integrity_sqlite_trigger_definitions(),
         *campaign_integrity_sqlite_trigger_definitions(),
         *campaign_lifecycle_sqlite_trigger_definitions(),
+        *portfolio_equity_mark_sqlite_trigger_definitions(),
     )
+
+
+def portfolio_equity_mark_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
+    return tuple(
+        _sqlite_trigger_definition(_immutable_trigger_sql("portfolio_equity_marks", operation))
+        for operation in ("UPDATE", "DELETE")
+    )
+
+
+def _add_portfolio_equity_marks(connection: Connection) -> None:
+    Base.metadata.tables["portfolio_equity_marks"].create(connection, checkfirst=True)
+    if connection.dialect.name == "sqlite":
+        for definition in portfolio_equity_mark_sqlite_trigger_definitions():
+            _install_validated_sqlite_trigger(connection, definition)
 
 
 _IMMUTABLE_TRADING_TABLES = (
@@ -2426,6 +2441,8 @@ MIGRATIONS = (
         _relax_provider_attempt_constants,
     ),
     Migration(24, "campaign_lifecycle", _add_campaign_lifecycle),
+    # 24 is reserved for a concurrent change.
+    Migration(25, "portfolio_equity_high_water_marks", _add_portfolio_equity_marks),
 )
 
 
@@ -2492,7 +2509,10 @@ def _validate_applied_migrations(applied: dict[int, str]) -> None:
                 f"schema migration {version} is named {name!r}; expected {known[version]!r}"
             )
 
-    expected_prefix = set(range(1, max(applied, default=0) + 1))
+    # Versions absent from MIGRATIONS are numbering gaps reserved by concurrent work, not
+    # missing history; every defined version below the newest applied one must be present.
+    newest = max(applied, default=0)
+    expected_prefix = {version for version in known if version <= newest}
     missing = sorted(expected_prefix - set(applied))
     if missing:
         raise SchemaMigrationError(f"database schema history has gaps: {missing}")

@@ -21,6 +21,7 @@ from oracle.market.quarantine import (
     assert_price_blind,
     contains_semantic_price_signal,
 )
+from oracle.persistence.migrations import MIGRATIONS
 from oracle.persistence.session import create_schema
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolSpec
@@ -290,7 +291,7 @@ def test_schema_twenty_two_admits_scalar_settlements_on_an_upgraded_store() -> N
         connection.exec_driver_sql(_SCALAR_INSERT)
         rows = connection.execute(text("SELECT id, result FROM settlement_versions")).all()
         version = connection.execute(text("SELECT MAX(version) FROM schema_migrations"))
-        assert version.scalar_one() == 24
+        assert version.scalar_one() == MIGRATIONS[-1].version
     assert sorted(rows) == [("settlement-new", "scalar"), ("settlement-old", "yes")]
     columns = {column["name"] for column in inspect(engine).get_columns("universe_scans")}
     assert "funnel" in columns

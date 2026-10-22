@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
-from oracle.evaluation.clustered_bootstrap import event_clustered_roi_interval
+from oracle.evaluation.clustered_bootstrap import event_clustered_roi_interval, roi_bps
 from oracle.evaluation.trading_promotion import (
     build_evaluation_snapshot,
     evaluate_paper_promotion,
@@ -233,3 +233,9 @@ def _group(event_ticker: str, *, profit: int, positions: int) -> ResolvedEventGr
         expected_profit_microdollars=profit,
         capital_committed_microdollars=100_000_000,
     )
+
+
+def test_roi_bps_rounds_symmetrically() -> None:
+    assert roi_bps(-99_999, 1_000_000_000) == -1
+    assert roi_bps(99_999, 1_000_000_000) == 1
+    assert roi_bps(-40_000, 1_000_000_000) == 0
