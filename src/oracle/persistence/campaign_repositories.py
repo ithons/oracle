@@ -242,9 +242,7 @@ class CampaignProviderBudgetRepository:
             # The finalization time is not part of the identity: a supervisor retry
             # after a later failure must not wedge on its own earlier record.
             if existing.consumed != consumed:
-                raise ValueError(
-                    "provider budget reservation already has a different finalization"
-                )
+                raise ValueError("provider budget reservation already has a different finalization")
             return existing
         payload: dict[str, JsonValue] = {
             "reservation_id": authority.reservation_id,
@@ -434,9 +432,7 @@ def _authority(row: ProviderBudgetReservationRow) -> ProviderBudgetAuthority:
         mandate_hash=row.mandate_hash,
         job_id=row.job_id,
         budget_date=date.fromisoformat(row.budget_date),
-        envelope=ProviderBudgetEnvelope(
-            *(int(getattr(row, field)) for field in _ENVELOPE_FIELDS)
-        ),
+        envelope=ProviderBudgetEnvelope(*(int(getattr(row, field)) for field in _ENVELOPE_FIELDS)),
         reservation_hash=row.reservation_hash,
     )
 

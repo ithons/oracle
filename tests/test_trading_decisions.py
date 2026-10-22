@@ -163,9 +163,7 @@ def test_risk_caps_hold_across_generated_single_market_portfolios() -> None:
         decision = evaluate_risk(
             plan,
             contexts={
-                f"signal-{index}": RiskLineContext(
-                    f"signal-{index}", "ticker", "event", "category"
-                )
+                f"signal-{index}": RiskLineContext(f"signal-{index}", "ticker", "event", "category")
             },
             state=_risk_state(existing=existing),
             caps=caps,
@@ -200,9 +198,7 @@ def test_drawdown_and_active_order_fail_closed() -> None:
     )
     active = evaluate_risk(
         plan,
-        contexts={
-            "signal": RiskLineContext("signal", "ticker", "event", "category", True)
-        },
+        contexts={"signal": RiskLineContext("signal", "ticker", "event", "category", True)},
         state=_risk_state(existing=0),
         caps=RiskCaps(),
         decided_at=_NOW,

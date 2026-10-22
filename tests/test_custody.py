@@ -646,9 +646,7 @@ def test_interrupted_forecast_keeps_custody_audit_and_backups_working(
 
     audit = _audit_store(engine, blob_store)
     assert audit.ok, [finding.detail for finding in audit.findings]
-    assert [finding.code for finding in audit.findings] == [
-        "provider_terminal_trace_interrupted"
-    ]
+    assert [finding.code for finding in audit.findings] == ["provider_terminal_trace_interrupted"]
     assert custody_health(engine).ok
     backup = create_backup_bundle(
         database,
@@ -673,9 +671,7 @@ def test_receipt_finished_after_the_interruption_still_needs_a_trace(tmp_path: P
 
     audit = _audit_store(engine, blob_store)
     assert not audit.ok
-    assert any(
-        finding.code == "provider_terminal_trace_missing" for finding in audit.findings
-    )
+    assert any(finding.code == "provider_terminal_trace_missing" for finding in audit.findings)
 
 
 def _sibling_record(

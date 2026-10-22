@@ -299,9 +299,7 @@ def test_validate_backtest_dataset_rejects_duplicates_and_temporal_leakage(
 
 
 def test_synthetic_example_backtest_dataset_validates() -> None:
-    dataset = load_backtest_dataset_bundle(
-        Path("examples/backtests/synthetic/manifest.toml")
-    )
+    dataset = load_backtest_dataset_bundle(Path("examples/backtests/synthetic/manifest.toml"))
 
     validation = validate_backtest_dataset(dataset)
 

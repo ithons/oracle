@@ -470,9 +470,7 @@ def trading_system_payload(session: Session, *, now: datetime) -> TradingSystemP
     job_query = select(ForecastJobRow.status, func.count()).group_by(ForecastJobRow.status)
     if mandate is not None:
         job_query = job_query.where(ForecastJobRow.mandate_id == mandate.id)
-    job_counts = {
-        str(status): int(count) for status, count in session.execute(job_query).all()
-    }
+    job_counts = {str(status): int(count) for status, count in session.execute(job_query).all()}
     supervisor = session.get(CampaignSupervisorStateRow, 1)
     strategies = mandate_pnl(session, mandate) if mandate is not None else ()
     reconciliation_rows = session.execute(
@@ -564,9 +562,7 @@ def _strategy_performance(pnl: StrategyPnl) -> StrategyPerformancePayload:
         provider_cost_finalized=microdollars_to_decimal_string(provider.gross_microdollars),
         provider_cost_credit=microdollars_to_decimal_string(provider.credit_microdollars),
         provider_cost_net=microdollars_to_decimal_string(provider.net_microdollars),
-        provider_cost_outstanding=microdollars_to_decimal_string(
-            provider.outstanding_microdollars
-        ),
+        provider_cost_outstanding=microdollars_to_decimal_string(provider.outstanding_microdollars),
         provider_cost_status="provisional" if provider.provisional else "finalized",
         provider_cost_overrun=microdollars_to_decimal_string(provider.overrun_microdollars),
         provider_overrun_jobs=provider.overrun_jobs,
@@ -755,9 +751,7 @@ def trading_status_payload(session: Session, *, now: datetime) -> TradingStatusP
         ),
         equity=microdollars_to_decimal_string(equity) if strategies else None,
         # The worst strategy governs: each portfolio halts on its own drawdown.
-        drawdown_bps=(
-            str(max(item.drawdown_bps for item in strategies)) if strategies else None
-        ),
+        drawdown_bps=(str(max(item.drawdown_bps for item in strategies)) if strategies else None),
         risk_halted=runtime.risk_halted or bool(halted),
         halted_strategies=halted,
         emergency_stopped=runtime.emergency_stopped,
@@ -767,9 +761,7 @@ def trading_status_payload(session: Session, *, now: datetime) -> TradingStatusP
 
 def _latest_completed_scan_at(session: Session) -> datetime | None:
     return session.scalar(
-        select(func.max(UniverseScanRow.completed_at)).where(
-            UniverseScanRow.status == "completed"
-        )
+        select(func.max(UniverseScanRow.completed_at)).where(UniverseScanRow.status == "completed")
     )
 
 

@@ -55,9 +55,7 @@ class EdgeAuditExperimentConfig(OracleModel):
     @model_validator(mode="after")
     def validate_basket(self) -> EdgeAuditExperimentConfig:
         tickers = [market.ticker for market in self.markets]
-        duplicates = sorted(
-            ticker for ticker in set(tickers) if tickers.count(ticker) > 1
-        )
+        duplicates = sorted(ticker for ticker in set(tickers) if tickers.count(ticker) > 1)
         if duplicates:
             raise ValueError(
                 f"experiment market set contains duplicate tickers: {', '.join(duplicates)}"
@@ -623,17 +621,17 @@ def _shadow_action_summary(record: EdgeAuditExperimentRecord) -> str:
 
 
 def _shadow_actions(record: EdgeAuditExperimentRecord) -> dict[str, str]:
-    return {
-        policy.policy_id.value: policy.action.value for policy in record.shadow_policies
-    }
+    return {policy.policy_id.value: policy.action.value for policy in record.shadow_policies}
 
 
 def _candidate_rank_lines(records: Sequence[EdgeAuditExperimentRecord]) -> list[str]:
     candidates = sorted(
         (record for record in records if record.trade_candidate is not None),
-        key=lambda record: record.trade_candidate.point_edge
-        if record.trade_candidate is not None
-        else float("-inf"),
+        key=lambda record: (
+            record.trade_candidate.point_edge
+            if record.trade_candidate is not None
+            else float("-inf")
+        ),
         reverse=True,
     )
     if not candidates:

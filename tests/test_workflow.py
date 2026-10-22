@@ -59,9 +59,11 @@ async def test_workflow_refreshes_market_only_for_recommendation_when_supported(
     assert result.recommendation.action is RecommendationAction.BUY_YES
     assert result.recommendation.executable_price == 0.1
     completed = [event.stage_name for event in telemetry.events if event.status == "completed"]
-    assert completed.index("final_aggregation") < completed.index(
-        "recommendation_market_refresh"
-    ) < completed.index("recommendation")
+    assert (
+        completed.index("final_aggregation")
+        < completed.index("recommendation_market_refresh")
+        < completed.index("recommendation")
+    )
 
 
 @pytest.mark.asyncio

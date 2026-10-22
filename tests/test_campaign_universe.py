@@ -327,9 +327,7 @@ async def test_repeated_scan_does_not_reserve_or_schedule_same_contract_twice() 
         CampaignMandateRepository(session).save(mandate)
     service = UniverseEngine(
         session_factory=factory,
-        market_client=FakeUniverseClient(
-            (_market("KX-REPEAT", category="Economics", volume=200),)
-        ),
+        market_client=FakeUniverseClient((_market("KX-REPEAT", category="Economics", volume=200),)),
         per_forecast_budget=ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100, 20, 500),
     )
 
@@ -340,9 +338,7 @@ async def test_repeated_scan_does_not_reserve_or_schedule_same_contract_twice() 
     assert second.scheduled_job_ids == ()
     with factory() as session:
         assert session.scalar(select(func.count()).select_from(ForecastJobRow)) == 1
-        assert (
-            session.scalar(select(func.count()).select_from(ProviderBudgetReservationRow)) == 1
-        )
+        assert session.scalar(select(func.count()).select_from(ProviderBudgetReservationRow)) == 1
 
     CampaignUsageFinalizer(factory).finalize(
         job_id=first.scheduled_job_ids[0],
@@ -519,11 +515,14 @@ async def test_selection_takes_one_side_of_each_recorded_game() -> None:
     games = ["KXNBAGAME-26OCT22CLEPHI", "KXNBAGAME-26OCT22DENOKC"]
     assert events(select_diverse_candidates(funnel.candidates, limit=2)) == games
     assert events(select_diverse_candidates(funnel.candidates, limit=4)) == games
-    assert events(
-        select_diverse_candidates(
-            funnel.candidates, limit=4, taken_events=frozenset({games[0]})
+    assert (
+        events(
+            select_diverse_candidates(
+                funnel.candidates, limit=4, taken_events=frozenset({games[0]})
+            )
         )
-    ) == games[1:]
+        == games[1:]
+    )
     legs = select_diverse_candidates(funnel.candidates, limit=4, one_per_event=False)
     assert len(legs) == 4
     assert events(legs[:2]) == games

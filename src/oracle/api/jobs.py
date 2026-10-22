@@ -382,9 +382,7 @@ class ForecastOperationManager:
         except (OSError, ValueError) as exc:
             raise CampaignDispatchBlockedError(f"campaign mandate pin unavailable: {exc}") from exc
         if observed != expected_config_fingerprint:
-            raise CampaignMandatePinError(
-                expected=expected_config_fingerprint, observed=observed
-            )
+            raise CampaignMandatePinError(expected=expected_config_fingerprint, observed=observed)
         preflight = await self._campaign_preflight(market)
         request = _forecast_request_from_preflight(
             preflight,

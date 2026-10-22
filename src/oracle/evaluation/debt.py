@@ -165,8 +165,7 @@ class EvaluationDebtRepository:
         )
         attempts_by_market = self._scoring_attempts_by_market()
         return tuple(
-            self._run_coverage(run, attempts_by_market.get(_run_market(run), ()))
-            for run in runs
+            self._run_coverage(run, attempts_by_market.get(_run_market(run), ())) for run in runs
         )
 
     def _run_coverage(
@@ -518,9 +517,7 @@ def read_evaluation_debt(
         and (retryable is None or run.retryable is retryable)
     )
     if len(filtered_runs) > EVALUATION_DEBT_VIEW_LIMIT:
-        raise EvaluationDebtViewTooLargeError(
-            "evaluation debt view exceeds its bounded response"
-        )
+        raise EvaluationDebtViewTooLargeError("evaluation debt view exceeds its bounded response")
     return EvaluationDebtReport(
         observed_at=_utc(clock()),
         summary=summary,
@@ -606,9 +603,8 @@ def _operation_scoring_attempts(
             )
         stage_status = event.stage_status
         if (
-            (evaluated_run_ids is not None or failed_run_ids is not None)
-            and stage_status is StageStatus.RUNNING
-        ):
+            evaluated_run_ids is not None or failed_run_ids is not None
+        ) and stage_status is StageStatus.RUNNING:
             raise EvaluationDebtIntegrityError(
                 f"outcome operation {operation.operation_id!r} records terminal runs "
                 "while scoring is still running"
@@ -719,9 +715,7 @@ def _operation_scoring_attempts(
                     run_id=run_id,
                     started_at=_utc(started_at),
                     observed_at=(
-                        _utc(operation.completed_at)
-                        if operation.completed_at is not None
-                        else None
+                        _utc(operation.completed_at) if operation.completed_at is not None else None
                     ),
                     stage_status=stage_status,
                     error_type=error_type or operation.error_type,
@@ -747,11 +741,7 @@ def _event_run_ids(
         )
     run_ids: list[str] = []
     for raw_id in raw_ids:
-        if (
-            not isinstance(raw_id, str)
-            or not raw_id
-            or raw_id != raw_id.strip()
-        ):
+        if not isinstance(raw_id, str) or not raw_id or raw_id != raw_id.strip():
             raise EvaluationDebtIntegrityError(
                 f"outcome operation {operation_id!r} has invalid {label}"
             )
@@ -814,10 +804,7 @@ def _attempt_window(
     first_candidates = [_utc(row.evaluated_at) for row in stored_rows]
     first_candidates.extend(attempt.started_at for attempt in attempts)
     last_candidates = [_utc(row.evaluated_at) for row in stored_rows]
-    last_candidates.extend(
-        attempt.observed_at or attempt.started_at
-        for attempt in attempts
-    )
+    last_candidates.extend(attempt.observed_at or attempt.started_at for attempt in attempts)
     return (
         min(first_candidates) if first_candidates else None,
         max(last_candidates) if last_candidates else None,
@@ -833,18 +820,12 @@ def _summarize_markets(
     summaries: list[EvaluationMarketDebt] = []
     for market_ticker, items in sorted(grouped.items()):
         debt = tuple(item for item in items if item.is_debt)
-        eligible = tuple(
-            item.eligible_at for item in debt if item.eligible_at is not None
-        )
+        eligible = tuple(item.eligible_at for item in debt if item.eligible_at is not None)
         attempted_first = tuple(
-            item.first_attempted_at
-            for item in debt
-            if item.first_attempted_at is not None
+            item.first_attempted_at for item in debt if item.first_attempted_at is not None
         )
         attempted_last = tuple(
-            item.last_attempted_at
-            for item in debt
-            if item.last_attempted_at is not None
+            item.last_attempted_at for item in debt if item.last_attempted_at is not None
         )
         summaries.append(
             EvaluationMarketDebt(
@@ -856,17 +837,12 @@ def _summarize_markets(
                     item.status is EvaluationCoverageStatus.BLOCKED for item in items
                 ),
                 no_accepted_outcome_run_count=sum(
-                    item.status is EvaluationCoverageStatus.NO_ACCEPTED_OUTCOME
-                    for item in items
+                    item.status is EvaluationCoverageStatus.NO_ACCEPTED_OUTCOME for item in items
                 ),
                 excluded_target_count=sum(item.excluded_target_count for item in items),
-                reasons=_unique_reasons(
-                    [reason for item in debt for reason in item.reasons]
-                ),
+                reasons=_unique_reasons([reason for item in debt for reason in item.reasons]),
                 earliest_eligible_at=min(eligible) if eligible else None,
-                first_attempted_at=(
-                    min(attempted_first) if attempted_first else None
-                ),
+                first_attempted_at=(min(attempted_first) if attempted_first else None),
                 last_attempted_at=max(attempted_last) if attempted_last else None,
             )
         )
@@ -883,25 +859,18 @@ def _summarize_runs(
         debt_run_count=sum(run.is_debt for run in runs),
         debt_market_count=sum(market.debt_run_count > 0 for market in markets),
         retryable_debt_run_count=sum(run.is_debt and run.retryable for run in runs),
-        blocked_run_count=sum(
-            run.status is EvaluationCoverageStatus.BLOCKED for run in runs
-        ),
+        blocked_run_count=sum(run.status is EvaluationCoverageStatus.BLOCKED for run in runs),
         no_accepted_outcome_run_count=sum(
             run.status is EvaluationCoverageStatus.NO_ACCEPTED_OUTCOME for run in runs
         ),
-        complete_run_count=sum(
-            run.status is EvaluationCoverageStatus.COMPLETE for run in runs
-        ),
+        complete_run_count=sum(run.status is EvaluationCoverageStatus.COMPLETE for run in runs),
         complete_with_exclusions_run_count=sum(
-            run.status is EvaluationCoverageStatus.COMPLETE_WITH_EXCLUSIONS
-            for run in runs
+            run.status is EvaluationCoverageStatus.COMPLETE_WITH_EXCLUSIONS for run in runs
         ),
         scored_target_count=sum(run.scored_target_count for run in runs),
         excluded_target_count=sum(run.excluded_target_count for run in runs),
         missing_target_count=sum(len(run.missing_target_ids) for run in runs),
-        missing_policy_evaluation_count=sum(
-            len(run.missing_policy_decision_ids) for run in runs
-        ),
+        missing_policy_evaluation_count=sum(len(run.missing_policy_decision_ids) for run in runs),
         failed_scoring_run_count=sum(
             EvaluationDebtReason.FAILED_SCORING in run.reasons for run in runs
         ),
@@ -913,9 +882,7 @@ def _summarize_runs(
 
 def _run_market(run: ForecastRunRow) -> str:
     if run.market_ticker is None:
-        raise EvaluationDebtIntegrityError(
-            f"completed run {run.id!r} has no market ticker"
-        )
+        raise EvaluationDebtIntegrityError(f"completed run {run.id!r} has no market ticker")
     return run.market_ticker
 
 

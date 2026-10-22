@@ -108,9 +108,10 @@ async def test_poll_books_finalized_only_and_isolates_failing_contracts() -> Non
         alerts = session.scalars(select(TradingAlertRow)).all()
         assert [alert.code for alert in alerts] == ["settlement_poll_failed"]
         assert alerts[0].related_id == "contract-missing"
-        positions = {row.contract_version_id: row.quantity_units for row in session.scalars(
-            select(PositionRow)
-        )}
+        positions = {
+            row.contract_version_id: row.quantity_units
+            for row in session.scalars(select(PositionRow))
+        }
         assert positions["contract-scalar"] == 0
         assert positions["contract-determined"] == 100
 
@@ -132,9 +133,7 @@ async def test_poll_records_an_amendment_without_raising() -> None:
         assert row is not None
         # Simulate a position that is still open when Kalshi amends the result.
         session.execute(
-            update(PositionRow)
-            .where(PositionRow.id == row.id)
-            .values(quantity_units=100)
+            update(PositionRow).where(PositionRow.id == row.id).values(quantity_units=100)
         )
     client.markets[ticker] = {**market, "result": "no", "settlement_value_dollars": "0.0000"}
 

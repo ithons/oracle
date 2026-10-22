@@ -79,6 +79,8 @@ def _application_default_credentials(tmp_path: Path, monkeypatch: MonkeyPatch) -
     credentials = tmp_path / "application_default_credentials.json"
     credentials.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(credentials))
+
+
 _CATALOG_ID = "experiment_test_catalog"
 _CONFIG_FINGERPRINT = "a" * 64
 _RUNTIME_CONFIG_FINGERPRINT = "e" * 64

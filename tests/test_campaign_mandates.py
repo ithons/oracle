@@ -212,9 +212,11 @@ def test_start_persists_a_funded_credit_priced_mandate(
             TradingMode.PAPER
         )
         for strategy in mandate.strategies:
-            balances = TradingLedgerRepository(session).rebuild(
-                campaign_portfolio_id(mandate.id, strategy.value)
-            ).balances_microdollars
+            balances = (
+                TradingLedgerRepository(session)
+                .rebuild(campaign_portfolio_id(mandate.id, strategy.value))
+                .balances_microdollars
+            )
             assert balances[LedgerAccount.CASH] == mandate.bankroll_microdollars
 
 

@@ -172,8 +172,7 @@ class ForecastService:
         )
         if captured_blockers:
             raise ForecastRequestError(
-                "captured paid runtime is blocked: "
-                f"{'; '.join(captured_blockers)}"
+                f"captured paid runtime is blocked: {'; '.join(captured_blockers)}"
             )
         config_snapshot = build_run_config_snapshot(
             self._settings,
@@ -185,9 +184,7 @@ class ForecastService:
             request.expected_config_fingerprint is not None
             and config_fingerprint != request.expected_config_fingerprint
         ):
-            raise ForecastRequestError(
-                "runtime configuration changed after provider authorization"
-            )
+            raise ForecastRequestError("runtime configuration changed after provider authorization")
 
         blob_store = BlobStore(self._settings.storage.blob_dir)
         market_client = build_market_client(
@@ -223,9 +220,7 @@ class ForecastService:
             provider_journal = self._build_provider_execution_context(
                 request=request,
                 run_id=run_start.run_id,
-                authorization_fingerprint=(
-                    linked_authorization.authorization_fingerprint
-                ),
+                authorization_fingerprint=(linked_authorization.authorization_fingerprint),
             )
             llm_client = build_llm_client(
                 self._settings,
@@ -367,17 +362,13 @@ class ForecastService:
         require_link: bool,
     ) -> ValidatedPaidOperation:
         if request.operation_id is None or self._session_factory is None:
-            raise ForecastRequestError(
-                "paid provider work requires a running browser operation"
-            )
+            raise ForecastRequestError("paid provider work requires a running browser operation")
         with session_scope(self._session_factory) as session:
             operation = OperationRepository(session).get(request.operation_id)
         if operation is None:
             raise ForecastRequestError("authorized browser operation does not exist")
         if operation.status is not OperationStatus.RUNNING:
-            raise ForecastRequestError(
-                "authorized browser operation is no longer running"
-            )
+            raise ForecastRequestError("authorized browser operation is no longer running")
         if requested_run_id is None:
             raise ForecastRequestError("paid provider work requires an exact run ID")
         operation_request = operation.request
@@ -391,22 +382,15 @@ class ForecastService:
             or type(generation) is not int
             or generation < 1
         ):
-            raise ForecastRequestError(
-                "browser operation has no valid live-cost confirmation"
-            )
+            raise ForecastRequestError("browser operation has no valid live-cost confirmation")
         if execution_mode is RunExecutionMode.LIVE:
             expected_run_id = f"run_{request.operation_id.removeprefix('op_')}"
             if requested_run_id != expected_run_id:
-                raise ForecastRequestError(
-                    "forecast run ID does not match its browser operation"
-                )
-            if (
-                operation.run_id != requested_run_id
-                and (require_link or operation.run_id is not None)
+                raise ForecastRequestError("forecast run ID does not match its browser operation")
+            if operation.run_id != requested_run_id and (
+                require_link or operation.run_id is not None
             ):
-                raise ForecastRequestError(
-                    "forecast browser operation is not linked to this run"
-                )
+                raise ForecastRequestError("forecast browser operation is not linked to this run")
             preflight = _validate_forecast_operation_authorization(
                 operation_kind=operation.kind,
                 operation_request=operation_request,
@@ -420,9 +404,7 @@ class ForecastService:
         if execution_mode is RunExecutionMode.EXPERIMENT:
             expected_run_id = _experiment_run_id(request.operation_id, market_ticker)
             if requested_run_id != expected_run_id:
-                raise ForecastRequestError(
-                    "experiment run ID does not match its authorized market"
-                )
+                raise ForecastRequestError("experiment run ID does not match its authorized market")
             contract_fingerprint = _validate_experiment_operation_authorization(
                 operation_kind=operation.kind,
                 operation_request=operation_request,
@@ -430,9 +412,7 @@ class ForecastService:
                 expected_config_fingerprint=request.expected_config_fingerprint,
             )
             return ValidatedPaidOperation(
-                question_validator=_experiment_question_validator(
-                    contract_fingerprint
-                ),
+                question_validator=_experiment_question_validator(contract_fingerprint),
                 authorization_fingerprint=authorization_fingerprint,
             )
         raise ForecastRequestError("paid provider work has an invalid execution mode")
@@ -445,9 +425,7 @@ class ForecastService:
         authorization_fingerprint: str,
     ) -> ProviderAttemptJournal:
         if request.operation_id is None or self._session_factory is None:
-            raise ForecastRequestError(
-                "paid provider work requires a durable operation journal"
-            )
+            raise ForecastRequestError("paid provider work requires a durable operation journal")
         return ProviderExecutionContext(
             session_factory=self._session_factory,
             owner_operation_id=request.operation_id,
@@ -682,8 +660,7 @@ def _validate_experiment_operation_authorization(
         or operation_request.get("live_cost_confirmed") is not True
         or gemini_calls_per_market != expected_calls_per_market
         or gemini_call_ceiling != expected_calls_per_market * market_count
-        or gemini_provider_request_ceiling
-        != gemini_call_ceiling * (max_retries + 1)
+        or gemini_provider_request_ceiling != gemini_call_ceiling * (max_retries + 1)
         or firecrawl_search_request_ceiling != expected_search_requests
         or firecrawl_scrape_request_ceiling != expected_scrape_requests
         or firecrawl_credit_ceiling != expected_firecrawl_credits
@@ -701,9 +678,7 @@ def _forecast_question_validator(
 
     def validate(question: ForecastQuestion) -> None:
         if question != expected:
-            raise ForecastRequestError(
-                "live market contract changed after provider authorization"
-            )
+            raise ForecastRequestError("live market contract changed after provider authorization")
 
     return validate
 
@@ -761,8 +736,7 @@ def _required_operation_string_list(
     if not isinstance(value, list) or not value:
         raise ForecastRequestError(f"browser operation has an invalid {key}")
     if not all(
-        isinstance(item, str) and bool(item.strip()) and item == item.strip()
-        for item in value
+        isinstance(item, str) and bool(item.strip()) and item == item.strip() for item in value
     ):
         raise ForecastRequestError(f"browser operation has an invalid {key}")
     return tuple(cast(str, item) for item in value)

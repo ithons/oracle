@@ -68,9 +68,7 @@ def test_parse_fixed_point_orderbook_preserves_fractional_levels() -> None:
         (0.41, 2.5),
         (0.42, 3.75),
     ]
-    assert [(level.price, level.quantity) for level in orderbook.no_bids] == [
-        (0.55, 4.25)
-    ]
+    assert [(level.price, level.quantity) for level in orderbook.no_bids] == [(0.55, 4.25)]
 
 
 def test_legacy_prices_are_always_integral_cents() -> None:
@@ -82,9 +80,7 @@ def test_legacy_prices_are_always_integral_cents() -> None:
             "yes_ask": 2,
         }
     )
-    orderbook = parse_kalshi_orderbook(
-        {"orderbook": {"yes": [[1, 4]], "no": [[99, 3]]}}
-    )
+    orderbook = parse_kalshi_orderbook({"orderbook": {"yes": [[1, 4]], "no": [[99, 3]]}})
 
     assert market.price_snapshot is not None
     assert market.price_snapshot.yes_bid == 0.01

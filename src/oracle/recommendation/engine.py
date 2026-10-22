@@ -48,9 +48,7 @@ def recommend(
         config=config,
         decision_time=decision_time,
     )
-    action = (
-        RecommendationAction.NO_EDGE if data_quality_blocked else counterfactual_action
-    )
+    action = RecommendationAction.NO_EDGE if data_quality_blocked else counterfactual_action
     audit = _edge_audit(
         edge_set,
         action=action,
@@ -58,9 +56,7 @@ def recommend(
         reveal=reveal,
         shadow_policies=shadow_policies,
         forced_rejection_reason=(
-            EdgeAuditRejectionReason.DATA_QUALITY_BLOCKED
-            if data_quality_blocked
-            else None
+            EdgeAuditRejectionReason.DATA_QUALITY_BLOCKED if data_quality_blocked else None
         ),
         forced_blocked_side=selected.side if selected is not None else None,
     )
@@ -87,9 +83,7 @@ def recommend(
         "no_order_fee": _json_float(no.order_fee),
         "no_fee_per_contract": _json_float(no.fee_per_contract),
         "edge_audit": audit.model_dump(mode="json"),
-        "shadow_policies": [
-            policy.model_dump(mode="json") for policy in shadow_policies
-        ],
+        "shadow_policies": [policy.model_dump(mode="json") for policy in shadow_policies],
         "trade_candidate": (
             audit.trade_candidate.model_dump(mode="json")
             if audit.trade_candidate is not None
@@ -204,8 +198,7 @@ class _EdgeSet:
         no_actionable = self.no.is_actionable(min_edge)
         if yes_actionable and (
             not no_actionable
-            or _edge_or_negative_inf(self.yes.expected)
-            >= _edge_or_negative_inf(self.no.expected)
+            or _edge_or_negative_inf(self.yes.expected) >= _edge_or_negative_inf(self.no.expected)
         ):
             return self.yes
         if no_actionable:
@@ -226,8 +219,7 @@ def _edge_set(
     quote_age_seconds = _quote_age_seconds(reveal, decision_time)
     market_active = reveal.market_status is MarketStatus.ACTIVE
     quote_fresh = (
-        quote_age_seconds is not None
-        and quote_age_seconds <= config.max_quote_age_seconds
+        quote_age_seconds is not None and quote_age_seconds <= config.max_quote_age_seconds
     )
     yes_conservative_probability = _interpolate_conservative_probability(
         point_probability=aggregation.probability,
@@ -307,9 +299,7 @@ def _side_edge(
     order_fee = float(fee_quote.order_fee) if fee_quote is not None else None
     trade_fee = float(fee_quote.trade_fee) if fee_quote is not None else None
     rounding_fee = float(fee_quote.rounding_fee) if fee_quote is not None else None
-    fee_per_contract = (
-        float(fee_quote.fee_per_contract) if fee_quote is not None else None
-    )
+    fee_per_contract = float(fee_quote.fee_per_contract) if fee_quote is not None else None
     if executable_price is None:
         return _Edge(
             side=side,
@@ -333,9 +323,7 @@ def _side_edge(
         )
     assert fee_per_contract is not None
     expected = probability - executable_price - fee_per_contract
-    conservative = (
-        conservative_probability - executable_price - fee_per_contract - buffer
-    )
+    conservative = conservative_probability - executable_price - fee_per_contract - buffer
     return _Edge(
         side=side,
         probability=probability,
@@ -504,10 +492,7 @@ def _best_shadow_edge(
         for edge in candidates
         if edge.execution_eligible()
         and edge.point_edge_clears(config.min_edge)
-        and (
-            not conservative_required
-            or edge.conservative_edge_clears(config.min_edge)
-        )
+        and (not conservative_required or edge.conservative_edge_clears(config.min_edge))
     ]
     if not actionable:
         return None

@@ -205,9 +205,7 @@ class KalshiDemoBroker:
             timeout=self._timeout,
             transport=self._transport,
         ) as client:
-            response = await client.request(
-                method, url, headers=headers, json=json, params=params
-            )
+            response = await client.request(method, url, headers=headers, json=json, params=params)
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:

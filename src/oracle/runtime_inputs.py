@@ -67,16 +67,12 @@ def capture_runtime_inputs(
     vertex_project = vertex_project_from_settings(settings.llm)
     vertex_location = vertex_location_from_settings(settings.llm)
     vertex_quota_project = vertex_quota_project_from_settings(settings.llm)
-    roster_source = _read_source(
-        resolve_runtime_path(settings.forecasting.agent_registry_path)
-    )
+    roster_source = _read_source(resolve_runtime_path(settings.forecasting.agent_registry_path))
     agents = parse_agent_roster(
         roster_source.content,
         source=roster_source.path,
     )
-    resolved_prompt_dir = resolve_runtime_path(
-        prompt_dir or settings.forecasting.prompt_dir
-    )
+    resolved_prompt_dir = resolve_runtime_path(prompt_dir or settings.forecasting.prompt_dir)
     prompt_sources = tuple(
         _read_prompt_source(path) for path in sorted(resolved_prompt_dir.glob("*.md"))
     )

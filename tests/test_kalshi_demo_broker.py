@@ -241,10 +241,14 @@ def test_signer_signs_the_pre_sign_text_directly_with_ed25519(tmp_path: Path) ->
     )
     key_path.chmod(0o600)
 
-    headers = KalshiCredentials("key-id", key_path).load_signer().headers(
-        timestamp_ms=1234,
-        method="post",
-        url="https://external-api.demo.kalshi.co/trade-api/v2/portfolio/events/orders",
+    headers = (
+        KalshiCredentials("key-id", key_path)
+        .load_signer()
+        .headers(
+            timestamp_ms=1234,
+            method="post",
+            url="https://external-api.demo.kalshi.co/trade-api/v2/portfolio/events/orders",
+        )
     )
 
     private_key.public_key().verify(

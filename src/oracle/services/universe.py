@@ -428,9 +428,7 @@ def _candidate_line(candidate: RankedCandidate) -> str:
     horizon = horizon_time(market)
     snapshot = market.price_snapshot
     quote = (
-        f"yes bid {snapshot.yes_bid} ask {snapshot.yes_ask}"
-        if snapshot is not None
-        else "no quote"
+        f"yes bid {snapshot.yes_bid} ask {snapshot.yes_ask}" if snapshot is not None else "no quote"
     )
     resolves = horizon.isoformat() if horizon is not None else "unknown"
     return (
@@ -643,11 +641,16 @@ def _default_runner(session_factory: sessionmaker[Session]) -> BlockingRunner[An
     # see an empty schema; everything else keeps database work off the loop.
     bind = session_factory.kw.get("bind")
     url = getattr(bind, "url", None)
-    if url is not None and url.get_backend_name() == "sqlite" and url.database in {
-        None,
-        "",
-        ":memory:",
-    }:
+    if (
+        url is not None
+        and url.get_backend_name() == "sqlite"
+        and url.database
+        in {
+            None,
+            "",
+            ":memory:",
+        }
+    ):
         return _run_inline
     return asyncio.to_thread
 

@@ -1109,9 +1109,7 @@ async def test_post_provider_artifact_failure_carries_verified_usage_receipt(
     receipt = experiment_incomplete_usage_receipt(raised.value)
     assert receipt is not None
     assert runner.calls == [ticker]
-    expected_usage = runner.run_usage[ticker].observed_usage.model_copy(
-        update={"complete": False}
-    )
+    expected_usage = runner.run_usage[ticker].observed_usage.model_copy(update={"complete": False})
     assert receipt.catalog_id == entry.catalog_id
     assert receipt.config_fingerprint == entry.config_fingerprint
     assert receipt.authorization_fingerprint == preflight.authorization_fingerprint
@@ -1424,9 +1422,7 @@ async def test_forecast_service_runner_persists_trace_when_result_write_fails(
     )
     spec = EdgeAuditMarketSpec(ticker="KXONE-26DEC31-T1")
     authorized_result = await _forecast_result(spec.ticker, call_model=GEMINI_MODEL)
-    contract_fingerprint = sha256_json(
-        authorized_result.question.model_dump(mode="json")
-    )
+    contract_fingerprint = sha256_json(authorized_result.question.model_dump(mode="json"))
     with session_scope(factory) as session:
         repository = OperationRepository(session)
         repository.submit(
@@ -1453,23 +1449,15 @@ async def test_forecast_service_runner_persists_trace_when_result_write_fails(
         run = session.get(ForecastRunRow, run_id)
         stages = tuple(
             session.scalars(
-                select(RunStageRow)
-                .where(RunStageRow.run_id == run_id)
-                .order_by(RunStageRow.id)
+                select(RunStageRow).where(RunStageRow.run_id == run_id).order_by(RunStageRow.id)
             )
         )
         llm_calls = tuple(
             session.scalars(
-                select(LLMCallRow)
-                .where(LLMCallRow.run_id == run_id)
-                .order_by(LLMCallRow.sequence)
+                select(LLMCallRow).where(LLMCallRow.run_id == run_id).order_by(LLMCallRow.sequence)
             )
         )
-        tool_calls = tuple(
-            session.scalars(
-                select(ToolCallRow).where(ToolCallRow.run_id == run_id)
-            )
-        )
+        tool_calls = tuple(session.scalars(select(ToolCallRow).where(ToolCallRow.run_id == run_id)))
 
     assert run is not None
     assert run.status == RunStatus.FAILED.value
@@ -1478,9 +1466,7 @@ async def test_forecast_service_runner_persists_trace_when_result_write_fails(
     assert stages[-1].name == "recommendation"
     assert len(llm_calls) == 26
     assert all(call.provider == "vertex-gemini" for call in llm_calls)
-    assert [(call.tool_id, call.succeeded) for call in tool_calls] == [
-        ("web_search", True)
-    ]
+    assert [(call.tool_id, call.succeeded) for call in tool_calls] == [("web_search", True)]
     trace = runner.load_run_usage(spec.ticker)
     assert trace is not None
     assert trace.status is RunStatus.FAILED

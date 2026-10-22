@@ -168,7 +168,8 @@ async def test_gatherer_compiles_bounded_search_query_from_full_market_context()
     full_question = (
         f"{task_intent} Market title: {market_title}. "
         "Proposition: The government is shut down. Resolution criteria: "
-        + "A detailed settlement condition. " * 60
+        + "A detailed settlement condition. "
+        * 60
     )
     plan = ResearchPlan(
         market_ticker="KXGOVTSHUTDOWN-26OCT01",
@@ -247,9 +248,7 @@ async def test_gatherer_caps_searches_at_four() -> None:
     discovery_tool = _DiscoveryTool(
         search_spec,
         {
-            task.task_id: (
-                _search_excerpt(f"https://host-{index}.example/report", rank=1),
-            )
+            task.task_id: (_search_excerpt(f"https://host-{index}.example/report", rank=1),)
             for index, task in enumerate(tasks)
         },
     )
@@ -262,19 +261,12 @@ async def test_gatherer_caps_searches_at_four() -> None:
     )
 
     documents = await gatherer.gather_documents(
-        _plan(
-            *(
-                task.model_copy(update={"tool_domains": ("web", "official")})
-                for task in tasks
-            )
-        )
+        _plan(*(task.model_copy(update={"tool_domains": ("web", "official")}) for task in tasks))
     )
 
     assert len(documents) == 5
     assert len(gatherer.tool_results) == 9
-    assert sum(
-        result.request.tool_id == "web_search" for result in gatherer.tool_results
-    ) == 4
+    assert sum(result.request.tool_id == "web_search" for result in gatherer.tool_results) == 4
     final_coverage = gatherer.coverage.tasks[-1]
     assert final_coverage.status is ResearchTaskStatus.DEGRADED
     assert final_coverage.attempted_tool_ids == ("official_record",)
@@ -363,8 +355,7 @@ async def test_gatherer_reserves_character_share_for_later_tasks() -> None:
     )
     assert len(fetch_results[-1].payload.documents[0].content) == 35_000
     assert all(
-        coverage.errors
-        == ("web_fetch page content truncated at the run document character limit",)
+        coverage.errors == ("web_fetch page content truncated at the run document character limit",)
         for coverage in gatherer.coverage.tasks
     )
 
@@ -408,9 +399,7 @@ async def test_last_task_gets_evidence_when_every_page_fills_the_page_cap() -> N
         "web_fetch page content omitted because the run document character limit was reached",
     )
     assert len(fetch_tool.requests) == 6
-    assert [entry.task_id for entry in gatherer.coverage.tasks] == [
-        task.task_id for task in tasks
-    ]
+    assert [entry.task_id for entry in gatherer.coverage.tasks] == [task.task_id for task in tasks]
 
 
 def _default_plan_tasks() -> tuple[ResearchTask, ...]:
@@ -458,8 +447,14 @@ async def _gather_sized_pages(
     "sizes",
     (
         dict.fromkeys(
-            ("resolution-1", "resolution-2", "current_state-1", "current_state-2",
-             "base_rates-1", "counterevidence-1"),
+            (
+                "resolution-1",
+                "resolution-2",
+                "current_state-1",
+                "current_state-2",
+                "base_rates-1",
+                "counterevidence-1",
+            ),
             12_000,
         ),
         {
@@ -485,15 +480,19 @@ async def test_pages_that_fit_the_run_budget_are_admitted_whole(sizes: dict[str,
 
     assert sorted(len(document.content) for document in documents) == sorted(sizes.values())
     assert not any(document.metadata.get("gathering_truncated") for document in documents)
-    assert all(
-        entry.status is ResearchTaskStatus.COMPLETED for entry in gatherer.coverage.tasks
-    )
+    assert all(entry.status is ResearchTaskStatus.COMPLETED for entry in gatherer.coverage.tasks)
 
 
 async def test_overflowing_run_secures_every_task_first_page() -> None:
     sizes = dict.fromkeys(
-        ("resolution-1", "resolution-2", "current_state-1", "current_state-2",
-         "base_rates-1", "counterevidence-1"),
+        (
+            "resolution-1",
+            "resolution-2",
+            "current_state-1",
+            "current_state-2",
+            "base_rates-1",
+            "counterevidence-1",
+        ),
         18_000,
     )
 
@@ -571,9 +570,7 @@ async def test_primary_tasks_run_before_secondary_tasks_exhaust_searches() -> No
     assert discovery_tool.requests[0].task_id == "primary-last"
     coverage = {entry.task_id: entry for entry in gatherer.coverage.tasks}
     assert coverage["primary-last"].status is ResearchTaskStatus.COMPLETED
-    assert coverage["secondary-3"].errors == (
-        "web_search skipped: run search limit of 4 reached",
-    )
+    assert coverage["secondary-3"].errors == ("web_search skipped: run search limit of 4 reached",)
     assert gatherer.coverage.tasks[-1].task_id == "primary-last"
 
 

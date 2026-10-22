@@ -751,9 +751,7 @@ class CampaignMandateEndingRow(Base):
 
     __tablename__ = "campaign_mandate_endings"
 
-    mandate_id: Mapped[str] = mapped_column(
-        ForeignKey("campaign_mandates.id"), primary_key=True
-    )
+    mandate_id: Mapped[str] = mapped_column(ForeignKey("campaign_mandates.id"), primary_key=True)
     ended_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     reason: Mapped[str] = mapped_column(Text)
 
@@ -778,9 +776,7 @@ class CampaignSupervisorStateRow(Base):
     pin_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_tick_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     last_tick_errors: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    last_outcome_sync_at: Mapped[datetime | None] = mapped_column(
-        UTCDateTime(), nullable=True
-    )
+    last_outcome_sync_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
 class TradingRuntimeStateRow(Base):
@@ -970,9 +966,7 @@ class ForecastJobRow(Base):
     universe_decision_id: Mapped[str] = mapped_column(
         ForeignKey("universe_decisions.id"), unique=True
     )
-    contract_version_id: Mapped[str] = mapped_column(
-        ForeignKey("contract_versions.id"), index=True
-    )
+    contract_version_id: Mapped[str] = mapped_column(ForeignKey("contract_versions.id"), index=True)
     provider_reservation_id: Mapped[str] = mapped_column(
         ForeignKey("provider_budget_reservations.id"), unique=True
     )
@@ -1096,8 +1090,7 @@ class OrderEventRow(Base):
     __table_args__ = (
         CheckConstraint("sequence > 0", name="ck_order_event_sequence"),
         CheckConstraint(
-            "quantity_units IS NULL OR (quantity_units > 0 "
-            "AND quantity_units <= 922337203685477)",
+            "quantity_units IS NULL OR (quantity_units > 0 AND quantity_units <= 922337203685477)",
             name="ck_order_event_quantity",
         ),
         CheckConstraint(

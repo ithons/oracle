@@ -115,23 +115,33 @@ def test_operation_submission_is_idempotent_and_events_are_sequenced() -> None:
             OperationEventKind.STATUS,
         ]
         assert [event.sequence for event in resumed_events] == [3, 4, 5]
-        succeeded_rows = repository.list_operations(
-            statuses=(OperationStatus.SUCCEEDED,)
-        )
+        succeeded_rows = repository.list_operations(statuses=(OperationStatus.SUCCEEDED,))
         assert [operation.operation_id for operation in succeeded_rows] == ["operation-1"]
-        assert repository.count_operations(
-            statuses=(OperationStatus.SUCCEEDED,),
-            kinds=(OperationKind.FORECAST,),
-        ) == 1
-        assert repository.count_operations(
-            statuses=(OperationStatus.FAILED,),
-        ) == 0
-        assert repository.count_operations(
-            kinds=(OperationKind.REPLAY,),
-        ) == 0
-        assert repository.count_operations(
-            created_at_or_before=started_at - timedelta(microseconds=1),
-        ) == 0
+        assert (
+            repository.count_operations(
+                statuses=(OperationStatus.SUCCEEDED,),
+                kinds=(OperationKind.FORECAST,),
+            )
+            == 1
+        )
+        assert (
+            repository.count_operations(
+                statuses=(OperationStatus.FAILED,),
+            )
+            == 0
+        )
+        assert (
+            repository.count_operations(
+                kinds=(OperationKind.REPLAY,),
+            )
+            == 0
+        )
+        assert (
+            repository.count_operations(
+                created_at_or_before=started_at - timedelta(microseconds=1),
+            )
+            == 0
+        )
         with pytest.raises(OperationStateError, match="expected cancel_requested, running"):
             repository.mark_failed(
                 "operation-1",
@@ -196,9 +206,7 @@ def test_operation_event_timestamps_cannot_move_backwards() -> None:
             request={"catalog_id": "snapshot"},
             created_at=created_at,
         )
-        claimed = repository.claim_next(
-            started_at=created_at + timedelta(seconds=2)
-        )
+        claimed = repository.claim_next(started_at=created_at + timedelta(seconds=2))
         assert claimed is not None
         repository.mark_failed(
             claimed.operation_id,
@@ -987,9 +995,7 @@ def test_terminal_acknowledgement_and_manual_retry_are_durable() -> None:
         "acknowledged",
         "retried",
     ]
-    assert source_detail.events[-1].payload["retried_by_operation_id"] == (
-        "retry-operation"
-    )
+    assert source_detail.events[-1].payload["retried_by_operation_id"] == ("retry-operation")
     assert retry_detail is not None
     assert retry_detail.lineage.root_operation_id == "failed-operation"
     assert retry_detail.lineage.attempt == 2
@@ -1046,9 +1052,7 @@ def test_restart_reconciliation_interrupts_active_work_and_linked_run() -> None:
         "active-operation",
         "queued-operation",
     ]
-    assert all(
-        operation.status is OperationStatus.INTERRUPTED for operation in reconciled
-    )
+    assert all(operation.status is OperationStatus.INTERRUPTED for operation in reconciled)
     assert all(operation.error_type == "ProcessInterrupted" for operation in reconciled)
     assert queued is not None
     assert queued.status is OperationStatus.INTERRUPTED
@@ -1244,18 +1248,13 @@ def test_attention_filter_preserves_data_confidence_flags() -> None:
 
     with session_scope(factory) as session:
         session.add(_market("KXTEST", "Confidence question"))
-        runs = tuple(
-            _run(run_id, "KXTEST", RunStatus.RUNNING, created_at)
-            for run_id in run_ids
-        )
+        runs = tuple(_run(run_id, "KXTEST", RunStatus.RUNNING, created_at) for run_id in run_ids)
         session.add_all(runs)
         session.flush()
         session.add_all(_final_aggregation(run_id) for run_id in run_ids)
         session.add(_recommendation("healthy-run", RecommendationAction.BUY_YES))
         session.add(_recommendation("evidence-gap", RecommendationAction.BUY_YES))
-        session.add(
-            _recommendation("unexplained-no-edge", RecommendationAction.NO_EDGE)
-        )
+        session.add(_recommendation("unexplained-no-edge", RecommendationAction.NO_EDGE))
         session.add(
             ResearchTaskRow(
                 run_id="evidence-gap",

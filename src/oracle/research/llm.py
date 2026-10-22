@@ -123,9 +123,7 @@ class StructuredLLMEvidenceExtractor:
             {
                 "current_date": _current_date(),
                 "plan_json": _json(plan),
-                "documents_json": _json_tuple(
-                    tuple(document.document for document in documents)
-                ),
+                "documents_json": _json_tuple(tuple(document.document for document in documents)),
                 "sources_json": _json_tuple(tuple(document.source for document in documents)),
                 "fetches_json": _json_tuple(tuple(document.fetch for document in documents)),
             }

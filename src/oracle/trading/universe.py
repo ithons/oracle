@@ -245,11 +245,15 @@ def select_diverse_candidates(
     selected: list[RankedCandidate] = []
     seen_events: set[str] = set(taken_events)
     seen_categories: set[str] = set()
-    tiers = ((True, True), (True, False)) if one_per_event else (
-        (True, True),
-        (True, False),
-        (False, True),
-        (False, False),
+    tiers = (
+        ((True, True), (True, False))
+        if one_per_event
+        else (
+            (True, True),
+            (True, False),
+            (False, True),
+            (False, False),
+        )
     )
     for prefer_new_event, prefer_new_category in tiers:
         for candidate in eligible:
@@ -274,9 +278,7 @@ def _forecastability_score(market: KalshiMarket, *, seconds: float, max_seconds:
     snapshot = market.price_snapshot
     spread = (
         snapshot.yes_ask - snapshot.yes_bid
-        if snapshot is not None
-        and snapshot.yes_ask is not None
-        and snapshot.yes_bid is not None
+        if snapshot is not None and snapshot.yes_ask is not None and snapshot.yes_bid is not None
         else 1.0
     )
     spread_score = max(0, min(3_000, round((1.0 - spread) * 3_000)))

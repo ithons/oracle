@@ -526,6 +526,6 @@ def test_publisher_diversity_counts_registrable_domains(
     report = evaluate_research_quality(plan=plan, evidence=graph)
 
     assert report.metrics.independent_publisher_count == expected_publishers
-    assert (
-        ResearchQualityIssueCode.INSUFFICIENT_PUBLISHER_DIVERSITY in _issue_codes(report)
-    ) is (expected_publishers < 2)
+    assert (ResearchQualityIssueCode.INSUFFICIENT_PUBLISHER_DIVERSITY in _issue_codes(report)) is (
+        expected_publishers < 2
+    )

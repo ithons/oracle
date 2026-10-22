@@ -167,9 +167,7 @@ def _capture_implementation_identity(root: Path) -> _ImplementationIdentity:
     )
 
 
-_FROZEN_IMPLEMENTATION_IDENTITY = _capture_implementation_identity(
-    _DEFAULT_IMPLEMENTATION_ROOT
-)
+_FROZEN_IMPLEMENTATION_IDENTITY = _capture_implementation_identity(_DEFAULT_IMPLEMENTATION_ROOT)
 
 
 def check_implementation_identity() -> ImplementationIdentityCheck:
@@ -182,17 +180,13 @@ def check_implementation_identity() -> ImplementationIdentityCheck:
         frozen_source_hash=_FROZEN_IMPLEMENTATION_IDENTITY.source_hash,
         current_source_hash=current.source_hash if current is not None else None,
         frozen_python_file_count=_FROZEN_IMPLEMENTATION_IDENTITY.python_file_count,
-        current_python_file_count=(
-            current.python_file_count if current is not None else None
-        ),
+        current_python_file_count=(current.python_file_count if current is not None else None),
     )
 
 
 def _implementation_manifest(root: Path | None) -> dict[str, JsonValue]:
     identity = (
-        _FROZEN_IMPLEMENTATION_IDENTITY
-        if root is None
-        else _capture_implementation_identity(root)
+        _FROZEN_IMPLEMENTATION_IDENTITY if root is None else _capture_implementation_identity(root)
     )
     return identity.manifest()
 
@@ -210,18 +204,14 @@ def _provider_routing_manifest(inputs: RuntimeInputs) -> dict[str, JsonValue]:
                 "gcloud_content_hash": credential.gcloud_content_hash,
                 "adc_locator_kind": credential.adc_locator_kind,
                 "adc_source_fingerprint": credential.adc_source_fingerprint,
-                "routing_environment_fingerprint": (
-                    credential.routing_environment_fingerprint
-                ),
+                "routing_environment_fingerprint": (credential.routing_environment_fingerprint),
                 "principal_fingerprint": credential.principal_fingerprint,
             }
             if credential is not None
             else None
         ),
         "firecrawl_credential_fingerprint": (
-            sha256_text(routing.firecrawl_api_key)
-            if routing.firecrawl_api_key
-            else None
+            sha256_text(routing.firecrawl_api_key) if routing.firecrawl_api_key else None
         ),
     }
 

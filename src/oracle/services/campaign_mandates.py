@@ -189,9 +189,7 @@ def start_campaign(
 ) -> CampaignMandate:
     with session_factory() as session:
         previous = latest_mandate_id(session)
-    proposal = build_campaign_proposal(
-        settings, terms, now=now, previous_mandate_id=previous
-    )
+    proposal = build_campaign_proposal(settings, terms, now=now, previous_mandate_id=previous)
     if approval_token != proposal.approval_token:
         raise ValueError(
             "approval token does not match these campaign terms, the current build, or the "
@@ -506,7 +504,6 @@ def _flag_value(flag: str, value: object) -> str:
     if isinstance(value, ResearchQualityFloor):
         return value.value
     return str(value)
-
 
 
 def _filters(rules: UniverseRules) -> str:

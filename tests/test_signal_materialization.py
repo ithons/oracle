@@ -50,9 +50,7 @@ async def test_completed_campaign_forecast_materializes_both_strategy_signals() 
 
 @pytest.mark.parametrize("quality_status", ["DEGRADED", "FAIL"])
 async def test_campaign_signals_honor_research_quality_gate(quality_status: str) -> None:
-    factory, job_id, idempotency_key = await _completed_campaign_run(
-        quality_status=quality_status
-    )
+    factory, job_id, idempotency_key = await _completed_campaign_run(quality_status=quality_status)
 
     signal_ids = CampaignSignalMaterializer(factory).materialize(
         job_id=job_id,
@@ -68,9 +66,7 @@ async def test_campaign_signals_honor_research_quality_gate(quality_status: str)
 async def test_a_degraded_mandate_admits_degraded_but_never_failed_research(
     quality_status: str, expected: int
 ) -> None:
-    factory, job_id, idempotency_key = await _completed_campaign_run(
-        quality_status=quality_status
-    )
+    factory, job_id, idempotency_key = await _completed_campaign_run(quality_status=quality_status)
 
     signal_ids = CampaignSignalMaterializer(factory).materialize(
         job_id=job_id,
@@ -137,9 +133,7 @@ async def _completed_campaign_run(
         CampaignMandateRepository(session).save(mandate)
     universe = UniverseEngine(
         session_factory=factory,
-        market_client=FakeUniverseClient(
-            (_market("KX-SIGNAL", category="Economics", volume=200),)
-        ),
+        market_client=FakeUniverseClient((_market("KX-SIGNAL", category="Economics", volume=200),)),
         per_forecast_budget=ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100, 20, 500),
     )
     result = await universe.scan(mandate, now=_NOW)
@@ -169,17 +163,17 @@ async def _completed_campaign_run(
         )
         session.add(MarketRow(ticker="KX-SIGNAL", title="Signal test"))
         run = ForecastRunRow(
-                id=run_id,
-                requested_market="KX-SIGNAL",
-                market_ticker="KX-SIGNAL",
-                status="running",
-                execution_mode="live",
-                config_hash=config_hash,
-                created_at=_NOW,
-                completed_at=None,
-                error_type=None,
-                error_message=None,
-            )
+            id=run_id,
+            requested_market="KX-SIGNAL",
+            market_ticker="KX-SIGNAL",
+            status="running",
+            execution_mode="live",
+            config_hash=config_hash,
+            created_at=_NOW,
+            completed_at=None,
+            error_type=None,
+            error_message=None,
+        )
         session.add(run)
         repository = OperationRepository(session)
         repository.submit(

@@ -451,9 +451,7 @@ async def test_vertex_gemini_client_names_empty_transport_errors() -> None:
         project="test-project",
         location="global",
         token_provider=StaticAccessTokenProvider("adc-token"),
-        transport=httpx.MockTransport(
-            lambda request: (_ for _ in ()).throw(httpx.ReadTimeout(""))
-        ),
+        transport=httpx.MockTransport(lambda request: (_ for _ in ()).throw(httpx.ReadTimeout(""))),
         max_retries=0,
     )
 
@@ -882,9 +880,7 @@ def test_vertex_client_rejects_regional_environment_before_adc_capture(
     monkeypatch.setenv("GOOGLE_VERTEX_LOCATION", "us-central1")
 
     with pytest.raises(ValueError, match="requires Vertex location 'global'"):
-        VertexGeminiStructuredClient.from_settings(
-            LLMSettings(vertex_project="test-project")
-        )
+        VertexGeminiStructuredClient.from_settings(LLMSettings(vertex_project="test-project"))
     assert capture_calls == 0
 
 
@@ -1071,9 +1067,7 @@ def _journaled_gemini_response(
                                     "confidence": 0.63,
                                     "effective_sample_size": 9.0,
                                     "major_assumptions": ["Base rates apply."],
-                                    "key_uncertainties": [
-                                        "Late evidence may arrive."
-                                    ],
+                                    "key_uncertainties": ["Late evidence may arrive."],
                                     "reasoning_summary": "Evidence favors Yes.",
                                     "estimated_calibration": 0.59,
                                     "evidence_ids": ["claim_1"],

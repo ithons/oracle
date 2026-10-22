@@ -482,12 +482,13 @@ def render_pnl_report(
     *,
     now: datetime,
 ) -> str:
-    state = "active" if mandate.active_at(now) else (
-        f"ended {_iso(mandate.ended_at)}" if mandate.ended_at is not None else "expired"
+    state = (
+        "active"
+        if mandate.active_at(now)
+        else (f"ended {_iso(mandate.ended_at)}" if mandate.ended_at is not None else "expired")
     )
     lines = [
-        f"Campaign {mandate.id} ({state}; {_iso(mandate.starts_at)} to "
-        f"{_iso(mandate.expires_at)})",
+        f"Campaign {mandate.id} ({state}; {_iso(mandate.starts_at)} to {_iso(mandate.expires_at)})",
         f"As of {_iso(now)}. Money in USD; provider cost is shared by both strategies.",
         "",
     ]
@@ -549,8 +550,7 @@ _PNL_ROWS: tuple[tuple[str, Callable[[StrategyPnl], str]], ...] = (
     (
         "Provider overrun (in gross)",
         lambda item: (
-            f"{_money(item.provider.overrun_microdollars)} "
-            f"({item.provider.overrun_jobs} jobs)"
+            f"{_money(item.provider.overrun_microdollars)} ({item.provider.overrun_jobs} jobs)"
         ),
     ),
     ("All-in PnL (net cost)", lambda item: _money(item.all_in_pnl_microdollars)),
@@ -590,9 +590,7 @@ def _require_current_database(settings: Settings) -> None:
     if parsed.drivername.startswith("sqlite"):
         database = parsed.database
         if database and database != ":memory:" and not Path(database).is_file():
-            raise typer.BadParameter(
-                f"database does not exist at {database}; run `oracle init-db`"
-            )
+            raise typer.BadParameter(f"database does not exist at {database}; run `oracle init-db`")
     engine = create_db_engine(settings.database.url)
     try:
         with engine.connect() as connection:
@@ -602,8 +600,7 @@ def _require_current_database(settings: Settings) -> None:
     expected = max(migration.version for migration in MIGRATIONS)
     if actual != expected:
         raise typer.BadParameter(
-            f"database schema is version {actual}, expected {expected}; "
-            "run `oracle init-db`"
+            f"database schema is version {actual}, expected {expected}; run `oracle init-db`"
         )
 
 

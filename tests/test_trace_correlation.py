@@ -51,10 +51,7 @@ def test_schema_sixteen_adds_exact_nullable_trace_correlations(
 
     inspector = inspect(engine)
     for table_name in ("llm_calls", "tool_calls"):
-        columns = {
-            str(column["name"]): column
-            for column in inspector.get_columns(table_name)
-        }
+        columns = {str(column["name"]): column for column in inspector.get_columns(table_name)}
         foreign_keys = inspector.get_foreign_keys(table_name)
         indexes = inspector.get_indexes(table_name)
 
@@ -69,14 +66,10 @@ def test_schema_sixteen_adds_exact_nullable_trace_correlations(
             for foreign_key in foreign_keys
         )
         correlation_indexes = [
-            index
-            for index in indexes
-            if "provider_attempt_id" in index["column_names"]
+            index for index in indexes if "provider_attempt_id" in index["column_names"]
         ]
         assert len(correlation_indexes) == 1
-        assert correlation_indexes[0]["name"] == (
-            f"ix_{table_name}_provider_attempt_id"
-        )
+        assert correlation_indexes[0]["name"] == (f"ix_{table_name}_provider_attempt_id")
         assert correlation_indexes[0]["column_names"] == ["provider_attempt_id"]
         assert not correlation_indexes[0]["unique"]
 
@@ -153,11 +146,11 @@ def test_trace_persistence_requires_attempts_from_the_same_run(tmp_path: Path) -
             failed_at=_STARTED_AT + timedelta(minutes=2),
             error_type="ExpectedFailure",
             error_message="persist correlated traces",
-                checkpoint=ForecastRunCheckpoint(
-                    execution_mode=RunExecutionMode.LIVE,
-                    tool_results=(_tool_result(tool_attempt),),
-                ),
-            )
+            checkpoint=ForecastRunCheckpoint(
+                execution_mode=RunExecutionMode.LIVE,
+                tool_results=(_tool_result(tool_attempt),),
+            ),
+        )
 
     with session_scope(factory) as session:
         llm_call = session.scalar(select(LLMCallRow))
@@ -261,16 +254,13 @@ def test_terminal_run_graph_still_rejects_correlated_trace_mutation(
         engine.begin() as connection,
     ):
         connection.exec_driver_sql(
-            "UPDATE llm_calls SET provider_attempt_id = NULL "
-            "WHERE run_id = 'sealed-correlated-run'"
+            "UPDATE llm_calls SET provider_attempt_id = NULL WHERE run_id = 'sealed-correlated-run'"
         )
 
 
 def _version_fifteen_trace_engine(*, malformed_llm_column: bool = False) -> Engine:
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    llm_correlation = (
-        ", provider_attempt_id VARCHAR(44)" if malformed_llm_column else ""
-    )
+    llm_correlation = ", provider_attempt_id VARCHAR(44)" if malformed_llm_column else ""
     with engine.begin() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE schema_migrations ("
@@ -292,8 +282,7 @@ def _version_fifteen_trace_engine(*, malformed_llm_column: bool = False) -> Engi
             "CREATE TABLE provider_attempts (attempt_id VARCHAR(44) PRIMARY KEY)"
         )
         connection.exec_driver_sql(
-            "CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER"
-            f"{llm_correlation})"
+            f"CREATE TABLE llm_calls (run_id VARCHAR(64), sequence INTEGER{llm_correlation})"
         )
         connection.exec_driver_sql(
             "CREATE TABLE tool_calls (id VARCHAR(64) PRIMARY KEY, run_id VARCHAR(64))"

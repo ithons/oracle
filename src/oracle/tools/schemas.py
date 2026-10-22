@@ -26,15 +26,11 @@ class ToolProviderResponseError(RuntimeError):
         super().__init__(message)
         if not provider or not operation:
             raise ValueError("tool provider failure metadata must identify its source")
-        if credits_used is not None and (
-            type(credits_used) is not int or credits_used < 0
-        ):
+        if credits_used is not None and (type(credits_used) is not int or credits_used < 0):
             raise ValueError("reported tool credits must be a nonnegative integer")
         if type(estimated_credits) is not int or estimated_credits < 0:
             raise ValueError("estimated tool credits must be a nonnegative integer")
-        if provider_attempt_id is not None and not _is_provider_attempt_id(
-            provider_attempt_id
-        ):
+        if provider_attempt_id is not None and not _is_provider_attempt_id(provider_attempt_id):
             raise ValueError("tool provider attempt ID is invalid")
         self.provider = provider
         self.operation = operation
@@ -49,9 +45,7 @@ class ToolProviderResponseError(RuntimeError):
             "operation": self.operation,
             "credits_used": self.credits_used,
             "estimated_credits": self.estimated_credits,
-            "credit_cost_kind": (
-                "reported" if self.credits_used is not None else "estimate"
-            ),
+            "credit_cost_kind": ("reported" if self.credits_used is not None else "estimate"),
         }
 
 

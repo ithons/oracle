@@ -109,7 +109,9 @@ async def test_live_kalshi_market_client_reveals_prices_after_market_fetch(
                         "event_ticker": "KXABC",
                         "series_ticker": "KXABC",
                         "category": "Economics",
-                        "settlement_sources": [{"name": "Official source", "url": "https://x.test"}],
+                        "settlement_sources": [
+                            {"name": "Official source", "url": "https://x.test"}
+                        ],
                     },
                     "markets": [],
                 },

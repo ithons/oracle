@@ -535,9 +535,7 @@ def _safe_firecrawl_error(
         )
 
     credits_used = (
-        exc.credits_used
-        if isinstance(exc, ToolProviderResponseError)
-        else reported_credits
+        exc.credits_used if isinstance(exc, ToolProviderResponseError) else reported_credits
     )
     if isinstance(exc, httpx.HTTPError):
         message = f"Firecrawl {operation} request failed during transport"
@@ -552,9 +550,7 @@ def _safe_firecrawl_error(
             else f"Firecrawl {operation} request failed before a response was observed"
         )
         error_code = (
-            ProviderErrorCode.INTERNAL
-            if response is None
-            else ProviderErrorCode.INVALID_RESPONSE
+            ProviderErrorCode.INTERNAL if response is None else ProviderErrorCode.INVALID_RESPONSE
         )
     return (
         FirecrawlResponseError(
@@ -843,9 +839,7 @@ def _validate_firecrawl_response(
     operation: str,
 ) -> None:
     if response.is_error:
-        raise WebToolError(
-            f"Firecrawl {operation} failed with HTTP {response.status_code}"
-        )
+        raise WebToolError(f"Firecrawl {operation} failed with HTTP {response.status_code}")
     if payload.get("success") is not True:
         raise WebToolError(f"Firecrawl {operation} response reported failure")
 
@@ -912,8 +906,7 @@ def _search_document(
     _copy_int(metadata, "provider_status_code", provider_metadata.get("statusCode"))
     document = SourceDocument(
         uri=url,
-        title=_first_text(raw_result, ("title",))
-        or _first_text(provider_metadata, ("title",)),
+        title=_first_text(raw_result, ("title",)) or _first_text(provider_metadata, ("title",)),
         publisher=host,
         content=description,
         content_type="text/plain",
@@ -1013,10 +1006,7 @@ def _parse_metadata_datetime(value: str) -> datetime | None:
 
 
 def _plausible_publication_time(value: datetime, *, not_after: datetime) -> bool:
-    return (
-        value.year >= _EARLIEST_PUBLICATION_YEAR
-        and value <= not_after + _PUBLICATION_CLOCK_SKEW
-    )
+    return value.year >= _EARLIEST_PUBLICATION_YEAR and value <= not_after + _PUBLICATION_CLOCK_SKEW
 
 
 def _validate_public_http_url(value: str) -> str:
@@ -1122,9 +1112,7 @@ def _reported_credit_hint(*sources: dict[object, object]) -> int | None:
 
 
 def _reported_scrape_credit_hint(payload: dict[object, object]) -> int | None:
-    return _reported_credit_hint(
-        *(source for source, _ in _scrape_credit_sources(payload))
-    )
+    return _reported_credit_hint(*(source for source, _ in _scrape_credit_sources(payload)))
 
 
 def _scrape_credit_sources(

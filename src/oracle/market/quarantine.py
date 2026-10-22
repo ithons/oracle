@@ -37,9 +37,7 @@ SAFE_KEY_EXCEPTIONS = {
 }
 
 _PROBABILITY_VALUE = r"(?:100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?)\s*(?:%|percent\b)"
-_CONTRACT_VALUE = (
-    r"(?:\$?\s*0\.\d{1,3}\b|[0-9]{1,3}(?:\.[0-9]+)?\s*(?:¢|cents?\b))"
-)
+_CONTRACT_VALUE = r"(?:\$?\s*0\.\d{1,3}\b|[0-9]{1,3}(?:\.[0-9]+)?\s*(?:¢|cents?\b))"
 _PRICE_LIKE_VALUE = rf"(?:{_PROBABILITY_VALUE}|{_CONTRACT_VALUE})"
 _MARKET_SIGNAL = (
     r"(?:kalshi|polymarket|predictit|manifold(?:\.markets)?|prediction[ -]market|"

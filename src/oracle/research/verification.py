@@ -66,9 +66,7 @@ def excerpt_appears_in(excerpt: str, content: str) -> bool:
     if strict_excerpt in normalize_evidence_text(content):
         return True
     markdown_excerpt = normalize_markdown_evidence_text(excerpt)
-    return bool(markdown_excerpt) and markdown_excerpt in normalize_markdown_evidence_text(
-        content
-    )
+    return bool(markdown_excerpt) and markdown_excerpt in normalize_markdown_evidence_text(content)
 
 
 def verify_supporting_excerpt(

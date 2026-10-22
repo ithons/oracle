@@ -26,6 +26,4 @@ def require_active_market(market: KalshiMarket, *, now: datetime | None = None) 
     if checked_at.tzinfo is None or checked_at.utcoffset() is None:
         raise ValueError("market liveness time must include a UTC offset")
     if normalize_utc(market.close_time) <= normalize_utc(checked_at):
-        raise MarketLivenessError(
-            f"Kalshi market {market.ticker} is past its close time"
-        )
+        raise MarketLivenessError(f"Kalshi market {market.ticker} is past its close time")

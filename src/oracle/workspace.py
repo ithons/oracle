@@ -129,9 +129,7 @@ def resolve_input_source(
         try:
             workspace_candidate = workspace_entry.resolve(strict=True)
         except OSError as exc:
-            raise WorkspaceError(
-                f"workspace configuration input is unavailable: {path}"
-            ) from exc
+            raise WorkspaceError(f"workspace configuration input is unavailable: {path}") from exc
         if not workspace_candidate.is_relative_to(workspace_root):
             raise WorkspaceError(f"configuration input escapes the workspace: {path}")
         return ConfigSource(workspace_candidate, "workspace")
@@ -141,9 +139,7 @@ def resolve_input_source(
         try:
             packaged_candidate = packaged_entry.resolve(strict=True)
         except OSError as exc:
-            raise WorkspaceError(
-                f"packaged configuration input is unavailable: {path}"
-            ) from exc
+            raise WorkspaceError(f"packaged configuration input is unavailable: {path}") from exc
         if not packaged_candidate.is_relative_to(assets_root):
             raise WorkspaceError(f"packaged configuration input escapes its root: {path}")
         return ConfigSource(packaged_candidate, "packaged")
@@ -174,11 +170,7 @@ def resolve_sqlite_database(
         return database_url, None
     assert database is not None
     uri_flag = url.query.get("uri")
-    if (
-        database.startswith("file:")
-        and isinstance(uri_flag, str)
-        and uri_flag.lower() == "true"
-    ):
+    if database.startswith("file:") and isinstance(uri_flag, str) and uri_flag.lower() == "true":
         return database_url, None
     source = resolve_workspace_state_path(Path(database), workspace_root)
     resolved_url = url.set(database=str(source.path)).render_as_string(hide_password=False)

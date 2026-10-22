@@ -49,9 +49,7 @@ def aggregate_forecasts(
     evidence_gap_penalty = _evidence_gap_consensus_penalty(estimates, config)
     source_overlap_penalty = _source_overlap_consensus_penalty(estimates, config)
     market_aware_penalty = (
-        config.market_aware_consensus_penalty
-        if phase is ForecastPhase.MARKET_AWARE
-        else 0.0
+        config.market_aware_consensus_penalty if phase is ForecastPhase.MARKET_AWARE else 0.0
     )
     pre_trim_weight_diagnostics: dict[str, JsonValue] = {}
     for agent_id, weight in pre_trim_weights.items():
@@ -65,9 +63,7 @@ def aggregate_forecasts(
         "logit_pool": weighted_logit,
         "pre_trim_weights": pre_trim_weight_diagnostics,
         "disagreement_weight_basis": "pre_trim",
-        "agent_prior_weights": {
-            estimate.agent_id: estimate.agent_weight for estimate in estimates
-        },
+        "agent_prior_weights": {estimate.agent_id: estimate.agent_weight for estimate in estimates},
         "forecasts_without_evidence": [
             estimate.agent_id for estimate in estimates if not estimate.evidence_ids
         ],

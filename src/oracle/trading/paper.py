@@ -255,6 +255,7 @@ def fit_order_cost(
     The book can move between decision and dispatch; a capped fill is what a max-cost order
     would do, where rejecting after the simulated fill would bias the paper sample.
     """
+
     def cost(quantity: int) -> int:
         fills = take_ladder(crossed, quantity)
         return taker_order_cost_microdollars(fills, fee_multiplier=fee_multiplier) if fills else 0

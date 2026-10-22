@@ -107,8 +107,7 @@ def test_tool_registry_loads_config_and_enforces_visibility() -> None:
     assert not price_tool.is_allowed(ForecastPhase.BLIND)
     assert price_tool.is_allowed(ForecastPhase.MARKET_AWARE)
     assert [
-        spec.tool_id
-        for spec in registry.allowed_for_domains(("web",), ForecastPhase.BLIND)
+        spec.tool_id for spec in registry.allowed_for_domains(("web",), ForecastPhase.BLIND)
     ] == ["web_search"]
 
 
@@ -436,8 +435,7 @@ async def test_research_engine_uses_tool_executor_cache(tmp_path: Path) -> None:
     assert first.fetches[0].metadata["tool_cache_hit"] is False
     assert second.fetches[0].metadata["tool_cache_hit"] is True
     assert (
-        first.fetches[0].metadata["tool_cache_key"]
-        == second.fetches[0].metadata["tool_cache_key"]
+        first.fetches[0].metadata["tool_cache_key"] == second.fetches[0].metadata["tool_cache_key"]
     )
     assert first.fetches[0].fetched_at == second.fetches[0].fetched_at
 
@@ -715,9 +713,7 @@ async def test_firecrawl_terminal_write_failure_escapes_unchanged() -> None:
         )
         executor = ToolExecutor(registry=ToolRegistry((spec,)), tools=(tool,))
         with pytest.raises(JournalWriteError, match="disk full"):
-            await executor.execute(
-                _firecrawl_search_request("terminal-write-failure")
-            )
+            await executor.execute(_firecrawl_search_request("terminal-write-failure"))
 
     assert sends == 1
     assert journal.receipts == []
@@ -1035,9 +1031,7 @@ async def test_firecrawl_scrape_fails_closed_on_invalid_reported_cost(
     journal = RecordingProviderJournal()
 
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(200, json=response)
-        )
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=response))
     ) as client:
         tool = FirecrawlScrapeTool(
             spec,
@@ -1259,9 +1253,7 @@ async def test_firecrawl_executor_preserves_reported_spend_after_rejection(
 
     journal = RecordingProviderJournal()
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(200, json=response)
-        )
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=response))
     ) as client:
         tool = (
             FirecrawlSearchTool(
@@ -1288,9 +1280,7 @@ async def test_firecrawl_executor_preserves_reported_spend_after_rejection(
                 phase=ForecastPhase.BLIND,
                 query="current evidence",
                 parameters=(
-                    {"url": "https://example.test/source"}
-                    if tool_id == "web_fetch"
-                    else {}
+                    {"url": "https://example.test/source"} if tool_id == "web_fetch" else {}
                 ),
             )
         )
@@ -1333,9 +1323,7 @@ async def test_firecrawl_search_stops_on_reported_credit_overage() -> None:
     }
     journal = RecordingProviderJournal()
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(200, json=response)
-        )
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=response))
     ) as client:
         tool = FirecrawlSearchTool(
             spec,
@@ -1625,9 +1613,7 @@ class RecordingProviderJournal:
     def append_terminal(self, receipt: ProviderAttemptReceipt) -> None:
         self.events.append("terminal")
         start = next(
-            start
-            for start in self.starts
-            if start.identity.attempt_id == receipt.attempt_id
+            start for start in self.starts if start.identity.attempt_id == receipt.attempt_id
         )
         validate_provider_receipt_for_start(start, receipt)
         if self.append_error is not None:
@@ -1681,9 +1667,7 @@ class PriceLeakingFailureTool:
 
     async def run(self, request: ToolRequest) -> ToolResultPayload:
         del request
-        raise ValueError(
-            "provider returned a Kalshi market price of 63 cents; api_key=test-secret"
-        )
+        raise ValueError("provider returned a Kalshi market price of 63 cents; api_key=test-secret")
 
 
 class EmptyTool:
@@ -1790,8 +1774,7 @@ async def test_tool_executor_keeps_redacted_web_tool_error_detail() -> None:
     )
 
     assert result.error == (
-        "WebToolError: tool execution failed: "
-        "Firecrawl search query must not exceed 500 characters"
+        "WebToolError: tool execution failed: Firecrawl search query must not exceed 500 characters"
     )
     assert result.payload.raw_output["error"] == result.error
 

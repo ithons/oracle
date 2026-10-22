@@ -324,9 +324,7 @@ class CampaignSupervisor:
                 if operation is None:
                     self._usage_finalizer.release(job_id=job_id, now=now)
                 elif operation.status.is_terminal:
-                    self._usage_finalizer.finalize(
-                        job_id=job_id, run_id=operation.run_id, now=now
-                    )
+                    self._usage_finalizer.finalize(job_id=job_id, run_id=operation.run_id, now=now)
             except Exception as exc:
                 logger.exception("campaign job %s reservation is still open", job_id)
                 self._alert(
@@ -499,9 +497,9 @@ class CampaignSupervisor:
             if mandate is None:
                 raise ValueError(f"campaign job {job.job_id} has no mandate")
             runtime = TradingRuntimeRepository(session).get_or_create()
-            may_trade = _trading_enabled(runtime) and CampaignMandateRepository(
-                session
-            ).is_active(mandate, at=now)
+            may_trade = _trading_enabled(runtime) and CampaignMandateRepository(session).is_active(
+                mandate, at=now
+            )
             past_cutoff = row is not None and _past_trade_cutoff(session, row, now)
         if not may_trade:
             logger.info("campaign job %s finished without trading authority", job.job_id)
@@ -520,9 +518,7 @@ class CampaignSupervisor:
         failures: list[Exception] = []
         for signal_id in signal_ids:
             try:
-                decision = await self._decision_service.decide(
-                    mandate=mandate, signal_id=signal_id
-                )
+                decision = await self._decision_service.decide(mandate=mandate, signal_id=signal_id)
                 if decision is not None and self._paper_executor is not None:
                     await self._paper_executor.execute(decision)
             except Exception as exc:
@@ -703,7 +699,6 @@ class CampaignSupervisor:
             if not trading_window_closed(
                 cutoff=cutoff, close_time=close_time, now=now, lead=MIN_DISPATCH_LEAD
             )
-
         )
 
     def _operation_active(self) -> bool:
@@ -921,4 +916,3 @@ def maximum_forecast_envelope(settings: Settings) -> ProviderBudgetEnvelope:
 
 def job_idempotency_key(job_id: str, generation: int = 0) -> str:
     return campaign_job_idempotency_key(job_id, generation)
-

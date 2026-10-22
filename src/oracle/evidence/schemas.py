@@ -185,8 +185,7 @@ class EvidenceGraph(OracleModel):
                 )
             if referenced_fetch.source_id != claim.source_id:
                 raise ValueError(
-                    f"evidence claim {claim.claim_id} source does not match fetch "
-                    f"{claim.fetch_id}"
+                    f"evidence claim {claim.claim_id} source does not match fetch {claim.fetch_id}"
                 )
         for edge in self.edges:
             if edge.source_claim_id not in claims:

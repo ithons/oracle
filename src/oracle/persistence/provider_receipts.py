@@ -321,9 +321,7 @@ class ProviderAttemptReceiptRepository:
             owner_operation_id=owner_operation_id,
             run_id=run_id,
         )
-        count_statement = select(func.count()).select_from(
-            statement.order_by(None).subquery()
-        )
+        count_statement = select(func.count()).select_from(statement.order_by(None).subquery())
         return int(self._session.scalar(count_statement) or 0)
 
     def _record_query(
@@ -347,9 +345,7 @@ class ProviderAttemptReceiptRepository:
             ("owner operation ID", owner_operation_id),
             ("run ID", run_id),
         ):
-            if value is not None and (
-                not value or value != value.strip() or len(value) > 64
-            ):
+            if value is not None and (not value or value != value.strip() or len(value) > 64):
                 raise ValueError(f"{label} must be nonempty, trimmed, and at most 64 characters")
 
         visible_terminal = ProviderAttemptReceiptRow.attempt_id.is_not(None)
@@ -358,8 +354,7 @@ class ProviderAttemptReceiptRepository:
             .outerjoin(
                 ProviderAttemptReceiptRow,
                 and_(
-                    ProviderAttemptReceiptRow.attempt_id
-                    == ProviderAttemptRow.attempt_id,
+                    ProviderAttemptReceiptRow.attempt_id == ProviderAttemptRow.attempt_id,
                     ProviderAttemptReceiptRow.recorded_at <= snapshot_at,
                 ),
             )
@@ -385,13 +380,10 @@ class ProviderAttemptReceiptRepository:
             )
         if authorization_breach_status is not None:
             statement = statement.where(
-                _authorization_breach_case(visible_terminal)
-                == authorization_breach_status.value
+                _authorization_breach_case(visible_terminal) == authorization_breach_status.value
             )
         if owner_operation_id is not None:
-            statement = statement.where(
-                ProviderAttemptRow.owner_operation_id == owner_operation_id
-            )
+            statement = statement.where(ProviderAttemptRow.owner_operation_id == owner_operation_id)
         if run_id is not None:
             statement = statement.where(ProviderAttemptRow.run_id == run_id)
         return statement
@@ -402,8 +394,7 @@ class ProviderAttemptReceiptRepository:
     ) -> ProviderAttemptStart | None:
         row = self._session.scalar(
             select(ProviderAttemptRow).where(
-                ProviderAttemptRow.idempotency_key_hash
-                == identity.idempotency_key_hash
+                ProviderAttemptRow.idempotency_key_hash == identity.idempotency_key_hash
             )
         )
         if row is None:
@@ -428,25 +419,20 @@ class ProviderAttemptReceiptRepository:
         statement = select(ProviderAttemptRow).where(
             ~exists(
                 select(ProviderAttemptReceiptRow.attempt_id).where(
-                    ProviderAttemptReceiptRow.attempt_id
-                    == ProviderAttemptRow.attempt_id
+                    ProviderAttemptReceiptRow.attempt_id == ProviderAttemptRow.attempt_id
                 )
             )
         )
         if owner_operation_id is not None:
             if not owner_operation_id:
                 raise ValueError("owner operation ID must not be empty")
-            statement = statement.where(
-                ProviderAttemptRow.owner_operation_id == owner_operation_id
-            )
+            statement = statement.where(ProviderAttemptRow.owner_operation_id == owner_operation_id)
         if run_id is not None:
             if not run_id:
                 raise ValueError("run ID must not be empty")
             statement = statement.where(ProviderAttemptRow.run_id == run_id)
         if started_at_or_before is not None:
-            statement = statement.where(
-                ProviderAttemptRow.started_at <= started_at_or_before
-            )
+            statement = statement.where(ProviderAttemptRow.started_at <= started_at_or_before)
         rows = self._session.scalars(
             statement.order_by(
                 ProviderAttemptRow.started_at,
@@ -475,9 +461,7 @@ class ProviderAttemptReceiptRepository:
                     .returning(table.c[returning_column])
                 )
             else:
-                statement = insert(table).values(**values).returning(
-                    table.c[returning_column]
-                )
+                statement = insert(table).values(**values).returning(table.c[returning_column])
             created = connection.execute(statement).scalar_one_or_none() is not None
         except IntegrityError as exc:
             savepoint.rollback()
@@ -495,8 +479,7 @@ class ProviderAttemptReceiptRepository:
             select(ProviderAttemptRow).where(
                 or_(
                     ProviderAttemptRow.attempt_id == start.identity.attempt_id,
-                    ProviderAttemptRow.idempotency_key_hash
-                    == start.identity.idempotency_key_hash,
+                    ProviderAttemptRow.idempotency_key_hash == start.identity.idempotency_key_hash,
                     ProviderAttemptRow.start_hash == digest,
                 )
             )
@@ -510,8 +493,7 @@ class ProviderAttemptReceiptRepository:
             select(ProviderAttemptRow).where(
                 or_(
                     ProviderAttemptRow.attempt_id == identity.attempt_id,
-                    ProviderAttemptRow.idempotency_key_hash
-                    == identity.idempotency_key_hash,
+                    ProviderAttemptRow.idempotency_key_hash == identity.idempotency_key_hash,
                 )
             )
         )
@@ -602,9 +584,7 @@ def get_or_reserve_provider_attempt[SessionT: Session](
         ) from exc
     finally:
         session.close()
-    authority = (
-        ProviderDispatchAuthority(start=reserved.start) if reserved.created else None
-    )
+    authority = ProviderDispatchAuthority(start=reserved.start) if reserved.created else None
     return ProviderAttemptReservation(start=reserved.start, authority=authority)
 
 
@@ -619,23 +599,15 @@ def _validate_durable_paid_work_authorization(
             "provider attempt owner failed its durable integrity check"
         ) from exc
     if operation is None:
-        raise ProviderPaidWorkAuthorizationError(
-            "provider attempt owner operation does not exist"
-        )
+        raise ProviderPaidWorkAuthorizationError("provider attempt owner operation does not exist")
     if operation.status is not OperationStatus.RUNNING:
-        raise ProviderPaidWorkAuthorizationError(
-            "provider attempt owner operation is not running"
-        )
+        raise ProviderPaidWorkAuthorizationError("provider attempt owner operation is not running")
 
     run = session.get(ForecastRunRow, start.run_id)
     if run is None:
-        raise ProviderPaidWorkAuthorizationError(
-            "provider attempt forecast run does not exist"
-        )
+        raise ProviderPaidWorkAuthorizationError("provider attempt forecast run does not exist")
     if run.status != RunStatus.RUNNING.value:
-        raise ProviderPaidWorkAuthorizationError(
-            "provider attempt forecast run is not running"
-        )
+        raise ProviderPaidWorkAuthorizationError("provider attempt forecast run is not running")
     return validate_provider_paid_work_scope(operation, run, start)
 
 
@@ -657,10 +629,7 @@ def validate_provider_paid_work_scope(
         raise ProviderPaidWorkAuthorizationError(
             "provider attempt was authorized after operation cancellation"
         )
-    if (
-        operation.completed_at is not None
-        and start.authorized_at >= operation.completed_at
-    ):
+    if operation.completed_at is not None and start.authorized_at >= operation.completed_at:
         raise ProviderPaidWorkAuthorizationError(
             "provider attempt was authorized after its operation completed"
         )
@@ -675,9 +644,7 @@ def validate_provider_paid_work_scope(
             "provider attempt forecast run has an unknown status"
         ) from exc
     if run_status is RunStatus.PENDING:
-        raise ProviderPaidWorkAuthorizationError(
-            "provider attempt forecast run was never running"
-        )
+        raise ProviderPaidWorkAuthorizationError("provider attempt forecast run was never running")
     if run_status is RunStatus.RUNNING and run.completed_at is not None:
         raise ProviderPaidWorkAuthorizationError(
             "running provider attempt forecast run has a completion timestamp"
@@ -810,9 +777,7 @@ def _validate_cumulative_operation_ceiling(
             ProviderAttemptRow.owner_operation_id == start.owner_operation_id
         )
     ).all()
-    existing = tuple(
-        ProviderAttemptReceiptRepository._start_record(row) for row in rows
-    )
+    existing = tuple(ProviderAttemptReceiptRepository._start_record(row) for row in rows)
     validate_provider_operation_ceiling(request, (*existing, start))
 
 
@@ -846,31 +811,22 @@ def validate_provider_operation_ceiling(
             "operation has an invalid Firecrawl cumulative authorization envelope"
         )
 
-    vertex_starts = tuple(
-        start for start in starts if start.provider is ProviderName.VERTEX
-    )
+    vertex_starts = tuple(start for start in starts if start.provider is ProviderName.VERTEX)
     if len(vertex_starts) > cast(int, call_ceiling):
-        raise ProviderPaidWorkAuthorizationError(
-            "Gemini logical call ceiling would be exceeded"
-        )
-    if (
-        sum(start.authorization.request_limit for start in vertex_starts)
-        > cast(int, provider_request_ceiling)
+        raise ProviderPaidWorkAuthorizationError("Gemini logical call ceiling would be exceeded")
+    if sum(start.authorization.request_limit for start in vertex_starts) > cast(
+        int, provider_request_ceiling
     ):
         raise ProviderPaidWorkAuthorizationError(
             "Gemini provider request ceiling would be exceeded"
         )
 
-    firecrawl_starts = tuple(
-        start for start in starts if start.provider is ProviderName.FIRECRAWL
-    )
+    firecrawl_starts = tuple(start for start in starts if start.provider is ProviderName.FIRECRAWL)
     search_count = sum(
-        start.provider_operation is ProviderOperation.SEARCH
-        for start in firecrawl_starts
+        start.provider_operation is ProviderOperation.SEARCH for start in firecrawl_starts
     )
     scrape_count = sum(
-        start.provider_operation is ProviderOperation.SCRAPE
-        for start in firecrawl_starts
+        start.provider_operation is ProviderOperation.SCRAPE for start in firecrawl_starts
     )
     if search_count > cast(int, search_ceiling):
         raise ProviderPaidWorkAuthorizationError(
@@ -887,19 +843,13 @@ def validate_provider_operation_ceiling(
         raise ProviderPaidWorkAuthorizationError(
             "Firecrawl attempt has no authorized credit ceiling"
         )
-    if sum(cast(int, credits) for credits in firecrawl_credits) > cast(
-        int, credit_ceiling
-    ):
-        raise ProviderPaidWorkAuthorizationError(
-            "Firecrawl credit ceiling would be exceeded"
-        )
+    if sum(cast(int, credits) for credits in firecrawl_credits) > cast(int, credit_ceiling):
+        raise ProviderPaidWorkAuthorizationError("Firecrawl credit ceiling would be exceeded")
 
 
 def _lock_owner_operation(session: Session, owner_operation_id: str) -> None:
     session.execute(
-        select(OperationRow.id)
-        .where(OperationRow.id == owner_operation_id)
-        .with_for_update()
+        select(OperationRow.id).where(OperationRow.id == owner_operation_id).with_for_update()
     )
 
 
@@ -940,9 +890,7 @@ def _provider_snapshot(value: datetime) -> datetime:
 def _authorization_breach_case(
     visible_terminal: ColumnElement[bool],
 ) -> Case[str]:
-    credit_limit_present = (
-        ProviderAttemptRow.authorized_firecrawl_credit_limit.is_not(None)
-    )
+    credit_limit_present = ProviderAttemptRow.authorized_firecrawl_credit_limit.is_not(None)
     confirmed = and_(
         visible_terminal,
         or_(
@@ -952,16 +900,12 @@ def _authorization_breach_case(
                 credit_limit_present,
                 or_(
                     and_(
-                        ProviderAttemptReceiptRow.firecrawl_reported_credits.is_not(
-                            None
-                        ),
+                        ProviderAttemptReceiptRow.firecrawl_reported_credits.is_not(None),
                         ProviderAttemptReceiptRow.firecrawl_reported_credits
                         > ProviderAttemptRow.authorized_firecrawl_credit_limit,
                     ),
                     and_(
-                        ProviderAttemptReceiptRow.firecrawl_unresolved_credits_min.is_not(
-                            None
-                        ),
+                        ProviderAttemptReceiptRow.firecrawl_unresolved_credits_min.is_not(None),
                         ProviderAttemptReceiptRow.firecrawl_unresolved_credits_min
                         > ProviderAttemptRow.authorized_firecrawl_credit_limit,
                     ),
@@ -1014,12 +958,8 @@ def validate_provider_start_mapping(
                 "authorization": {
                     "scope_hash": row["authorization_scope_hash"],
                     "request_limit": row["authorized_request_limit"],
-                    "firecrawl_credit_estimate": row[
-                        "authorized_firecrawl_credit_estimate"
-                    ],
-                    "firecrawl_credit_limit": row[
-                        "authorized_firecrawl_credit_limit"
-                    ],
+                    "firecrawl_credit_estimate": row["authorized_firecrawl_credit_estimate"],
+                    "firecrawl_credit_limit": row["authorized_firecrawl_credit_limit"],
                 },
                 "authorized_at": row["authorized_at"],
                 "started_at": row["started_at"],
@@ -1066,12 +1006,8 @@ def validate_provider_receipt_mapping(
                     "gemini_tool_tokens": row["gemini_tool_tokens"],
                     "firecrawl_reported_credits": row["firecrawl_reported_credits"],
                     "firecrawl_estimated_credits": row["firecrawl_estimated_credits"],
-                    "firecrawl_unresolved_credits_min": row[
-                        "firecrawl_unresolved_credits_min"
-                    ],
-                    "firecrawl_unresolved_credits_max": row[
-                        "firecrawl_unresolved_credits_max"
-                    ],
+                    "firecrawl_unresolved_credits_min": row["firecrawl_unresolved_credits_min"],
+                    "firecrawl_unresolved_credits_max": row["firecrawl_unresolved_credits_max"],
                 },
                 "finished_at": row["finished_at"],
                 "recorded_at": row["recorded_at"],
@@ -1105,12 +1041,8 @@ def _start_values(start: ProviderAttemptStart) -> dict[str, object]:
         "provider_operation": start.provider_operation.value,
         "authorization_scope_hash": start.authorization.scope_hash,
         "authorized_request_limit": start.authorization.request_limit,
-        "authorized_firecrawl_credit_estimate": (
-            start.authorization.firecrawl_credit_estimate
-        ),
-        "authorized_firecrawl_credit_limit": (
-            start.authorization.firecrawl_credit_limit
-        ),
+        "authorized_firecrawl_credit_estimate": (start.authorization.firecrawl_credit_estimate),
+        "authorized_firecrawl_credit_limit": (start.authorization.firecrawl_credit_limit),
         "authorized_at": start.authorized_at,
         "started_at": start.started_at,
         "recorded_at": start.recorded_at,
@@ -1146,9 +1078,7 @@ def _receipt_values(receipt: ProviderAttemptReceipt) -> dict[str, object]:
         "finished_at": receipt.finished_at,
         "recorded_at": receipt.recorded_at,
         "terminal_error_code": (
-            receipt.terminal_error_code.value
-            if receipt.terminal_error_code is not None
-            else None
+            receipt.terminal_error_code.value if receipt.terminal_error_code is not None else None
         ),
         "metadata_json": cast(
             dict[str, object],

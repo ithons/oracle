@@ -342,9 +342,7 @@ class OutcomeSyncService:
                     )
                 )
             first = attempt.failures[0]
-            failed_run_ids: list[JsonValue] = [
-                failure.run_id for failure in attempt.failures
-            ]
+            failed_run_ids: list[JsonValue] = [failure.run_id for failure in attempt.failures]
             evaluated_run_ids: list[JsonValue] = list(attempt.evaluated_run_ids)
             _emit(
                 progress,
@@ -549,9 +547,7 @@ class OutcomeSyncService:
             raise ValueError(f"market {market_ticker!r} has no accepted outcome")
         observation = repository.get_observation(accepted.accepted_observation_id)
         if observation is None:
-            raise OutcomeEvidenceIntegrityError(
-                "accepted outcome refers to a missing observation"
-            )
+            raise OutcomeEvidenceIntegrityError("accepted outcome refers to a missing observation")
         repository.verify_observation_evidence(observation.observation_id)
         if (
             observation.market_ticker != accepted.market_ticker

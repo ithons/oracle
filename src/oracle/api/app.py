@@ -301,9 +301,7 @@ def create_app(
             checks=checks,
             csrf_token=browser_security.csrf_token,
             runtime=(
-                _system_context_payload(runtime_layout)
-                if runtime_layout is not None
-                else None
+                _system_context_payload(runtime_layout) if runtime_layout is not None else None
             ),
             trading=trading_status,
         )

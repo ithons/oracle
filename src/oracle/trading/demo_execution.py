@@ -51,9 +51,7 @@ class DemoExecutionService:
                 repository = OrderRepository(session)
                 prior = repository.latest_event(intent.id)
                 if prior is None:
-                    raise RuntimeError(
-                        "persisted demo submission has no lifecycle event"
-                    ) from None
+                    raise RuntimeError("persisted demo submission has no lifecycle event") from None
                 repository.append_event(
                     order_event(
                         intent.id,

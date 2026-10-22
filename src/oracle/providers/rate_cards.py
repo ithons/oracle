@@ -9,9 +9,7 @@ from pydantic import Field, model_validator
 from oracle.core.hashing import sha256_json
 from oracle.core.types import OracleModel
 
-GEMINI_PRICING_SOURCE_URL: Final = (
-    "https://cloud.google.com/vertex-ai/generative-ai/pricing"
-)
+GEMINI_PRICING_SOURCE_URL: Final = "https://cloud.google.com/vertex-ai/generative-ai/pricing"
 # Global-endpoint list prices for Gemini 3.6, 3.7 and 3.8 Flash. These are what
 # Vertex bills; the introductory price is delivered as a credit back on net spend.
 GEMINI_FLASH_LIST_INPUT_MICRODOLLARS_PER_MILLION: Final = 1_500_000
@@ -104,11 +102,7 @@ class ProviderRateCard(OracleModel):
         if moment.utcoffset() is None:
             raise ValueError("pricing time must be timezone-aware")
         return max(
-            (
-                window.credit_basis_points
-                for window in self.credit_windows
-                if window.covers(moment)
-            ),
+            (window.credit_basis_points for window in self.credit_windows if window.covers(moment)),
             default=0,
         )
 
@@ -169,9 +163,7 @@ def gemini_flash_list_cost_microdollars(*, input_tokens: int, output_tokens: int
     """Billed (gross) Gemini cost, which reservations and ceilings must bound."""
 
     input_rate, output_rate = _gemini_flash_list_rates()
-    return input_rate.cost_microdollars(input_tokens) + output_rate.cost_microdollars(
-        output_tokens
-    )
+    return input_rate.cost_microdollars(input_tokens) + output_rate.cost_microdollars(output_tokens)
 
 
 gemini_36_flash_standard_cost_microdollars = gemini_flash_list_cost_microdollars

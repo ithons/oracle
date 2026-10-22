@@ -419,20 +419,24 @@ def custody_health(engine: Engine) -> CustodyHealth:
         raise CustodyError("custody health supports SQLite stores only")
     with _sqlite_read_snapshot(engine) as connection:
         quick_check = connection.exec_driver_sql("PRAGMA quick_check").scalars().all()
-        untraced = connection.exec_driver_sql(
-            "SELECT receipts.attempt_id FROM provider_attempt_receipts AS receipts "
-            "JOIN provider_attempts AS attempts ON attempts.attempt_id = receipts.attempt_id "
-            "JOIN forecast_runs AS runs ON runs.id = attempts.run_id "
-            "WHERE receipts.terminal_status IN ('succeeded', 'error') "
-            "AND runs.status IN ('completed', 'failed', 'invalidated') "
-            "AND NOT (runs.status = 'failed' AND COALESCE(runs.error_type, '') IN "
-            f"({', '.join(repr(value) for value in _INTERRUPTED_RUN_ERROR_TYPES)})) "
-            "AND NOT EXISTS (SELECT 1 FROM llm_calls "
-            "WHERE llm_calls.provider_attempt_id = receipts.attempt_id) "
-            "AND NOT EXISTS (SELECT 1 FROM tool_calls "
-            "WHERE tool_calls.provider_attempt_id = receipts.attempt_id) "
-            "ORDER BY receipts.attempt_id"
-        ).scalars().all()
+        untraced = (
+            connection.exec_driver_sql(
+                "SELECT receipts.attempt_id FROM provider_attempt_receipts AS receipts "
+                "JOIN provider_attempts AS attempts ON attempts.attempt_id = receipts.attempt_id "
+                "JOIN forecast_runs AS runs ON runs.id = attempts.run_id "
+                "WHERE receipts.terminal_status IN ('succeeded', 'error') "
+                "AND runs.status IN ('completed', 'failed', 'invalidated') "
+                "AND NOT (runs.status = 'failed' AND COALESCE(runs.error_type, '') IN "
+                f"({', '.join(repr(value) for value in _INTERRUPTED_RUN_ERROR_TYPES)})) "
+                "AND NOT EXISTS (SELECT 1 FROM llm_calls "
+                "WHERE llm_calls.provider_attempt_id = receipts.attempt_id) "
+                "AND NOT EXISTS (SELECT 1 FROM tool_calls "
+                "WHERE tool_calls.provider_attempt_id = receipts.attempt_id) "
+                "ORDER BY receipts.attempt_id"
+            )
+            .scalars()
+            .all()
+        )
     return CustodyHealth(
         quick_check_ok=list(quick_check) == ["ok"],
         untraced_terminal_attempt_ids=tuple(str(attempt_id) for attempt_id in untraced),

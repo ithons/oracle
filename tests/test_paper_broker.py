@@ -128,9 +128,7 @@ async def test_paper_broker_delays_crosses_full_depth_and_cancels_remainder() ->
 
     result = await broker.execute(
         intent,
-        expected_contract_hash=build_contract_version(
-            market, observed_at=_NOW
-        ).content_hash,
+        expected_contract_hash=build_contract_version(market, observed_at=_NOW).content_hash,
     )
 
     assert clock.now() == _NOW + timedelta(seconds=2)
@@ -217,9 +215,7 @@ async def test_paper_broker_rejects_contract_change_and_risk_change() -> None:
     with pytest.raises(PaperOrderRejectedError, match="terms changed"):
         await broker.execute(
             _intent(OutcomeSide.YES, quantity=100, limit=5_000),
-            expected_contract_hash=build_contract_version(
-                original, observed_at=_NOW
-            ).content_hash,
+            expected_contract_hash=build_contract_version(original, observed_at=_NOW).content_hash,
         )
 
     approvals = iter((True, False))
@@ -231,9 +227,7 @@ async def test_paper_broker_rejects_contract_change_and_risk_change() -> None:
     with pytest.raises(PaperOrderRejectedError, match="during dispatch"):
         await broker.execute(
             _intent(OutcomeSide.YES, quantity=100, limit=5_000),
-            expected_contract_hash=build_contract_version(
-                original, observed_at=_NOW
-            ).content_hash,
+            expected_contract_hash=build_contract_version(original, observed_at=_NOW).content_hash,
         )
 
 
@@ -311,17 +305,13 @@ async def test_paper_execution_service_rebuilds_ledger_and_position() -> None:
         _intent(OutcomeSide.YES, quantity=100, limit=4_000),
         portfolio_id="blind-portfolio",
         reservation_microdollars=500_000,
-        expected_contract_hash=build_contract_version(
-            market, observed_at=_NOW
-        ).content_hash,
+        expected_contract_hash=build_contract_version(market, observed_at=_NOW).content_hash,
     )
     replay = await service.execute(
         _intent(OutcomeSide.YES, quantity=100, limit=4_000),
         portfolio_id="blind-portfolio",
         reservation_microdollars=500_000,
-        expected_contract_hash=build_contract_version(
-            market, observed_at=_NOW
-        ).content_hash,
+        expected_contract_hash=build_contract_version(market, observed_at=_NOW).content_hash,
     )
 
     with factory() as session:
@@ -332,9 +322,7 @@ async def test_paper_execution_service_rebuilds_ledger_and_position() -> None:
             for account in projection.balances_microdollars
             if account.value == "reserved_cash"
         )
-        assert projection.balances_microdollars[
-            reserved_account
-        ] == 0
+        assert projection.balances_microdollars[reserved_account] == 0
         assert position is not None
         assert position.quantity_units == sum(fill.quantity_units for fill in result.fills)
         assert position.cost_microdollars == sum(
@@ -409,9 +397,7 @@ def test_accounting_transactions_conserve_reservation_and_settlement() -> None:
     release = release_transaction(
         portfolio_id="blind-portfolio",
         order_intent_id="intent-yes",
-        amount_microdollars=(
-            500_000 - fill.principal_microdollars - fill.fee_microdollars
-        ),
+        amount_microdollars=(500_000 - fill.principal_microdollars - fill.fee_microdollars),
         sequence=3,
         occurred_at=_NOW,
         previous_hash=filled.transaction_hash,

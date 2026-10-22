@@ -98,9 +98,7 @@ def _vertex_receipt(
 
 
 def test_exact_usage_counts_thoughts_as_billed_output() -> None:
-    receipt = _vertex_receipt(
-        finished_at=_CAPTURED, requests=(2, 2), tokens=(10_000, 3_000, 1_000)
-    )
+    receipt = _vertex_receipt(finished_at=_CAPTURED, requests=(2, 2), tokens=(10_000, 3_000, 1_000))
 
     usage = _attempt_usage(_vertex_attempt(), receipt, _PER_CALL)
 
@@ -167,9 +165,10 @@ def test_cards_without_credit_windows_keep_their_original_hash() -> None:
     legacy_payload = card.model_dump(mode="json", exclude={"rate_card_hash", "credit_windows"})
 
     assert card.rate_card_hash == sha256_json(legacy_payload)
-    assert ProviderRateCard.model_validate(
-        {**legacy_payload, "rate_card_hash": card.rate_card_hash}
-    ) == card
+    assert (
+        ProviderRateCard.model_validate({**legacy_payload, "rate_card_hash": card.rate_card_hash})
+        == card
+    )
 
 
 def test_finalizer_resolves_the_mandate_bound_rate_cards() -> None:
@@ -207,9 +206,7 @@ async def test_finalizer_prices_a_run_against_the_bound_cards() -> None:
         CampaignMandateRepository(session).save(mandate)
     scan = await UniverseEngine(
         session_factory=factory,
-        market_client=FakeUniverseClient(
-            (_market("KX-PRICED", category="Economics", volume=200),)
-        ),
+        market_client=FakeUniverseClient((_market("KX-PRICED", category="Economics", volume=200),)),
         per_forecast_budget=ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100, 20, 500),
     ).scan(mandate, now=_CAPTURED + timedelta(minutes=1))
 
@@ -237,9 +234,7 @@ async def test_budget_finalization_is_idempotent_and_keeps_the_credit() -> None:
         CampaignMandateRepository(session).save(mandate)
     scan = await UniverseEngine(
         session_factory=factory,
-        market_client=FakeUniverseClient(
-            (_market("KX-CREDIT", category="Economics", volume=200),)
-        ),
+        market_client=FakeUniverseClient((_market("KX-CREDIT", category="Economics", volume=200),)),
         per_forecast_budget=ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100, 20, 500),
     ).scan(mandate, now=_CAPTURED + timedelta(minutes=1))
     consumed = ProviderBudgetEnvelope(1, 3, 3, 1, 1, 3, 90, 10, 400)
@@ -251,9 +246,7 @@ async def test_budget_finalization_is_idempotent_and_keeps_the_credit() -> None:
         first = repository.finalize(
             authority, consumed=consumed, now=_CAPTURED, credit_microdollars=200
         )
-        again = repository.finalize(
-            authority, consumed=consumed, now=_CAPTURED + timedelta(days=1)
-        )
+        again = repository.finalize(authority, consumed=consumed, now=_CAPTURED + timedelta(days=1))
         with pytest.raises(ValueError, match="different finalization"):
             repository.finalize(
                 authority,

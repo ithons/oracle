@@ -113,9 +113,7 @@ class ToolExecutor:
             return ToolExecutionResult(
                 request=request,
                 provider_attempt_id=(
-                    exc.provider_attempt_id
-                    if isinstance(exc, ToolProviderResponseError)
-                    else None
+                    exc.provider_attempt_id if isinstance(exc, ToolProviderResponseError) else None
                 ),
                 visibility=visibility,
                 cache_key=cache_key,
@@ -256,14 +254,14 @@ def build_tool_cache_key(
 ) -> str:
     cache_ttl_seconds = spec.cache_ttl_for(freshness_required=request.freshness_required)
     identity: dict[str, JsonValue] = {
-            "tool_id": spec.tool_id,
-            "tool_version": spec.version,
-            "cache_ttl_seconds": cache_ttl_seconds,
-            "visibility": visibility.value,
-            "phase": request.phase.value,
-            "query": request.query,
-            "parameters": request.parameters,
-            "freshness_required": request.freshness_required,
+        "tool_id": spec.tool_id,
+        "tool_version": spec.version,
+        "cache_ttl_seconds": cache_ttl_seconds,
+        "visibility": visibility.value,
+        "phase": request.phase.value,
+        "query": request.query,
+        "parameters": request.parameters,
+        "freshness_required": request.freshness_required,
     }
     if spec.tool_id == "web_fetch":
         url = request.parameters.get("url")
@@ -342,10 +340,7 @@ def _safe_firecrawl_spend(payload: ToolResultPayload) -> dict[str, JsonValue]:
         raw.get("provider") != "firecrawl"
         or not isinstance(operation, str)
         or operation not in {"search", "scrape"}
-        or (
-            credits_used is not None
-            and (type(credits_used) is not int or credits_used < 0)
-        )
+        or (credits_used is not None and (type(credits_used) is not int or credits_used < 0))
         or type(estimated_credits) is not int
         or estimated_credits < 0
     ):

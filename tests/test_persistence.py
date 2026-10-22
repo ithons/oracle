@@ -235,8 +235,7 @@ def test_trading_promotion_evidence_tables_are_append_only() -> None:
     create_schema(engine)
     with engine.begin() as connection:
         connection.exec_driver_sql(
-            "INSERT INTO campaign_mandates VALUES "
-            "('mandate-1', 1, ?, ?, ?, 1000000000, ?, '{}')",
+            "INSERT INTO campaign_mandates VALUES ('mandate-1', 1, ?, ?, ?, 1000000000, ?, '{}')",
             (
                 "2026-07-31 00:00:00",
                 "2026-07-31 00:00:00",

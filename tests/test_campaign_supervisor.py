@@ -241,9 +241,7 @@ def _supervisor(
         settlement_service=cast(CampaignSettlementService, settlement or _CountingPoller()),
         valuation_service=cast(CampaignValuationService, valuation or _CountingPoller()),
         decision_service=cast(CampaignDecisionService, decisions or _FakeDecisions()),
-        signal_materializer=cast(
-            CampaignSignalMaterializer, materializer or _FakeMaterializer()
-        ),
+        signal_materializer=cast(CampaignSignalMaterializer, materializer or _FakeMaterializer()),
         usage_finalizer=cast(
             CampaignUsageFinalizer,
             finalizer or _CountingFinalizer(CampaignUsageFinalizer(factory)),
@@ -541,9 +539,7 @@ async def test_a_job_running_at_expiry_is_reconciled_without_trading() -> None:
     _mandate_row, job_ids = await _campaign(factory, ("KX-A",))
     decisions = _FakeDecisions()
     clock_value = [_NOW]
-    supervisor, _universe = _supervisor(
-        factory, decisions=decisions, clock=lambda: clock_value[0]
-    )
+    supervisor, _universe = _supervisor(factory, decisions=decisions, clock=lambda: clock_value[0])
     supervisor.set_dispatcher(_FakeDispatcher(factory))
     await supervisor.run_once()
     _finish(factory, job_ids[0], succeeded=True)
@@ -556,9 +552,10 @@ async def test_a_job_running_at_expiry_is_reconciled_without_trading() -> None:
     assert job.research_quality == "pass"
     assert decisions.decided == []
     with factory() as session:
-        assert CampaignProviderBudgetRepository(session).finalization(
-            job.provider_reservation_id
-        ) is not None
+        assert (
+            CampaignProviderBudgetRepository(session).finalization(job.provider_reservation_id)
+            is not None
+        )
 
 
 async def test_scheduled_jobs_expire_before_their_market_closes() -> None:
@@ -570,9 +567,7 @@ async def test_scheduled_jobs_expire_before_their_market_closes() -> None:
         contract = session.get(ContractVersionRow, job.contract_version_id)
         assert contract is not None
         close_time = contract.close_time
-    supervisor, _universe = _supervisor(
-        factory, clock=lambda: close_time - timedelta(minutes=30)
-    )
+    supervisor, _universe = _supervisor(factory, clock=lambda: close_time - timedelta(minutes=30))
     dispatcher = _FakeDispatcher(factory)
     supervisor.set_dispatcher(dispatcher)
 
@@ -804,9 +799,10 @@ async def test_a_restart_before_paid_work_redispatches_under_a_new_generation() 
         assert first is not None and first.status.value == "interrupted"
         assert second is not None and second.status.value == "queued"
         # The reservation carries over unspent instead of burning the forecast slot.
-        assert CampaignProviderBudgetRepository(session).finalization(
-            job.provider_reservation_id
-        ) is None
+        assert (
+            CampaignProviderBudgetRepository(session).finalization(job.provider_reservation_id)
+            is None
+        )
 
     _finish(factory, job.id, succeeded=True, generation=1)
     await supervisor.run_once()
@@ -834,9 +830,10 @@ async def test_a_restart_after_paid_work_fails_the_job_with_an_alert(
     assert "after paid work started" in (job.last_error or "")
     assert "campaign_job_interrupted" in _alert_codes(factory)
     with factory() as session:
-        assert CampaignProviderBudgetRepository(session).finalization(
-            job.provider_reservation_id
-        ) is not None
+        assert (
+            CampaignProviderBudgetRepository(session).finalization(job.provider_reservation_id)
+            is not None
+        )
 
 
 async def test_a_backlog_from_yesterday_never_doubles_todays_dispatches() -> None:
@@ -926,9 +923,7 @@ async def test_trading_a_paid_forecast_gives_up_as_completed_after_backoff() -> 
     _mandate_row, job_ids = await _campaign(factory, ("KX-A",))
     decisions = _FakeDecisions(failures=MAX_TRADE_ATTEMPTS)
     clock_value = [_NOW]
-    supervisor, _universe = _supervisor(
-        factory, decisions=decisions, clock=lambda: clock_value[0]
-    )
+    supervisor, _universe = _supervisor(factory, decisions=decisions, clock=lambda: clock_value[0])
     supervisor.set_dispatcher(_FakeDispatcher(factory))
     with factory.begin() as session:
         job = session.get(ForecastJobRow, job_ids[0])
@@ -1003,6 +998,7 @@ async def test_a_forecast_finishing_after_its_trade_cutoff_is_priced_but_never_t
     assert decisions.decided == []
     assert _alert_codes(factory) == alerts_before
     with factory() as session:
-        assert CampaignProviderBudgetRepository(session).finalization(
-            job.provider_reservation_id
-        ) is not None
+        assert (
+            CampaignProviderBudgetRepository(session).finalization(job.provider_reservation_id)
+            is not None
+        )

@@ -393,9 +393,7 @@ class ConfigSnapshotRepository:
         if existing is not None:
             stored_payload = _verified_config_snapshot_payload(existing)
             if stored_payload != payload:
-                raise ValueError(
-                    f"config snapshot {digest!r} failed its stored integrity check"
-                )
+                raise ValueError(f"config snapshot {digest!r} failed its stored integrity check")
         else:
             self._session.add(
                 ConfigSnapshotRow(
@@ -504,10 +502,7 @@ class OperationRepository:
         _require_nonempty("idempotency key", idempotency_key)
         source = self._require_operation(operation_id)
         integrity_issue = _operation_integrity_issue(source)
-        if (
-            source.error_type == _OPERATION_INTEGRITY_ERROR_TYPE
-            or integrity_issue is not None
-        ):
+        if source.error_type == _OPERATION_INTEGRITY_ERROR_TYPE or integrity_issue is not None:
             raise OperationStateError(
                 f"operation {operation_id!r} failed an integrity check and cannot be retried"
             )
@@ -519,17 +514,12 @@ class OperationRepository:
             raise OperationStateError("a retry requires a fresh idempotency key")
 
         request_payload = (
-            dict(request)
-            if request is not None
-            else _json_diagnostics(source.request_payload)
+            dict(request) if request is not None else _json_diagnostics(source.request_payload)
         )
         request_hash = sha256_json(request_payload)
         existing = self._verified_operation_for_idempotency_key(idempotency_key)
         if existing is not None:
-            if (
-                existing.retry_of_operation_id != source.id
-                or existing.request_hash != request_hash
-            ):
+            if existing.retry_of_operation_id != source.id or existing.request_hash != request_hash:
                 raise OperationStateError(
                     f"idempotency key {idempotency_key!r} was already used for "
                     "a different operation"
@@ -1037,8 +1027,7 @@ class OperationRepository:
     ) -> tuple[OperationRecord, ...]:
         timestamp = interrupted_at or utc_now()
         rows = self._session.scalars(
-            select(OperationRow)
-            .order_by(OperationRow.created_at, OperationRow.id)
+            select(OperationRow).order_by(OperationRow.created_at, OperationRow.id)
         ).all()
         reconciled: list[OperationRecord] = []
         for row in rows:
@@ -1159,15 +1148,11 @@ class OperationRepository:
             row,
             projection,
         )
-        if (
-            projection_issue is None
-            and not _projection_is_integrity_quarantined(projection)
-        ):
+        if projection_issue is None and not _projection_is_integrity_quarantined(projection):
             projection_issue = self._retry_linkage_issue(row, projection)
         if projection_issue is not None:
             raise OperationStateError(
-                f"operation {row.id!r} failed its stored integrity check: "
-                f"{projection_issue}"
+                f"operation {row.id!r} failed its stored integrity check: {projection_issue}"
             )
         return _operation_record(row)
 
@@ -1232,16 +1217,13 @@ class OperationRepository:
         ) or self._retry_linkage_issue(source, projection)
         if projection_issue is not None:
             raise OperationStateError(
-                f"operation {source.id!r} failed its stored integrity check: "
-                f"{projection_issue}"
+                f"operation {source.id!r} failed its stored integrity check: {projection_issue}"
             )
         if projection.retried_by_operation_id is None:
             return None
         successor = self._operation_for_id(projection.retried_by_operation_id)
         if successor is None:
-            raise OperationStateError(
-                f"operation {source.id!r} has a missing retry successor"
-            )
+            raise OperationStateError(f"operation {source.id!r} has a missing retry successor")
         return successor
 
     def _lineage_record(self, operation: OperationRow) -> OperationLineageRecord:
@@ -1349,9 +1331,7 @@ class OperationRepository:
             operation_id=operation.id,
             sequence=sequence,
             event_kind=event_kind.value,
-            operation_status=(
-                operation_status.value if operation_status is not None else None
-            ),
+            operation_status=(operation_status.value if operation_status is not None else None),
             stage_name=stage_name,
             stage_status=stage_status.value if stage_status is not None else None,
             payload=event_payload,
@@ -1558,22 +1538,14 @@ class ForecastRunRepository:
             if attempt is None:
                 continue
             if attempt.attempt_id in provider_attempt_ids:
-                raise ValueError(
-                    f"provider attempt {attempt.attempt_id!r} cannot be reused"
-                )
+                raise ValueError(f"provider attempt {attempt.attempt_id!r} cannot be reused")
             provider_attempt_ids.add(attempt.attempt_id)
-            if (
-                attempt.provider != "vertex"
-                or attempt.provider_operation != "generate_content"
-            ):
+            if attempt.provider != "vertex" or attempt.provider_operation != "generate_content":
                 raise ValueError(
-                    f"provider attempt {attempt.attempt_id!r} cannot correlate "
-                    "to an LLM call"
+                    f"provider attempt {attempt.attempt_id!r} cannot correlate to an LLM call"
                 )
             if call.provider != "vertex-gemini" or call.model != attempt.model:
-                raise ValueError(
-                    f"LLM call does not match provider attempt {attempt.attempt_id!r}"
-                )
+                raise ValueError(f"LLM call does not match provider attempt {attempt.attempt_id!r}")
             self._require_unclaimed_provider_attempt(attempt.attempt_id)
         sequences: set[int] = set()
         for call in calls:
@@ -1666,8 +1638,7 @@ class ForecastRunRepository:
             (
                 row
                 for row in self._session.new
-                if isinstance(row, ProviderAttemptRow)
-                and row.attempt_id == provider_attempt_id
+                if isinstance(row, ProviderAttemptRow) and row.attempt_id == provider_attempt_id
             ),
             None,
         )
@@ -1697,9 +1668,7 @@ class ForecastRunRepository:
             for table in (LLMCallRow, ToolCallRow)
         )
         if pending or stored:
-            raise ValueError(
-                f"provider attempt {provider_attempt_id!r} is already correlated"
-            )
+            raise ValueError(f"provider attempt {provider_attempt_id!r} is already correlated")
 
     def _save_checkpoint(
         self,
@@ -1910,18 +1879,13 @@ class ForecastRunRepository:
             if result.cached:
                 raise ValueError("cached tool results cannot claim provider attempts")
             if attempt.attempt_id in provider_attempt_ids:
-                raise ValueError(
-                    f"provider attempt {attempt.attempt_id!r} cannot be reused"
-                )
+                raise ValueError(f"provider attempt {attempt.attempt_id!r} cannot be reused")
             provider_attempt_ids.add(attempt.attempt_id)
             expected_operation = {
                 "web_search": "search",
                 "web_fetch": "scrape",
             }.get(result.request.tool_id)
-            if (
-                attempt.provider != "firecrawl"
-                or attempt.provider_operation != expected_operation
-            ):
+            if attempt.provider != "firecrawl" or attempt.provider_operation != expected_operation:
                 raise ValueError(
                     f"provider attempt {attempt.attempt_id!r} cannot correlate "
                     f"to tool {result.request.tool_id!r}"
@@ -2435,9 +2399,7 @@ class OutcomeRepository:
             )
         artifact_hash = observation.payload_artifact_hash
         if artifact_hash is None:
-            raise OutcomeEvidenceIntegrityError(
-                "outcome observation has no raw evidence artifact"
-            )
+            raise OutcomeEvidenceIntegrityError("outcome observation has no raw evidence artifact")
         artifact = self._session.get(ArtifactRow, artifact_hash)
         if artifact is None or artifact.content_type != "application/json":
             raise OutcomeEvidenceIntegrityError(
@@ -3052,13 +3014,9 @@ class EvaluationRepository:
             raise ValueError(f"forecast run {run_id!r} is not completed")
         if run.market_ticker is None:
             raise ValueError(f"forecast run {run_id} has no resolved market")
-        if (
-            expected_market_ticker is not None
-            and run.market_ticker != expected_market_ticker
-        ):
+        if expected_market_ticker is not None and run.market_ticker != expected_market_ticker:
             raise EvaluationProvenanceError(
-                f"forecast run {run_id!r} no longer belongs to market "
-                f"{expected_market_ticker!r}"
+                f"forecast run {run_id!r} no longer belongs to market {expected_market_ticker!r}"
             )
         outcome_row = self._session.get(OutcomeRow, run.market_ticker)
         if outcome_row is None:
@@ -3653,9 +3611,7 @@ def _derive_market_baseline(
         explicit_exclusion=explicit_exclusion,
         exclusion_detail=detail,
     )
-    verified_reveal_timestamp = (
-        reveal_timestamp if explicit_exclusion is None else None
-    )
+    verified_reveal_timestamp = reveal_timestamp if explicit_exclusion is None else None
     return (record, source), verified_reveal_timestamp
 
 
@@ -5050,9 +5006,7 @@ def _apply_projection_event(
     try:
         event_kind = OperationEventKind(event.event_kind)
         event_status = (
-            OperationStatus(event.operation_status)
-            if event.operation_status is not None
-            else None
+            OperationStatus(event.operation_status) if event.operation_status is not None else None
         )
     except ValueError as exc:
         raise OperationStateError(
@@ -5084,8 +5038,7 @@ def _apply_projection_event(
         run_id = event.payload.get("run_id")
         if (
             event_status is not projection.status
-            or projection.status
-            not in {OperationStatus.RUNNING, OperationStatus.CANCEL_REQUESTED}
+            or projection.status not in {OperationStatus.RUNNING, OperationStatus.CANCEL_REQUESTED}
             or not isinstance(run_id, str)
             or not run_id
             or (projection.run_id is not None and projection.run_id != run_id)
@@ -5342,9 +5295,7 @@ def _projection_hash(
 
 
 def _is_sha256(value: str) -> bool:
-    return len(value) == 64 and all(
-        character in "0123456789abcdef" for character in value
-    )
+    return len(value) == 64 and all(character in "0123456789abcdef" for character in value)
 
 
 def _projection_datetime(
@@ -5440,9 +5391,7 @@ def _operation_record(row: OperationRow) -> OperationRecord:
         kind=OperationKind(row.kind),
         status=OperationStatus(row.status),
         idempotency_key=row.idempotency_key,
-        request=(
-            _json_diagnostics(row.request_payload) if request_hash_matches else {}
-        ),
+        request=(_json_diagnostics(row.request_payload) if request_hash_matches else {}),
         result=(
             None
             if quarantined
@@ -6309,14 +6258,10 @@ def _verified_config_snapshot_payload(
     row: ConfigSnapshotRow,
 ) -> dict[str, JsonValue]:
     if not isinstance(row.payload, dict):
-        raise ValueError(
-            f"config snapshot {row.hash!r} failed its stored integrity check"
-        )
+        raise ValueError(f"config snapshot {row.hash!r} failed its stored integrity check")
     payload = cast(dict[str, JsonValue], row.payload)
     if build_config_hash(payload) != row.hash:
-        raise ValueError(
-            f"config snapshot {row.hash!r} failed its stored integrity check"
-        )
+        raise ValueError(f"config snapshot {row.hash!r} failed its stored integrity check")
     return payload
 
 

@@ -346,9 +346,7 @@ def position_economics(session: Session, mandate_id: str) -> tuple[PositionEcono
                 principal_microdollars=principal,
                 fees_microdollars=fees,
                 payout_microdollars=(
-                    None
-                    if payout_price is None
-                    else _side_price(row.side, payout_price) * quantity
+                    None if payout_price is None else _side_price(row.side, payout_price) * quantity
                 ),
                 market_value_microdollars=mark.value_microdollars if mark is not None else None,
                 executable_exit_price_units=(
@@ -512,8 +510,9 @@ def _fill_totals(session: Session, mandate_id: str) -> dict[_FillKey, tuple[int,
 
 def _first_settlement_prices(session: Session, contract_ids: list[str]) -> dict[str, int]:
     rows = session.execute(
-        select(SettlementVersionRow.contract_version_id, SettlementVersionRow.payout_price_units)
-        .where(
+        select(
+            SettlementVersionRow.contract_version_id, SettlementVersionRow.payout_price_units
+        ).where(
             SettlementVersionRow.contract_version_id.in_(contract_ids),
             SettlementVersionRow.version == 1,
         )
@@ -529,7 +528,6 @@ def _job_qualities(session: Session, mandate_id: str) -> dict[str, str]:
         )
     ).all()
     return {str(contract): str(quality) for contract, quality in rows}
-
 
 
 def _side_price(side: str, yes_payout_units: int) -> int:

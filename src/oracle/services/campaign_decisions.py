@@ -142,9 +142,7 @@ class CampaignDecisionService:
                 raise ValueError("signal contract version is missing")
             portfolio_id = _portfolio_id(mandate.id, signal.strategy)
             _ensure_opening_balance(session, mandate, portfolio_id)
-            state = _risk_state(
-                session, mandate, signal.strategy, portfolio_id, now=self._clock()
-            )
+            state = _risk_state(session, mandate, signal.strategy, portfolio_id, now=self._clock())
             context = RiskLineContext(
                 signal_id=signal.id,
                 ticker=contract.ticker,
@@ -249,9 +247,7 @@ def _portfolio_id(mandate_id: str, strategy: StrategyId) -> str:
     return f"portfolio_{mandate_id}_{strategy.value}"
 
 
-def _ensure_opening_balance(
-    session: Session, mandate: CampaignMandate, portfolio_id: str
-) -> None:
+def _ensure_opening_balance(session: Session, mandate: CampaignMandate, portfolio_id: str) -> None:
     ledger = TradingLedgerRepository(session)
     projection = ledger.rebuild(portfolio_id)
     if projection.as_of_sequence:
@@ -564,9 +560,7 @@ _TERMINAL_EVENT_KINDS = frozenset(
 )
 
 
-def _has_active_order(
-    session: Session, mandate_id: str, strategy: StrategyId, ticker: str
-) -> bool:
+def _has_active_order(session: Session, mandate_id: str, strategy: StrategyId, ticker: str) -> bool:
     """Whether an order on this ticker is still working.
 
     Rejected and IOC-cancelled intents are finished and must not bar re-entry; the exposure caps

@@ -165,16 +165,12 @@ class ProviderObservedUsage(OracleModel):
 
     @model_validator(mode="after")
     def validate_ranges(self) -> ProviderObservedUsage:
-        if (
-            self.request_count_max is not None
-            and self.request_count_min > self.request_count_max
-        ):
+        if self.request_count_max is not None and self.request_count_min > self.request_count_max:
             raise ValueError("observed provider request range is inverted")
         if (
             self.firecrawl_unresolved_credits_min is not None
             and self.firecrawl_unresolved_credits_max is not None
-            and self.firecrawl_unresolved_credits_min
-            > self.firecrawl_unresolved_credits_max
+            and self.firecrawl_unresolved_credits_min > self.firecrawl_unresolved_credits_max
         ):
             raise ValueError("unresolved Firecrawl credit range is inverted")
         if self.request_count_max == 0:
@@ -207,9 +203,7 @@ class ProviderObservedUsage(OracleModel):
 
 
 class ProviderAttemptStart(OracleModel):
-    schema_version: Literal["oracle.provider-attempt.start.v1"] = (
-        PROVIDER_ATTEMPT_SCHEMA_VERSION
-    )
+    schema_version: Literal["oracle.provider-attempt.start.v1"] = PROVIDER_ATTEMPT_SCHEMA_VERSION
     identity: ProviderAttemptIdentity
     owner_operation_id: str = Field(min_length=1, max_length=64)
     run_id: str = Field(min_length=1, max_length=64)
@@ -220,9 +214,7 @@ class ProviderAttemptStart(OracleModel):
     authorized_at: datetime
     started_at: datetime
     recorded_at: datetime
-    metadata: RedactedProviderStartMetadata = Field(
-        default_factory=RedactedProviderStartMetadata
-    )
+    metadata: RedactedProviderStartMetadata = Field(default_factory=RedactedProviderStartMetadata)
 
     @field_validator("authorized_at", "started_at", "recorded_at")
     @classmethod
@@ -269,13 +261,9 @@ class ProviderAttemptStart(OracleModel):
             or estimate != expected_credits
             or limit != expected_credits
         ):
-            raise ValueError(
-                "Firecrawl starts require the exact one-call credit envelope"
-            )
+            raise ValueError("Firecrawl starts require the exact one-call credit envelope")
         expected_tool = (
-            "web_search"
-            if self.provider_operation is ProviderOperation.SEARCH
-            else "web_fetch"
+            "web_search" if self.provider_operation is ProviderOperation.SEARCH else "web_fetch"
         )
         if self.metadata != RedactedProviderStartMetadata(tool_id=expected_tool):
             raise ValueError("Firecrawl start metadata does not match its operation")
@@ -326,9 +314,7 @@ class ProviderAttemptDescriptor:
 
 
 class ProviderAttemptReceipt(OracleModel):
-    schema_version: Literal["oracle.provider-attempt.terminal.v1"] = (
-        PROVIDER_RECEIPT_SCHEMA_VERSION
-    )
+    schema_version: Literal["oracle.provider-attempt.terminal.v1"] = PROVIDER_RECEIPT_SCHEMA_VERSION
     attempt_id: str = Field(pattern=_ATTEMPT_ID_PATTERN)
     start_hash: str = Field(pattern=_SHA256_PATTERN)
     authorization_scope_hash: str = Field(pattern=_SHA256_PATTERN)
@@ -424,9 +410,7 @@ def build_crash_recovery_receipt(
         usage = ProviderObservedUsage(
             request_count_min=0,
             request_count_max=start.authorization.request_limit,
-            firecrawl_estimated_credits=(
-                start.authorization.firecrawl_credit_estimate
-            ),
+            firecrawl_estimated_credits=(start.authorization.firecrawl_credit_estimate),
             firecrawl_unresolved_credits_min=0,
             firecrawl_unresolved_credits_max=None,
         )
@@ -526,10 +510,7 @@ def _validate_crash_usage(
     start: ProviderAttemptStart,
     usage: ProviderObservedUsage,
 ) -> None:
-    if (
-        usage.request_count_min != 0
-        or usage.request_count_max != start.authorization.request_limit
-    ):
+    if usage.request_count_min != 0 or usage.request_count_max != start.authorization.request_limit:
         raise ValueError("crash receipt request range must span its authorization")
     if start.provider is ProviderName.VERTEX:
         if any(value is not None for value in usage.gemini_values() + usage.firecrawl_values()):
@@ -537,8 +518,7 @@ def _validate_crash_usage(
         return
     if (
         usage.firecrawl_reported_credits is not None
-        or usage.firecrawl_estimated_credits
-        != start.authorization.firecrawl_credit_estimate
+        or usage.firecrawl_estimated_credits != start.authorization.firecrawl_credit_estimate
         or usage.firecrawl_unresolved_credits_min != 0
         or usage.firecrawl_unresolved_credits_max is not None
     ):
@@ -571,11 +551,7 @@ def _validate_vertex_usage(
         request_exact and tokens_complete
     ):
         raise ValueError("complete Gemini usage requires complete token and request counts")
-    if (
-        receipt.usage_status is ProviderUsageStatus.INCOMPLETE
-        and request_exact
-        and tokens_complete
-    ):
+    if receipt.usage_status is ProviderUsageStatus.INCOMPLETE and request_exact and tokens_complete:
         raise ValueError("complete Gemini usage cannot be marked incomplete")
     metadata = receipt.metadata
     if receipt.terminal_status is ProviderTerminalStatus.SUCCEEDED and (
@@ -616,9 +592,7 @@ def _validate_firecrawl_usage(
         and receipt.metadata.dispatch_status is ProviderDispatchStatus.NOT_DISPATCHED
     )
     if zero_requests and not known_zero_dispatch:
-        raise ValueError(
-            "zero-request Firecrawl usage requires known pre-dispatch cancellation"
-        )
+        raise ValueError("zero-request Firecrawl usage requires known pre-dispatch cancellation")
     if not zero_requests and receipt.metadata.dispatch_status is not None:
         raise ValueError("Firecrawl dispatch metadata contradicts observed requests")
 

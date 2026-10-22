@@ -65,14 +65,10 @@ async def test_evaluation_cohort_api_preserves_complete_summary_denominators(
     assert payload["offset"] == 0
     assert payload["bucket_count"] == 10
     assert len(payload["summaries"]) == 21
-    assert payload["summaries"] == [
-        summary.model_dump(mode="json") for summary in expected
-    ]
+    assert payload["summaries"] == [summary.model_dump(mode="json") for summary in expected]
 
     blind = next(
-        summary
-        for summary in payload["summaries"]
-        if summary["target_kind"] == "blind_aggregate"
+        summary for summary in payload["summaries"] if summary["target_kind"] == "blind_aggregate"
     )
     assert blind["forecast_count"] == 2
     assert blind["unique_market_count"] == 1
@@ -94,9 +90,7 @@ async def test_evaluation_cohort_api_preserves_complete_summary_denominators(
     assert missing["forecast_count"] == 1
     assert missing["unique_market_count"] == 1
     assert missing["excluded_count"] == 1
-    assert missing["exclusion_counts"] == [
-        {"reason": "missing_probability", "count": 1}
-    ]
+    assert missing["exclusion_counts"] == [{"reason": "missing_probability", "count": 1}]
     assert missing["paired_market_baseline_count"] == 1
 
     identity = blind["cohort"]
@@ -212,8 +206,7 @@ def _persist_evaluations(
                     "execution_mode": result.execution_mode.value,
                     "agent_roster": {
                         "agents": [
-                            {"agent_id": forecast.agent_id}
-                            for forecast in result.blind_forecasts
+                            {"agent_id": forecast.agent_id} for forecast in result.blind_forecasts
                         ]
                     },
                 }
@@ -299,9 +292,7 @@ def _append_observation(
 
 def _evaluation_time(result: ForecastRunResult) -> datetime:
     last_stage_at = max(
-        event.completed_at
-        for event in result.stage_events
-        if event.completed_at is not None
+        event.completed_at for event in result.stage_events if event.completed_at is not None
     )
     return last_stage_at + timedelta(days=2)
 

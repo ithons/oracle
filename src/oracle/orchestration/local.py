@@ -193,9 +193,8 @@ class DeterministicForecastingEngine:
             blended = raw_aggregation.probability
         else:
             blended = (
-                (1.0 - self._config.market_weight) * raw_aggregation.probability
-                + self._config.market_weight * market_probability
-            )
+                1.0 - self._config.market_weight
+            ) * raw_aggregation.probability + self._config.market_weight * market_probability
         return tuple(
             self._estimate(
                 question=question,
@@ -204,8 +203,7 @@ class DeterministicForecastingEngine:
                 phase=ForecastPhase.MARKET_AWARE,
                 probability=blended,
                 summary=(
-                    "Deterministic market-aware revision blended raw estimate with "
-                    "revealed price."
+                    "Deterministic market-aware revision blended raw estimate with revealed price."
                 ),
             )
             for agent in self._agents

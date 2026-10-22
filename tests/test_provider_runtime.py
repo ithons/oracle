@@ -58,9 +58,7 @@ def test_execution_context_grants_one_durable_dispatch_authority() -> None:
 def test_execution_context_appends_terminal_receipt() -> None:
     factory, scope_hash = _authorized_factory(gemini_call_ceiling=1)
     context = _context(factory, scope_hash=scope_hash)
-    start = context.reserve_vertex(
-        logical_request_hash=sha256_json({"request": "terminal"})
-    ).start
+    start = context.reserve_vertex(logical_request_hash=sha256_json({"request": "terminal"})).start
     timestamp = _BASE_TIME + timedelta(seconds=2)
     receipt = ProviderAttemptReceipt(
         attempt_id=start.identity.attempt_id,
@@ -80,9 +78,7 @@ def test_execution_context_appends_terminal_receipt() -> None:
     context.append_terminal(receipt)
 
     with session_scope(factory) as session:
-        stored = ProviderAttemptReceiptRepository(session).get_terminal(
-            start.identity.attempt_id
-        )
+        stored = ProviderAttemptReceiptRepository(session).get_terminal(start.identity.attempt_id)
     assert stored == receipt
 
 
@@ -113,9 +109,7 @@ def test_execution_context_supports_known_zero_dispatch_firecrawl_cancel() -> No
     context.append_terminal(receipt)
 
     with session_scope(factory) as session:
-        stored = ProviderAttemptReceiptRepository(session).get_terminal(
-            start.identity.attempt_id
-        )
+        stored = ProviderAttemptReceiptRepository(session).get_terminal(start.identity.attempt_id)
     assert stored == receipt
 
 

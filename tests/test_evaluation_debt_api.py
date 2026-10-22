@@ -247,9 +247,7 @@ def test_evaluation_debt_read_materializes_a_sqlite_transaction(
     ) -> tuple[EvaluationRunCoverage, ...]:
         connection = repository._session.connection()
         driver_connection = connection.connection.driver_connection
-        observed_transactions.append(
-            getattr(driver_connection, "in_transaction", None) is True
-        )
+        observed_transactions.append(getattr(driver_connection, "in_transaction", None) is True)
         return original(repository)
 
     monkeypatch.setattr(

@@ -633,9 +633,7 @@ def _seed_order(
     ledger.append(release)
 
 
-def _seed_finalized_job(
-    session: Session, job_id: str, contract_id: str, decision_id: str
-) -> None:
+def _seed_finalized_job(session: Session, job_id: str, contract_id: str, decision_id: str) -> None:
     envelope = ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100, 20, 500_000)
     session.add(
         ProviderBudgetReservationRow(

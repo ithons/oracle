@@ -125,17 +125,13 @@ def test_provider_attempts_are_filterable_paginated_and_summarized(
 
     assert second.status_code == 200
     assert second.json()["total"] == 3
-    assert [item["id"] for item in second.json()["attempts"]] == [
-        vertex.identity.attempt_id
-    ]
+    assert [item["id"] for item in second.json()["attempts"]] == [vertex.identity.attempt_id]
     assert second.json()["attempts"][0]["served_model"] == GEMINI_MODEL
     assert firecrawl.status_code == 200
     assert firecrawl.json()["total"] == 2
     assert all(item["served_model"] is None for item in firecrawl.json()["attempts"])
     assert open_only.status_code == 200
-    assert [item["id"] for item in open_only.json()["attempts"]] == [
-        opened.identity.attempt_id
-    ]
+    assert [item["id"] for item in open_only.json()["attempts"]] == [opened.identity.attempt_id]
     assert estimated_only.status_code == 200
     assert estimated_only.json()["attempts"][0]["usage_status"] == "estimated"
     assert possible_breach.status_code == 200
@@ -223,12 +219,9 @@ def test_historical_provider_snapshot_ignores_a_future_corrupt_terminal(
                 )
             )
         with engine.begin() as connection:
+            connection.exec_driver_sql("DROP TRIGGER trg_provider_attempt_receipts_no_update")
             connection.exec_driver_sql(
-                "DROP TRIGGER trg_provider_attempt_receipts_no_update"
-            )
-            connection.exec_driver_sql(
-                "UPDATE provider_attempt_receipts SET receipt_hash = ? "
-                "WHERE attempt_id = ?",
+                "UPDATE provider_attempt_receipts SET receipt_hash = ? WHERE attempt_id = ?",
                 ("0" * 64, attempt.identity.attempt_id),
             )
 
@@ -326,9 +319,7 @@ def test_custody_audits_and_backup_mutations_are_verified_and_protected(
     assert listed.status_code == 200
     assert listed.json()["total"] == 1
     assert listed.json()["backups"][0]["name"] == created_backup["name"]
-    assert listed.json()["backups"][0]["database_sha256"] == (
-        created_backup["database_sha256"]
-    )
+    assert listed.json()["backups"][0]["database_sha256"] == (created_backup["database_sha256"])
     assert corrupt.status_code == 409
     assert corrupt.json() == {"detail": "Local backup verification failed."}
     engine.dispose()
@@ -390,9 +381,7 @@ def test_backup_creation_refuses_to_publish_past_the_listing_cap(
 
     assert first.status_code == 201
     assert blocked.status_code == 409
-    assert blocked.json() == {
-        "detail": "A verified local backup could not be created."
-    }
+    assert blocked.json() == {"detail": "A verified local backup could not be created."}
     assert listed.status_code == 200
     assert listed.json()["total"] == 1
     assert len(tuple((database.parent / "backups").glob("*.oracle-backup"))) == 1

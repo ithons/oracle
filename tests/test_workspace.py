@@ -60,9 +60,7 @@ def test_workspace_configuration_precedence_and_origins(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace_config = workspace / "config/default.toml"
     workspace_config.parent.mkdir(parents=True)
-    default_text = (runtime_asset_root() / "config/default.toml").read_text(
-        encoding="utf-8"
-    )
+    default_text = (runtime_asset_root() / "config/default.toml").read_text(encoding="utf-8")
     workspace_config.write_text(
         default_text.replace('blob_dir = "data/blobs"', 'blob_dir = "data/workspace-blobs"'),
         encoding="utf-8",
@@ -183,13 +181,10 @@ def test_sqlite_file_uri_keeps_uri_semantics(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     config = workspace / "uri.toml"
-    database_url = (
-        "sqlite+pysqlite:///file:oracle-memory"
-        "?mode=memory&cache=shared&uri=true"
-    )
+    database_url = "sqlite+pysqlite:///file:oracle-memory?mode=memory&cache=shared&uri=true"
     text = (runtime_asset_root() / "config/default.toml").read_text(encoding="utf-8")
     config.write_text(
-        text.replace('sqlite+pysqlite:///data/oracle.sqlite3', database_url),
+        text.replace("sqlite+pysqlite:///data/oracle.sqlite3", database_url),
         encoding="utf-8",
     )
 

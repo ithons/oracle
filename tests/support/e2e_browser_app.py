@@ -40,9 +40,7 @@ os.environ.pop("ORACLE_E2E_VERTEX_PROJECT", None)
 _base_settings = load_settings(_REPOSITORY_ROOT / "config" / "default.toml")
 _settings = _base_settings.model_copy(
     update={
-        "database": DatabaseSettings(
-            url=f"sqlite+pysqlite:///{_STATE_ROOT / 'oracle.sqlite3'}"
-        ),
+        "database": DatabaseSettings(url=f"sqlite+pysqlite:///{_STATE_ROOT / 'oracle.sqlite3'}"),
         "storage": StorageSettings(blob_dir=_STATE_ROOT / "blobs"),
         "tools": ToolSettings(
             registry_path=_REPOSITORY_ROOT / "config" / "tools.toml",
@@ -57,9 +55,7 @@ _settings = _base_settings.model_copy(
             }
         ),
         "forecasting": _base_settings.forecasting.model_copy(
-            update={
-                "agent_registry_path": _REPOSITORY_ROOT / "config" / "agents.toml"
-            }
+            update={"agent_registry_path": _REPOSITORY_ROOT / "config" / "agents.toml"}
         ),
     }
 )

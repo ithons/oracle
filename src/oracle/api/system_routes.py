@@ -311,9 +311,7 @@ class SystemCustodyService:
             database = _database_path(settings)
             existing = self.list_backups(verified_at=created_at)
             if existing.total >= MAX_LOCAL_BACKUPS:
-                raise SystemInspectionLimitError(
-                    "local backup count has reached its safe limit"
-                )
+                raise SystemInspectionLimitError("local backup count has reached its safe limit")
             backup_directory = _backup_directory(settings, self._runtime_layout)
             name = _new_backup_name(created_at)
             destination = backup_directory / name
@@ -333,9 +331,7 @@ class SystemCustodyService:
                 or payload.artifact_count != len(receipt.artifacts)
                 or not payload.audit_ok
             ):
-                raise BackupValidationError(
-                    "published backup does not match its creation receipt"
-                )
+                raise BackupValidationError("published backup does not match its creation receipt")
             return BackupCreatePayload(backup=payload)
 
 
@@ -494,9 +490,7 @@ def _provider_attempt_payload(record: ProviderAttemptRecord) -> ProviderAttemptP
         run_id=record.start.run_id,
         provider=record.start.provider,
         model=record.start.model,
-        served_model=(
-            receipt.metadata.provider_model_version if receipt is not None else None
-        ),
+        served_model=(receipt.metadata.provider_model_version if receipt is not None else None),
         provider_operation=record.start.provider_operation,
         started_at=record.start.started_at,
         terminal_status=receipt.terminal_status if receipt is not None else None,
@@ -549,13 +543,9 @@ def _provider_summary_payload(
         else None
     )
     firecrawl = tuple(
-        record
-        for record in records
-        if record.start.provider is ProviderName.FIRECRAWL
+        record for record in records if record.start.provider is ProviderName.FIRECRAWL
     )
-    firecrawl_terminal = tuple(
-        record for record in firecrawl if record.receipt is not None
-    )
+    firecrawl_terminal = tuple(record for record in firecrawl if record.receipt is not None)
     unresolved_max_values = tuple(
         record.receipt.observed_usage.firecrawl_unresolved_credits_max
         for record in firecrawl_terminal
@@ -591,13 +581,11 @@ def _provider_summary_payload(
         ),
         breaches=ProviderBreachCountPayload(
             possible=sum(
-                record.authorization_breach_status
-                is AuthorizationBreachStatus.POSSIBLE
+                record.authorization_breach_status is AuthorizationBreachStatus.POSSIBLE
                 for record in records
             ),
             confirmed=sum(
-                record.authorization_breach_status
-                is AuthorizationBreachStatus.CONFIRMED
+                record.authorization_breach_status is AuthorizationBreachStatus.CONFIRMED
                 for record in records
             ),
         ),
@@ -666,9 +654,7 @@ def _backup_paths(directory: Path) -> tuple[Path, ...]:
         directory_status = directory.lstat()
     except FileNotFoundError:
         return ()
-    if stat.S_ISLNK(directory_status.st_mode) or not stat.S_ISDIR(
-        directory_status.st_mode
-    ):
+    if stat.S_ISLNK(directory_status.st_mode) or not stat.S_ISDIR(directory_status.st_mode):
         raise BackupValidationError("local backup location is not a regular directory")
 
     candidates: list[Path] = []
@@ -686,9 +672,7 @@ def _backup_paths(directory: Path) -> tuple[Path, ...]:
                 raise BackupValidationError("local backup entry is not a regular file")
             candidates.append(directory / entry.name)
             if len(candidates) > MAX_LOCAL_BACKUPS:
-                raise SystemInspectionLimitError(
-                    "local backup count exceeds its inspection limit"
-                )
+                raise SystemInspectionLimitError("local backup count exceeds its inspection limit")
     return tuple(candidates)
 
 

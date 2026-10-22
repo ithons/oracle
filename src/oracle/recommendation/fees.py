@@ -47,9 +47,7 @@ class KalshiFeeSchedule:
         member_type: KalshiMemberType = KalshiMemberType.NON_DIRECT,
     ) -> FeeQuote:
         _validate_inputs(price=price, quantity=quantity, fee_multiplier=fee_multiplier)
-        coefficient = (
-            self.taker_coefficient if role is FeeRole.TAKER else self.maker_coefficient
-        )
+        coefficient = self.taker_coefficient if role is FeeRole.TAKER else self.maker_coefficient
         raw_fee = coefficient * quantity * price * (Decimal(1) - price) * fee_multiplier
         trade_fee = raw_fee.quantize(self.trade_fee_quantum, rounding=ROUND_CEILING)
         balance_quantum = (

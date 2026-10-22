@@ -48,9 +48,7 @@ def paid_runtime_input_blockers(
     if settings.llm.provider != "vertex":
         blockers.append(f"unsupported LLM provider: {settings.llm.provider}")
     if runtime_inputs.provider_routing.vertex_location != VERTEX_LOCATION:
-        blockers.append(
-            f"captured runtime does not use Vertex location {VERTEX_LOCATION!r}"
-        )
+        blockers.append(f"captured runtime does not use Vertex location {VERTEX_LOCATION!r}")
     if runtime_inputs.provider_routing.vertex_project is None:
         blockers.append("captured runtime has no Vertex project")
     if runtime_inputs.provider_routing.vertex_adc_binding is None:
@@ -71,15 +69,10 @@ def paid_runtime_input_blockers(
     if extra_prompts:
         blockers.append(f"captured runtime has unused prompts: {', '.join(extra_prompts)}")
     configured_tool_ids = {
-        spec.tool_id
-        for spec in runtime_inputs.tool_registry.allowed_for_phase(ForecastPhase.BLIND)
+        spec.tool_id for spec in runtime_inputs.tool_registry.allowed_for_phase(ForecastPhase.BLIND)
     }
-    missing_configured_tools = sorted(
-        _REQUIRED_PAID_BLIND_TOOL_IDS - configured_tool_ids
-    )
-    extra_configured_tools = sorted(
-        configured_tool_ids - _REQUIRED_PAID_BLIND_TOOL_IDS
-    )
+    missing_configured_tools = sorted(_REQUIRED_PAID_BLIND_TOOL_IDS - configured_tool_ids)
+    extra_configured_tools = sorted(configured_tool_ids - _REQUIRED_PAID_BLIND_TOOL_IDS)
     if missing_configured_tools:
         blockers.append(
             "captured runtime is missing configured blind tools: "
@@ -99,21 +92,15 @@ def paid_runtime_input_blockers(
             provider_journal=None,
         )
     }
-    missing_runnable_tools = sorted(
-        _REQUIRED_PAID_BLIND_TOOL_IDS - runnable_tool_ids
-    )
-    extra_runnable_tools = sorted(
-        runnable_tool_ids - _REQUIRED_PAID_BLIND_TOOL_IDS
-    )
+    missing_runnable_tools = sorted(_REQUIRED_PAID_BLIND_TOOL_IDS - runnable_tool_ids)
+    extra_runnable_tools = sorted(runnable_tool_ids - _REQUIRED_PAID_BLIND_TOOL_IDS)
     if missing_runnable_tools:
         blockers.append(
-            "captured runtime is missing runnable blind tools: "
-            f"{', '.join(missing_runnable_tools)}"
+            f"captured runtime is missing runnable blind tools: {', '.join(missing_runnable_tools)}"
         )
     if extra_runnable_tools:
         blockers.append(
-            "captured runtime has extra runnable blind tools: "
-            f"{', '.join(extra_runnable_tools)}"
+            f"captured runtime has extra runnable blind tools: {', '.join(extra_runnable_tools)}"
         )
     return tuple(blockers)
 
@@ -194,9 +181,7 @@ def build_llm_client(
             if routing.vertex_project is None:
                 raise RuntimeConfigurationError("missing Vertex project")
             if routing.vertex_adc_binding is None:
-                raise RuntimeConfigurationError(
-                    "missing verified Vertex credential binding"
-                )
+                raise RuntimeConfigurationError("missing verified Vertex credential binding")
             return VertexGeminiStructuredClient(
                 project=routing.vertex_project,
                 location=routing.vertex_location,

@@ -101,18 +101,13 @@ def test_start_reservation_and_terminal_append_are_idempotent() -> None:
             receipt=terminal,
         )
         assert session.scalar(select(func.count()).select_from(ProviderAttemptRow)) == 1
-        assert (
-            session.scalar(select(func.count()).select_from(ProviderAttemptReceiptRow))
-            == 1
-        )
+        assert session.scalar(select(func.count()).select_from(ProviderAttemptReceiptRow)) == 1
 
-        start_mapping = session.execute(
-            select(ProviderAttemptRow.__table__)
-        ).mappings().one()
+        start_mapping = session.execute(select(ProviderAttemptRow.__table__)).mappings().one()
         stored_start = validate_provider_start_mapping(_string_mapping(start_mapping))
-        terminal_mapping = session.execute(
-            select(ProviderAttemptReceiptRow.__table__)
-        ).mappings().one()
+        terminal_mapping = (
+            session.execute(select(ProviderAttemptReceiptRow.__table__)).mappings().one()
+        )
         assert stored_start == start
         assert (
             validate_provider_receipt_mapping(
@@ -123,9 +118,7 @@ def test_start_reservation_and_terminal_append_are_idempotent() -> None:
         )
 
     with engine.connect() as connection:
-        database_text = repr(
-            connection.execute(select(ProviderAttemptRow.__table__)).one()
-        )
+        database_text = repr(connection.execute(select(ProviderAttemptRow.__table__)).one())
     assert "provider-key-that-must-not-be-stored" not in database_text
 
 
@@ -414,10 +407,7 @@ def test_open_start_recovery_appends_honest_crash_range() -> None:
         assert appended.created
         assert repository.list_open_starts() == ()
         assert crash.observed_usage.request_count_min == 0
-        assert (
-            crash.observed_usage.request_count_max
-            == start.authorization.request_limit
-        )
+        assert crash.observed_usage.request_count_max == start.authorization.request_limit
         assert crash.observed_usage.firecrawl_unresolved_credits_min == 0
         assert crash.observed_usage.firecrawl_unresolved_credits_max is None
         record = repository.get_record(start.identity.attempt_id)
@@ -560,9 +550,7 @@ def test_firecrawl_zero_usage_cannot_be_claimed_without_pre_dispatch_evidence() 
         start,
         cancelled_at=start.recorded_at + timedelta(seconds=1),
     )
-    unmarked = receipt.model_copy(
-        update={"metadata": RedactedProviderTerminalMetadata()}
-    )
+    unmarked = receipt.model_copy(update={"metadata": RedactedProviderTerminalMetadata()})
     with pytest.raises(ValueError, match="known pre-dispatch cancellation"):
         validate_provider_receipt_for_start(start, unmarked)
 
@@ -613,9 +601,7 @@ def test_vertex_usage_requires_exact_reconciled_provider_counters() -> None:
     terminal = _vertex_terminal(start)
     with_cache = terminal.model_copy(
         update={
-            "observed_usage": terminal.observed_usage.model_copy(
-                update={"gemini_cache_tokens": 25}
-            )
+            "observed_usage": terminal.observed_usage.model_copy(update={"gemini_cache_tokens": 25})
         }
     )
     validate_provider_receipt_for_start(start, with_cache)
@@ -675,9 +661,7 @@ def test_metadata_has_no_free_form_secret_or_payload_fields() -> None:
     with pytest.raises(ValidationError, match="api_key"):
         RedactedProviderStartMetadata.model_validate({"api_key": "fc-secret"})
     with pytest.raises(ValidationError, match="response_payload"):
-        RedactedProviderTerminalMetadata.model_validate(
-            {"response_payload": {"secret": "value"}}
-        )
+        RedactedProviderTerminalMetadata.model_validate({"response_payload": {"secret": "value"}})
 
     metadata = RedactedProviderTerminalMetadata(
         provider_model_version=GEMINI_MODEL,
@@ -749,9 +733,7 @@ def test_insert_or_replace_cannot_replace_provider_evidence() -> None:
         }
         with pytest.raises(IntegrityError, match="duplicate differs"):
             connection.execute(
-                sqlite_insert(attempt_table)
-                .values(**changed_attempt)
-                .prefix_with("OR REPLACE")
+                sqlite_insert(attempt_table).values(**changed_attempt).prefix_with("OR REPLACE")
             )
         changed_receipt = {
             **receipt,
@@ -759,9 +741,7 @@ def test_insert_or_replace_cannot_replace_provider_evidence() -> None:
         }
         with pytest.raises(IntegrityError, match="duplicate differs"):
             connection.execute(
-                sqlite_insert(receipt_table)
-                .values(**changed_receipt)
-                .prefix_with("OR REPLACE")
+                sqlite_insert(receipt_table).values(**changed_receipt).prefix_with("OR REPLACE")
             )
 
         assert connection.execute(select(attempt_table.c.recorded_at)).scalar_one() == (
@@ -796,21 +776,14 @@ def test_two_sessions_race_to_reserve_and_finish_once(tmp_path: Path) -> None:
     def finish() -> bool:
         terminal_barrier.wait()
         with session_scope(factory) as session:
-            return (
-                ProviderAttemptReceiptRepository(session)
-                .append_terminal(terminal)
-                .created
-            )
+            return ProviderAttemptReceiptRepository(session).append_terminal(terminal).created
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         terminal_results = tuple(executor.map(lambda _: finish(), range(2)))
     assert sorted(terminal_results) == [False, True]
     with session_scope(factory) as session:
         assert session.scalar(select(func.count()).select_from(ProviderAttemptRow)) == 1
-        assert (
-            session.scalar(select(func.count()).select_from(ProviderAttemptReceiptRow))
-            == 1
-        )
+        assert session.scalar(select(func.count()).select_from(ProviderAttemptReceiptRow)) == 1
     engine.dispose()
 
 
@@ -952,9 +925,7 @@ def test_concurrent_distinct_attempts_cannot_cross_operation_ceiling(
             "gemini_provider_request_ceiling": 3,
         },
     )
-    descriptors = tuple(
-        ProviderAttemptDescriptor.from_start(start) for start in (first, second)
-    )
+    descriptors = tuple(ProviderAttemptDescriptor.from_start(start) for start in (first, second))
     barrier = Barrier(2)
 
     def reserve(descriptor: ProviderAttemptDescriptor) -> str:
@@ -1018,9 +989,12 @@ def test_migration_accepts_only_exact_interrupted_provider_schema() -> None:
     create_schema(engine)
 
     with engine.connect() as connection:
-        assert connection.exec_driver_sql(
-            "SELECT name FROM schema_migrations WHERE version = 14"
-        ).scalar_one() == "append_only_provider_attempt_journal"
+        assert (
+            connection.exec_driver_sql(
+                "SELECT name FROM schema_migrations WHERE version = 14"
+            ).scalar_one()
+            == "append_only_provider_attempt_journal"
+        )
 
 
 def test_migration_rejects_malformed_preexisting_provider_table() -> None:
@@ -1028,9 +1002,7 @@ def test_migration_rejects_malformed_preexisting_provider_table() -> None:
     create_schema(engine)
     with engine.begin() as connection:
         _remove_provider_journal(connection)
-        connection.exec_driver_sql(
-            "CREATE TABLE provider_attempts (attempt_id TEXT PRIMARY KEY)"
-        )
+        connection.exec_driver_sql("CREATE TABLE provider_attempts (attempt_id TEXT PRIMARY KEY)")
 
     with pytest.raises(SchemaMigrationError, match="unexpected definition"):
         create_schema(engine)
@@ -1074,9 +1046,7 @@ def test_migration_rejects_same_name_trigger_with_different_sql() -> None:
     create_schema(engine)
     with engine.begin() as connection:
         _remove_terminal_forecast_run_migration(connection)
-        connection.exec_driver_sql(
-            "DELETE FROM schema_migrations WHERE version = 14"
-        )
+        connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version = 14")
         connection.exec_driver_sql("DROP TRIGGER trg_provider_attempts_no_update")
         connection.exec_driver_sql(
             "CREATE TRIGGER trg_provider_attempts_no_update "
@@ -1094,9 +1064,7 @@ def test_provider_journal_foreign_keys_bind_owners_and_terminal_hashes() -> None
         foreign_key["referred_table"]
         for foreign_key in inspect(engine).get_foreign_keys("provider_attempts")
     }
-    terminal_foreign_keys = inspect(engine).get_foreign_keys(
-        "provider_attempt_receipts"
-    )
+    terminal_foreign_keys = inspect(engine).get_foreign_keys("provider_attempt_receipts")
     attempt_columns = {
         str(column["name"]): column for column in inspect(engine).get_columns("provider_attempts")
     }
@@ -1192,9 +1160,7 @@ def _authorization_request(
     market_ticker: str,
 ) -> dict[str, JsonValue]:
     max_retries = (
-        start.authorization.request_limit - 1
-        if start.provider is ProviderName.VERTEX
-        else 2
+        start.authorization.request_limit - 1 if start.provider is ProviderName.VERTEX else 2
     )
     return {
         "market": market_ticker,
@@ -1344,8 +1310,7 @@ def _remove_terminal_forecast_run_migration(connection: Connection) -> None:
 
 def _drop_provider_triggers(connection: Connection) -> None:
     trigger_names = connection.exec_driver_sql(
-        "SELECT name FROM sqlite_master WHERE type = 'trigger' "
-        "AND name LIKE 'trg_provider_%'"
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_provider_%'"
     ).scalars()
     for trigger_name in tuple(trigger_names):
         connection.exec_driver_sql(f'DROP TRIGGER "{trigger_name}"')

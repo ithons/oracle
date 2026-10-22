@@ -159,9 +159,7 @@ async def test_missing_and_partial_coverage_report_concrete_work(
     assert partial_run.stored_target_count == 1
     assert partial_run.expected_target_count is not None
     assert len(partial_run.missing_target_ids) == partial_run.expected_target_count - 1
-    assert partial_report.summary.missing_target_count == len(
-        partial_run.missing_target_ids
-    )
+    assert partial_report.summary.missing_target_count == len(partial_run.missing_target_ids)
 
 
 async def test_failed_retry_chain_preserves_attempt_history_and_retryability(
@@ -628,10 +626,7 @@ def _config_payload(result: ForecastRunResult) -> dict[str, JsonValue]:
             "version": 1,
             "execution_mode": result.execution_mode.value,
             "agent_roster": {
-                "agents": [
-                    {"agent_id": forecast.agent_id}
-                    for forecast in result.blind_forecasts
-                ]
+                "agents": [{"agent_id": forecast.agent_id} for forecast in result.blind_forecasts]
             },
         }
     }
@@ -639,9 +634,7 @@ def _config_payload(result: ForecastRunResult) -> dict[str, JsonValue]:
 
 def _evaluation_time(result: ForecastRunResult) -> datetime:
     completed_at = max(
-        event.completed_at
-        for event in result.stage_events
-        if event.completed_at is not None
+        event.completed_at for event in result.stage_events if event.completed_at is not None
     )
     return completed_at + timedelta(days=2)
 
@@ -835,9 +828,7 @@ def _failed_scoring_operation(
             "error_type": "RuntimeError",
         }
         if failed_run_ids is not None:
-            persisted_evaluated_run_ids = (
-                evaluated_run_ids if evaluated_run_ids is not None else []
-            )
+            persisted_evaluated_run_ids = evaluated_run_ids if evaluated_run_ids is not None else []
             failed_payload["evaluated_run_ids"] = persisted_evaluated_run_ids
             failed_payload["failed_run_ids"] = failed_run_ids
             inferred_evaluated_count = (
@@ -845,18 +836,12 @@ def _failed_scoring_operation(
                 if isinstance(persisted_evaluated_run_ids, list)
                 else 0
             )
-            inferred_failed_count = (
-                len(failed_run_ids) if isinstance(failed_run_ids, list) else 0
-            )
+            inferred_failed_count = len(failed_run_ids) if isinstance(failed_run_ids, list) else 0
             failed_payload["evaluated_runs"] = (
-                evaluated_run_count
-                if evaluated_run_count is not None
-                else inferred_evaluated_count
+                evaluated_run_count if evaluated_run_count is not None else inferred_evaluated_count
             )
             failed_payload["failed_runs"] = (
-                failed_run_count
-                if failed_run_count is not None
-                else inferred_failed_count
+                failed_run_count if failed_run_count is not None else inferred_failed_count
             )
         operations.record_stage(
             operation_id,

@@ -36,14 +36,17 @@ def executable_exit_valuation(
     snapshot_hash = sha256_json(orderbook_payload)
     # Time is part of the identity: an unchanged book on the next poll is a new
     # observation, not a conflicting rewrite of the previous one.
-    valuation_id = "valuation_" + sha256_json(
-        {
-            "position": position.id,
-            "position_version": position.version,
-            "book": snapshot_hash,
-            "valued_at": valued_at.isoformat(),
-        }
-    )[:32]
+    valuation_id = (
+        "valuation_"
+        + sha256_json(
+            {
+                "position": position.id,
+                "position_version": position.version,
+                "book": snapshot_hash,
+                "valued_at": valued_at.isoformat(),
+            }
+        )[:32]
+    )
     if remaining:
         return Valuation(
             id=valuation_id,

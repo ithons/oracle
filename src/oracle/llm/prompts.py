@@ -42,9 +42,7 @@ class PromptRegistry:
         names = [template.name for template in templates]
         duplicates = sorted({name for name in names if names.count(name) > 1})
         if duplicates:
-            raise PromptRenderError(
-                f"duplicate prompt template: {', '.join(duplicates)}"
-            )
+            raise PromptRenderError(f"duplicate prompt template: {', '.join(duplicates)}")
         self._templates = {template.name: template for template in templates}
 
     @property

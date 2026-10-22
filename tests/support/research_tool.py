@@ -10,10 +10,7 @@ class SyntheticResearchTool:
         self.spec = spec
 
     async def run(self, request: ToolRequest) -> ToolResultPayload:
-        content = (
-            "Synthetic test evidence only; no live source was queried: "
-            f"{request.query}"
-        )
+        content = f"Synthetic test evidence only; no live source was queried: {request.query}"
         return ToolResultPayload(
             documents=(
                 SourceDocument(

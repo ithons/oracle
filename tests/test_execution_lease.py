@@ -33,8 +33,6 @@ def test_file_execution_lease_excludes_other_forecast_processes(tmp_path: Path) 
 def _settings(tmp_path: Path) -> Settings:
     return load_settings().model_copy(
         update={
-            "database": DatabaseSettings(
-                url=f"sqlite+pysqlite:///{tmp_path / 'oracle.sqlite3'}"
-            )
+            "database": DatabaseSettings(url=f"sqlite+pysqlite:///{tmp_path / 'oracle.sqlite3'}")
         }
     )

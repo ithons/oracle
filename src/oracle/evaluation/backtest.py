@@ -255,9 +255,7 @@ def _load_replay_shard(path: Path) -> _LoadedReplayShard:
             raise ValueError(f"invalid replay record at line {line_number}: {path}") from exc
         records.append(record)
         if len(records) > MAX_REPLAY_DATASET_RECORDS:
-            raise ValueError(
-                f"replay shard exceeds {MAX_REPLAY_DATASET_RECORDS} records: {path}"
-            )
+            raise ValueError(f"replay shard exceeds {MAX_REPLAY_DATASET_RECORDS} records: {path}")
     return _LoadedReplayShard(
         path=path,
         byte_count=len(raw),
@@ -273,9 +271,7 @@ def _read_replay_shard(path: Path) -> bytes:
     except OSError as exc:
         raise ValueError(f"cannot read replay shard: {path}") from exc
     if len(raw) > MAX_REPLAY_SHARD_BYTES:
-        raise ValueError(
-            f"replay shard exceeds {MAX_REPLAY_SHARD_BYTES} bytes: {path}"
-        )
+        raise ValueError(f"replay shard exceeds {MAX_REPLAY_SHARD_BYTES} bytes: {path}")
     return raw
 
 
@@ -527,13 +523,9 @@ def _load_replay_shards(paths: tuple[Path, ...]) -> tuple[_LoadedReplayShard, ..
         byte_count += shard.byte_count
         record_count += len(shard.records)
         if byte_count > MAX_REPLAY_DATASET_BYTES:
-            raise ValueError(
-                f"replay dataset exceeds {MAX_REPLAY_DATASET_BYTES} bytes"
-            )
+            raise ValueError(f"replay dataset exceeds {MAX_REPLAY_DATASET_BYTES} bytes")
         if record_count > MAX_REPLAY_DATASET_RECORDS:
-            raise ValueError(
-                f"replay dataset exceeds {MAX_REPLAY_DATASET_RECORDS} records"
-            )
+            raise ValueError(f"replay dataset exceeds {MAX_REPLAY_DATASET_RECORDS} records")
         shards.append(shard)
     return tuple(shards)
 
@@ -582,9 +574,7 @@ def _dataset_content_hash(shards: tuple[_LoadedReplayShard, ...]) -> str:
 def _in_memory_dataset_metadata(
     records: tuple[BacktestInputRecord, ...],
 ) -> BacktestDatasetMetadata:
-    digest = sha256_json(
-        [record.model_dump(mode="json", by_alias=True) for record in records]
-    )
+    digest = sha256_json([record.model_dump(mode="json", by_alias=True) for record in records])
     return BacktestDatasetMetadata(
         dataset_id=f"dataset_{digest[:24]}",
         content_hash=digest,
@@ -905,11 +895,7 @@ def _mean_evaluation_metric(
 
 
 def _mean_case_metric(cases: list[BacktestCaseResult], metric: str) -> float | None:
-    values = tuple(
-        float(value)
-        for case in cases
-        if (value := getattr(case, metric)) is not None
-    )
+    values = tuple(float(value) for case in cases if (value := getattr(case, metric)) is not None)
     return _mean(values)
 
 

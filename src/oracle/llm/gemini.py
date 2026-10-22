@@ -45,8 +45,7 @@ from oracle.providers.runtime import ProviderAttemptJournal, require_provider_jo
 T = TypeVar("T", bound=BaseModel)
 
 _GCLOUD_TOKEN_SCOPES = (
-    "https://www.googleapis.com/auth/cloud-platform,"
-    "https://www.googleapis.com/auth/userinfo.email"
+    "https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email"
 )
 _GOOGLE_TOKENINFO_ENDPOINT = "https://www.googleapis.com/oauth2/v1/tokeninfo"
 _VERTEX_BASE_URL = "https://aiplatform.googleapis.com/v1"
@@ -285,9 +284,7 @@ def _resolve_gcloud_path() -> Path:
 
 def _capture_credential_routing_environment() -> tuple[tuple[str, str], ...]:
     return tuple(
-        (key, os.environ[key])
-        for key in _CREDENTIAL_ROUTING_ENV_KEYS
-        if key in os.environ
+        (key, os.environ[key]) for key in _CREDENTIAL_ROUTING_ENV_KEYS if key in os.environ
     )
 
 
@@ -347,9 +344,7 @@ def _adc_source_fingerprint(path: Path) -> str:
         resolved = path.resolve(strict=True)
         stat = resolved.stat()
     except OSError as exc:
-        raise GeminiClientError(
-            "Application Default Credentials source is unavailable"
-        ) from exc
+        raise GeminiClientError("Application Default Credentials source is unavailable") from exc
     if not resolved.is_file():
         raise GeminiClientError("Application Default Credentials source is not a file")
     return sha256_json(
@@ -458,9 +453,7 @@ def _token_identity(
     if isinstance(scope, str) and scope.strip():
         identity["scopes"] = cast(JsonValue, sorted(set(scope.split())))
     if not any(key in identity for key in ("email", "user_id", "sub")):
-        raise GeminiClientError(
-            "Vertex ADC token identity did not expose a stable principal"
-        )
+        raise GeminiClientError("Vertex ADC token identity did not expose a stable principal")
     expires_in = _positive_number(payload.get("expires_in"))
     if expires_in is None or expires_in <= 60:
         raise GeminiClientError("Vertex ADC access token expires too soon for provider work")
@@ -641,8 +634,7 @@ class VertexGeminiStructuredClient:
                 provider_facts = _gemini_response_facts(response_payload)
                 if provider_facts.model_version != GEMINI_MODEL:
                     raise _invalid_response(
-                        "Vertex Gemini served a model other than "
-                        f"{GEMINI_MODEL}"
+                        f"Vertex Gemini served a model other than {GEMINI_MODEL}"
                     )
                 if provider_facts.finish_reason is not ProviderFinishReason.STOP:
                     raise GeminiClientError(
@@ -880,9 +872,7 @@ class VertexGeminiStructuredClient:
                             f"HTTP {exc.response.status_code}",
                             retry_count=attempt_index,
                             provider_request_count=attempt_index + 1,
-                            provider_error_code=_http_provider_error_code(
-                                exc.response.status_code
-                            ),
+                            provider_error_code=_http_provider_error_code(exc.response.status_code),
                             http_status=exc.response.status_code,
                         ) from exc
                     await self._retry_delay(attempt_index, exc.response)
@@ -956,9 +946,7 @@ def vertex_quota_project_from_settings(settings: LLMSettings) -> str | None:
 
 def _validated_vertex_location(value: str) -> str:
     if value != VERTEX_LOCATION:
-        raise ValueError(
-            f"{GEMINI_MODEL} requires Vertex location {VERTEX_LOCATION!r}"
-        )
+        raise ValueError(f"{GEMINI_MODEL} requires Vertex location {VERTEX_LOCATION!r}")
     return VERTEX_LOCATION
 
 
@@ -1034,8 +1022,7 @@ def _gemini_response_facts(payload: JsonValue) -> _GeminiResponseFacts:
         "modelVersion",
     )
     if len(model_version) > 128 or any(
-        character
-        not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/-"
+        character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/-"
         for character in model_version
     ):
         raise _invalid_response("Vertex Gemini modelVersion was invalid")
@@ -1095,9 +1082,7 @@ def _vertex_terminal_receipt(
     # Vertex bills only HTTP 200 responses, and only the final dispatch can be a 200
     # once every earlier dispatch returned an error status. A dispatch without a
     # response (transport failure) may have been billed, so usage stays incomplete.
-    exact_usage = (
-        response_facts is not None and observation.responses == observation.dispatched
-    )
+    exact_usage = response_facts is not None and observation.responses == observation.dispatched
     prompt_tokens: int | None = None
     thought_tokens: int | None = None
     output_tokens: int | None = None
@@ -1127,25 +1112,17 @@ def _vertex_terminal_receipt(
         start_hash=provider_attempt_start_hash(start),
         authorization_scope_hash=start.authorization.scope_hash,
         terminal_status=terminal_status,
-        usage_status=(
-            ProviderUsageStatus.EXACT
-            if exact_usage
-            else ProviderUsageStatus.INCOMPLETE
-        ),
+        usage_status=(ProviderUsageStatus.EXACT if exact_usage else ProviderUsageStatus.INCOMPLETE),
         observed_usage=usage,
         finished_at=timestamp,
         recorded_at=timestamp,
         terminal_error_code=(
-            error_code
-            if terminal_status is ProviderTerminalStatus.ERROR
-            else None
+            error_code if terminal_status is ProviderTerminalStatus.ERROR else None
         ),
         metadata=RedactedProviderTerminalMetadata(
             http_status=http_status or observation.last_http_status,
             retry_count=max(0, observation.dispatched - 1),
-            finish_reason=(
-                response_facts.finish_reason if response_facts is not None else None
-            ),
+            finish_reason=(response_facts.finish_reason if response_facts is not None else None),
             provider_response_id_hash=(
                 response_facts.response_id_hash if response_facts is not None else None
             ),

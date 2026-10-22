@@ -116,9 +116,7 @@ def test_rebate_is_capped_at_the_fill_fee_and_carried_forward() -> None:
 
 
 def test_direct_members_rebate_in_hundredth_cent_quanta() -> None:
-    steps = accumulate_order_rounding(
-        (50, 50, 50), (0, 0, 200), balance_quantum_microdollars=100
-    )
+    steps = accumulate_order_rounding((50, 50, 50), (0, 0, 200), balance_quantum_microdollars=100)
 
     assert [step.rebate_microdollars for step in steps] == [0, 0, 100]
     assert steps[-1].accumulator_after_microdollars == 50

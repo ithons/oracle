@@ -193,21 +193,19 @@ class ResearchDocumentGatherer:
                 and retrieval_budget.search_count >= MAX_SEARCH_REQUESTS_PER_RUN
             ):
                 errors.append(
-                    "web_search skipped: run search limit of "
-                    f"{MAX_SEARCH_REQUESTS_PER_RUN} reached"
+                    f"web_search skipped: run search limit of {MAX_SEARCH_REQUESTS_PER_RUN} reached"
                 )
                 continue
-            if spec.tool_id == "web_search" and (
-                capacity_error := retrieval_budget.fetch_capacity_error()
-            ) is not None:
+            if (
+                spec.tool_id == "web_search"
+                and (capacity_error := retrieval_budget.fetch_capacity_error()) is not None
+            ):
                 errors.append(f"web_search skipped: {capacity_error}")
                 continue
             if spec.tool_id == "web_search":
                 retrieval_budget.search_count += 1
             _append_unique(attempted_tool_ids, spec.tool_id)
-            result = await self._execute_tool(
-                _task_tool_request(plan=plan, task=task, spec=spec)
-            )
+            result = await self._execute_tool(_task_tool_request(plan=plan, task=task, spec=spec))
             if not result.succeeded or not result.payload.documents:
                 errors.append(_tool_failure_summary(result))
                 continue
@@ -429,8 +427,7 @@ def _clean_evidence_exhausted(failures: tuple[ToolExecutionResult, ...]) -> bool
         "odds-bearing domains",
     )
     return any(
-        result.error is not None
-        and any(marker in result.error.lower() for marker in markers)
+        result.error is not None and any(marker in result.error.lower() for marker in markers)
         for result in failures
     )
 
@@ -442,8 +439,7 @@ def bootstrap_documents(plan: ResearchPlan) -> tuple[SourceDocument, ...]:
             title=f"Synthetic smoke-test research for {task.dedup_key}",
             publisher="oracle",
             content=(
-                "Synthetic smoke-test evidence only; no live source was queried: "
-                f"{task.question}"
+                f"Synthetic smoke-test evidence only; no live source was queried: {task.question}"
             ),
             credibility=0.45,
             metadata={"task_id": task.task_id, "dedup_key": task.dedup_key},
@@ -461,9 +457,7 @@ def _deduplicate_documents(
         content_hash = sha256_text(document.content)
         scheme = urlparse(document.uri).scheme.lower()
         dedup_key = (
-            content_hash
-            if scheme in {"http", "https"}
-            else f"{content_hash}:{document.uri}"
+            content_hash if scheme in {"http", "https"} else f"{content_hash}:{document.uri}"
         )
         existing = by_content.get(dedup_key)
         if existing is None:
@@ -671,9 +665,7 @@ def _normalized_http_host(uri: str) -> str | None:
 
 def _execution_order(tasks: tuple[ResearchTask, ...]) -> tuple[ResearchTask, ...]:
     """Run primary tasks first so the search budget cannot skip a primary task."""
-    return tuple(
-        sorted(tasks, key=lambda task: task.priority is not SourcePriority.PRIMARY)
-    )
+    return tuple(sorted(tasks, key=lambda task: task.priority is not SourcePriority.PRIMARY))
 
 
 def _in_plan_order(
@@ -701,8 +693,7 @@ def _allocate_scraped_characters(tasks: list[_GatheredTask]) -> None:
     leading = [
         first
         for task in tasks
-        if (first := next((entry for entry in task.entries if entry.scraped), None))
-        is not None
+        if (first := next((entry for entry in task.entries if entry.scraped), None)) is not None
     ]
     share = MAX_SCRAPED_CHARACTERS_PER_RUN // len(leading)
     grants = {id(entry): min(len(entry.document.content), share) for entry in leading}
@@ -726,8 +717,7 @@ def _apply_character_grant(task: _GatheredTask, entry: _GatheredDocument, grant:
         entry.admitted = False
         _append_unique(
             task.errors,
-            "web_fetch page content omitted because the run document character limit "
-            "was reached",
+            "web_fetch page content omitted because the run document character limit was reached",
         )
         return
     entry.document = document.model_copy(

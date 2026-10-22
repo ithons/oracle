@@ -108,9 +108,7 @@ def evaluate_risk(
     market_cap = _basis_point_amount(state.bankroll_microdollars, caps.max_market_exposure_bps)
     event_cap = _basis_point_amount(state.bankroll_microdollars, caps.max_event_exposure_bps)
     category_cap = _basis_point_amount(state.bankroll_microdollars, caps.max_category_exposure_bps)
-    total_cap = _basis_point_amount(
-        state.bankroll_microdollars, caps.max_total_open_exposure_bps
-    )
+    total_cap = _basis_point_amount(state.bankroll_microdollars, caps.max_total_open_exposure_bps)
     cash = state.available_cash_microdollars
     total_remaining = max(0, total_cap - state.total_open_exposure_microdollars)
     approved_quantity = 0
@@ -149,9 +147,7 @@ def evaluate_risk(
             - state.category_exposure_microdollars.get(context.category, 0)
             - category_added.get(context.category, 0),
         )
-        budget = min(
-            cash, total_remaining, market_remaining, event_remaining, category_remaining
-        )
+        budget = min(cash, total_remaining, market_remaining, event_remaining, category_remaining)
         cost = _line_cost(line, context)
         quantity = _largest_affordable_quantity(line.quantity_units, budget, cost)
         capital = cost(quantity) if quantity else 0
@@ -201,6 +197,7 @@ def evaluate_risk(
 
 def _line_cost(line: AllocationLine, context: RiskLineContext) -> Callable[[int], int]:
     if context.ladder:
+
         def exact(quantity: int) -> int:
             cost = context.order_cost(quantity)
             if cost is None:

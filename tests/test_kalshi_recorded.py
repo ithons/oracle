@@ -127,8 +127,9 @@ def test_compiled_recorded_question_is_blind_and_names_the_leg() -> None:
 
     question = MarketCompiler().compile_question(parsed)
     leg = MarketCompiler().compile_question(
-        parsed.model_copy(update={"title": "Who wins Cleveland vs Philadelphia?",
-                                  "yes_sub_title": "Philadelphia"})
+        parsed.model_copy(
+            update={"title": "Who wins Cleveland vs Philadelphia?", "yes_sub_title": "Philadelphia"}
+        )
     )
 
     assert question.proposition == "Cleveland wins"
@@ -361,10 +362,14 @@ def _downgrade_to_schema_twenty_one(connection: Any) -> None:
     table_sql = connection.exec_driver_sql(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'settlement_versions'"
     ).scalar_one()
-    index_sql = connection.exec_driver_sql(
-        "SELECT sql FROM sqlite_master WHERE type = 'index' "
-        "AND tbl_name = 'settlement_versions' AND sql IS NOT NULL"
-    ).scalars().all()
+    index_sql = (
+        connection.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' "
+            "AND tbl_name = 'settlement_versions' AND sql IS NOT NULL"
+        )
+        .scalars()
+        .all()
+    )
     connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
     for operation in ("update", "delete"):
         connection.exec_driver_sql(f"DROP TRIGGER trg_settlement_versions_no_{operation}")

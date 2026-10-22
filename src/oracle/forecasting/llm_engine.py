@@ -382,9 +382,7 @@ def _validated_evidence_source_ids(
     reference_owner: str,
 ) -> tuple[str, ...]:
     known_claim_ids = {claim.claim_id for claim in evidence.claims}
-    unknown_ids = tuple(
-        claim_id for claim_id in evidence_ids if claim_id not in known_claim_ids
-    )
+    unknown_ids = tuple(claim_id for claim_id in evidence_ids if claim_id not in known_claim_ids)
     if unknown_ids:
         formatted = ", ".join(unknown_ids)
         raise ForecastEvidenceError(

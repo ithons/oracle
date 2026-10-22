@@ -376,9 +376,7 @@ async def test_replay_summary_rejects_an_unregistered_artifact_swap(
         repository_root=repository_root,
     )
     with TestClient(app, base_url="http://testserver") as client:
-        integrity_response = client.get(
-            f"/api/v1/replays/{submitted.operation_id}/summary"
-        )
+        integrity_response = client.get(f"/api/v1/replays/{submitted.operation_id}/summary")
         with session_scope(factory) as session:
             operation = session.get(OperationRow, submitted.operation_id)
             assert operation is not None

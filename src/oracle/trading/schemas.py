@@ -362,13 +362,9 @@ class RiskDecision(OracleModel):
             approved or self.approved_reservation_microdollars or not self.violations
         ):
             raise ValueError("rejected risk decisions require zero approval and violations")
-        if self.disposition is RiskDisposition.APPROVED and (
-            not approved or self.violations
-        ):
+        if self.disposition is RiskDisposition.APPROVED and (not approved or self.violations):
             raise ValueError("approved risk decisions require quantity and no violations")
-        if self.disposition is RiskDisposition.REDUCED and (
-            not approved or not self.violations
-        ):
+        if self.disposition is RiskDisposition.REDUCED and (not approved or not self.violations):
             raise ValueError("reduced risk decisions require quantity and violations")
         _require_hash(self, "decision_hash")
         return self

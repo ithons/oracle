@@ -326,7 +326,9 @@ async def test_campaign_dispatch_pins_the_mandate_and_preflights_once(
 
     with pytest.raises(CampaignMandatePinError):
         await manager.submit_campaign_forecast(
-            job_id="job-1", market=_MARKET, expected_config_fingerprint="d" * 64,
+            job_id="job-1",
+            market=_MARKET,
+            expected_config_fingerprint="d" * 64,
             idempotency_key=_CAMPAIGN_KEY,
         )
     assert service.calls == []
@@ -1135,9 +1137,7 @@ def test_operation_history_filters_kind_and_status_before_pagination() -> None:
 
     assert filtered.status_code == 200
     assert filtered.json()["total"] == 1
-    assert [item["id"] for item in filtered.json()["operations"]] == [
-        "failed-forecast"
-    ]
+    assert [item["id"] for item in filtered.json()["operations"]] == ["failed-forecast"]
     assert empty.status_code == 200
     assert empty.json()["total"] == 0
     assert empty.json()["operations"] == []

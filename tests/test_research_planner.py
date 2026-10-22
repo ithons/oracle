@@ -39,15 +39,10 @@ def test_deterministic_base_rate_research_does_not_require_freshness() -> None:
     )
 
     freshness_by_key = {
-        task.dedup_key.rsplit(":", maxsplit=1)[-1]: task.freshness_required
-        for task in plan.tasks
+        task.dedup_key.rsplit(":", maxsplit=1)[-1]: task.freshness_required for task in plan.tasks
     }
     assert freshness_by_key["base_rates"] is False
-    assert all(
-        required
-        for key, required in freshness_by_key.items()
-        if key != "base_rates"
-    )
+    assert all(required for key, required in freshness_by_key.items() if key != "base_rates")
 
 
 def test_deterministic_research_planner_infers_specialized_domains() -> None:

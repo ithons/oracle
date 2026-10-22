@@ -60,9 +60,7 @@ class CampaignUsageFinalizer:
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
 
-    def finalize(
-        self, *, job_id: str, run_id: str | None, now: datetime
-    ) -> CampaignRunCost:
+    def finalize(self, *, job_id: str, run_id: str | None, now: datetime) -> CampaignRunCost:
         """Price a terminal job once; later calls return the persisted result.
 
         Usage above the reservation still finalizes at its observed amount, so
@@ -358,9 +356,7 @@ def _operation_count(
     )
 
 
-def _receipt_credits(
-    attempt: ProviderAttemptRow, receipt: ProviderAttemptReceiptRow
-) -> int:
+def _receipt_credits(attempt: ProviderAttemptRow, receipt: ProviderAttemptReceiptRow) -> int:
     for value in (
         receipt.firecrawl_reported_credits,
         receipt.firecrawl_estimated_credits,

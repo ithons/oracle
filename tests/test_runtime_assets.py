@@ -274,14 +274,10 @@ def test_packaging_config_builds_only_compiled_frontend_into_wheel() -> None:
     excluded = set(targets["sdist"]["exclude"])
 
     assert wheel["hooks"]["custom"]["path"] == "hatch_build.py"
-    assert force_include["config/default.toml"] == (
-        "oracle/_assets/config/default.toml"
-    )
+    assert force_include["config/default.toml"] == ("oracle/_assets/config/default.toml")
     assert "config/experiments" not in force_include
     assert force_include["prompts"] == "oracle/_assets/prompts"
-    assert force_include["examples/backtests"] == (
-        "oracle/_assets/examples/backtests"
-    )
+    assert force_include["examples/backtests"] == ("oracle/_assets/examples/backtests")
     assert not any(source.startswith("web/") for source in force_include)
     assert targets["sdist"]["force-include"]["hatch_build.py"] == "hatch_build.py"
     assert {

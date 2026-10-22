@@ -80,10 +80,7 @@ def evaluate_agent_forecast(
 
 def actual_model_fingerprint(models: Iterable[ActualModelIdentity]) -> str:
     unique_models = sorted(
-        {
-            (model.provider, model.model, model.thinking_level)
-            for model in models
-        },
+        {(model.provider, model.model, model.thinking_level) for model in models},
         key=lambda value: (value[0], value[1], value[2] or ""),
     )
     if not unique_models:
@@ -269,9 +266,7 @@ def summarize_evaluation_cohorts(
     for (cohort_id, _target_id), group in sorted(grouped.items()):
         first = group[0]
         scores = tuple(record for record in group if isinstance(record, ForecastEvaluationV2))
-        exclusions = tuple(
-            record for record in group if isinstance(record, EvaluationExclusionV2)
-        )
+        exclusions = tuple(record for record in group if isinstance(record, EvaluationExclusionV2))
         _assert_unique_scores(scores)
         paired_deltas, paired_markets = _paired_brier_deltas(
             scores,
@@ -355,9 +350,7 @@ def _paired_brier_deltas(
     deltas: list[float] = []
     markets: set[str] = set()
     for score in scores:
-        baseline = baseline_by_target.get(
-            (cohort_id, score.run_id, score.market_ticker)
-        )
+        baseline = baseline_by_target.get((cohort_id, score.run_id, score.market_ticker))
         if baseline is None:
             continue
         if (
@@ -380,12 +373,9 @@ def _validate_price_seal_order(
         score.target_kind is EvaluationTargetKind.AGENT
         and score.phase in {ForecastPhase.BLIND, ForecastPhase.BLIND_REVISION}
     )
-    is_price_exposed = (
-        score.target_kind is EvaluationTargetKind.FINAL_PRICE_EXPOSED_AGGREGATE
-        or (
-            score.target_kind is EvaluationTargetKind.AGENT
-            and score.phase is ForecastPhase.MARKET_AWARE
-        )
+    is_price_exposed = score.target_kind is EvaluationTargetKind.FINAL_PRICE_EXPOSED_AGGREGATE or (
+        score.target_kind is EvaluationTargetKind.AGENT
+        and score.phase is ForecastPhase.MARKET_AWARE
     )
     if is_blind and score.target_timestamp > baseline.target_timestamp:
         raise ValueError("blind evaluation target cannot follow the sealed market baseline")
@@ -396,9 +386,7 @@ def _validate_price_seal_order(
 def _calibration_bins(
     scores: Sequence[ForecastEvaluationV2],
 ) -> tuple[CalibrationBinSummary, ...]:
-    grouped: list[list[ForecastEvaluationV2]] = [
-        [] for _ in range(CALIBRATION_BUCKET_COUNT)
-    ]
+    grouped: list[list[ForecastEvaluationV2]] = [[] for _ in range(CALIBRATION_BUCKET_COUNT)]
     for score in scores:
         grouped[calibration_bucket(score.probability)].append(score)
     return tuple(
@@ -410,9 +398,7 @@ def _calibration_bins(
             forecast_count=len(rows),
             unique_market_count=len({row.market_ticker for row in rows}),
             mean_probability=_mean(tuple(row.probability for row in rows)),
-            empirical_outcome_rate=_mean(
-                tuple(1.0 if row.outcome else 0.0 for row in rows)
-            ),
+            empirical_outcome_rate=_mean(tuple(1.0 if row.outcome else 0.0 for row in rows)),
             mean_brier_score=_mean(tuple(row.brier_score for row in rows)),
         )
         for index, rows in enumerate(grouped)

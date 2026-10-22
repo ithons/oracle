@@ -2150,11 +2150,15 @@ def _admit_scalar_settlements(connection: Connection) -> None:
     for operation in ("update", "delete"):
         connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS trg_{table}_no_{operation}")
     connection.exec_driver_sql(f"ALTER TABLE {table} RENAME TO {legacy}")
-    index_names = connection.exec_driver_sql(
-        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? "
-        "AND sql IS NOT NULL",
-        (legacy,),
-    ).scalars().all()
+    index_names = (
+        connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? "
+            "AND sql IS NOT NULL",
+            (legacy,),
+        )
+        .scalars()
+        .all()
+    )
     for index_name in index_names:
         connection.exec_driver_sql(f'DROP INDEX "{index_name}"')
     Base.metadata.tables[table].create(connection)

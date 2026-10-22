@@ -125,9 +125,7 @@ class PaperExecutionService:
         portfolio_id: str,
         reservation_microdollars: int,
     ) -> None:
-        spent = sum(
-            fill.principal_microdollars + fill.fee_microdollars for fill in result.fills
-        )
+        spent = sum(fill.principal_microdollars + fill.fee_microdollars for fill in result.fills)
         if spent > reservation_microdollars:
             self._persist_rejection_and_release(
                 result.intent,

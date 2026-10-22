@@ -49,17 +49,13 @@ class FeePolicy:
     def taker_multiplier(self) -> Decimal:
         """Multiplier on the general taker table; flat fees use a table Oracle does not model."""
         if self.fee_type is FeeType.FLAT:
-            raise UnsupportedFeePolicyError(
-                f"flat Kalshi fees are not modeled ({self.source})"
-            )
+            raise UnsupportedFeePolicyError(f"flat Kalshi fees are not modeled ({self.source})")
         return self.multiplier
 
     @property
     def maker_multiplier(self) -> Decimal:
         if self.fee_type is FeeType.FLAT:
-            raise UnsupportedFeePolicyError(
-                f"flat Kalshi fees are not modeled ({self.source})"
-            )
+            raise UnsupportedFeePolicyError(f"flat Kalshi fees are not modeled ({self.source})")
         return self.multiplier * _MAKER_SCALE[self.fee_type]
 
     def describe(self) -> str:
@@ -83,9 +79,7 @@ def fee_policy_from_metadata(
     if override_type is not None or override_multiplier is not None:
         base = _series_policy(series) if series is not None else GENERAL_FEE_POLICY
         return FeePolicy(
-            fee_type=(
-                _fee_type(override_type) if override_type is not None else base.fee_type
-            ),
+            fee_type=(_fee_type(override_type) if override_type is not None else base.fee_type),
             multiplier=(
                 _multiplier(override_multiplier)
                 if override_multiplier is not None
@@ -121,9 +115,7 @@ def _multiplier(value: object) -> Decimal:
     try:
         multiplier = Decimal(str(value))
     except InvalidOperation as exc:
-        raise UnsupportedFeePolicyError(
-            f"Kalshi fee multiplier is not numeric: {value!r}"
-        ) from exc
+        raise UnsupportedFeePolicyError(f"Kalshi fee multiplier is not numeric: {value!r}") from exc
     if not multiplier.is_finite() or multiplier < 0:
         raise UnsupportedFeePolicyError("Kalshi fee multiplier must be finite and non-negative")
     return multiplier
@@ -149,8 +141,7 @@ def taker_fee_steps(
     if fee_multiplier < 0 or not fee_multiplier.is_finite():
         raise ValueError("fee multiplier must be finite and non-negative")
     trade_fees = tuple(
-        _trade_fee_microdollars(price, quantity, fee_multiplier)
-        for price, quantity in fills
+        _trade_fee_microdollars(price, quantity, fee_multiplier) for price, quantity in fills
     )
     principals = tuple(_principal(price, quantity) for price, quantity in fills)
     return accumulate_order_rounding(

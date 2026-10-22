@@ -169,10 +169,7 @@ class SettlementRepository:
         if latest is None:
             if settlement.version != 1 or settlement.supersedes_id is not None:
                 raise ValueError("initial settlement must be version one without a predecessor")
-        elif (
-            settlement.version != latest.version + 1
-            or settlement.supersedes_id != latest.id
-        ):
+        elif settlement.version != latest.version + 1 or settlement.supersedes_id != latest.id:
             raise ValueError("settlement amendment must supersede the latest version")
         expected_payout = {
             SettlementResult.YES: 10_000,

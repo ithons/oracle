@@ -241,9 +241,7 @@ def _transaction(
     identity: dict[str, str],
     postings: tuple[LedgerPosting, ...],
 ) -> LedgerTransaction:
-    digest = sha256_json(
-        {"portfolio": portfolio_id, "sequence": sequence, **identity}
-    )
+    digest = sha256_json({"portfolio": portfolio_id, "sequence": sequence, **identity})
     draft = LedgerTransaction.model_construct(
         id=f"ledger_{digest[:32]}",
         portfolio_id=portfolio_id,
@@ -259,8 +257,4 @@ def _transaction(
 
 
 def _side_payout_price(side: OutcomeSide, yes_payout_price_units: int) -> int:
-    return (
-        yes_payout_price_units
-        if side is OutcomeSide.YES
-        else 10_000 - yes_payout_price_units
-    )
+    return yes_payout_price_units if side is OutcomeSide.YES else 10_000 - yes_payout_price_units

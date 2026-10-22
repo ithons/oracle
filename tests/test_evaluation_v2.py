@@ -387,8 +387,7 @@ def test_agent_cohort_summaries_keep_forecast_phases_separate() -> None:
     summaries = summarize_evaluation_cohorts(records)
 
     assert {
-        (summary.phase, summary.target_id, summary.forecast_count)
-        for summary in summaries
+        (summary.phase, summary.target_id, summary.forecast_count) for summary in summaries
     } == {
         (ForecastPhase.BLIND, "agent:base_rate:blind", 1),
         (ForecastPhase.BLIND_REVISION, "agent:base_rate:blind_revision", 1),

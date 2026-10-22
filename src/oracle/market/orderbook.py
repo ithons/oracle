@@ -34,9 +34,7 @@ def parse_exact_orderbook(payload: dict[str, JsonValue]) -> ExactOrderbook:
     fixed_point = payload.get("orderbook_fp")
     if isinstance(fixed_point, dict):
         if not any(side in fixed_point for side in _LIVE_SIDES):
-            raise OrderbookFormatError(
-                "orderbook_fp carries neither yes_dollars nor no_dollars"
-            )
+            raise OrderbookFormatError("orderbook_fp carries neither yes_dollars nor no_dollars")
         return ExactOrderbook(
             yes_bids=_levels(fixed_point.get("yes_dollars"), cents=False),
             no_bids=_levels(fixed_point.get("no_dollars"), cents=False),
@@ -71,9 +69,7 @@ def _price(value: JsonValue, *, cents: bool) -> Decimal:
     if cents:
         raw = _exact_decimal(value, field="price", places=_PRICE_PLACES)
         if raw != raw.to_integral_value():
-            raise OrderbookFormatError(
-                f"legacy orderbook price must be integral cents: {value!r}"
-            )
+            raise OrderbookFormatError(f"legacy orderbook price must be integral cents: {value!r}")
         price = raw / Decimal(100)
     else:
         price = _exact_decimal(value, field="price", places=_PRICE_PLACES)
@@ -96,7 +92,5 @@ def _exact_decimal(value: JsonValue, *, field: str, places: int) -> Decimal:
         raise OrderbookFormatError(f"orderbook {field} is not finite: {value!r}")
     exponent = number.normalize().as_tuple().exponent
     if not isinstance(exponent, int) or exponent < -places:
-        raise OrderbookFormatError(
-            f"orderbook {field} exceeds {places} decimal places: {value!r}"
-        )
+        raise OrderbookFormatError(f"orderbook {field} exceeds {places} decimal places: {value!r}")
     return number

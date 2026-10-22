@@ -131,9 +131,7 @@ def _executable_prices(reveal: MarketReveal) -> tuple[int, int] | None:
     return round(reveal.yes_ask * 10_000), round(reveal.no_ask * 10_000)
 
 
-def _research_quality_passed(
-    session: Session, run_id: str, floor: ResearchQualityFloor
-) -> bool:
+def _research_quality_passed(session: Session, run_id: str, floor: ResearchQualityFloor) -> bool:
     """Campaign signals honor the recommendation engine's data-quality gate.
 
     A DEGRADED report forces NO_EDGE in recommend(); a campaign run trades it

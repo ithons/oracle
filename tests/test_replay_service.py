@@ -141,9 +141,7 @@ async def test_replay_execution_uses_shared_pipeline_and_stores_canonical_summar
     assert result.summary_payload == result.summary.model_dump(mode="json")
     assert result.summary_artifact_hash == sha256_json(result.summary_payload)
     assert blob_store.get_json(result.summary_artifact_hash) == result.summary_payload
-    assert result.summary_artifact_byte_count == blob_store.byte_count(
-        result.summary_artifact_hash
-    )
+    assert result.summary_artifact_byte_count == blob_store.byte_count(result.summary_artifact_hash)
     assert repeated.summary_payload == result.summary_payload
     assert repeated.summary_artifact_hash == result.summary_artifact_hash
 

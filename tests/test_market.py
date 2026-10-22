@@ -22,9 +22,7 @@ def test_parse_url_ticker_from_query() -> None:
 
 
 def test_parse_decimal_ticker_segments() -> None:
-    assert parse_market_identifier("KXLOWTATL-26JUL06-B75.5").ticker == (
-        "KXLOWTATL-26JUL06-B75.5"
-    )
+    assert parse_market_identifier("KXLOWTATL-26JUL06-B75.5").ticker == ("KXLOWTATL-26JUL06-B75.5")
     assert parse_market_identifier("KXETHMAXY-27JAN01-4000.00").ticker == (
         "KXETHMAXY-27JAN01-4000.00"
     )

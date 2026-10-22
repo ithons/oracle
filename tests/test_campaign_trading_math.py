@@ -650,7 +650,7 @@ async def test_migration_moves_a_legacy_global_latch_onto_its_portfolio() -> Non
         halts = PortfolioRiskHaltRepository(session)
         halt = halts.get(decision.portfolio_id)
         assert halt is not None and halt.risk_decision_id == decision.risk.id
-        assert halts.get(
-            campaign_portfolio_id("campaign-1", StrategyId.BLIND_AGGREGATE.value)
-        ) is None
+        assert (
+            halts.get(campaign_portfolio_id("campaign-1", StrategyId.BLIND_AGGREGATE.value)) is None
+        )
         assert not TradingRuntimeRepository(session).get_or_create().risk_halted
