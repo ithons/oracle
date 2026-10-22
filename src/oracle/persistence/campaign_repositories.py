@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
 from oracle.persistence.models import (
+    CampaignMandateEndingRow,
     CampaignMandateRow,
     ProviderBudgetFinalizationRow,
     ProviderBudgetReservationRow,
@@ -97,12 +98,17 @@ class CampaignMandateRepository:
         return mandate
 
     def active(self, *, at: datetime) -> CampaignMandate | None:
+        """The mandate whose window covers ``at`` and that no operator has ended."""
         _require_aware(at)
+        ended = select(CampaignMandateEndingRow.mandate_id).where(
+            CampaignMandateEndingRow.ended_at <= at
+        )
         rows = tuple(
             self._session.execute(
                 select(CampaignMandateRow).where(
                     CampaignMandateRow.starts_at <= at,
                     CampaignMandateRow.expires_at > at,
+                    CampaignMandateRow.id.not_in(ended),
                 )
             ).scalars()
         )
@@ -113,6 +119,31 @@ class CampaignMandateRepository:
     def get(self, mandate_id: str) -> CampaignMandate | None:
         row = self._session.get(CampaignMandateRow, mandate_id)
         return None if row is None else CampaignMandate.model_validate(row.payload)
+
+    def ended_at(self, mandate_id: str) -> datetime | None:
+        row = self._session.get(CampaignMandateEndingRow, mandate_id)
+        return None if row is None else row.ended_at
+
+    def is_active(self, mandate: CampaignMandate, *, at: datetime) -> bool:
+        _require_aware(at)
+        ended_at = self.ended_at(mandate.id)
+        if ended_at is not None and ended_at <= at:
+            return False
+        return mandate.starts_at <= at < mandate.expires_at
+
+    def end(self, mandate_id: str, *, at: datetime, reason: str) -> datetime:
+        """Stop new work under a mandate; its positions keep settling."""
+        _require_aware(at)
+        if self._session.get(CampaignMandateRow, mandate_id) is None:
+            raise ValueError(f"unknown campaign mandate {mandate_id!r}")
+        existing = self.ended_at(mandate_id)
+        if existing is not None:
+            return existing
+        self._session.add(
+            CampaignMandateEndingRow(mandate_id=mandate_id, ended_at=at, reason=reason)
+        )
+        self._session.flush()
+        return at
 
 
 class CampaignProviderBudgetRepository:
@@ -135,7 +166,7 @@ class CampaignProviderBudgetRepository:
         stored = self._session.get(CampaignMandateRow, mandate.id)
         if stored is None or stored.mandate_hash != mandate.mandate_hash:
             raise ValueError("provider reservation mandate is not durably registered")
-        if not mandate.starts_at <= now <= mandate.expires_at:
+        if not CampaignMandateRepository(self._session).is_active(mandate, at=now):
             raise ValueError("provider reservation mandate is not active")
         budget_date = now.astimezone(UTC).date()
         reservation_hash = _reservation_hash(

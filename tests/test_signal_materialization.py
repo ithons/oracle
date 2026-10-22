@@ -25,6 +25,7 @@ from oracle.persistence.session import create_schema, create_session_factory
 from oracle.recommendation.schemas import MarketReveal
 from oracle.services.signal_materialization import CampaignSignalMaterializer
 from oracle.services.universe import UniverseEngine
+from oracle.trading.schemas import ResearchQualityFloor
 from tests.test_campaign_universe import _NOW, FakeUniverseClient, _mandate, _market
 
 
@@ -61,6 +62,23 @@ async def test_campaign_signals_honor_research_quality_gate(quality_status: str)
     assert signal_ids == ()
     with factory() as session:
         assert tuple(session.scalars(select(AlphaSignalRow))) == ()
+
+
+@pytest.mark.parametrize(("quality_status", "expected"), [("DEGRADED", 2), ("FAIL", 0)])
+async def test_a_degraded_mandate_admits_degraded_but_never_failed_research(
+    quality_status: str, expected: int
+) -> None:
+    factory, job_id, idempotency_key = await _completed_campaign_run(
+        quality_status=quality_status
+    )
+
+    signal_ids = CampaignSignalMaterializer(factory).materialize(
+        job_id=job_id,
+        idempotency_key=idempotency_key,
+        min_research_quality=ResearchQualityFloor.DEGRADED,
+    )
+
+    assert len(signal_ids) == expected
 
 
 async def test_campaign_signal_without_research_quality_report_fails_closed() -> None:

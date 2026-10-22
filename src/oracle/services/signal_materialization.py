@@ -21,7 +21,7 @@ from oracle.persistence.repositories import ConfigSnapshotRepository, OperationR
 from oracle.recommendation.schemas import MarketReveal
 from oracle.research.quality import ResearchQualityStatus
 from oracle.trading.fees import incremental_taker_fees_microdollars
-from oracle.trading.schemas import StrategyId
+from oracle.trading.schemas import ResearchQualityFloor, StrategyId
 from oracle.trading.signals import SignalEdgePolicy, materialize_signal
 
 logger = logging.getLogger(__name__)
@@ -31,7 +31,13 @@ class CampaignSignalMaterializer:
     def __init__(self, session_factory: sessionmaker[Session]) -> None:
         self._session_factory = session_factory
 
-    def materialize(self, *, job_id: str, idempotency_key: str) -> tuple[str, ...]:
+    def materialize(
+        self,
+        *,
+        job_id: str,
+        idempotency_key: str,
+        min_research_quality: ResearchQualityFloor = ResearchQualityFloor.PASS,
+    ) -> tuple[str, ...]:
         with self._session_factory.begin() as session:
             job = session.get(ForecastJobRow, job_id)
             if job is None:
@@ -39,7 +45,7 @@ class CampaignSignalMaterializer:
             operation = OperationRepository(session).get_by_idempotency_key(idempotency_key)
             if operation is None or operation.run_id is None:
                 raise ValueError("completed campaign job has no linked forecast run")
-            if not _research_quality_passed(session, operation.run_id):
+            if not _research_quality_passed(session, operation.run_id, min_research_quality):
                 return ()
             policy = _signal_edge_policy(session, operation.run_id)
             aggregations = {
@@ -113,16 +119,21 @@ def _executable_prices(reveal: MarketReveal) -> tuple[int, int] | None:
     return round(reveal.yes_ask * 10_000), round(reveal.no_ask * 10_000)
 
 
-def _research_quality_passed(session: Session, run_id: str) -> bool:
+def _research_quality_passed(
+    session: Session, run_id: str, floor: ResearchQualityFloor
+) -> bool:
     """Campaign signals honor the recommendation engine's data-quality gate.
 
-    A DEGRADED report forces NO_EDGE in recommend(); a campaign run must not
-    trade what that policy refuses.
+    A DEGRADED report forces NO_EDGE in recommend(); a campaign run trades it
+    only when its mandate explicitly admits DEGRADED research. FAIL never trades.
     """
     report = session.get(ResearchQualityReportRow, run_id)
     if report is None:
         raise ValueError("completed campaign forecast has no research quality report")
-    if report.status == ResearchQualityStatus.PASS.value:
+    admitted = {ResearchQualityStatus.PASS.value}
+    if floor is ResearchQualityFloor.DEGRADED:
+        admitted.add(ResearchQualityStatus.DEGRADED.value)
+    if report.status in admitted:
         return True
     logger.warning(
         "Campaign signals withheld for run %s: research quality is %s",
