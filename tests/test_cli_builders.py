@@ -29,6 +29,7 @@ from oracle.core.types import ForecastPhase, JsonValue
 from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.drafts import ForecastDraft
 from oracle.llm.gemini import ADCCredentialBinding
+from oracle.market.kalshi_client import KalshiClient
 from oracle.market.schemas import ForecastQuestion
 from oracle.persistence.blob_store import BlobStore
 from oracle.providers.runtime import ProviderAttemptJournal
@@ -49,6 +50,7 @@ from oracle.services.runtime import (
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolSpec
 from oracle.tools.web import FirecrawlScrapeTool, FirecrawlSearchTool
+from tests.support.kalshi_fixtures import BASE_URL, RECORDED_AT, RecordedKalshi
 from tests.support.research_tool import SyntheticResearchTool
 
 T = TypeVar("T", bound=BaseModel)
@@ -228,8 +230,42 @@ def test_init_db_is_explicit_and_idempotent(
 
     assert first.exit_code == 0
     assert second.exit_code == 0
-    assert "schema 21" in first.output
+    assert "schema 22" in first.output
     assert database_path.is_file()
+
+
+def test_campaign_scan_dry_run_ranks_recorded_markets_without_a_database(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    registry_path = tmp_path / "tools.toml"
+    registry_path.write_text("tools = []\n", encoding="utf-8")
+    settings = _settings(tmp_path=tmp_path, registry_path=registry_path)
+    recorded = RecordedKalshi()
+    monkeypatch.setattr(
+        cli_main,
+        "_load_cli_layout",
+        lambda _workspace, *, create_workspace=False: SimpleNamespace(settings=settings),
+    )
+    monkeypatch.setattr(cli_main, "utc_now", lambda: RECORDED_AT)
+    monkeypatch.setattr(
+        cli_main,
+        "KalshiClient",
+        lambda *_args, **_kwargs: KalshiClient(BASE_URL, transport=recorded.transport),
+    )
+
+    refused = CliRunner().invoke(cli_main.app, ["campaign", "scan"])
+    result = CliRunner().invoke(
+        cli_main.app,
+        ["campaign", "scan", "--dry-run", "--top", "2", "--exclude-series", "KXNFLGAME"],
+    )
+
+    assert refused.exit_code != 0
+    assert result.exit_code == 0, result.output
+    assert "eligible candidates: 4" in result.output
+    assert " 1. KXNBAGAME-26OCT22" in result.output
+    assert " 3. " not in result.output
+    assert not (tmp_path / "state").exists()
 
 
 def test_public_cli_contains_only_owner_runtime_commands() -> None:

@@ -826,6 +826,7 @@ class UniverseScanRow(Base):
     page_count: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(16), index=True)
     error_code: Mapped[str | None] = mapped_column(String(64))
+    funnel: Mapped[dict[str, object] | None] = mapped_column(JSON, nullable=True)
 
 
 class UniverseObservationRow(Base):
@@ -1186,7 +1187,10 @@ class SettlementVersionRow(Base):
     __tablename__ = "settlement_versions"
     __table_args__ = (
         CheckConstraint("version > 0", name="ck_settlement_version"),
-        CheckConstraint("result IN ('yes', 'no', 'void')", name="ck_settlement_result"),
+        CheckConstraint(
+            "result IN ('yes', 'no', 'void', 'scalar')",
+            name="ck_settlement_result",
+        ),
         CheckConstraint("payout_price_units BETWEEN 0 AND 10000", name="ck_settlement_payout"),
         UniqueConstraint("contract_version_id", "version", name="uq_settlement_contract_version"),
     )

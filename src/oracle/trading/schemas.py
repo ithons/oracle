@@ -79,6 +79,7 @@ class SettlementResult(StrEnum):
     YES = "yes"
     NO = "no"
     VOID = "void"
+    SCALAR = "scalar"
 
 
 class ReconciliationStatus(StrEnum):
@@ -154,11 +155,27 @@ class UniverseRules(OracleModel):
     max_close_seconds: int = Field(default=604_800, ge=1)
     max_daily_forecasts: int = Field(default=8, ge=1)
     allow_mve: bool = False
+    include_categories: tuple[str, ...] = ()
+    exclude_categories: tuple[str, ...] = ()
+    include_series: tuple[str, ...] = ()
+    exclude_series: tuple[str, ...] = ()
+    # KXMVE* series are Kalshi's multivariate combo collections.
+    exclude_series_prefixes: tuple[str, ...] = ("KXMVE",)
+    max_expanded_events: int = Field(default=1_500, ge=1)
 
     @model_validator(mode="after")
     def ordered(self) -> UniverseRules:
         if self.min_close_seconds >= self.max_close_seconds:
             raise ValueError("minimum close horizon must precede maximum close horizon")
+        for included, excluded, label in (
+            (self.include_categories, self.exclude_categories, "category"),
+            (self.include_series, self.exclude_series, "series"),
+        ):
+            overlap = {value.casefold() for value in included} & {
+                value.casefold() for value in excluded
+            }
+            if overlap:
+                raise ValueError(f"{label} is both included and excluded: {sorted(overlap)}")
         return self
 
 

@@ -2008,6 +2008,56 @@ def _add_immutable_provider_rate_cards(connection: Connection) -> None:
             _install_validated_sqlite_trigger(connection, definition)
 
 
+def _add_live_kalshi_contract_layer(connection: Connection) -> None:
+    columns = {column["name"] for column in inspect(connection).get_columns("universe_scans")}
+    if "funnel" not in columns:
+        connection.exec_driver_sql("ALTER TABLE universe_scans ADD COLUMN funnel JSON")
+    _admit_scalar_settlements(connection)
+
+
+def _admit_scalar_settlements(connection: Connection) -> None:
+    table = "settlement_versions"
+    if connection.dialect.name != "sqlite":
+        connection.exec_driver_sql(f"ALTER TABLE {table} DROP CONSTRAINT ck_settlement_result")
+        connection.exec_driver_sql(
+            f"ALTER TABLE {table} ADD CONSTRAINT ck_settlement_result "
+            "CHECK (result IN ('yes', 'no', 'void', 'scalar'))"
+        )
+        return
+    current = connection.exec_driver_sql(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,),
+    ).scalar_one()
+    if "'scalar'" in str(current):
+        return
+    legacy = f"{table}_v21"
+    for operation in ("update", "delete"):
+        connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS trg_{table}_no_{operation}")
+    connection.exec_driver_sql(f"ALTER TABLE {table} RENAME TO {legacy}")
+    index_names = connection.exec_driver_sql(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? "
+        "AND sql IS NOT NULL",
+        (legacy,),
+    ).scalars().all()
+    for index_name in index_names:
+        connection.exec_driver_sql(f'DROP INDEX "{index_name}"')
+    Base.metadata.tables[table].create(connection)
+    column_list = (
+        "id, contract_version_id, version, result, payout_price_units, "
+        "settled_at, observed_at, supersedes_id, source_hash"
+    )
+    connection.exec_driver_sql(
+        f"INSERT INTO {table} ({column_list}) "
+        f"SELECT {column_list} FROM {legacy} ORDER BY contract_version_id, version"
+    )
+    connection.exec_driver_sql(f"DROP TABLE {legacy}")
+    for operation in ("UPDATE", "DELETE"):
+        _install_validated_sqlite_trigger(
+            connection,
+            _sqlite_trigger_definition(_immutable_trigger_sql(table, operation)),
+        )
+
+
 def provider_rate_card_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
     return tuple(
         _sqlite_trigger_definition(_immutable_trigger_sql("provider_rate_cards", operation))
@@ -2272,6 +2322,7 @@ MIGRATIONS = (
     Migration(19, "durable_trading_browser_events", _add_durable_trading_browser_events),
     Migration(20, "immutable_trading_promotion_evidence", _add_trading_promotion_evidence),
     Migration(21, "immutable_provider_rate_cards", _add_immutable_provider_rate_cards),
+    Migration(22, "live_kalshi_contract_layer", _add_live_kalshi_contract_layer),
 )
 
 

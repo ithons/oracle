@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
@@ -8,6 +9,7 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
 from oracle.core.types import JsonValue
+from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
 from oracle.persistence.campaign_repositories import (
     CampaignBudgetExceededError,
     CampaignMandateRepository,
@@ -24,27 +26,103 @@ from oracle.persistence.models import (
 )
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.services.campaign_usage import CampaignUsageFinalizer
-from oracle.services.universe import UniverseEngine, next_scan_time
+from oracle.services.universe import (
+    EventHorizonCache,
+    UniverseEngine,
+    collect_universe,
+    next_scan_time,
+)
+from oracle.trading.paper import PaperBroker, PaperOrderRejectedError
 from oracle.trading.schemas import (
+    BrokerId,
     CampaignMandate,
+    OrderIntent,
+    OutcomeSide,
     ProviderLimits,
     StrategyId,
+    UniverseRules,
     hash_model,
+)
+from oracle.trading.universe import UniverseReason, assess_market, build_contract_version
+from tests.support.kalshi_fixtures import (
+    BASE_URL,
+    RECORDED_AT,
+    RecordedKalshi,
+    load_fixture,
+    recorded_market,
 )
 
 _NOW = datetime(2026, 7, 31, 12, 0, tzinfo=UTC)
 _FORECAST_BUDGET = ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100_000, 20_000, 500_000)
+_SOURCE: dict[str, JsonValue] = {
+    "name": "Official publication",
+    "url": "https://example.test/source",
+}
 
 
 class FakeUniverseClient:
-    def __init__(self, payloads: tuple[dict[str, JsonValue], ...]) -> None:
-        self.payloads = payloads
-        self.calls: list[dict[str, object]] = []
+    """Serves enriched market dicts back as Kalshi events with nested markets."""
 
-    async def iter_markets(self, **kwargs: object):  # type: ignore[no-untyped-def]
-        self.calls.append(kwargs)
-        for payload in self.payloads:
-            yield payload
+    def __init__(self, markets: tuple[dict[str, JsonValue], ...]) -> None:
+        self.events: dict[str, dict[str, JsonValue]] = {}
+        for market in markets:
+            ticker = str(market.get("event_ticker") or f"EVENT-{market['ticker']}")
+            event = self.events.setdefault(
+                ticker,
+                {
+                    "event_ticker": ticker,
+                    "category": market.get("category"),
+                    "series_ticker": market.get("series_ticker"),
+                    "settlement_sources": [_SOURCE],
+                    "markets": [],
+                },
+            )
+            nested = {
+                key: value
+                for key, value in market.items()
+                if key not in {"category", "series_ticker", "settlement_sources"}
+            }
+            cast(list[JsonValue], event["markets"]).append(nested)
+        self.index_calls: list[dict[str, object]] = []
+        self.expanded: list[tuple[str, ...]] = []
+
+    async def iter_events(
+        self,
+        *,
+        status: str | None = None,
+        series_ticker: str | None = None,
+        min_close_ts: datetime | None = None,
+        with_nested_markets: bool = False,
+        is_cancelled: Callable[[], bool] | None = None,
+        max_pages: int = 200,
+    ) -> AsyncIterator[dict[str, JsonValue]]:
+        self.index_calls.append({"status": status, "nested": with_nested_markets})
+        for event in self.events.values():
+            yield {key: value for key, value in event.items() if key != "markets"}
+
+    async def get_events_payload(
+        self,
+        *,
+        status: str | None = None,
+        series_ticker: str | None = None,
+        tickers: tuple[str, ...] = (),
+        min_close_ts: datetime | None = None,
+        with_nested_markets: bool = False,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, JsonValue]:
+        assert with_nested_markets
+        self.expanded.append(tickers)
+        return {"events": [self.events[ticker] for ticker in tickers]}
+
+    def remember_event(self, event: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return {key: value for key, value in event.items() if key != "markets"}
+
+    async def series_for_event(
+        self,
+        event: dict[str, JsonValue],
+    ) -> dict[str, JsonValue] | None:
+        return None
 
 
 def test_campaign_budget_reservation_is_daily_bounded_and_releases_unused_capacity() -> None:
@@ -106,12 +184,14 @@ async def test_universe_engine_persists_funnel_and_schedules_diverse_candidates(
     mandate = _mandate(max_daily_forecasts=2, max_forecasts=10)
     with factory.begin() as session:
         CampaignMandateRepository(session).save(mandate)
+    broken = cast(dict[str, JsonValue], {"ticker": "BROKEN", "event_ticker": "EVENT-BROKEN"})
     client = FakeUniverseClient(
         (
             _market("KX-ECON", category="Economics", volume=200),
+            _market("KX-ECON-2", category="Economics", volume=150),
             _market("KX-WEATHER", category="Weather", volume=100),
             _market("KX-MVE", category="Economics", volume=500, mve=True),
-            cast(dict[str, JsonValue], {"ticker": "BROKEN"}),
+            broken,
         )
     )
     engine_service = UniverseEngine(
@@ -122,15 +202,23 @@ async def test_universe_engine_persists_funnel_and_schedules_diverse_candidates(
 
     result = await engine_service.scan(mandate, now=_NOW)
 
-    assert result.observed_count == 4
-    assert result.eligible_count == 2
+    assert result.observed_count == 5
+    assert result.eligible_count == 3
     assert len(result.scheduled_job_ids) == 2
-    call = client.calls[0]
-    assert call["mve_filter"] == "exclude"
-    assert "status" not in call
+    assert client.index_calls == [{"status": "open", "nested": False}]
     with factory() as session:
-        assert session.scalar(select(func.count()).select_from(UniverseObservationRow)) == 4
-        assert session.scalar(select(func.count()).select_from(UniverseDecisionRow)) == 3
+        scan = session.scalar(select(UniverseScanRow))
+        assert scan is not None
+        assert scan.funnel is not None
+        assert scan.funnel["markets"] == {
+            "included": 3,
+            "invalid_payload": 1,
+            "multivariate": 1,
+        }
+        assert sorted(cast(list[str], scan.funnel["selected"])) == ["KX-ECON", "KX-WEATHER"]
+        # Only scheduled candidates are persisted, not every observed market.
+        assert session.scalar(select(func.count()).select_from(UniverseObservationRow)) == 2
+        assert session.scalar(select(func.count()).select_from(UniverseDecisionRow)) == 2
         assert session.scalar(select(func.count()).select_from(ForecastJobRow)) == 2
 
 
@@ -201,6 +289,205 @@ async def test_repeated_scan_does_not_reserve_or_schedule_same_contract_twice() 
         assert finalization.gemini_calls == 0
 
 
+async def test_candidate_limit_applies_after_already_scheduled_contracts() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    mandate = _mandate(max_daily_forecasts=1, max_forecasts=5)
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    client = FakeUniverseClient(
+        (
+            _market("KX-TOP", category="Economics", volume=2_000),
+            _market("KX-NEXT", category="Economics", volume=100),
+        )
+    )
+    service = UniverseEngine(
+        session_factory=factory,
+        market_client=client,
+        per_forecast_budget=_FORECAST_BUDGET,
+    )
+
+    first = await service.scan(mandate, now=_NOW)
+    second = await service.scan(mandate, now=_NOW + timedelta(days=1))
+
+    assert len(first.scheduled_job_ids) == len(second.scheduled_job_ids) == 1
+    with factory() as session:
+        decisions = session.scalars(select(UniverseObservationRow.ticker)).all()
+    assert sorted(cast(list[str], decisions)) == ["KX-NEXT", "KX-TOP"]
+
+
+def test_live_binary_market_is_eligible_and_horizon_uses_the_game_time() -> None:
+    market = parse_kalshi_market(_enriched_recorded_market())
+    rules = UniverseRules()
+
+    assert market.price_level_structure == "linear_cent"
+    assert market.market_type == "binary"
+    assert assess_market(market, now=RECORDED_AT, rules=rules).included
+    in_play = cast(datetime, market.occurrence_datetime) - timedelta(hours=1)
+    late = assess_market(market, now=in_play, rules=rules)
+    assert late.reason is UniverseReason.CLOSE_HORIZON
+    assert cast(datetime, market.close_time) - in_play > timedelta(days=1)
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"market_type": "scalar"}, UniverseReason.UNSUPPORTED_PAYOUT),
+        ({"notional_value_dollars": "100.0000"}, UniverseReason.UNSUPPORTED_PAYOUT),
+        ({"category": None}, UniverseReason.MISSING_CATEGORY),
+        ({"settlement_sources": None}, UniverseReason.MISSING_SETTLEMENT_SOURCE),
+        ({"series_ticker": "KXMVESPORTSMULTIGAMEEXTENDED"}, UniverseReason.EXCLUDED_SERIES),
+    ],
+)
+def test_live_market_exclusion_reasons(
+    change: dict[str, JsonValue],
+    reason: UniverseReason,
+) -> None:
+    market = parse_kalshi_market({**_enriched_recorded_market(), **change})
+
+    assert assess_market(market, now=RECORDED_AT, rules=UniverseRules()).reason is reason
+
+
+def test_universe_rules_filter_categories_and_series_case_insensitively() -> None:
+    market = parse_kalshi_market(_enriched_recorded_market())
+
+    sports_excluded = UniverseRules(exclude_categories=("sports",))
+    only_economics = UniverseRules(include_categories=("Economics",))
+    series_excluded = UniverseRules(exclude_series=("kxnbagame",))
+
+    for rules in (sports_excluded, only_economics):
+        result = assess_market(market, now=RECORDED_AT, rules=rules)
+        assert result.reason is UniverseReason.EXCLUDED_CATEGORY
+    excluded = assess_market(market, now=RECORDED_AT, rules=series_excluded)
+    assert excluded.reason is UniverseReason.EXCLUDED_SERIES
+    with pytest.raises(ValueError, match="both included and excluded"):
+        UniverseRules(include_categories=("Sports",), exclude_categories=("sports",))
+
+
+async def test_recorded_events_yield_live_candidates_and_skip_known_far_events() -> None:
+    recorded = RecordedKalshi()
+    client = KalshiClient(BASE_URL, transport=recorded.transport)
+    cache = EventHorizonCache()
+
+    funnel = await collect_universe(client, UniverseRules(), now=RECORDED_AT, horizon_cache=cache)
+
+    assert {candidate.market.ticker for candidate in funnel.candidates} == {
+        "KXNBAGAME-26OCT22CLEPHI-CLE",
+        "KXNBAGAME-26OCT22CLEPHI-PHI",
+        "KXNBAGAME-26OCT22DENOKC-DEN",
+        "KXNBAGAME-26OCT22DENOKC-OKC",
+    }
+    assert funnel.event_counts["expanded"] == 2
+    assert funnel.expansion_requests == 1
+    candidate = funnel.candidates[0].market
+    assert candidate.category == "Sports"
+    assert candidate.series_ticker == "KXNBAGAME"
+    assert candidate.settlement_sources
+
+    short = UniverseRules(min_close_seconds=3_600, max_close_seconds=7_200)
+    first = await collect_universe(client, short, now=RECORDED_AT, horizon_cache=cache)
+    again = await collect_universe(client, short, now=RECORDED_AT, horizon_cache=cache)
+    assert first.candidates == ()
+    assert again.event_counts["known_out_of_window"] == 2
+    assert again.expansion_requests == 0
+
+
+async def test_expansion_budget_prefers_events_dated_inside_the_window() -> None:
+    markets = (
+        _market("KXFAR-99-A", category="Economics", volume=10, event="KXFAR-99"),
+        _market("KXSOON-26JUL31-A", category="Economics", volume=10, event="KXSOON-26JUL31"),
+    )
+    client = FakeUniverseClient(markets)
+
+    funnel = await collect_universe(
+        client,
+        UniverseRules(max_expanded_events=1),
+        now=_NOW,
+    )
+
+    assert client.expanded == [("KXSOON-26JUL31",)]
+    assert funnel.event_counts["not_expanded"] == 1
+
+
+async def test_paper_dispatch_rebuilds_the_scanned_contract_hash_from_live_payloads() -> None:
+    recorded = RecordedKalshi()
+    client = KalshiClient(BASE_URL, transport=recorded.transport)
+    funnel = await collect_universe(client, UniverseRules(), now=RECORDED_AT)
+    scanned = next(
+        candidate
+        for candidate in funnel.candidates
+        if candidate.market.ticker == "KXNBAGAME-26OCT22CLEPHI-CLE"
+    )
+
+    dispatch_client = KalshiClient(BASE_URL, transport=recorded.transport)
+    payload = await dispatch_client.get_market_payload(scanned.market.ticker)
+    rebuilt = build_contract_version(
+        parse_kalshi_market(cast(dict[str, object], payload["market"])),
+        observed_at=RECORDED_AT,
+    )
+
+    assert rebuilt.content_hash == scanned.contract.content_hash
+    broker = PaperBroker(
+        market_client=dispatch_client,
+        clock=_FixedClock(RECORDED_AT),
+        risk_is_approved=lambda: True,
+    )
+    result = await broker.execute(
+        _intent(scanned.market.ticker),
+        expected_contract_hash=scanned.contract.content_hash,
+    )
+    assert result.fills
+    with pytest.raises(PaperOrderRejectedError, match="terms changed"):
+        await broker.execute(_intent(scanned.market.ticker), expected_contract_hash="0" * 64)
+
+
+class _FixedClock:
+    def __init__(self, now: datetime) -> None:
+        self._now = now
+
+    def now(self) -> datetime:
+        return self._now
+
+    async def advance(self, seconds: int) -> None:
+        self._now += timedelta(seconds=seconds)
+
+
+def _intent(ticker: str) -> OrderIntent:
+    draft = OrderIntent.model_construct(
+        id="intent-live",
+        client_order_id="client-live",
+        mandate_id="campaign-1",
+        strategy=StrategyId.BLIND_AGGREGATE,
+        allocation_plan_id="allocation-1",
+        risk_decision_id="risk-1",
+        contract_version_id="contract-1",
+        ticker=ticker,
+        side=OutcomeSide.YES,
+        quantity_units=100,
+        limit_price_units=9_900,
+        broker=BrokerId.PAPER,
+        created_at=RECORDED_AT,
+        mandate_hash="a" * 64,
+        intent_hash="0" * 64,
+    )
+    return OrderIntent.model_validate(
+        {**draft.model_dump(), "intent_hash": hash_model(draft, "intent_hash")}
+    )
+
+
+def _enriched_recorded_market() -> dict[str, object]:
+    event = load_fixture("event_nba_game_plain.json")["event"]
+    assert isinstance(event, dict)
+    sources = cast(list[dict[str, str]], event["settlement_sources"])
+    return {
+        **recorded_market("market_nba_game.json"),
+        "category": event["category"],
+        "series_ticker": event["series_ticker"],
+        "settlement_sources": "\n".join(f"{s['name']}: {s['url']}" for s in sources),
+    }
+
+
 def _mandate(*, max_daily_forecasts: int, max_forecasts: int) -> CampaignMandate:
     multiplier = max_forecasts
     daily = max_daily_forecasts
@@ -233,6 +520,7 @@ def _mandate(*, max_daily_forecasts: int, max_forecasts: int) -> CampaignMandate
         bankroll_microdollars=1_000_000_000,
         strategies=(StrategyId.BLIND_AGGREGATE, StrategyId.PRICE_AWARE_AGGREGATE),
         provider_limits=limits,
+        universe_rules=UniverseRules(),
         forecast_config_hash="a" * 64,
         rate_card_hash="b" * 64,
         mandate_hash="0" * 64,
@@ -248,21 +536,30 @@ def _market(
     category: str,
     volume: int,
     mve: bool = False,
+    event: str | None = None,
 ) -> dict[str, JsonValue]:
+    """A live-shaped market after event enrichment (category, series, sources)."""
     return {
         "ticker": ticker,
-        "event_ticker": f"EVENT-{ticker}",
+        "event_ticker": event or f"EVENT-{ticker}",
+        "series_ticker": f"SERIES-{category.upper()}",
         "title": f"Will {ticker} happen?",
+        "yes_sub_title": ticker,
         "category": category,
-        "status": "open",
+        "status": "active",
+        "market_type": "binary",
+        "price_level_structure": "linear_cent",
+        "notional_value_dollars": "1.0000",
         "close_time": (_NOW + timedelta(days=2)).isoformat(),
+        "expected_expiration_time": (_NOW + timedelta(days=2)).isoformat(),
         "rules_primary": "Resolves Yes if the named event happens.",
         "rules_secondary": "The official publication controls resolution.",
-        "settlement_sources": "Official publication",
-        "price_level_structure": "binary",
-        "notional_value_dollars": "1.0000",
+        "settlement_sources": f"{_SOURCE['name']}: {_SOURCE['url']}",
+        "can_close_early": False,
         "mve_collection_ticker": "MVE-1" if mve else None,
         "yes_bid_dollars": "0.4000",
+        "yes_bid_size_fp": "10.00",
         "yes_ask_dollars": "0.4500",
-        "volume_fp": str(volume),
+        "yes_ask_size_fp": "12.00",
+        "volume_fp": f"{volume}.00",
     }

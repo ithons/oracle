@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 import webbrowser
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 
@@ -12,6 +14,7 @@ from sqlalchemy.engine import make_url
 
 from oracle.config import Settings, load_runtime_layout
 from oracle.core.time import utc_now
+from oracle.market.kalshi_client import KalshiClient, KalshiClientError
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.session import (
     create_db_engine,
@@ -29,6 +32,8 @@ from oracle.services.pilot_campaign import (
     start_pilot,
 )
 from oracle.services.readiness import ReadinessService
+from oracle.services.universe import UniverseFunnel, collect_universe, render_funnel_report
+from oracle.trading.schemas import UniverseRules
 from oracle.workspace import RuntimeLayout
 
 app = typer.Typer(no_args_is_help=True)
@@ -151,6 +156,66 @@ def report_pilot(workspace: WorkspaceOption = None) -> None:
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(proposal.report)
+
+
+@campaign_app.command("scan")
+def scan_command(
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Rank live Kalshi markets without writing anything."),
+    ] = False,
+    min_close_hours: Annotated[float | None, typer.Option("--min-close-hours", min=0)] = None,
+    max_close_hours: Annotated[float | None, typer.Option("--max-close-hours", min=0)] = None,
+    include_category: Annotated[list[str] | None, typer.Option("--include-category")] = None,
+    exclude_category: Annotated[list[str] | None, typer.Option("--exclude-category")] = None,
+    include_series: Annotated[list[str] | None, typer.Option("--include-series")] = None,
+    exclude_series: Annotated[list[str] | None, typer.Option("--exclude-series")] = None,
+    max_events: Annotated[int | None, typer.Option("--max-events", min=1)] = None,
+    top: Annotated[int, typer.Option("--top", min=1)] = 10,
+    workspace: WorkspaceOption = None,
+) -> None:
+    """Run the universe filter against the live public Kalshi API (no database, no providers)."""
+    if not dry_run:
+        raise typer.BadParameter(
+            "only --dry-run is supported; persisted scans run inside the supervisor"
+        )
+    layout = _load_cli_layout(workspace)
+    defaults = UniverseRules()
+    try:
+        rules = UniverseRules(
+            min_close_seconds=_seconds(min_close_hours, defaults.min_close_seconds),
+            max_close_seconds=_seconds(max_close_hours, defaults.max_close_seconds),
+            include_categories=tuple(include_category or ()),
+            exclude_categories=tuple(exclude_category or ()),
+            include_series=tuple(include_series or ()),
+            exclude_series=tuple(exclude_series or ()),
+            max_expanded_events=max_events or defaults.max_expanded_events,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    now = utc_now()
+    try:
+        funnel = asyncio.run(_dry_run_funnel(layout.settings, rules, now))
+    except KalshiClientError as exc:
+        typer.echo(f"Kalshi request failed: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(render_funnel_report(funnel, rules=rules, now=now, top=top))
+
+
+async def _dry_run_funnel(
+    settings: Settings,
+    rules: UniverseRules,
+    now: datetime,
+) -> UniverseFunnel:
+    async with KalshiClient(
+        settings.kalshi.base_url,
+        timeout_seconds=settings.kalshi.timeout_seconds,
+    ) as client:
+        return await collect_universe(client, rules, now=now)
+
+
+def _seconds(hours: float | None, default: int) -> int:
+    return default if hours is None else round(hours * 3_600)
 
 
 @campaign_app.command("start-pilot")

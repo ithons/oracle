@@ -8,7 +8,7 @@ from typing import cast
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
 from oracle.market.schemas import KalshiMarket, MarketStatus
-from oracle.trading.schemas import ContractVersion
+from oracle.trading.schemas import ContractVersion, UniverseRules
 
 
 class UniverseReason(StrEnum):
@@ -23,6 +23,9 @@ class UniverseReason(StrEnum):
     MISSING_RULES = "missing_rules"
     MISSING_SETTLEMENT_SOURCE = "missing_settlement_source"
     AMBIGUOUS_EARLY_CLOSE = "ambiguous_early_close"
+    EXCLUDED_CATEGORY = "excluded_category"
+    EXCLUDED_SERIES = "excluded_series"
+    INVALID_PAYLOAD = "invalid_payload"
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,33 +43,89 @@ class RankedCandidate:
     assessment: UniverseAssessment
 
 
+def horizon_time(market: KalshiMarket) -> datetime | None:
+    """Earliest moment the outcome can be known or trading can stop.
+
+    Sports markets close days after the game; the game itself is the
+    occurrence or expected expiration, which is what forecasts must beat.
+    """
+    times = tuple(
+        value
+        for value in (
+            market.close_time,
+            market.expected_expiration_time,
+            market.occurrence_datetime,
+        )
+        if value is not None
+    )
+    return min(times) if times else None
+
+
+def rule_exclusion(
+    *,
+    category: str | None,
+    series_ticker: str | None,
+    rules: UniverseRules,
+) -> UniverseAssessment | None:
+    folded = category.casefold() if category else None
+    if rules.include_categories and folded not in _folded(rules.include_categories):
+        return _excluded(UniverseReason.EXCLUDED_CATEGORY, "category is not included")
+    if folded is not None and folded in _folded(rules.exclude_categories):
+        return _excluded(UniverseReason.EXCLUDED_CATEGORY, "category is excluded")
+    series = series_ticker.upper() if series_ticker else None
+    if rules.include_series and series not in _upper(rules.include_series):
+        return _excluded(UniverseReason.EXCLUDED_SERIES, "series is not included")
+    if series is not None and (
+        series in _upper(rules.exclude_series)
+        or series.startswith(_upper(rules.exclude_series_prefixes))
+    ):
+        return _excluded(UniverseReason.EXCLUDED_SERIES, "series is excluded")
+    return None
+
+
 def assess_market(
     market: KalshiMarket,
     *,
     now: datetime,
-    min_close_seconds: int,
-    max_close_seconds: int,
+    rules: UniverseRules,
 ) -> UniverseAssessment:
     _require_aware(now)
     if market.status is not MarketStatus.ACTIVE:
         return _excluded(UniverseReason.INACTIVE, "market is not active")
-    if market.close_time is None:
+    horizon = horizon_time(market)
+    if horizon is None:
         return _excluded(UniverseReason.CLOSE_HORIZON, "market has no close time")
-    seconds = (market.close_time - now).total_seconds()
-    if not min_close_seconds <= seconds <= max_close_seconds:
-        return _excluded(UniverseReason.CLOSE_HORIZON, "market closes outside mandate window")
-    if market.mve_collection_ticker is not None or market.mve_selected_legs:
+    seconds = (horizon - now).total_seconds()
+    if seconds < rules.min_close_seconds:
+        return _excluded(UniverseReason.CLOSE_HORIZON, "market resolves before mandate window")
+    if seconds > rules.max_close_seconds:
+        return _excluded(UniverseReason.CLOSE_HORIZON, "market resolves after mandate window")
+    multivariate = market.mve_collection_ticker is not None or bool(market.mve_selected_legs)
+    if multivariate and not rules.allow_mve:
         return _excluded(UniverseReason.MULTIVARIATE, "multivariate contracts are excluded")
     if market.is_provisional:
         return _excluded(UniverseReason.PROVISIONAL, "provisional contracts are excluded")
-    if market.price_level_structure not in {None, "binary"} or market.notional_value not in {
-        None,
-        1.0,
-    }:
+    if market.market_type != "binary" or market.notional_value != 1.0:
         return _excluded(
             UniverseReason.UNSUPPORTED_PAYOUT,
             "contract does not use the supported binary one-dollar payout",
         )
+    excluded = rule_exclusion(
+        category=market.category,
+        series_ticker=market.series_ticker,
+        rules=rules,
+    )
+    if excluded is not None:
+        return excluded
+    return _metadata_assessment(market, seconds=seconds, max_seconds=rules.max_close_seconds)
+
+
+def _metadata_assessment(
+    market: KalshiMarket,
+    *,
+    seconds: float,
+    max_seconds: int,
+) -> UniverseAssessment:
     if not market.event_ticker:
         return _excluded(UniverseReason.MISSING_EVENT, "contract has no event grouping")
     if not market.category:
@@ -83,7 +142,7 @@ def assess_market(
             UniverseReason.AMBIGUOUS_EARLY_CLOSE,
             "early close is allowed without a stated condition",
         )
-    score = _forecastability_score(market, seconds=seconds, max_seconds=max_close_seconds)
+    score = _forecastability_score(market, seconds=seconds, max_seconds=max_seconds)
     return UniverseAssessment(True, UniverseReason.INCLUDED, "eligible binary contract", score)
 
 
@@ -167,6 +226,14 @@ def _forecastability_score(market: KalshiMarket, *, seconds: float, max_seconds:
     clarity_score = 2_000 if market.rules_secondary else 1_500
     source_score = min(1_000, len(market.settlement_sources) * 500)
     return spread_score + liquidity_score + time_score + clarity_score + source_score
+
+
+def _folded(values: tuple[str, ...]) -> frozenset[str]:
+    return frozenset(value.casefold() for value in values)
+
+
+def _upper(values: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(value.upper() for value in values)
 
 
 def _excluded(reason: UniverseReason, detail: str) -> UniverseAssessment:

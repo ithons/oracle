@@ -1,15 +1,24 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+import asyncio
+import re
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol, TypeVar, cast
 
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import KalshiClientError, parse_kalshi_market
+from oracle.market.kalshi_client import (
+    MAX_EVENT_PAGE,
+    KalshiClientError,
+    enrich_market_payload,
+    parse_kalshi_market,
+)
+from oracle.market.schemas import MarketStatus
 from oracle.persistence.campaign_repositories import (
     CampaignBudgetExceededError,
     CampaignProviderBudgetRepository,
@@ -19,27 +28,314 @@ from oracle.persistence.universe_repositories import (
     PersistedUniverseDecision,
     UniverseRepository,
 )
-from oracle.trading.schemas import CampaignMandate
+from oracle.trading.schemas import CampaignMandate, UniverseRules
 from oracle.trading.universe import (
     RankedCandidate,
+    UniverseReason,
     assess_market,
     build_contract_version,
+    horizon_time,
+    rule_exclusion,
     select_diverse_candidates,
 )
 
+T = TypeVar("T")
+BlockingRunner = Callable[[Callable[[], T]], Awaitable[T]]
 
-class UniverseMarketClient(Protocol):
-    def iter_markets(
+EXPANSION_BATCH_SIZE = 100
+_INDEX_MAX_PAGES = 200
+_EXPANSION_PAUSE_SECONDS = 0.05
+_TICKER_DATE = re.compile(r"-(\d{2})([A-Z]{3})(\d{2})")
+_MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+
+
+class UniverseEventSource(Protocol):
+    def iter_events(
         self,
         *,
-        limit: int = 1_000,
+        status: str | None = None,
+        series_ticker: str | None = None,
         min_close_ts: datetime | None = None,
-        max_close_ts: datetime | None = None,
-        mve_filter: str | None = None,
+        with_nested_markets: bool = False,
         is_cancelled: Callable[[], bool] | None = None,
-        max_pages: int = 100,
-    ) -> AsyncIterator[dict[str, JsonValue]]:
-        raise NotImplementedError
+        max_pages: int = 200,
+    ) -> AsyncIterator[dict[str, JsonValue]]: ...
+
+    async def get_events_payload(
+        self,
+        *,
+        status: str | None = None,
+        series_ticker: str | None = None,
+        tickers: tuple[str, ...] = (),
+        min_close_ts: datetime | None = None,
+        with_nested_markets: bool = False,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> dict[str, JsonValue]: ...
+
+    def remember_event(self, event: dict[str, JsonValue]) -> dict[str, JsonValue]: ...
+
+    async def series_for_event(
+        self,
+        event: dict[str, JsonValue],
+    ) -> dict[str, JsonValue] | None: ...
+
+
+class EventHorizonCache:
+    """Remembers when each expanded event next has a market inside a window.
+
+    Lets repeated scans skip events whose markets all resolve after the
+    mandate window without refetching their nested markets every time.
+    """
+
+    def __init__(self, ttl: timedelta = timedelta(hours=6)) -> None:
+        self._ttl = ttl
+        self._entries: dict[str, tuple[datetime, datetime | None]] = {}
+
+    def record(self, event_ticker: str, earliest: datetime | None, *, now: datetime) -> None:
+        self._entries[event_ticker] = (now + self._ttl, earliest)
+
+    def lookup(self, event_ticker: str, *, now: datetime) -> tuple[bool, datetime | None]:
+        entry = self._entries.get(event_ticker)
+        if entry is None or entry[0] <= now:
+            return False, None
+        return True, entry[1]
+
+
+@dataclass(frozen=True, slots=True)
+class UniverseFunnel:
+    event_counts: dict[str, int]
+    market_counts: dict[str, int]
+    candidates: tuple[RankedCandidate, ...]
+    index_pages: int
+    expansion_requests: int
+
+    def as_json(self, *, selected: tuple[RankedCandidate, ...] = ()) -> dict[str, JsonValue]:
+        return {
+            "events": cast(JsonValue, dict(sorted(self.event_counts.items()))),
+            "markets": cast(JsonValue, dict(sorted(self.market_counts.items()))),
+            "eligible": len(self.candidates),
+            "selected": [candidate.market.ticker for candidate in selected],
+            "index_pages": self.index_pages,
+            "expansion_requests": self.expansion_requests,
+        }
+
+
+@dataclass(slots=True)
+class _FunnelBuilder:
+    events: Counter[str] = field(default_factory=Counter)
+    markets: Counter[str] = field(default_factory=Counter)
+    candidates: list[RankedCandidate] = field(default_factory=list)
+    index_events: int = 0
+    expansion_requests: int = 0
+
+
+async def collect_universe(
+    source: UniverseEventSource,
+    rules: UniverseRules,
+    *,
+    now: datetime,
+    horizon_cache: EventHorizonCache | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
+) -> UniverseFunnel:
+    """Rank eligible open markets without touching the database or providers."""
+    _require_aware(now)
+    cache = horizon_cache or EventHorizonCache()
+    builder = _FunnelBuilder()
+    window = (
+        now + timedelta(seconds=rules.min_close_seconds),
+        now + timedelta(seconds=rules.max_close_seconds),
+    )
+    pending = await _indexed_events(source, rules, builder, window, cache, now, is_cancelled)
+    expand = pending[: rules.max_expanded_events]
+    builder.events["not_expanded"] += len(pending) - len(expand)
+    for start in range(0, len(expand), EXPANSION_BATCH_SIZE):
+        if is_cancelled is not None and is_cancelled():
+            builder.events["not_expanded"] += len(expand) - start
+            break
+        batch = expand[start : start + EXPANSION_BATCH_SIZE]
+        await _expand_batch(source, rules, builder, batch, cache, now)
+        await asyncio.sleep(_EXPANSION_PAUSE_SECONDS)
+    ranked = sorted(
+        builder.candidates,
+        key=lambda candidate: (-(candidate.assessment.score_bps or 0), candidate.market.ticker),
+    )
+    return UniverseFunnel(
+        event_counts=dict(builder.events),
+        market_counts=dict(builder.markets),
+        candidates=tuple(ranked),
+        index_pages=max(1, -(-builder.index_events // MAX_EVENT_PAGE)),
+        expansion_requests=builder.expansion_requests,
+    )
+
+
+async def _indexed_events(
+    source: UniverseEventSource,
+    rules: UniverseRules,
+    builder: _FunnelBuilder,
+    window: tuple[datetime, datetime],
+    cache: EventHorizonCache,
+    now: datetime,
+    is_cancelled: Callable[[], bool] | None,
+) -> list[str]:
+    prioritized: list[tuple[int, int, str]] = []
+    async for event in source.iter_events(
+        status="open",
+        min_close_ts=window[0],
+        is_cancelled=is_cancelled,
+        max_pages=_INDEX_MAX_PAGES,
+    ):
+        builder.index_events += 1
+        builder.events["listed"] += 1
+        ticker = event.get("event_ticker")
+        if not isinstance(ticker, str) or not ticker:
+            builder.events[UniverseReason.INVALID_PAYLOAD.value] += 1
+            continue
+        excluded = rule_exclusion(
+            category=_text(event.get("category")),
+            series_ticker=_text(event.get("series_ticker")),
+            rules=rules,
+        )
+        if excluded is not None:
+            builder.events[excluded.reason.value] += 1
+            continue
+        known, earliest = cache.lookup(ticker, now=now)
+        if known and (earliest is None or earliest > window[1]):
+            builder.events["known_out_of_window"] += 1
+            continue
+        priority = 0 if known else _date_hint_priority(ticker, window)
+        prioritized.append((priority, len(prioritized), ticker))
+    return [ticker for _, _, ticker in sorted(prioritized)]
+
+
+async def _expand_batch(
+    source: UniverseEventSource,
+    rules: UniverseRules,
+    builder: _FunnelBuilder,
+    batch: list[str],
+    cache: EventHorizonCache,
+    now: datetime,
+) -> None:
+    payload = await source.get_events_payload(
+        tickers=tuple(batch),
+        with_nested_markets=True,
+        limit=len(batch),
+    )
+    builder.expansion_requests += 1
+    events = payload.get("events")
+    returned = events if isinstance(events, list) else []
+    seen: set[str] = set()
+    for event in returned:
+        if not isinstance(event, dict):
+            builder.events[UniverseReason.INVALID_PAYLOAD.value] += 1
+            continue
+        ticker = _text(event.get("event_ticker"))
+        if ticker is not None:
+            seen.add(ticker)
+        await _assess_event(source, rules, builder, event, cache, now)
+    builder.events["expanded"] += len(seen)
+    builder.events["missing_from_expansion"] += len(set(batch) - seen)
+
+
+async def _assess_event(
+    source: UniverseEventSource,
+    rules: UniverseRules,
+    builder: _FunnelBuilder,
+    event: dict[str, JsonValue],
+    cache: EventHorizonCache,
+    now: datetime,
+) -> None:
+    metadata = source.remember_event(event)
+    series = await source.series_for_event(metadata)
+    markets = event.get("markets")
+    earliest: datetime | None = None
+    for raw in markets if isinstance(markets, list) else []:
+        if not isinstance(raw, dict):
+            builder.markets[UniverseReason.INVALID_PAYLOAD.value] += 1
+            continue
+        enriched = enrich_market_payload(raw, metadata, series)
+        try:
+            market = parse_kalshi_market(cast(dict[str, Any], enriched))
+        except (KalshiClientError, ValueError):
+            builder.markets[UniverseReason.INVALID_PAYLOAD.value] += 1
+            continue
+        horizon = horizon_time(market)
+        if market.status is MarketStatus.ACTIVE and horizon is not None:
+            earliest = horizon if earliest is None else min(earliest, horizon)
+        assessment = assess_market(market, now=now, rules=rules)
+        builder.markets[assessment.reason.value] += 1
+        if assessment.included:
+            contract = build_contract_version(market, observed_at=now)
+            builder.candidates.append(RankedCandidate(market, contract, assessment))
+    ticker = _text(event.get("event_ticker"))
+    if ticker is not None:
+        cache.record(ticker, earliest, now=now)
+
+
+def _date_hint_priority(event_ticker: str, window: tuple[datetime, datetime]) -> int:
+    """Order unexpanded events by the date Kalshi embeds in most tickers (-26OCT22)."""
+    match = _TICKER_DATE.search(event_ticker)
+    if match is None or match.group(2) not in _MONTHS:
+        return 2
+    try:
+        hinted = datetime(
+            2000 + int(match.group(1)),
+            _MONTHS.index(match.group(2)) + 1,
+            int(match.group(3)),
+            tzinfo=UTC,
+        )
+    except ValueError:
+        return 2
+    if window[0] - timedelta(days=1) <= hinted <= window[1] + timedelta(days=1):
+        return 1
+    return 3
+
+
+def render_funnel_report(
+    funnel: UniverseFunnel,
+    *,
+    rules: UniverseRules,
+    now: datetime,
+    top: int,
+) -> str:
+    """Human-readable dry-run summary: exclusion counts and the diverse top candidates."""
+    lines = [
+        f"universe dry run at {now.isoformat()} "
+        f"(window {rules.min_close_seconds}s..{rules.max_close_seconds}s, "
+        f"expansion budget {rules.max_expanded_events} events)",
+        f"index pages {funnel.index_pages}, expansion requests {funnel.expansion_requests}",
+        "events:",
+        *_count_lines(funnel.event_counts),
+        "markets:",
+        *_count_lines(funnel.market_counts),
+        f"eligible candidates: {len(funnel.candidates)}",
+    ]
+    for rank, candidate in enumerate(select_diverse_candidates(funnel.candidates, limit=top), 1):
+        lines.append(f"{rank:>2}. {_candidate_line(candidate)}")
+    return "\n".join(lines)
+
+
+def _candidate_line(candidate: RankedCandidate) -> str:
+    market = candidate.market
+    horizon = horizon_time(market)
+    snapshot = market.price_snapshot
+    quote = (
+        f"yes bid {snapshot.yes_bid} ask {snapshot.yes_ask}"
+        if snapshot is not None
+        else "no quote"
+    )
+    resolves = horizon.isoformat() if horizon is not None else "unknown"
+    return (
+        f"{market.ticker} [{market.category} / {market.series_ticker}] "
+        f"score {candidate.assessment.score_bps} resolves {resolves} {quote} :: {market.title}"
+    )
+
+
+def _count_lines(counts: dict[str, int]) -> list[str]:
+    return [
+        f"  {reason:<28} {count}"
+        for reason, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +344,7 @@ class UniverseScanResult:
     observed_count: int
     eligible_count: int
     scheduled_job_ids: tuple[str, ...]
+    funnel: UniverseFunnel | None = None
 
 
 class UniverseEngine:
@@ -55,12 +352,16 @@ class UniverseEngine:
         self,
         *,
         session_factory: sessionmaker[Session],
-        market_client: UniverseMarketClient,
+        market_client: UniverseEventSource,
         per_forecast_budget: ProviderBudgetEnvelope,
+        horizon_cache: EventHorizonCache | None = None,
+        run_blocking: BlockingRunner[Any] | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._market_client = market_client
         self._per_forecast_budget = per_forecast_budget
+        self._horizon_cache = horizon_cache or EventHorizonCache()
+        self._run_blocking = run_blocking or _default_runner(session_factory)
 
     async def scan(
         self,
@@ -71,157 +372,170 @@ class UniverseEngine:
     ) -> UniverseScanResult:
         _require_aware(now)
         rules = mandate.universe_rules
-        min_close = now + timedelta(seconds=rules.min_close_seconds)
-        max_close = now + timedelta(seconds=rules.max_close_seconds)
         scan_id = f"scan_{sha256_json({'mandate': mandate.id, 'at': now.isoformat()})[:32]}"
+        await self._run_blocking(lambda: self._start_scan(mandate, scan_id=scan_id, now=now))
+        try:
+            funnel = await collect_universe(
+                self._market_client,
+                rules,
+                now=now,
+                horizon_cache=self._horizon_cache,
+                is_cancelled=is_cancelled,
+            )
+        except Exception:
+            await self._run_blocking(lambda: self._fail_scan(scan_id, now=now))
+            raise
+        cancelled = is_cancelled is not None and is_cancelled()
+        scheduled: tuple[str, ...] = await self._run_blocking(
+            lambda: self._persist(
+                mandate,
+                scan_id=scan_id,
+                now=now,
+                funnel=funnel,
+                cancelled=cancelled,
+            )
+        )
+        return UniverseScanResult(
+            scan_id=scan_id,
+            observed_count=sum(funnel.market_counts.values()),
+            eligible_count=len(funnel.candidates),
+            scheduled_job_ids=scheduled,
+            funnel=funnel,
+        )
+
+    def _start_scan(self, mandate: CampaignMandate, *, scan_id: str, now: datetime) -> None:
+        rules = mandate.universe_rules
         with self._session_factory.begin() as session:
             UniverseRepository(session).start_scan(
                 scan_id=scan_id,
                 mandate_id=mandate.id,
                 started_at=now,
-                min_close_time=min_close,
-                max_close_time=max_close,
+                min_close_time=now + timedelta(seconds=rules.min_close_seconds),
+                max_close_time=now + timedelta(seconds=rules.max_close_seconds),
             )
 
-        payloads: list[dict[str, JsonValue]] = []
-        try:
-            async for payload in self._market_client.iter_markets(
-                min_close_ts=min_close,
-                max_close_ts=max_close,
-                mve_filter="exclude",
-                is_cancelled=is_cancelled,
-            ):
-                payloads.append(payload)
-        except Exception:
-            with self._session_factory.begin() as session:
-                UniverseRepository(session).finish_scan(
-                    scan_id,
-                    completed_at=now,
-                    page_count=0,
-                    status="failed",
-                    error_code="market_listing_failed",
-                )
-            raise
-
-        ranked: list[RankedCandidate] = []
-        decisions: dict[str, PersistedUniverseDecision] = {}
+    def _fail_scan(self, scan_id: str, *, now: datetime) -> None:
         with self._session_factory.begin() as session:
-            repository = UniverseRepository(session)
-            for ordinal, payload in enumerate(payloads, start=1):
-                ticker_value = payload.get("ticker")
-                ticker = ticker_value if isinstance(ticker_value, str) else None
-                try:
-                    market = parse_kalshi_market(payload)
-                except (KalshiClientError, ValueError):
-                    repository.observe(
-                        scan_id=scan_id,
-                        ordinal=ordinal,
-                        ticker=ticker,
-                        observed_at=now,
-                        payload=payload,
-                        parse_error_code="invalid_market_payload",
-                    )
-                    continue
-                assessment = assess_market(
-                    market,
-                    now=now,
-                    min_close_seconds=rules.min_close_seconds,
-                    max_close_seconds=rules.max_close_seconds,
-                )
-                try:
-                    contract = repository.save_contract(
-                        build_contract_version(market, observed_at=now)
-                    )
-                except ValueError:
-                    repository.observe(
-                        scan_id=scan_id,
-                        ordinal=ordinal,
-                        ticker=market.ticker,
-                        observed_at=now,
-                        payload=payload,
-                        parse_error_code=assessment.reason.value,
-                    )
-                    continue
-                repository.observe(
-                    scan_id=scan_id,
-                    ordinal=ordinal,
-                    ticker=market.ticker,
-                    observed_at=now,
-                    payload=payload,
-                    parse_error_code=None,
-                )
-                decision_digest = sha256_json(
-                    {"scan": scan_id, "contract": contract.id}
-                )
-                decision_id = f"decision_{decision_digest[:32]}"
-                decision = PersistedUniverseDecision(
-                    id=decision_id,
-                    scan_id=scan_id,
-                    contract_version_id=contract.id,
-                    included=assessment.included,
-                    reason_code=assessment.reason.value,
-                    reason_detail=assessment.detail,
-                    score_bps=assessment.score_bps,
-                    decided_at=now,
-                )
-                repository.save_decision(decision)
-                decisions[contract.id] = decision
-                if assessment.included:
-                    ranked.append(RankedCandidate(market, contract, assessment))
-
-            selected = select_diverse_candidates(
-                tuple(ranked),
-                limit=min(rules.max_daily_forecasts, mandate.provider_limits.max_daily_forecasts),
-            )
-            cancelled = is_cancelled is not None and is_cancelled()
-            if cancelled:
-                selected = ()
-            scheduled: list[str] = []
-            budget_repository = CampaignProviderBudgetRepository(session)
-            for rank, candidate in enumerate(selected, start=1):
-                if repository.has_job(
-                    mandate_id=mandate.id,
-                    contract_version_id=candidate.contract.id,
-                ):
-                    continue
-                job_digest = sha256_json(
-                    {"mandate": mandate.id, "contract": candidate.contract.id}
-                )
-                job_id = f"job_{job_digest[:32]}"
-                reservation_id = f"budget_{sha256_json({'job': job_id})[:32]}"
-                try:
-                    authority = budget_repository.reserve_forecast(
-                        reservation_id=reservation_id,
-                        mandate=mandate,
-                        job_id=job_id,
-                        envelope=self._per_forecast_budget,
-                        now=now,
-                    )
-                except CampaignBudgetExceededError:
-                    break
-                repository.schedule_job(
-                    job_id=job_id,
-                    mandate_id=mandate.id,
-                    scan_id=scan_id,
-                    decision_id=decisions[candidate.contract.id].id,
-                    contract_version_id=candidate.contract.id,
-                    provider_reservation_id=authority.reservation_id,
-                    scheduled_at=now,
-                    rank=rank,
-                )
-                scheduled.append(job_id)
-            repository.finish_scan(
+            UniverseRepository(session).finish_scan(
                 scan_id,
                 completed_at=now,
                 page_count=0,
-                status="cancelled" if cancelled else "completed",
+                status="failed",
+                error_code="market_listing_failed",
             )
-        return UniverseScanResult(
-            scan_id=scan_id,
-            observed_count=len(payloads),
-            eligible_count=len(ranked),
-            scheduled_job_ids=tuple(scheduled),
-        )
+
+    def _persist(
+        self,
+        mandate: CampaignMandate,
+        *,
+        scan_id: str,
+        now: datetime,
+        funnel: UniverseFunnel,
+        cancelled: bool,
+    ) -> tuple[str, ...]:
+        rules = mandate.universe_rules
+        with self._session_factory.begin() as session:
+            repository = UniverseRepository(session)
+            taken_contracts, taken_tickers = repository.scheduled_keys(mandate.id)
+            fresh = tuple(
+                candidate
+                for candidate in funnel.candidates
+                if candidate.contract.id not in taken_contracts
+                and candidate.market.ticker not in taken_tickers
+            )
+            limit = min(rules.max_daily_forecasts, mandate.provider_limits.max_daily_forecasts)
+            selected = () if cancelled else select_diverse_candidates(fresh, limit=limit)
+            scheduled = self._schedule(
+                session,
+                mandate,
+                scan_id=scan_id,
+                now=now,
+                selected=selected,
+            )
+            repository.finish_scan(
+                scan_id,
+                completed_at=now,
+                page_count=funnel.index_pages,
+                status="cancelled" if cancelled else "completed",
+                funnel=funnel.as_json(selected=selected),
+            )
+        return scheduled
+
+    def _schedule(
+        self,
+        session: Session,
+        mandate: CampaignMandate,
+        *,
+        scan_id: str,
+        now: datetime,
+        selected: tuple[RankedCandidate, ...],
+    ) -> tuple[str, ...]:
+        repository = UniverseRepository(session)
+        budget_repository = CampaignProviderBudgetRepository(session)
+        scheduled: list[str] = []
+        for rank, candidate in enumerate(selected, start=1):
+            job_digest = sha256_json({"mandate": mandate.id, "contract": candidate.contract.id})
+            job_id = f"job_{job_digest[:32]}"
+            try:
+                authority = budget_repository.reserve_forecast(
+                    reservation_id=f"budget_{sha256_json({'job': job_id})[:32]}",
+                    mandate=mandate,
+                    job_id=job_id,
+                    envelope=self._per_forecast_budget,
+                    now=now,
+                )
+            except CampaignBudgetExceededError:
+                break
+            contract = repository.save_contract(candidate.contract)
+            repository.observe(
+                scan_id=scan_id,
+                ordinal=rank,
+                ticker=candidate.market.ticker,
+                observed_at=now,
+                payload=candidate.market.raw,
+                parse_error_code=None,
+            )
+            decision = PersistedUniverseDecision(
+                id=f"decision_{sha256_json({'scan': scan_id, 'contract': contract.id})[:32]}",
+                scan_id=scan_id,
+                contract_version_id=contract.id,
+                included=True,
+                reason_code=candidate.assessment.reason.value,
+                reason_detail=candidate.assessment.detail,
+                score_bps=candidate.assessment.score_bps,
+                decided_at=now,
+            )
+            repository.save_decision(decision)
+            repository.schedule_job(
+                job_id=job_id,
+                mandate_id=mandate.id,
+                scan_id=scan_id,
+                decision_id=decision.id,
+                contract_version_id=contract.id,
+                provider_reservation_id=authority.reservation_id,
+                scheduled_at=now,
+                rank=rank,
+            )
+            scheduled.append(job_id)
+        return tuple(scheduled)
+
+
+def _default_runner(session_factory: sessionmaker[Session]) -> BlockingRunner[Any]:
+    # An in-memory SQLite database exists per thread, so a worker thread would
+    # see an empty schema; everything else keeps database work off the loop.
+    bind = session_factory.kw.get("bind")
+    url = getattr(bind, "url", None)
+    if url is not None and url.get_backend_name() == "sqlite" and url.database in {
+        None,
+        "",
+        ":memory:",
+    }:
+        return _run_inline
+    return asyncio.to_thread
+
+
+async def _run_inline[R](work: Callable[[], R]) -> R:
+    return work()
 
 
 def next_scan_time(now: datetime, *, interval_minutes: int = 15) -> datetime:
@@ -229,6 +543,10 @@ def next_scan_time(now: datetime, *, interval_minutes: int = 15) -> datetime:
     if interval_minutes <= 0:
         raise ValueError("scan interval must be positive")
     return now.astimezone(UTC) + timedelta(minutes=interval_minutes)
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def _require_aware(value: datetime) -> None:

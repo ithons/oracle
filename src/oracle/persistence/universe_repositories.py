@@ -198,6 +198,18 @@ class UniverseRepository:
             is not None
         )
 
+    def scheduled_keys(self, mandate_id: str) -> tuple[frozenset[str], frozenset[str]]:
+        """Contract versions and tickers that already have a job under this mandate."""
+        rows = self._session.execute(
+            select(ForecastJobRow.contract_version_id, ContractVersionRow.ticker)
+            .join(ContractVersionRow, ContractVersionRow.id == ForecastJobRow.contract_version_id)
+            .where(ForecastJobRow.mandate_id == mandate_id)
+        ).all()
+        return (
+            frozenset(str(row.contract_version_id) for row in rows),
+            frozenset(str(row.ticker) for row in rows),
+        )
+
     def finish_scan(
         self,
         scan_id: str,
@@ -206,6 +218,7 @@ class UniverseRepository:
         page_count: int,
         status: str = "completed",
         error_code: str | None = None,
+        funnel: dict[str, JsonValue] | None = None,
     ) -> None:
         changed = self._session.execute(
             update(UniverseScanRow)
@@ -215,6 +228,7 @@ class UniverseRepository:
                 page_count=page_count,
                 status=status,
                 error_code=error_code,
+                funnel=funnel,
             )
             .returning(UniverseScanRow.id)
         ).scalar_one_or_none()
