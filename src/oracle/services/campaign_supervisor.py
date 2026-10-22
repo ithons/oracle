@@ -581,7 +581,12 @@ class CampaignSupervisor:
                     now=now,
                     lead=MIN_DISPATCH_LEAD,
                 )
-                or job.scheduled_at <= now - STALE_SCHEDULED_JOB_AGE
+                # The age rule only bounds jobs with no known cutoff; a job displaced past
+                # midnight by the daily cap keeps its slot while its window is open.
+                or (
+                    job.trade_cutoff_at is None
+                    and job.scheduled_at <= now - STALE_SCHEDULED_JOB_AGE
+                )
             )
             for job in stale:
                 job.status = "cancelled"
