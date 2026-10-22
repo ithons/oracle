@@ -902,12 +902,18 @@ async def test_trading_a_paid_forecast_gives_up_as_completed_after_backoff() -> 
         factory, decisions=decisions, clock=lambda: clock_value[0]
     )
     supervisor.set_dispatcher(_FakeDispatcher(factory))
+    with factory.begin() as session:
+        job = session.get(ForecastJobRow, job_ids[0])
+        assert job is not None
+        job.trade_cutoff_at = _NOW + timedelta(days=1, hours=12)
     await supervisor.run_once()
     _finish(factory, job_ids[0], succeeded=True)
 
     for _ in range(MAX_TRADE_ATTEMPTS):
         await supervisor.run_once()
-        clock_value[0] += timedelta(hours=7)
+        retry_after = _jobs(factory)[job_ids[0]].retry_after
+        if retry_after is not None:
+            clock_value[0] = retry_after
 
     job = _jobs(factory)[job_ids[0]]
     assert (job.status, job.attempts) == ("completed", MAX_TRADE_ATTEMPTS)
@@ -940,3 +946,35 @@ def _ticker_by_job(factory: sessionmaker[Session]) -> dict[str, str]:
                 )
             ).all()
         }
+
+
+async def test_a_forecast_finishing_after_its_trade_cutoff_is_priced_but_never_traded() -> None:
+    factory = _factory()
+    _mandate_row, job_ids = await _campaign(factory, ("KX-A",))
+    decisions = _FakeDecisions()
+    materializer = _FakeMaterializer()
+    clock_value = [_NOW]
+    supervisor, _universe = _supervisor(
+        factory, decisions=decisions, materializer=materializer, clock=lambda: clock_value[0]
+    )
+    supervisor.set_dispatcher(_FakeDispatcher(factory))
+    with factory.begin() as session:
+        job = session.get(ForecastJobRow, job_ids[0])
+        assert job is not None
+        job.trade_cutoff_at = _NOW + timedelta(hours=2)
+    await supervisor.run_once()
+    _finish(factory, job_ids[0], succeeded=True)
+    clock_value[0] = _NOW + timedelta(hours=2, minutes=30)
+    alerts_before = _alert_codes(factory)
+
+    await supervisor.run_once()
+
+    job = _jobs(factory)[job_ids[0]]
+    assert (job.status, job.attempts, job.last_error) == ("completed", 0, None)
+    assert materializer.floors == []
+    assert decisions.decided == []
+    assert _alert_codes(factory) == alerts_before
+    with factory() as session:
+        assert CampaignProviderBudgetRepository(session).finalization(
+            job.provider_reservation_id
+        ) is not None

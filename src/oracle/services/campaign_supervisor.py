@@ -502,8 +502,13 @@ class CampaignSupervisor:
             may_trade = _trading_enabled(runtime) and CampaignMandateRepository(
                 session
             ).is_active(mandate, at=now)
+            past_cutoff = row is not None and _past_trade_cutoff(session, row, now)
         if not may_trade:
             logger.info("campaign job %s finished without trading authority", job.job_id)
+            return
+        if past_cutoff:
+            # The paper broker would refuse it anyway; a late forecast is evidence, not a trade.
+            logger.info("campaign job %s finished after its trade cutoff", job.job_id)
             return
         signal_ids = self._signal_materializer.materialize(
             job_id=job.job_id,
@@ -830,7 +835,17 @@ def _trading_enabled(runtime: TradingRuntimeState) -> bool:
     )
 
 
+def _past_trade_cutoff(session: Session, job: ForecastJobRow, now: datetime) -> bool:
+    contract = session.get(ContractVersionRow, job.contract_version_id)
+    return trading_window_closed(
+        cutoff=job.trade_cutoff_at,
+        close_time=contract.close_time if contract is not None else None,
+        now=now,
+    )
+
+
 def _trade_backoff(attempts: int) -> timedelta:
+
     exponent: int = max(0, attempts - 1)
     return min(TRADE_RETRY_CAP, TRADE_RETRY_BASE * (1 << exponent))
 

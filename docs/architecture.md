@@ -56,7 +56,8 @@ queue. Scanning, dispatch, and trading require an active mandate and no emergenc
 drawdown halt is per strategy portfolio: it rejects that portfolio's allocations while its sibling
 keeps trading and forecasts keep dispatching. Dispatch stops for the UTC day once the daily
 forecast cap has been dispatched; a job a restart interrupts before any provider call is
-re-dispatched under a new operation key. Usage above a reservation finalizes at its observed
+re-dispatched under a new operation key, and one that finishes after its trade cutoff is priced
+but never traded. Usage above a reservation finalizes at its observed
 amount with an alert and counts against later capacity. Reconciliation,
 valuation, settlement, usage finalization, and outcome sync run every tick regardless, so open
 positions settle after a campaign ends.
