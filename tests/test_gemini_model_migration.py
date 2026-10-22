@@ -22,7 +22,7 @@ from oracle.observability.provider_receipts import (
 )
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.custody import audit_store, provider_journal_integrity_adapter
-from oracle.persistence.migrations import current_schema_version
+from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.models import OperationKind, ProviderAttemptRow
 from oracle.persistence.provider_receipts import (
     ProviderAttemptReceiptRepository,
@@ -86,7 +86,7 @@ def test_version_twenty_one_store_upgrades_and_keeps_historical_attempts(
     create_schema(engine)
 
     with engine.connect() as connection:
-        assert current_schema_version(connection) == 23
+        assert current_schema_version(connection) == MIGRATIONS[-1].version
     with session_scope(factory) as session:
         repository = ProviderAttemptReceiptRepository(session)
         assert repository.list_open_starts() == (historical,)

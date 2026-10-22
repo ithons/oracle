@@ -41,6 +41,7 @@ from oracle.orchestration.workflow import (
 )
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.manifest import ImplementationIdentityCheck, build_run_config_snapshot
+from oracle.persistence.migrations import MIGRATIONS
 from oracle.persistence.models import ForecastRunRow, LLMCallRow, RunStageRow, ToolCallRow
 from oracle.persistence.repositories import build_config_hash
 from oracle.persistence.session import (
@@ -184,7 +185,7 @@ def test_readiness_service_rejects_stale_persistent_database(tmp_path: Path) -> 
 
     checks = {check.name: check for check in report.checks}
     assert checks["database"].status == "fail"
-    assert "schema is version 1, expected 23" in checks["database"].detail
+    assert f"schema is version 1, expected {MIGRATIONS[-1].version}" in checks["database"].detail
     assert "oracle init-db" in checks["database"].detail
 
 
@@ -198,7 +199,7 @@ def test_readiness_service_accepts_current_persistent_database(tmp_path: Path) -
 
     checks = {check.name: check for check in report.checks}
     assert checks["database"].status == "ok"
-    assert checks["database"].detail.endswith("is ready (schema 23)")
+    assert checks["database"].detail.endswith(f"is ready (schema {MIGRATIONS[-1].version})")
 
 
 def test_forecast_request_allows_only_explicit_live_or_experiment_modes() -> None:
