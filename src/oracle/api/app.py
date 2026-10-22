@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -109,6 +110,7 @@ def create_app(
     workspace_root: Path | None = None,
     frontend_dir: Path | None = None,
     campaign_supervisor: CampaignSupervisor | None = None,
+    clock: Callable[[], datetime] = utc_now,
 ) -> FastAPI:
     if runtime_layout is not None and settings is not None and settings != runtime_layout.settings:
         raise ValueError("runtime_layout and settings must describe the same configuration")
@@ -229,7 +231,7 @@ def create_app(
         )
     )
     app.include_router(
-        create_trading_router(lambda: _ready_factory(get_session_factory))
+        create_trading_router(lambda: _ready_factory(get_session_factory), clock=clock)
     )
 
     def require_manager() -> ForecastOperationManager:
@@ -278,7 +280,7 @@ def create_app(
         trading_status = None
         try:
             with session_scope(get_session_factory()) as session:
-                trading_status = trading_status_payload(session)
+                trading_status = trading_status_payload(session, now=clock())
         except (DatabaseNotReadyError, SQLAlchemyError, ValueError):
             pass
         checks = (

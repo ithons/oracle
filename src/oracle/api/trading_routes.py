@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
 from typing import Literal, cast
 
 from fastapi import APIRouter, HTTPException, Query
@@ -10,11 +11,13 @@ from sqlalchemy.orm import Session, sessionmaker
 from oracle.api.trading_schemas import (
     EmergencyStopRequest,
     FillPayload,
+    MandatePinPayload,
     OrderListPayload,
     OrderPayload,
     PortfolioPayload,
     PositionPayload,
     ReconciliationPayload,
+    ResearchQualityPerformancePayload,
     StrategyPerformancePayload,
     TradingAlertPayload,
     TradingEventListPayload,
@@ -42,7 +45,7 @@ from oracle.persistence.browser_events import (
 )
 from oracle.persistence.models import (
     CampaignEvaluationSnapshotRow,
-    CampaignMandateRow,
+    CampaignSupervisorStateRow,
     ContractVersionRow,
     FillRow,
     ForecastJobRow,
@@ -51,10 +54,7 @@ from oracle.persistence.models import (
     PositionRow,
     PromotionCertificateRow,
     PromotionReportRow,
-    ProviderBudgetFinalizationRow,
-    ProviderBudgetReservationRow,
     ReconciliationRunRow,
-    SettlementVersionRow,
     TradingAlertRow,
     TradingCohortRow,
     TradingRuntimeStateRow,
@@ -62,9 +62,13 @@ from oracle.persistence.models import (
     UniverseScanRow,
     ValuationRow,
 )
-from oracle.persistence.trading_repositories import (
-    TradingLedgerRepository,
-    TradingRuntimeRepository,
+from oracle.persistence.trading_repositories import TradingRuntimeRepository
+from oracle.services.campaign_reporting import (
+    MandateSummary,
+    StrategyPnl,
+    latest_valuations,
+    mandate_for_reporting,
+    mandate_pnl,
 )
 from oracle.trading.types import (
     microdollars_to_decimal_string,
@@ -72,16 +76,21 @@ from oracle.trading.types import (
     quantity_to_decimal_string,
 )
 
+# Two missed 15-minute scan intervals plus slack for a long scan.
+FEED_STALE_AFTER_SECONDS = 45 * 60
+
 
 def create_trading_router(
     session_factory_provider: Callable[[], sessionmaker[Session]],
+    *,
+    clock: Callable[[], datetime] = utc_now,
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1/trading", tags=["trading"])
 
     @router.get("/status")
     async def status() -> TradingStatusPayload:
         with session_factory_provider().begin() as session:
-            return trading_status_payload(session)
+            return trading_status_payload(session, now=clock())
 
     @router.get("/markets")
     async def markets(limit: int = Query(default=100, ge=1, le=500)) -> UniversePayload:
@@ -89,9 +98,11 @@ def create_trading_router(
             return universe_payload(session, limit=limit)
 
     @router.get("/portfolio")
-    async def portfolio() -> PortfolioPayload:
+    async def portfolio(
+        mandate_id: str | None = Query(default=None, max_length=64),
+    ) -> PortfolioPayload:
         with session_factory_provider().begin() as session:
-            return portfolio_payload(session)
+            return portfolio_payload(session, now=clock(), mandate_id=mandate_id)
 
     @router.get("/orders")
     async def orders(limit: int = Query(default=100, ge=1, le=500)) -> OrderListPayload:
@@ -99,9 +110,11 @@ def create_trading_router(
             return order_list_payload(session, limit=limit)
 
     @router.get("/performance")
-    async def performance() -> TradingPerformancePayload:
+    async def performance(
+        mandate_id: str | None = Query(default=None, max_length=64),
+    ) -> TradingPerformancePayload:
         with session_factory_provider().begin() as session:
-            return performance_payload(session)
+            return performance_payload(session, now=clock(), mandate_id=mandate_id)
 
     @router.get("/promotion")
     async def promotion() -> TradingPromotionPayload:
@@ -127,7 +140,7 @@ def create_trading_router(
     @router.get("/system")
     async def system() -> TradingSystemPayload:
         with session_factory_provider().begin() as session:
-            return trading_system_payload(session)
+            return trading_system_payload(session, now=clock())
 
     @router.post("/emergency-stop")
     async def emergency_stop(request: EmergencyStopRequest) -> TradingStatusPayload:
@@ -149,7 +162,7 @@ def create_trading_router(
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
-            response = trading_status_payload(session)
+            response = trading_status_payload(session, now=clock())
             response_payload = cast(dict[str, object], response.model_dump(mode="json"))
             TradingEventRepository(session).append(
                 topic="runtime.emergency_stopped",
@@ -233,28 +246,26 @@ def universe_payload(session: Session, *, limit: int) -> UniversePayload:
     )
 
 
-def portfolio_payload(session: Session) -> PortfolioPayload:
+def portfolio_payload(
+    session: Session,
+    *,
+    now: datetime,
+    mandate_id: str | None = None,
+) -> PortfolioPayload:
+    """Open, nonzero positions of the reported mandate; settled lots live in performance."""
+    mandate = mandate_for_reporting(session, now=now, mandate_id=mandate_id)
+    if mandate is None:
+        return PortfolioPayload(positions=())
     rows = session.execute(
         select(PositionRow, ContractVersionRow)
         .join(ContractVersionRow, ContractVersionRow.id == PositionRow.contract_version_id)
+        .where(PositionRow.mandate_id == mandate.id, PositionRow.quantity_units > 0)
         .order_by(PositionRow.strategy, ContractVersionRow.close_time, ContractVersionRow.ticker)
     ).all()
-    position_ids = [position.id for position, _contract in rows]
-    valuations = (
-        session.execute(
-            select(ValuationRow)
-            .where(ValuationRow.position_id.in_(position_ids))
-            .order_by(ValuationRow.position_id, ValuationRow.valued_at.desc())
-        ).scalars()
-        if position_ids
-        else ()
-    )
-    latest_valuations: dict[str, ValuationRow] = {}
-    for valuation in valuations:
-        latest_valuations.setdefault(valuation.position_id, valuation)
+    latest = latest_valuations(session, [position.id for position, _contract in rows])
     return PortfolioPayload(
         positions=tuple(
-            _position_payload(position, contract, latest_valuations.get(position.id))
+            _position_payload(position, contract, latest.get(position.id))
             for position, contract in rows
         )
     )
@@ -303,48 +314,22 @@ def order_list_payload(session: Session, *, limit: int) -> OrderListPayload:
     )
 
 
-def performance_payload(session: Session) -> TradingPerformancePayload:
-    mandate = _active_mandate(session)
+def performance_payload(
+    session: Session,
+    *,
+    now: datetime,
+    mandate_id: str | None = None,
+) -> TradingPerformancePayload:
+    mandate = mandate_for_reporting(session, now=now, mandate_id=mandate_id)
     if mandate is None:
-        return TradingPerformancePayload(campaign_id=None, generated_at=utc_now(), strategies=())
-    provider_cost = int(
-        session.scalar(
-            select(func.coalesce(func.sum(ProviderBudgetFinalizationRow.cost_microdollars), 0))
-            .join(
-                ProviderBudgetReservationRow,
-                ProviderBudgetReservationRow.id == ProviderBudgetFinalizationRow.reservation_id,
-            )
-            .where(ProviderBudgetReservationRow.mandate_id == mandate.id)
-        )
-        or 0
-    )
-    outstanding_provider_cost = int(
-        session.scalar(
-            select(func.coalesce(func.sum(ProviderBudgetReservationRow.cost_microdollars), 0))
-            .outerjoin(
-                ProviderBudgetFinalizationRow,
-                ProviderBudgetFinalizationRow.reservation_id == ProviderBudgetReservationRow.id,
-            )
-            .where(
-                ProviderBudgetReservationRow.mandate_id == mandate.id,
-                ProviderBudgetFinalizationRow.reservation_id.is_(None),
-            )
-        )
-        or 0
-    )
+        return TradingPerformancePayload(campaign_id=None, generated_at=now, strategies=())
     return TradingPerformancePayload(
         campaign_id=mandate.id,
-        generated_at=utc_now(),
-        strategies=tuple(
-            _strategy_performance(
-                session,
-                mandate,
-                strategy,
-                provider_cost,
-                outstanding_provider_cost,
-            )
-            for strategy in _strategies(mandate)
-        ),
+        campaign_active=mandate.active_at(now),
+        mandate_expires_at=mandate.expires_at,
+        mandate_ended_at=mandate.ended_at,
+        generated_at=now,
+        strategies=tuple(_strategy_performance(pnl) for pnl in mandate_pnl(session, mandate)),
     )
 
 
@@ -400,18 +385,19 @@ def promotion_payload(session: Session) -> TradingPromotionPayload:
     return TradingPromotionPayload(cohorts=tuple(payloads))
 
 
-def trading_system_payload(session: Session) -> TradingSystemPayload:
+def trading_system_payload(session: Session, *, now: datetime) -> TradingSystemPayload:
     runtime = TradingRuntimeRepository(session).get_or_create()
     runtime_row = session.get(TradingRuntimeStateRow, 1)
     if runtime_row is None:
         raise RuntimeError("trading runtime state is unavailable")
-    mandate = _active_mandate(session)
+    mandate = mandate_for_reporting(session, now=now)
+    job_query = select(ForecastJobRow.status, func.count()).group_by(ForecastJobRow.status)
+    if mandate is not None:
+        job_query = job_query.where(ForecastJobRow.mandate_id == mandate.id)
     job_counts = {
-        str(status): int(count)
-        for status, count in session.execute(
-            select(ForecastJobRow.status, func.count()).group_by(ForecastJobRow.status)
-        ).all()
+        str(status): int(count) for status, count in session.execute(job_query).all()
     }
+    supervisor = session.get(CampaignSupervisorStateRow, 1)
     reconciliation_rows = session.execute(
         select(ReconciliationRunRow).order_by(
             ReconciliationRunRow.broker,
@@ -436,6 +422,10 @@ def trading_system_payload(session: Session) -> TradingSystemPayload:
         mandate_hash=mandate.mandate_hash if mandate is not None else None,
         mandate_starts_at=mandate.starts_at if mandate is not None else None,
         mandate_expires_at=mandate.expires_at if mandate is not None else None,
+        mandate_active=mandate is not None and mandate.active_at(now),
+        mandate_ended_at=mandate.ended_at if mandate is not None else None,
+        mandate_pin=_mandate_pin_payload(supervisor, mandate, now=now),
+        supervisor_last_tick_at=supervisor.last_tick_at if supervisor is not None else None,
         latest_scan_at=session.scalar(select(func.max(UniverseScanRow.completed_at))),
         latest_contract_at=session.scalar(select(func.max(ContractVersionRow.observed_at))),
         latest_valuation_at=session.scalar(select(func.max(ValuationRow.valued_at))),
@@ -467,112 +457,74 @@ def trading_system_payload(session: Session) -> TradingSystemPayload:
     )
 
 
-def _strategy_performance(
-    session: Session,
-    mandate: CampaignMandateRow,
-    strategy: str,
-    provider_cost: int,
-    outstanding_provider_cost: int,
-) -> StrategyPerformancePayload:
-    portfolio_id = f"{mandate.id}:{strategy}"
-    balances = TradingLedgerRepository(session).rebuild(portfolio_id).balances_microdollars
-    by_name = {account.value: value for account, value in balances.items()}
-    cash = mandate.bankroll_microdollars + by_name.get("cash", 0)
-    reserved = by_name.get("reserved_cash", 0)
-    fees = by_name.get("fees", 0)
-    gross_realized = -by_name.get("settlement", 0) - by_name.get("pnl_correction", 0)
-    settled_contracts = select(SettlementVersionRow.contract_version_id).distinct()
-    settled_fees = int(
-        session.scalar(
-            select(func.coalesce(func.sum(FillRow.fee_microdollars), 0))
-            .join(OrderIntentRow, OrderIntentRow.id == FillRow.order_intent_id)
-            .where(
-                OrderIntentRow.mandate_id == mandate.id,
-                OrderIntentRow.strategy == strategy,
-                OrderIntentRow.contract_version_id.in_(settled_contracts),
-            )
-        )
-        or 0
-    )
-    realized = gross_realized - settled_fees
-    positions = tuple(
-        session.execute(
-            select(PositionRow).where(
-                PositionRow.mandate_id == mandate.id,
-                PositionRow.strategy == strategy,
-                PositionRow.quantity_units > 0,
-            )
-        ).scalars()
-    )
-    latest = _latest_valuations(session, [position.id for position in positions])
-    valuation_complete = all(
-        position.id in latest and latest[position.id].executable_exit_price_units is not None
-        for position in positions
-    )
-    market_value = sum(
-        latest[position.id].market_value_microdollars
-        for position in positions
-        if position.id in latest and latest[position.id].executable_exit_price_units is not None
-    )
-    exposure = sum(
-        position.cost_microdollars + position.fees_microdollars for position in positions
-    )
-    unrealized = sum(
-        latest[position.id].unrealized_pnl_microdollars
-        for position in positions
-        if position.id in latest
-    )
-    settled = int(
-        session.scalar(
-            select(func.count(func.distinct(PositionRow.id)))
-            .select_from(PositionRow)
-            .join(
-                SettlementVersionRow,
-                SettlementVersionRow.contract_version_id == PositionRow.contract_version_id,
-            )
-            .where(
-                PositionRow.mandate_id == mandate.id,
-                PositionRow.strategy == strategy,
-            )
-        )
-        or 0
-    )
-    equity = cash + reserved + market_value
-    trading_pnl = equity - mandate.bankroll_microdollars
-    all_in_pnl = trading_pnl - provider_cost
-    conservative_all_in_pnl = all_in_pnl - outstanding_provider_cost
-    reconciliation_status = (
-        "complete" if valuation_complete and trading_pnl == realized + unrealized else "partial"
-    )
-    terminal = not positions and reserved == 0 and outstanding_provider_cost == 0
+def _strategy_performance(pnl: StrategyPnl) -> StrategyPerformancePayload:
+    bankroll = pnl.bankroll_microdollars
+    provider = pnl.provider
     return StrategyPerformancePayload(
-        mandate_id=mandate.id,
-        strategy=strategy,
-        starting_bankroll=microdollars_to_decimal_string(mandate.bankroll_microdollars),
-        cash=microdollars_to_decimal_string(cash),
-        reserved_cash=microdollars_to_decimal_string(reserved),
-        open_exposure=microdollars_to_decimal_string(exposure),
-        equity=microdollars_to_decimal_string(equity),
-        gross_realized_pnl=microdollars_to_decimal_string(gross_realized),
-        realized_pnl=microdollars_to_decimal_string(realized),
-        unrealized_pnl=microdollars_to_decimal_string(unrealized),
-        fees=microdollars_to_decimal_string(fees),
-        provider_cost_finalized=microdollars_to_decimal_string(provider_cost),
-        provider_cost_outstanding=microdollars_to_decimal_string(outstanding_provider_cost),
-        provider_cost_status="finalized" if outstanding_provider_cost == 0 else "provisional",
-        trading_pnl=microdollars_to_decimal_string(trading_pnl),
-        all_in_pnl=microdollars_to_decimal_string(all_in_pnl),
-        conservative_all_in_pnl=microdollars_to_decimal_string(conservative_all_in_pnl),
-        trading_roi=_ratio_percent(trading_pnl, mandate.bankroll_microdollars),
-        all_in_roi=_ratio_percent(all_in_pnl, mandate.bankroll_microdollars),
-        conservative_all_in_roi=_ratio_percent(
-            conservative_all_in_pnl, mandate.bankroll_microdollars
+        mandate_id=pnl.mandate_id,
+        strategy=pnl.strategy,
+        starting_bankroll=microdollars_to_decimal_string(bankroll),
+        cash=microdollars_to_decimal_string(pnl.cash_microdollars),
+        reserved_cash=microdollars_to_decimal_string(pnl.reserved_microdollars),
+        open_exposure=microdollars_to_decimal_string(pnl.open_exposure_microdollars),
+        equity=microdollars_to_decimal_string(pnl.equity_microdollars),
+        gross_realized_pnl=microdollars_to_decimal_string(pnl.gross_realized_microdollars),
+        realized_pnl=microdollars_to_decimal_string(pnl.realized_microdollars),
+        unrealized_pnl=microdollars_to_decimal_string(pnl.unrealized_microdollars),
+        fees=microdollars_to_decimal_string(pnl.fees_microdollars),
+        provider_cost_finalized=microdollars_to_decimal_string(provider.gross_microdollars),
+        provider_cost_credit=microdollars_to_decimal_string(provider.credit_microdollars),
+        provider_cost_net=microdollars_to_decimal_string(provider.net_microdollars),
+        provider_cost_outstanding=microdollars_to_decimal_string(
+            provider.outstanding_microdollars
         ),
-        valuation_complete=valuation_complete,
-        reconciliation_status=reconciliation_status,
-        terminal=terminal,
-        open_positions=len(positions),
-        settled_positions=settled,
+        provider_cost_status="provisional" if provider.provisional else "finalized",
+        trading_pnl=microdollars_to_decimal_string(pnl.trading_pnl_microdollars),
+        all_in_pnl=microdollars_to_decimal_string(pnl.all_in_pnl_microdollars),
+        conservative_all_in_pnl=microdollars_to_decimal_string(
+            pnl.conservative_all_in_pnl_microdollars
+        ),
+        trading_roi=_ratio_percent(pnl.trading_pnl_microdollars, bankroll),
+        all_in_roi=_ratio_percent(pnl.all_in_pnl_microdollars, bankroll),
+        conservative_all_in_roi=_ratio_percent(pnl.conservative_all_in_pnl_microdollars, bankroll),
+        valuation_complete=pnl.valuation_complete,
+        reconciliation_status=(
+            "complete" if pnl.valuation_complete and pnl.reconciles else "partial"
+        ),
+        terminal=pnl.terminal,
+        open_positions=pnl.open_positions,
+        settled_positions=pnl.settled_positions,
+        drawdown_bps=pnl.drawdown_bps,
+        by_research_quality=tuple(
+            ResearchQualityPerformancePayload(
+                research_quality=item.research_quality,
+                open_positions=item.open_positions,
+                settled_positions=item.settled_positions,
+                realized_pnl=microdollars_to_decimal_string(item.realized_microdollars),
+                unrealized_pnl=microdollars_to_decimal_string(item.unrealized_microdollars),
+                fees=microdollars_to_decimal_string(item.fees_microdollars),
+            )
+            for item in pnl.by_quality
+        ),
+    )
+
+
+def _mandate_pin_payload(
+    state: CampaignSupervisorStateRow | None,
+    mandate: MandateSummary | None,
+    *,
+    now: datetime,
+) -> MandatePinPayload | None:
+    if mandate is None:
+        return None
+    if state is None or state.mandate_id != mandate.id:
+        return MandatePinPayload(status="unchecked", blocking=False, checked_at=None, detail=None)
+    status = cast(Literal["unchecked", "match", "mismatch", "error"], state.pin_status)
+    return MandatePinPayload(
+        status=status,
+        blocking=status == "mismatch" and mandate.active_at(now),
+        checked_at=state.pin_checked_at,
+        detail=state.pin_detail,
     )
 
 
@@ -665,132 +617,48 @@ def _trading_event_payload(record: TradingEventRecord) -> TradingEventPayload:
     )
 
 
-def trading_status_payload(session: Session) -> TradingStatusPayload:
-    now = utc_now()
+def trading_status_payload(session: Session, *, now: datetime) -> TradingStatusPayload:
+    """Capital summed across every strategy of the reported mandate."""
     runtime = TradingRuntimeRepository(session).get_or_create()
-    mandate = _active_mandate(session)
-    strategy = _first_strategy(mandate)
-    portfolio_id = None
-    if mandate is not None and strategy is not None:
-        portfolio_id = (
-            session.scalar(
-                select(PositionRow.portfolio_id)
-                .where(
-                    PositionRow.mandate_id == mandate.id,
-                    PositionRow.strategy == strategy,
-                )
-                .limit(1)
-            )
-            or f"{mandate.id}:{strategy}"
-        )
-    ledger = (
-        TradingLedgerRepository(session).rebuild(portfolio_id) if portfolio_id is not None else None
-    )
-    balances = ledger.balances_microdollars if ledger is not None else {}
-    reserved = next(
-        (value for account, value in balances.items() if account.value == "reserved_cash"),
-        0,
-    )
-    positions = (
-        tuple(
-            session.execute(
-                select(PositionRow).where(
-                    PositionRow.mandate_id == mandate.id,
-                    PositionRow.strategy == strategy,
-                    PositionRow.quantity_units > 0,
-                )
-            ).scalars()
-        )
-        if mandate is not None and strategy is not None
-        else ()
-    )
-    exposure = sum(
-        position.cost_microdollars + position.fees_microdollars for position in positions
-    )
-    latest = _latest_valuations(session, [position.id for position in positions])
-    market_value = sum(
-        latest[position.id].market_value_microdollars
-        for position in positions
-        if position.id in latest and latest[position.id].executable_exit_price_units is not None
-    )
-    cash_delta = next(
-        (value for account, value in balances.items() if account.value == "cash"),
-        0,
-    )
-    cash = mandate.bankroll_microdollars + cash_delta if mandate is not None else None
+    mandate = mandate_for_reporting(session, now=now)
+    strategies = mandate_pnl(session, mandate) if mandate is not None else ()
+    active = mandate is not None and mandate.active_at(now)
     feed_at = session.scalar(select(func.max(UniverseScanRow.completed_at)))
     feed_age = max(0, int((now - feed_at).total_seconds())) if feed_at is not None else None
     open_alerts = session.scalar(
         select(func.count()).select_from(TradingAlertRow).where(TradingAlertRow.status == "open")
     )
+    bankroll = sum(item.bankroll_microdollars for item in strategies)
+    equity = sum(item.equity_microdollars for item in strategies)
+    loss = max(0, bankroll - equity)
     return TradingStatusPayload(
         version=runtime.version,
         forecast_mode=runtime.modes.forecast_mode.value,
         trading_mode=runtime.modes.trading_mode.value.upper(),
         account_environment=runtime.modes.account_environment.value,
         campaign_id=mandate.id if mandate is not None else None,
-        strategy=strategy,
+        campaign_active=active,
+        strategy=", ".join(mandate.strategies) if mandate is not None else None,
         feed_observed_at=feed_at,
         feed_age_seconds=str(feed_age) if feed_age is not None else None,
-        cash=microdollars_to_decimal_string(cash) if cash is not None else None,
-        reserved_cash=microdollars_to_decimal_string(reserved),
-        open_exposure=microdollars_to_decimal_string(exposure),
-        equity=(
-            microdollars_to_decimal_string(cash + reserved + market_value)
-            if cash is not None
+        feed_stale=active and (feed_age is None or feed_age > FEED_STALE_AFTER_SECONDS),
+        cash=(
+            microdollars_to_decimal_string(sum(item.cash_microdollars for item in strategies))
+            if strategies
             else None
         ),
-        drawdown_bps=None,
+        reserved_cash=microdollars_to_decimal_string(
+            sum(item.reserved_microdollars for item in strategies)
+        ),
+        open_exposure=microdollars_to_decimal_string(
+            sum(item.open_exposure_microdollars for item in strategies)
+        ),
+        equity=microdollars_to_decimal_string(equity) if strategies else None,
+        drawdown_bps=str(loss * 10_000 // bankroll) if bankroll > 0 else None,
         risk_halted=runtime.risk_halted,
         emergency_stopped=runtime.emergency_stopped,
         open_alerts=int(open_alerts or 0),
     )
-
-
-def _first_strategy(mandate: CampaignMandateRow | None) -> str | None:
-    if mandate is None:
-        return None
-    strategies = mandate.payload.get("strategies")
-    if not isinstance(strategies, list) or not strategies:
-        return None
-    first = strategies[0]
-    return first if isinstance(first, str) else None
-
-
-def _strategies(mandate: CampaignMandateRow) -> tuple[str, ...]:
-    raw = mandate.payload.get("strategies")
-    if not isinstance(raw, list):
-        return ()
-    return tuple(value for value in raw if isinstance(value, str))
-
-
-def _active_mandate(session: Session) -> CampaignMandateRow | None:
-    now = utc_now()
-    mandates = tuple(
-        session.execute(
-            select(CampaignMandateRow).where(
-                CampaignMandateRow.starts_at <= now,
-                CampaignMandateRow.expires_at > now,
-            )
-        ).scalars()
-    )
-    if len(mandates) > 1:
-        raise ValueError("multiple campaign mandates are active")
-    return mandates[0] if mandates else None
-
-
-def _latest_valuations(session: Session, position_ids: list[str]) -> dict[str, ValuationRow]:
-    if not position_ids:
-        return {}
-    rows = session.execute(
-        select(ValuationRow)
-        .where(ValuationRow.position_id.in_(position_ids))
-        .order_by(ValuationRow.position_id, ValuationRow.valued_at.desc(), ValuationRow.id.desc())
-    ).scalars()
-    latest: dict[str, ValuationRow] = {}
-    for valuation in rows:
-        latest.setdefault(valuation.position_id, valuation)
-    return latest
 
 
 def _ratio_percent(numerator: int, denominator: int) -> str:

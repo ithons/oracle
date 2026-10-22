@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 from fastapi.testclient import TestClient
@@ -10,20 +11,43 @@ from sqlalchemy.pool import StaticPool
 from oracle.api.app import create_app
 from oracle.api.security import BrowserSecurity
 from oracle.config import DatabaseSettings, Settings, load_settings
+from oracle.core.hashing import sha256_json
+from oracle.persistence.campaign_repositories import _ENVELOPE_FIELDS, ProviderBudgetEnvelope
 from oracle.persistence.models import (
     AllocationPlanRow,
     CampaignMandateRow,
     ContractVersionRow,
     FillRow,
+    ForecastJobRow,
     OrderEventRow,
     OrderIntentRow,
-    PositionRow,
+    ProviderBudgetFinalizationRow,
+    ProviderBudgetReservationRow,
     RiskDecisionRow,
     UniverseDecisionRow,
     UniverseScanRow,
     ValuationRow,
 )
+from oracle.persistence.portfolio_repositories import PortfolioRepository, SettlementRepository
 from oracle.persistence.session import create_schema, create_session_factory
+from oracle.persistence.trading_repositories import TradingLedgerRepository
+from oracle.services.campaign_decisions import _portfolio_id
+from oracle.trading.accounting import (
+    fill_transaction,
+    opening_balance_transaction,
+    release_transaction,
+    reservation_transaction,
+    settlement_transaction,
+)
+from oracle.trading.portfolio import campaign_portfolio_id
+from oracle.trading.schemas import (
+    Fill,
+    OutcomeSide,
+    Position,
+    SettlementResult,
+    SettlementVersion,
+    StrategyId,
+)
 
 
 def test_trading_status_uses_exact_strings_and_emergency_stop_is_versioned() -> None:
@@ -87,14 +111,22 @@ def test_trading_status_uses_exact_strings_and_emergency_stop_is_versioned() -> 
     assert events.json()["events"][0]["topic"] == "runtime.emergency_stopped"
 
 
+_NOW = datetime(2026, 7, 31, 12, tzinfo=UTC)
+_BANKROLL = 1_000_000_000
+_BLIND = "blind_aggregate"
+_AWARE = "price_aware_aggregate"
+
+
 def test_trading_reads_expose_exact_universe_portfolio_and_order_records() -> None:
     factory = _factory()
     _seed_trading_reads(factory)
-    with _client(factory) as client:
+    # Reads must not depend on the wall clock: the mandate stays reportable after expiry.
+    with _client(factory, clock=lambda: _NOW + timedelta(days=30)) as client:
         markets = client.get("/api/v1/trading/markets")
         portfolio = client.get("/api/v1/trading/portfolio")
         orders = client.get("/api/v1/trading/orders")
         performance = client.get("/api/v1/trading/performance")
+        status = client.get("/api/v1/trading/status")
         system = client.get("/api/v1/trading/system")
         promotion = client.get("/api/v1/trading/promotion")
 
@@ -114,33 +146,84 @@ def test_trading_reads_expose_exact_universe_portfolio_and_order_records() -> No
         "decided_at": "2026-07-31T12:00:00Z",
         "contract_hash": "c" * 64,
     }
-    position = portfolio.json()["positions"][0]
-    assert position["quantity"] == "1.25"
-    assert position["cost"] == "0.500000"
-    assert position["market_value"] == "0.562500"
-    assert position["executable_exit_price"] == "0.4500"
-    order = orders.json()["orders"][0]
+    positions = portfolio.json()["positions"]
+    assert [position["ticker"] for position in positions] == ["KX-TEST"]
+    assert positions[0]["quantity"] == "0.50"
+    assert positions[0]["cost"] == "0.250000"
+    assert positions[0]["market_value"] == "0.224000"
+    assert positions[0]["executable_exit_price"] == "0.4500"
+    order = next(item for item in orders.json()["orders"] if item["id"] == "order-1")
     assert order["latest_state"] == "partially_filled"
-    assert order["quantity"] == "2.00"
     assert order["fills"][0]["principal"] == "0.250000"
     assert order["fills"][0]["fee"] == "0.001250"
-    strategy = performance.json()["strategies"][0]
-    assert strategy["starting_bankroll"] == "1000.000000"
-    assert strategy["equity"] == "1000.562500"
-    assert strategy["trading_roi"] == "0.056250%"
-    assert strategy["provider_cost_status"] == "finalized"
-    assert strategy["valuation_complete"] is True
-    assert strategy["reconciliation_status"] == "partial"
-    assert strategy["terminal"] is False
+
+    report = performance.json()
+    assert report["campaign_id"] == "mandate-1"
+    assert report["campaign_active"] is False
+    blind, aware = report["strategies"]
+    assert blind["strategy"] == _BLIND
+    assert blind["starting_bankroll"] == "1000.000000"
+    assert blind["cash"] == "1000.144550"
+    assert blind["reserved_cash"] == "0.000000"
+    assert blind["equity"] == "1000.368550"
+    assert blind["trading_pnl"] == "0.368550"
+    assert blind["unrealized_pnl"] == "-0.027250"
+    assert blind["realized_pnl"] == "0.395800"
+    assert blind["fees"] == "0.005450"
+    assert blind["provider_cost_finalized"] == "0.400000"
+    assert blind["provider_cost_credit"] == "0.200000"
+    assert blind["provider_cost_net"] == "0.200000"
+    assert blind["provider_cost_status"] == "finalized"
+    assert blind["all_in_pnl"] == "0.168550"
+    assert blind["conservative_all_in_pnl"] == "-0.031450"
+    assert blind["valuation_complete"] is True
+    assert blind["reconciliation_status"] == "complete"
+    assert blind["open_positions"] == 1
+    assert blind["settled_positions"] == 1
+    assert blind["by_research_quality"][0]["research_quality"] == "pass"
+    assert aware["cash"] == "1000.000000"
+    assert aware["equity"] == "1000.000000"
+
+    assert status.json()["campaign_id"] == "mandate-1"
+    assert status.json()["strategy"] == f"{_BLIND}, {_AWARE}"
+    assert status.json()["cash"] == "2000.144550"
+    assert status.json()["equity"] == "2000.368550"
+    assert status.json()["drawdown_bps"] == "0"
+    assert status.json()["feed_stale"] is False
     assert system.status_code == 200
     assert system.json()["campaign_id"] == "mandate-1"
     assert system.json()["mandate_hash"] == "m" * 64
+    assert system.json()["mandate_active"] is False
+    assert system.json()["mandate_pin"]["status"] == "unchecked"
     assert system.json()["latest_scan_at"] == "2026-07-31T12:00:00Z"
     assert system.json()["latest_valuation_at"] == "2026-07-31T12:00:00Z"
     assert system.json()["reconciliations"] == []
     assert system.json()["alerts"] == []
     assert promotion.status_code == 200
     assert promotion.json() == {"cohorts": []}
+
+
+def test_settled_lots_are_realized_and_leave_the_open_portfolio() -> None:
+    factory = _factory()
+    _seed_trading_reads(factory)
+    with _client(factory, clock=lambda: _NOW) as client:
+        performance = client.get("/api/v1/trading/performance").json()
+        status = client.get("/api/v1/trading/status").json()
+
+    blind = performance["strategies"][0]
+    # The settled lot: 1 contract bought at 0.60 plus a 0.0042 fee paid out at 1.00.
+    assert blind["gross_realized_pnl"] == "0.400000"
+    assert blind["realized_pnl"] == "0.395800"
+    assert blind["settled_positions"] == 1
+    assert performance["campaign_active"] is True
+    assert status["campaign_active"] is True
+    assert status["feed_stale"] is False
+
+
+def test_campaign_portfolio_id_matches_the_decision_ledger() -> None:
+    assert campaign_portfolio_id("m", StrategyId.BLIND_AGGREGATE.value) == _portfolio_id(
+        "m", StrategyId.BLIND_AGGREGATE
+    )
 
 
 def _factory() -> sessionmaker[Session]:
@@ -153,7 +236,11 @@ def _factory() -> sessionmaker[Session]:
     return create_session_factory(engine)
 
 
-def _client(factory: sessionmaker[Session]) -> TestClient:
+def _client(
+    factory: sessionmaker[Session],
+    *,
+    clock: Callable[[], datetime] | None = None,
+) -> TestClient:
     return TestClient(
         create_app(
             factory,
@@ -162,39 +249,45 @@ def _client(factory: sessionmaker[Session]) -> TestClient:
                 allowed_hosts=("testserver",),
                 csrf_token="trading-csrf",
             ),
+            clock=clock or (lambda: _NOW),
         ),
         base_url="http://testserver",
     )
 
 
 def _seed_trading_reads(factory: sessionmaker[Session]) -> None:
-    now = datetime(2026, 7, 31, 12, tzinfo=UTC)
+    now = _NOW
+    portfolio = campaign_portfolio_id("mandate-1", _BLIND)
     with factory.begin() as session:
         session.add(
             CampaignMandateRow(
                 id="mandate-1",
                 version=1,
-                created_at=now,
+                created_at=now - timedelta(hours=1),
                 starts_at=now - timedelta(hours=1),
                 expires_at=now + timedelta(days=1),
-                bankroll_microdollars=1_000_000_000,
+                bankroll_microdollars=_BANKROLL,
                 mandate_hash="m" * 64,
-                payload={"strategies": ["blind"]},
+                payload={"strategies": [_BLIND, _AWARE]},
             )
         )
-        session.add(
-            ContractVersionRow(
-                id="contract-1",
-                ticker="KX-TEST",
-                event_ticker="KX-EVENT",
-                category="Economy",
-                close_time=now + timedelta(days=1),
-                observed_at=now,
-                content_hash="c" * 64,
-                supersedes_id=None,
-                payload={},
+        for contract_id, ticker, event in (
+            ("contract-1", "KX-TEST", "KX-EVENT"),
+            ("contract-2", "KX-DONE", "KX-DONE-EVENT"),
+        ):
+            session.add(
+                ContractVersionRow(
+                    id=contract_id,
+                    ticker=ticker,
+                    event_ticker=event,
+                    category="Economy",
+                    close_time=now + timedelta(days=1),
+                    observed_at=now,
+                    content_hash="c" * 64 if contract_id == "contract-1" else "d" * 64,
+                    supersedes_id=None,
+                    payload={},
+                )
             )
-        )
         session.flush()
         session.add(
             UniverseScanRow(
@@ -209,123 +302,280 @@ def _seed_trading_reads(factory: sessionmaker[Session]) -> None:
                 error_code=None,
             )
         )
-        session.add(
-            UniverseDecisionRow(
-                id="decision-1",
-                scan_id="scan-1",
-                contract_version_id="contract-1",
-                included=True,
-                reason_code="selected",
-                reason_detail=None,
-                score_bps=8_125,
-                decided_at=now,
+        for decision_id, contract_id, score in (
+            ("decision-1", "contract-1", 8_125),
+            ("decision-2", "contract-2", 7_000),
+        ):
+            session.add(
+                UniverseDecisionRow(
+                    id=decision_id,
+                    scan_id="scan-1",
+                    contract_version_id=contract_id,
+                    included=True,
+                    reason_code="selected",
+                    reason_detail=None,
+                    score_bps=score,
+                    decided_at=now,
+                )
             )
-        )
         session.flush()
-        session.add(
-            AllocationPlanRow(
-                id="plan-1",
+        ledger = TradingLedgerRepository(session)
+        ledger.append(
+            opening_balance_transaction(
+                portfolio_id=portfolio,
                 mandate_id="mandate-1",
-                strategy="blind",
-                created_at=now,
-                expected_profit_microdollars=5_000_000,
-                conservative_profit_microdollars=2_000_000,
-                reserved_microdollars=80_000_000,
-                plan_hash="p" * 64,
-                payload={},
+                bankroll_microdollars=_BANKROLL,
+                occurred_at=now - timedelta(hours=1),
             )
         )
-        session.flush()
-        session.add(
-            RiskDecisionRow(
-                id="risk-1",
-                allocation_plan_id="plan-1",
-                disposition="approved",
-                approved_quantity_units=200,
-                approved_reservation_microdollars=80_000_000,
-                risk_state_version=1,
-                decided_at=now,
-                decision_hash="r" * 64,
-                payload={},
-            )
+        _seed_order(
+            session,
+            order_id="order-1",
+            contract_id="contract-1",
+            ticker="KX-TEST",
+            fill=(50, 5_000, 1_250),
+            reservation=80_000_000,
         )
-        session.flush()
-        session.add(
-            OrderIntentRow(
-                id="order-1",
-                client_order_id="client-order-1",
-                mandate_id="mandate-1",
-                strategy="blind",
-                allocation_plan_id="plan-1",
-                risk_decision_id="risk-1",
-                contract_version_id="contract-1",
-                ticker="KX-TEST",
-                side="yes",
-                quantity_units=200,
-                limit_price_units=4_000,
-                broker="paper",
-                created_at=now,
-                mandate_hash="m" * 64,
-                intent_hash="i" * 64,
-            )
+        _seed_order(
+            session,
+            order_id="order-2",
+            contract_id="contract-2",
+            ticker="KX-DONE",
+            fill=(100, 6_000, 4_200),
+            reservation=700_000,
         )
-        session.flush()
-        session.add(
-            OrderEventRow(
-                order_intent_id="order-1",
-                sequence=1,
-                kind="partially_filled",
-                occurred_at=now,
-                broker_order_id=None,
-                quantity_units=50,
-                price_units=5_000,
-                detail=None,
-                previous_hash=None,
-                event_hash="e" * 64,
-            )
-        )
-        session.flush()
-        session.add(
-            FillRow(
-                id="fill-1",
-                order_intent_id="order-1",
-                order_event_sequence=1,
-                broker_fill_id=None,
-                quantity_units=50,
-                price_units=5_000,
-                principal_microdollars=250_000,
-                fee_microdollars=1_250,
-                filled_at=now,
-            )
-        )
-        session.add(
-            PositionRow(
-                id="position-1",
-                portfolio_id="mandate-1:blind",
-                mandate_id="mandate-1",
-                strategy="blind",
-                contract_version_id="contract-1",
-                side="yes",
-                quantity_units=125,
-                cost_microdollars=500_000,
-                fees_microdollars=1_250,
-                as_of_ledger_sequence=1,
-                version=1,
-            )
-        )
-        session.flush()
+        for job_id, contract_id, decision_id in (
+            ("job-1", "contract-1", "decision-1"),
+            ("job-2", "contract-2", "decision-2"),
+        ):
+            _seed_finalized_job(session, job_id, contract_id, decision_id)
+        open_position = _rebuild(session, "contract-1")
         session.add(
             ValuationRow(
                 id="valuation-1",
-                position_id="position-1",
+                position_id=open_position.id,
                 valued_at=now,
                 executable_exit_price_units=4_500,
                 exit_fee_microdollars=1_000,
-                market_value_microdollars=562_500,
-                unrealized_pnl_microdollars=61_250,
+                market_value_microdollars=224_000,
+                unrealized_pnl_microdollars=-27_250,
                 source_snapshot_hash="v" * 64,
             )
         )
+        settled_position = _rebuild(session, "contract-2")
+        settlement = SettlementVersion(
+            id="settlement-2",
+            contract_version_id="contract-2",
+            version=1,
+            result=SettlementResult.YES,
+            payout_price_units=10_000,
+            settled_at=now,
+            observed_at=now,
+            supersedes_id=None,
+            source_hash="5" * 64,
+        )
+        SettlementRepository(session).save(settlement)
+        session.flush()
+        projection = ledger.rebuild(portfolio)
+        transaction = settlement_transaction(
+            portfolio_id=portfolio,
+            position=settled_position,
+            settlement=settlement,
+            sequence=projection.as_of_sequence + 1,
+            previous_hash=projection.as_of_transaction_hash,
+        )
+        assert transaction is not None
+        ledger.append(transaction)
+        _rebuild(session, "contract-2")
+
+
+def _seed_order(
+    session: Session,
+    *,
+    order_id: str,
+    contract_id: str,
+    ticker: str,
+    fill: tuple[int, int, int],
+    reservation: int,
+) -> None:
+    now = _NOW
+    portfolio = campaign_portfolio_id("mandate-1", _BLIND)
+    quantity, price, fee = fill
+    session.add(
+        AllocationPlanRow(
+            id=f"plan-{order_id}",
+            mandate_id="mandate-1",
+            strategy=_BLIND,
+            created_at=now,
+            expected_profit_microdollars=5_000_000,
+            conservative_profit_microdollars=2_000_000,
+            reserved_microdollars=reservation,
+            plan_hash=sha256_json(["plan", order_id]),
+            payload={},
+        )
+    )
+    session.flush()
+    session.add(
+        RiskDecisionRow(
+            id=f"risk-{order_id}",
+            allocation_plan_id=f"plan-{order_id}",
+            disposition="approved",
+            approved_quantity_units=200,
+            approved_reservation_microdollars=reservation,
+            risk_state_version=1,
+            decided_at=now,
+            decision_hash=sha256_json(["risk", order_id]),
+            payload={},
+        )
+    )
+    session.flush()
+    session.add(
+        OrderIntentRow(
+            id=order_id,
+            client_order_id=f"client-{order_id}",
+            mandate_id="mandate-1",
+            strategy=_BLIND,
+            allocation_plan_id=f"plan-{order_id}",
+            risk_decision_id=f"risk-{order_id}",
+            contract_version_id=contract_id,
+            ticker=ticker,
+            side="yes",
+            quantity_units=200,
+            limit_price_units=6_000,
+            broker="paper",
+            created_at=now,
+            mandate_hash="m" * 64,
+            intent_hash=sha256_json(["intent", order_id]),
+        )
+    )
+    session.flush()
+    session.add(
+        OrderEventRow(
+            order_intent_id=order_id,
+            sequence=1,
+            kind="partially_filled",
+            occurred_at=now,
+            broker_order_id=None,
+            quantity_units=quantity,
+            price_units=price,
+            detail=None,
+            previous_hash=None,
+            event_hash=sha256_json(["event", order_id]),
+        )
+    )
+    session.flush()
+    record = Fill(
+        id=f"fill-{order_id}",
+        order_intent_id=order_id,
+        order_event_sequence=1,
+        broker_fill_id=None,
+        quantity_units=quantity,
+        price_units=price,
+        principal_microdollars=quantity * price,
+        fee_microdollars=fee,
+        filled_at=now,
+    )
+    session.add(
+        FillRow(
+            id=record.id,
+            order_intent_id=order_id,
+            order_event_sequence=1,
+            broker_fill_id=None,
+            quantity_units=quantity,
+            price_units=price,
+            principal_microdollars=record.principal_microdollars,
+            fee_microdollars=fee,
+            filled_at=now,
+        )
+    )
+    session.flush()
+    ledger = TradingLedgerRepository(session)
+    projection = ledger.rebuild(portfolio)
+    ledger.append(
+        reservation_transaction(
+            portfolio_id=portfolio,
+            order_intent_id=order_id,
+            amount_microdollars=reservation,
+            sequence=projection.as_of_sequence + 1,
+            occurred_at=now,
+            previous_hash=projection.as_of_transaction_hash,
+        )
+    )
+    projection = ledger.rebuild(portfolio)
+    ledger.append(
+        fill_transaction(
+            portfolio_id=portfolio,
+            fill=record,
+            sequence=projection.as_of_sequence + 1,
+            previous_hash=projection.as_of_transaction_hash,
+        )
+    )
+    projection = ledger.rebuild(portfolio)
+    release = release_transaction(
+        portfolio_id=portfolio,
+        order_intent_id=order_id,
+        amount_microdollars=reservation - record.principal_microdollars - fee,
+        sequence=projection.as_of_sequence + 1,
+        occurred_at=now,
+        previous_hash=projection.as_of_transaction_hash,
+    )
+    assert release is not None
+    ledger.append(release)
+
+
+def _seed_finalized_job(
+    session: Session, job_id: str, contract_id: str, decision_id: str
+) -> None:
+    envelope = ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100, 20, 500_000)
+    session.add(
+        ProviderBudgetReservationRow(
+            id=f"reservation-{job_id}",
+            mandate_id="mandate-1",
+            mandate_hash="m" * 64,
+            job_id=job_id,
+            budget_date=_NOW.date().isoformat(),
+            reserved_at=_NOW,
+            **dict(zip(_ENVELOPE_FIELDS, envelope.as_tuple(), strict=True)),
+            reservation_hash=sha256_json(["reservation", job_id]),
+        )
+    )
+    session.flush()
+    session.add(
+        ForecastJobRow(
+            id=job_id,
+            mandate_id="mandate-1",
+            scan_id="scan-1",
+            universe_decision_id=decision_id,
+            contract_version_id=contract_id,
+            provider_reservation_id=f"reservation-{job_id}",
+            scheduled_at=_NOW,
+            rank=1,
+            status="completed",
+            attempts=1,
+            research_quality="pass",
+        )
+    )
+    consumed = ProviderBudgetEnvelope(1, 20, 20, 2, 3, 7, 50, 10, 200_000)
+    session.add(
+        ProviderBudgetFinalizationRow(
+            reservation_id=f"reservation-{job_id}",
+            finalized_at=_NOW,
+            **dict(zip(_ENVELOPE_FIELDS, consumed.as_tuple(), strict=True)),
+            finalization_hash=sha256_json(["final", job_id]),
+            credit_microdollars=100_000,
+        )
+    )
+    session.flush()
+
+
+def _rebuild(session: Session, contract_id: str) -> Position:
+    return PortfolioRepository(session).rebuild_position(
+        portfolio_id=campaign_portfolio_id("mandate-1", _BLIND),
+        mandate_id="mandate-1",
+        strategy=StrategyId.BLIND_AGGREGATE,
+        contract_version_id=contract_id,
+        side=OutcomeSide.YES,
+    )
 
 
 def _settings() -> Settings:

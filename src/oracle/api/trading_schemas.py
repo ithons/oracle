@@ -25,9 +25,11 @@ class TradingStatusPayload(OracleModel):
     trading_mode: Literal["DISABLED", "PAPER", "DEMO", "LIVE"]
     account_environment: str
     campaign_id: str | None
+    campaign_active: bool = False
     strategy: str | None
     feed_observed_at: AwareDatetime | None
     feed_age_seconds: str | None
+    feed_stale: bool = False
     cash: str | None
     reserved_cash: str
     open_exposure: str
@@ -118,6 +120,15 @@ class OrderListPayload(OracleModel):
     units: TradingUnitsPayload = TradingUnitsPayload()
 
 
+class ResearchQualityPerformancePayload(OracleModel):
+    research_quality: str
+    open_positions: int = Field(ge=0)
+    settled_positions: int = Field(ge=0)
+    realized_pnl: str
+    unrealized_pnl: str
+    fees: str
+
+
 class StrategyPerformancePayload(OracleModel):
     mandate_id: str
     strategy: str
@@ -131,6 +142,8 @@ class StrategyPerformancePayload(OracleModel):
     unrealized_pnl: str
     fees: str
     provider_cost_finalized: str
+    provider_cost_credit: str = "0.000000"
+    provider_cost_net: str = "0.000000"
     provider_cost_outstanding: str
     provider_cost_status: Literal["finalized", "provisional"]
     trading_pnl: str
@@ -144,10 +157,15 @@ class StrategyPerformancePayload(OracleModel):
     terminal: bool
     open_positions: int = Field(ge=0)
     settled_positions: int = Field(ge=0)
+    drawdown_bps: int = Field(default=0, ge=0, le=10_000)
+    by_research_quality: tuple[ResearchQualityPerformancePayload, ...] = ()
 
 
 class TradingPerformancePayload(OracleModel):
     campaign_id: str | None
+    campaign_active: bool = False
+    mandate_expires_at: AwareDatetime | None = None
+    mandate_ended_at: AwareDatetime | None = None
     generated_at: AwareDatetime
     strategies: tuple[StrategyPerformancePayload, ...]
     units: TradingUnitsPayload = TradingUnitsPayload()
@@ -202,6 +220,15 @@ class ReconciliationPayload(OracleModel):
     checked_through: AwareDatetime | None
 
 
+class MandatePinPayload(OracleModel):
+    """Whether live config still matches the mandate's pinned fingerprint."""
+
+    status: Literal["unchecked", "match", "mismatch", "error"]
+    blocking: bool
+    checked_at: AwareDatetime | None
+    detail: str | None
+
+
 class TradingSystemPayload(OracleModel):
     runtime_version: int = Field(ge=1)
     runtime_updated_at: AwareDatetime
@@ -209,6 +236,10 @@ class TradingSystemPayload(OracleModel):
     mandate_hash: str | None
     mandate_starts_at: AwareDatetime | None
     mandate_expires_at: AwareDatetime | None
+    mandate_active: bool = False
+    mandate_ended_at: AwareDatetime | None = None
+    mandate_pin: MandatePinPayload | None = None
+    supervisor_last_tick_at: AwareDatetime | None = None
     latest_scan_at: AwareDatetime | None
     latest_contract_at: AwareDatetime | None
     latest_valuation_at: AwareDatetime | None
