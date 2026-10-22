@@ -34,6 +34,14 @@ class ToolExecutionError(RuntimeError):
     pass
 
 
+class PostReceiptPriceLeakageError(PriceLeakageError):
+    """A billed provider result failed blind quarantine; carries its blind-safe trace."""
+
+    def __init__(self, message: str, *, execution_result: ToolExecutionResult) -> None:
+        super().__init__(message)
+        self.execution_result = execution_result
+
+
 class ToolExecutor:
     def __init__(
         self,
@@ -86,6 +94,7 @@ class ToolExecutor:
                 )
 
         started = perf_counter()
+        payload: ToolResultPayload | None = None
         try:
             payload = await tool.run(request)
             _assert_blind_safe(request, payload)
@@ -118,8 +127,22 @@ class ToolExecutor:
                 exc.execution_result = result
                 raise
             return result
-        except PriceLeakageError:
-            raise
+        except PriceLeakageError as exc:
+            if payload is None or payload.provider_attempt_id is None:
+                raise
+            # The provider already billed this result, so custody needs its trace
+            # even though the run must still fail closed on the leak.
+            raise PostReceiptPriceLeakageError(
+                str(exc),
+                execution_result=_leaked_result_trace(
+                    request,
+                    spec=spec,
+                    payload=payload,
+                    visibility=visibility,
+                    cache_key=cache_key,
+                    latency_ms=int((perf_counter() - started) * 1000),
+                ),
+            ) from exc
         except CleanEvidenceRejectedError:
             latency_ms = int((perf_counter() - started) * 1000)
             error = "InsufficientCleanEvidence: blind-safe source rejected"
@@ -249,6 +272,34 @@ def build_tool_cache_key(
 def _assert_blind_safe(request: ToolRequest, payload: ToolResultPayload) -> None:
     if request.phase in {ForecastPhase.BLIND, ForecastPhase.BLIND_REVISION}:
         assert_price_blind(payload)
+
+
+def _leaked_result_trace(
+    request: ToolRequest,
+    *,
+    spec: ToolSpec,
+    payload: ToolResultPayload,
+    visibility: VisibilityPhase,
+    cache_key: str,
+    latency_ms: int,
+) -> ToolExecutionResult:
+    error = "PriceLeakageError: provider result rejected by blind quarantine"
+    trace_payload = ToolResultPayload(
+        raw_output={**_safe_firecrawl_spend(payload), "error": error, "tool_id": spec.tool_id}
+    )
+    _assert_blind_safe(request, trace_payload)
+    return ToolExecutionResult(
+        request=request,
+        provider_attempt_id=payload.provider_attempt_id,
+        visibility=visibility,
+        cache_key=cache_key,
+        cached=False,
+        succeeded=False,
+        error=error,
+        latency_ms=latency_ms,
+        artifact_hash=None,
+        payload=trace_payload,
+    )
 
 
 def _safe_firecrawl_spend(payload: ToolResultPayload) -> dict[str, JsonValue]:

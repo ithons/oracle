@@ -14,7 +14,7 @@ from oracle.evidence.schemas import (
 from oracle.market.quarantine import assert_price_blind
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 from oracle.research.source_cache import SourceDocument
-from oracle.tools.executor import ToolExecutor
+from oracle.tools.executor import PostReceiptPriceLeakageError, ToolExecutor
 from oracle.tools.registry import ToolSpec
 from oracle.tools.schemas import ToolCostCeilingError, ToolExecutionResult, ToolRequest
 from oracle.tools.web import FIRECRAWL_SEARCH_QUERY_MAX_CHARACTERS
@@ -303,6 +303,9 @@ class ResearchDocumentGatherer:
         except ToolCostCeilingError as exc:
             if exc.execution_result is not None:
                 self._tool_results.append(exc.execution_result)
+            raise
+        except PostReceiptPriceLeakageError as exc:
+            self._tool_results.append(exc.execution_result)
             raise
         self._tool_results.append(result)
         return result
