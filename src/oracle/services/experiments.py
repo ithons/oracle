@@ -12,7 +12,14 @@ from pydantic import Field, ValidationError, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from oracle.config import GEMINI_MODEL, GEMINI_THINKING_LEVEL, Settings
+from oracle.config import (
+    GEMINI_MODEL,
+    GEMINI_THINKING_LEVEL,
+    HISTORICAL_GEMINI_MODELS,
+    GeminiThinkingLevel,
+    HistoricalGeminiModel,
+    Settings,
+)
 from oracle.core.hashing import sha256_json, sha256_text
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, OracleModel, RunStatus
@@ -179,8 +186,8 @@ class ExperimentPreflight(OracleModel):
         max_length=64,
     )
     provider: Literal["vertex"] = "vertex"
-    model: Literal["gemini-3.6-flash"] = GEMINI_MODEL
-    thinking_level: Literal["high"] = GEMINI_THINKING_LEVEL
+    model: HistoricalGeminiModel = GEMINI_MODEL
+    thinking_level: GeminiThinkingLevel = GEMINI_THINKING_LEVEL
     agent_count: int = Field(ge=1)
     agent_roster_fingerprint: str = Field(min_length=64, max_length=64)
     runtime_config_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -229,8 +236,8 @@ class EdgeAuditSummaryArtifact(OracleModel):
     schema_version: Literal["oracle.edge_audit.summary.v1"] = EDGE_AUDIT_ARTIFACT_SCHEMA
     catalog_id: str
     config_fingerprint: str = Field(min_length=64, max_length=64)
-    model: Literal["gemini-3.6-flash"] = GEMINI_MODEL
-    thinking_level: Literal["high"] = GEMINI_THINKING_LEVEL
+    model: HistoricalGeminiModel = GEMINI_MODEL
+    thinking_level: GeminiThinkingLevel = GEMINI_THINKING_LEVEL
     authorized_preflight: ExperimentPreflight
     basket: tuple[EdgeAuditMarketSpec, ...]
     records: tuple[EdgeAuditExperimentRecord, ...]
@@ -1161,7 +1168,7 @@ def _usage_from_persisted_rows(
 ) -> ExperimentObservedUsage:
     if any(
         call.provider != "vertex-gemini"
-        or call.model != GEMINI_MODEL
+        or call.model not in HISTORICAL_GEMINI_MODELS
         or call.metadata_json.get("provider_thinking_level") != GEMINI_THINKING_LEVEL
         for call in calls
     ):

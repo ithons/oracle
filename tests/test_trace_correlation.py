@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from oracle.core.types import ForecastPhase, VisibilityPhase
 from oracle.llm.provider import LLMCallRecord
 from oracle.orchestration.workflow import ForecastRunCheckpoint, RunExecutionMode
+from oracle.persistence import migrations
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.migrations import MIGRATIONS, SchemaMigrationError
 from oracle.persistence.models import (
@@ -35,7 +36,15 @@ from oracle.tools.schemas import ToolExecutionResult, ToolRequest, ToolResultPay
 _STARTED_AT = datetime(2026, 7, 31, 12, 0, tzinfo=UTC)
 
 
-def test_schema_sixteen_adds_exact_nullable_trace_correlations() -> None:
+def test_schema_sixteen_adds_exact_nullable_trace_correlations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The stub provider_attempts table is not a real journal, so stop before the v22 rebuild.
+    monkeypatch.setattr(
+        migrations,
+        "MIGRATIONS",
+        tuple(migration for migration in MIGRATIONS if migration.version <= 21),
+    )
     engine = _version_fifteen_trace_engine()
 
     create_schema(engine)

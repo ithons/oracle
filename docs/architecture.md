@@ -13,7 +13,7 @@ the blind aggregate is locked.
   source coverage and quality. Firecrawl is the only external research provider; Kalshi supplies
   exact market metadata through the market boundary.
 - `forecasting` runs the configured six-agent roster through blind forecast, critique, blind
-  revision, and market-aware revision using Vertex Gemini 3.6 Flash with high thinking.
+  revision, and market-aware revision using Vertex Gemini 3.8 Flash with high thinking.
 - `aggregation` pools locked forecasts on log odds with trimming, roster priors, source-overlap
   penalties, and disagreement widening.
 - `recommendation` compares the final belief with a newly fetched executable quote and applies

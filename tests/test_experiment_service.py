@@ -163,8 +163,8 @@ class FakeListingClient:
 
 class FakeMarketRunner:
     provider = "vertex"
-    model = GEMINI_MODEL
-    thinking_level = GEMINI_THINKING_LEVEL
+    model: str = GEMINI_MODEL
+    thinking_level: str = GEMINI_THINKING_LEVEL
     agent_count = 6
     agent_roster_fingerprint = "f" * 64
     runtime_config_fingerprint = "e" * 64
@@ -373,7 +373,7 @@ async def test_preflight_has_exact_basket_and_provider_ceilings_without_paid_cal
     assert all(market.available for market in preflight.market_availability)
     assert all(market.contract_fingerprint is not None for market in preflight.market_availability)
     assert tuple(market.ticker for market in preflight.markets) == tickers
-    assert preflight.model == "gemini-3.6-flash"
+    assert preflight.model == "gemini-3.8-flash"
     assert preflight.thinking_level == "high"
     assert preflight.authorization_fingerprint is not None
     assert preflight.runtime_config_fingerprint == runner.runtime_config_fingerprint
@@ -1168,7 +1168,7 @@ def test_service_rejects_runner_with_wrong_runtime_model(tmp_path: Path) -> None
 
     with pytest.raises(
         ExperimentProviderContractError,
-        match=r"must use gemini-3\.6-flash",
+        match=r"must use gemini-3\.8-flash",
     ):
         _service(
             tmp_path,
@@ -1208,7 +1208,7 @@ async def test_forecast_service_runner_persists_experiment_request_and_handoff(
     )
 
     assert runner.provider == "vertex"
-    assert runner.model == "gemini-3.6-flash"
+    assert runner.model == "gemini-3.8-flash"
     assert runner.thinking_level == "high"
     assert runner.agent_count == 1
     assert runner.max_retries == 2

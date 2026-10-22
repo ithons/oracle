@@ -228,7 +228,7 @@ def test_init_db_is_explicit_and_idempotent(
 
     assert first.exit_code == 0
     assert second.exit_code == 0
-    assert "schema 21" in first.output
+    assert "schema 22" in first.output
     assert database_path.is_file()
 
 
@@ -509,7 +509,7 @@ def test_paid_runtime_rejects_regional_location_before_credential_provider(
     assert "captured runtime does not use Vertex location 'global'" in blockers
     with pytest.raises(
         RuntimeConfigurationError,
-        match=r"gemini-3\.6-flash requires Vertex location 'global'",
+        match=r"gemini-3\.8-flash requires Vertex location 'global'",
     ):
         build_llm_client(settings, runtime_inputs=regional_inputs)
     assert provider_calls == 0

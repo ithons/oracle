@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
-from typing import Final, Literal, cast
+from typing import Final, Literal, cast, get_args
 
 from pydantic import Field
 
@@ -20,9 +20,17 @@ from oracle.workspace import (
     workspace_paths,
 )
 
-GEMINI_MODEL: Final = "gemini-3.6-flash"
-GEMINI_THINKING_LEVEL: Final = "high"
-VERTEX_LOCATION: Final = "global"
+# gemini-3.6-flash retires on Vertex on 2026-11-19. New provider starts use the
+# current model; journal rows keep validating against every model ever authorized.
+GeminiModel = Literal["gemini-3.8-flash"]
+HistoricalGeminiModel = Literal["gemini-3.6-flash", "gemini-3.8-flash"]
+GeminiThinkingLevel = Literal["high"]
+VertexLocation = Literal["global"]
+
+GEMINI_MODEL: Final[GeminiModel] = "gemini-3.8-flash"
+HISTORICAL_GEMINI_MODELS: Final[tuple[str, ...]] = get_args(HistoricalGeminiModel)
+GEMINI_THINKING_LEVEL: Final[GeminiThinkingLevel] = "high"
+VERTEX_LOCATION: Final[VertexLocation] = "global"
 
 
 class DatabaseSettings(OracleModel):
@@ -53,11 +61,11 @@ class KalshiSettings(OracleModel):
 
 class LLMSettings(OracleModel):
     provider: str = "vertex"
-    model: Literal["gemini-3.6-flash"] = GEMINI_MODEL
-    thinking_level: Literal["high"] = GEMINI_THINKING_LEVEL
+    model: GeminiModel = GEMINI_MODEL
+    thinking_level: GeminiThinkingLevel = GEMINI_THINKING_LEVEL
     vertex_project: str | None = None
     vertex_project_env: str = "GOOGLE_VERTEX_PROJECT"
-    vertex_location: Literal["global"] = VERTEX_LOCATION
+    vertex_location: VertexLocation = VERTEX_LOCATION
     vertex_location_env: str = "GOOGLE_VERTEX_LOCATION"
     vertex_quota_project: str | None = None
     vertex_quota_project_env: str = "GOOGLE_VERTEX_QUOTA_PROJECT"

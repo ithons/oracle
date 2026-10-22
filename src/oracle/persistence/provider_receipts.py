@@ -14,7 +14,7 @@ from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.expression import Case
 
-from oracle.config import GEMINI_MODEL, GEMINI_THINKING_LEVEL
+from oracle.config import GEMINI_MODEL, GEMINI_THINKING_LEVEL, HISTORICAL_GEMINI_MODELS
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import RunStatus
@@ -159,6 +159,7 @@ class ProviderAttemptReceiptRepository:
             self._session,
             start,
         )
+        _require_current_model(operation_request, start)
         _validate_cumulative_operation_ceiling(
             self._session,
             operation_request,
@@ -734,6 +735,19 @@ def _validate_operation_run_link(
         )
 
 
+def _require_current_model(
+    request: Mapping[str, object],
+    start: ProviderAttemptStart,
+) -> None:
+    # Stored rows may name any historically authorized model; new spend may not.
+    if request.get("model") != GEMINI_MODEL or (
+        start.provider.value == "vertex" and start.model != GEMINI_MODEL
+    ):
+        raise ProviderPaidWorkAuthorizationError(
+            f"new provider attempts must be authorized for {GEMINI_MODEL}"
+        )
+
+
 def _validate_operation_provider_envelope(
     request: Mapping[str, object],
     start: ProviderAttemptStart,
@@ -743,7 +757,8 @@ def _validate_operation_provider_envelope(
         or request.get("live_cost_confirmed") is not True
         or not _positive_int(request.get("confirmation_generation"))
         or request.get("provider") != "vertex"
-        or request.get("model") != GEMINI_MODEL
+        or request.get("model") not in HISTORICAL_GEMINI_MODELS
+        or (start.provider.value == "vertex" and start.model != request.get("model"))
         or request.get("thinking_level") != GEMINI_THINKING_LEVEL
         or request.get("uses_network") is not True
         or request.get("uses_firecrawl") is not True

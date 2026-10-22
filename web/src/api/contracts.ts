@@ -897,6 +897,11 @@ export interface ExperimentMarketAvailability {
   readonly contract_fingerprint: string | null;
 }
 
+/** The model new paid work must use. */
+export type GeminiModel = "gemini-3.8-flash";
+/** Every model ever authorized, so historical records stay readable. */
+export type HistoricalGeminiModel = "gemini-3.6-flash" | GeminiModel;
+
 export interface ExperimentPreflight {
   readonly experiment: ExperimentCatalogEntry;
   readonly markets: readonly ExperimentMarketSpec[];
@@ -908,7 +913,7 @@ export interface ExperimentPreflight {
   readonly authorization_fingerprint: string | null;
   readonly runtime_config_fingerprint: string;
   readonly provider: "vertex";
-  readonly model: "gemini-3.6-flash";
+  readonly model: HistoricalGeminiModel;
   readonly thinking_level: "high";
   readonly agent_count: number;
   readonly agent_roster_fingerprint: string;
@@ -1039,7 +1044,7 @@ export interface ExperimentSummaryArtifact {
   readonly schema_version: "oracle.edge_audit.summary.v1";
   readonly catalog_id: string;
   readonly config_fingerprint: string;
-  readonly model: "gemini-3.6-flash";
+  readonly model: HistoricalGeminiModel;
   readonly thinking_level: "high";
   readonly authorized_preflight: ExperimentPreflight;
   readonly basket: readonly ExperimentMarketSpec[];
@@ -1083,7 +1088,7 @@ export interface ForecastPreflightResponse {
   readonly config_fingerprint: string | null;
   readonly authorization_fingerprint: string | null;
   readonly provider: string;
-  readonly model: "gemini-3.6-flash";
+  readonly model: GeminiModel;
   readonly thinking_level: "high";
   readonly agent_count: number;
   readonly agent_roster_fingerprint: string | null;

@@ -22,7 +22,7 @@ production_credentials_path = "~/.config/oracle/kalshi-production.key"
 
 [llm]
 provider = "vertex"
-model = "gemini-3.6-flash"
+model = "gemini-3.8-flash"
 thinking_level = "high"
 vertex_project_env = "GOOGLE_VERTEX_PROJECT"
 vertex_location = "global"
