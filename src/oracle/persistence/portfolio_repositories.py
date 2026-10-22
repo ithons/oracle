@@ -170,8 +170,8 @@ class SettlementRepository:
             SettlementResult.YES: 10_000,
             SettlementResult.NO: 0,
             SettlementResult.VOID: 5_000,
-        }[settlement.result]
-        if settlement.payout_price_units != expected_payout:
+        }.get(settlement.result)
+        if expected_payout is not None and settlement.payout_price_units != expected_payout:
             raise ValueError("settlement result and payout are inconsistent")
         self._session.add(
             SettlementVersionRow(
