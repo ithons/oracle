@@ -57,7 +57,7 @@ class _BookClient:
     ) -> dict[str, JsonValue]:
         assert ticker == "KX-DECIDE"
         assert depth is None
-        return {"orderbook_fp": {"yes": [], "no": [["0.6000", "2.00"]]}}
+        return {"orderbook_fp": {"yes_dollars": [], "no_dollars": [["0.6000", "2.00"]]}}
 
 
 class _ImmediateClock(PaperClock):
@@ -149,7 +149,9 @@ async def test_campaign_decision_allocates_with_isolated_balanced_bankroll() -> 
         valuation = session.query(ValuationRow).one()
         assert valuation.market_value_microdollars == 0
         assert valuation.executable_exit_price_units is None
+    market_client.market["status"] = "finalized"
     market_client.market["result"] = "yes"
+    market_client.market["settlement_value_dollars"] = "1.0000"
     market_client.market["settlement_ts"] = _NOW.isoformat()
     settled = await CampaignSettlementService(
         session_factory=factory,

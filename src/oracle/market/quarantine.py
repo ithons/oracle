@@ -49,8 +49,24 @@ _MARKET_SIGNAL = (
     r"contract[ _-]*(?:probability|price|chance))"
 )
 _SPECIFIC_SERIALIZED_PRICE_FIELD = (
-    r"(?:yes|no)[ _-]*(?:bid|ask|price)|last[ _-]*price|market[ _-]*price|"
+    r"(?:yes|no)[ _-]*(?:bid|ask|price)|last[_-]?price|market[_-]?price|"
     r"implied[ _-]*probability|open[ _-]*interest|order[ _-]*book"
+)
+# In prose, "last price" and "market price" usually quote the underlying asset
+# ("last price: $67,000"); only contract-scale values count as leakage there.
+_PROSE_PRICE_FIELD = r"(?:last|market)\s+price"
+_CONTRACT_SCALE_VALUE = (
+    r"(?:\$\s*)?(?:0?\.\d{1,4}\b|1\.0{1,4}\b)|"
+    r"\d{1,3}(?:\.\d+)?\s*(?:%|¢|cents?\b|percent\b)"
+)
+# Standard Kalshi rules boilerplate: settlement payouts and the trademark
+# disclaimer name dollar amounts and Kalshi without quoting any market price.
+_NON_QUOTE_CLAUSES = (
+    re.compile(r"\bKalshi is not affiliated[^.]*\.?", re.IGNORECASE),
+    re.compile(
+        r"\bresolve[sd]?\s+(?:to|at)\s+(?:\$\s*)?\d+(?:\.\d+)?\b",
+        re.IGNORECASE,
+    ),
 )
 _GENERIC_SERIALIZED_PRICE_FIELD = (
     r"(?:bid|ask|price|odds|probability|volume|liquidity|depth|spread|trade)"
@@ -62,6 +78,10 @@ _SEMANTIC_PRICE_PATTERNS = (
         rf"\b(?:{_SPECIFIC_SERIALIZED_PRICE_FIELD})\b"
         r"(?:\\*[\"']?)?\s*[:=]\s*(?:\\*[\"']?)?"
         r"[+-]?(?:\$\s*)?\d[\d,.]*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b{_PROSE_PRICE_FIELD}\b\s*[:=]\s*(?:{_CONTRACT_SCALE_VALUE})",
         re.IGNORECASE,
     ),
     re.compile(
@@ -97,6 +117,8 @@ def find_price_leaks(value: object, path: str = "$") -> tuple[str, ...]:
 
 def contains_semantic_price_signal(value: str) -> bool:
     compact = " ".join(value.split())
+    for clause in _NON_QUOTE_CLAUSES:
+        compact = clause.sub(" ", compact)
     return any(pattern.search(compact) is not None for pattern in _SEMANTIC_PRICE_PATTERNS)
 
 

@@ -1,0 +1,56 @@
+{
+ "market": {
+  "can_close_early": true,
+  "close_time": "2026-10-22T05:39:20Z",
+  "created_time": "2026-10-22T05:00:41.212751Z",
+  "custom_strike": {
+   "esports_competitor": "27e0153f-b169-4551-b529-37b2b77a6b65"
+  },
+  "early_close_condition": "This market will close and expire after a winner is declared.",
+  "event_ticker": "KXEFOOTBALLGAME-26OCT220110JOSHJOEY",
+  "exchange_index": 0,
+  "expected_expiration_time": "2026-10-22T08:10:00Z",
+  "expiration_time": "2026-11-05T05:10:00Z",
+  "expiration_value": "Baltimore (Joshua)",
+  "last_price_dollars": "0.9900",
+  "latest_expiration_time": "2026-11-05T05:10:00Z",
+  "market_type": "binary",
+  "no_ask_dollars": "1.0000",
+  "no_bid_dollars": "0.0000",
+  "no_sub_title": "Baltimore (Joshua)",
+  "notional_value_dollars": "1.0000",
+  "occurrence_datetime": "2026-10-22T08:10:00Z",
+  "open_interest_fp": "218.21",
+  "open_time": "2026-10-22T05:01:00Z",
+  "previous_price_dollars": "0.0000",
+  "previous_yes_ask_dollars": "0.0000",
+  "previous_yes_bid_dollars": "0.0000",
+  "price_level_structure": "linear_cent",
+  "price_ranges": [
+   {
+    "end": "1.0000",
+    "start": "0.0000",
+    "step": "0.0100"
+   }
+  ],
+  "result": "yes",
+  "rules_primary": "If Baltimore (Joshua) wins the Baltimore (Joshua) vs Philadelphia (Joey) professional Valhalla League 2026 Week #43 eFootball game originally scheduled for Oct 22, 2026 at 1:10 AM EDT, then the market resolves to Yes.",
+  "rules_secondary": "If the game ends in a tie/draw, or if the game is cancelled or postponed more than 2 weeks from its originally scheduled start, both markets will resolve to $0.50. If the game is postponed but begins within 2 weeks of its originally scheduled start time, the market will remain open and resolve based on the official final result.\n\nKalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+  "settlement_bounds_type": "default",
+  "settlement_timer_seconds": 1800,
+  "settlement_ts": "2026-10-22T06:10:22.573775Z",
+  "settlement_value_dollars": "1.0000",
+  "status": "finalized",
+  "strike_type": "structured",
+  "ticker": "KXEFOOTBALLGAME-26OCT220110JOSHJOEY-JOSH",
+  "title": "Baltimore (Joshua) wins",
+  "updated_time": "2026-10-22T06:10:22.648848Z",
+  "volume_24h_fp": "308.05",
+  "volume_fp": "308.05",
+  "yes_ask_dollars": "1.0000",
+  "yes_ask_size_fp": "0.00",
+  "yes_bid_dollars": "0.0000",
+  "yes_bid_size_fp": "0.00",
+  "yes_sub_title": "Baltimore (Joshua)"
+ }
+}

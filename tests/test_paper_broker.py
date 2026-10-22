@@ -9,6 +9,7 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
 from oracle.core.types import JsonValue
+from oracle.market.kalshi_client import parse_kalshi_orderbook
 from oracle.market.schemas import KalshiMarket, MarketStatus
 from oracle.persistence.models import (
     AllocationPlanRow,
@@ -30,7 +31,12 @@ from oracle.trading.accounting import (
     settlement_transaction,
 )
 from oracle.trading.fees import accumulate_order_rounding, taker_fee_steps
-from oracle.trading.paper import PaperBroker, PaperOrderRejectedError, cross_orderbook
+from oracle.trading.paper import (
+    PaperBroker,
+    PaperOrderRejectedError,
+    cross_orderbook,
+    exact_orderbook,
+)
 from oracle.trading.portfolio import executable_exit_valuation
 from oracle.trading.schemas import (
     BrokerId,
@@ -45,6 +51,7 @@ from oracle.trading.schemas import (
     hash_model,
 )
 from oracle.trading.universe import build_contract_version
+from tests.support.kalshi_fixtures import load_fixture
 
 _NOW = datetime(2026, 7, 31, 12, 0, tzinfo=UTC)
 
@@ -70,7 +77,7 @@ class FakePaperMarketClient:
         self.orderbook = orderbook
         self.depths: list[int | None] = []
 
-    async def get_live_market_payload(self, ticker: str) -> dict[str, JsonValue]:
+    async def get_market_payload(self, ticker: str) -> dict[str, JsonValue]:
         assert ticker == self.market.ticker
         return cast(
             dict[str, JsonValue],
@@ -85,7 +92,9 @@ class FakePaperMarketClient:
                     "close_time": self.market.close_time.isoformat()
                     if self.market.close_time
                     else None,
-                    "status": "open",
+                    "status": "active",
+                    "market_type": "binary",
+                    "notional_value_dollars": "1.0000",
                 }
             },
         )
@@ -146,7 +155,7 @@ def test_exact_orderbook_prefers_fixed_point_and_rejects_excess_precision() -> N
     assert cross_orderbook(
         intent,
         {
-            "orderbook_fp": {"yes": [], "no": [["0.5000", "1.00"]]},
+            "orderbook_fp": {"yes_dollars": [], "no_dollars": [["0.5000", "1.00"]]},
             "orderbook": {"yes": [], "no": [[99, 10]]},
         },
     ) == ((5_000, 100),)
@@ -154,6 +163,38 @@ def test_exact_orderbook_prefers_fixed_point_and_rejects_excess_precision() -> N
         cross_orderbook(intent, _book(no=[["0.50001", "1.00"]]))
     with pytest.raises(PaperOrderRejectedError, match="not exact"):
         cross_orderbook(intent, _book(no=[["0.5000", "1.001"]]))
+
+
+def test_exact_orderbook_rejects_the_fabricated_yes_no_shape() -> None:
+    with pytest.raises(PaperOrderRejectedError, match="neither yes_dollars nor no_dollars"):
+        exact_orderbook({"orderbook_fp": {"yes": [], "no": [["0.6000", "2.00"]]}})
+
+
+def test_recorded_live_orderbook_keeps_fractional_and_dust_levels() -> None:
+    recorded = load_fixture("orderbook_fractional.json")["response"]
+    assert isinstance(recorded, dict)
+    fixed = cast(dict[str, JsonValue], recorded["orderbook_fp"])
+    yes_bids, no_bids = exact_orderbook(recorded)
+
+    assert yes_bids == ()
+    assert len(no_bids) == len(cast(list[JsonValue], fixed["no_dollars"]))
+    assert (2_300, 25) in no_bids
+    dust = _book(no=[["0.6000", "0.01"], ["0.5000", "0.00"]])
+    assert exact_orderbook(dust) == ((), ((6_000, 1),))
+    intent = _intent(OutcomeSide.YES, quantity=100, limit=9_900)
+    assert cross_orderbook(intent, recorded)[0] == (7_700, 25)
+
+
+def test_recorded_live_orderbook_matches_the_float_parser() -> None:
+    recorded = load_fixture("orderbook_nba_game.json")
+    yes_bids, no_bids = exact_orderbook(recorded)
+    snapshot = parse_kalshi_orderbook(recorded)
+
+    assert len(yes_bids) == len(snapshot.yes_bids) > 0
+    assert len(no_bids) == len(snapshot.no_bids) > 0
+    assert [round(level.price * 10_000) for level in snapshot.yes_bids] == [
+        price for price, _ in yes_bids
+    ]
 
 
 async def test_paper_broker_rejects_contract_change_and_risk_change() -> None:
@@ -413,7 +454,7 @@ def _book(
 ) -> dict[str, JsonValue]:
     return cast(
         dict[str, JsonValue],
-        {"orderbook_fp": {"yes": yes or [], "no": no or []}},
+        {"orderbook_fp": {"yes_dollars": yes or [], "no_dollars": no or []}},
     )
 
 

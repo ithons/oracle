@@ -1,0 +1,14 @@
+{
+ "response": {
+  "orderbook_fp": {
+   "no_dollars": [
+    [
+     "0.0100",
+     "29.00"
+    ]
+   ],
+   "yes_dollars": []
+  }
+ },
+ "ticker": "KXESOCCERGAME-26OCT220626ALICELLI-TIE"
+}

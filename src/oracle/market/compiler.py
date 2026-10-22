@@ -21,7 +21,7 @@ class MarketCompiler:
             market_ticker=market.ticker,
             event_ticker=market.event_ticker,
             title=market.title,
-            proposition=market.subtitle or market.title,
+            proposition=_proposition(market),
             resolution_criteria=resolution,
             settlement_sources=market.settlement_sources,
             close_time=market.close_time,
@@ -33,6 +33,16 @@ class MarketCompiler:
         )
         assert_price_blind(question)
         return question
+
+
+def _proposition(market: KalshiMarket) -> str:
+    """Name the Yes outcome when the title alone does not identify the leg."""
+    if market.subtitle:
+        return market.subtitle
+    outcome = market.yes_sub_title
+    if outcome is None or market.title.casefold().startswith(outcome.casefold()):
+        return market.title
+    return f"{market.title}: {outcome}"
 
 
 def _domain_tags(category: str | None) -> set[str]:

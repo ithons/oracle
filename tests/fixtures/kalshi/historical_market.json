@@ -1,0 +1,95 @@
+{
+ "market": {
+  "can_close_early": true,
+  "close_time": "2026-08-22T22:15:27Z",
+  "created_time": "2026-08-22T22:13:52.438559Z",
+  "custom_strike": {
+   "Associated Events": "KXBTC15M-26AUG221815,KXDOGE15M-26AUG221815,KXETH15M-26AUG221815,KXSOL15M-26AUG221815,KXVALORANTGAME-26AUG221700G2BST,KXVALORANTGAME-26AUG222000KRUSEN,KXXRP15M-26AUG221815",
+   "Associated Market Sides": "no,no,no,no,yes,yes,no",
+   "Associated Markets": "KXBTC15M-26AUG221815-15,KXDOGE15M-26AUG221815-15,KXETH15M-26AUG221815-15,KXSOL15M-26AUG221815-15,KXVALORANTGAME-26AUG221700G2BST-BST,KXVALORANTGAME-26AUG222000KRUSEN-KRU,KXXRP15M-26AUG221815-15",
+   "Multivariate Event Ticker": "KXMVECROSSCATEGORY-SHARD1-S20263F3EACBC6CC"
+  },
+  "event_ticker": "KXMVECROSSCATEGORY-SHARD1-S20263F3EACBC6CC",
+  "exchange_index": 1,
+  "expected_expiration_time": "2026-08-23T06:00:00Z",
+  "expiration_time": "2026-08-25T00:00:00Z",
+  "expiration_value": "",
+  "last_price_dollars": "0.0010",
+  "latest_expiration_time": "2026-08-25T00:00:00Z",
+  "market_type": "binary",
+  "mve_collection_ticker": "KXMVECROSSCATEGORY-SHARD1-R",
+  "mve_selected_legs": [
+   {
+    "event_ticker": "KXBTC15M-26AUG221815",
+    "market_ticker": "KXBTC15M-26AUG221815-15",
+    "side": "no"
+   },
+   {
+    "event_ticker": "KXDOGE15M-26AUG221815",
+    "market_ticker": "KXDOGE15M-26AUG221815-15",
+    "side": "no"
+   },
+   {
+    "event_ticker": "KXETH15M-26AUG221815",
+    "market_ticker": "KXETH15M-26AUG221815-15",
+    "side": "no"
+   },
+   {
+    "event_ticker": "KXSOL15M-26AUG221815",
+    "market_ticker": "KXSOL15M-26AUG221815-15",
+    "side": "no"
+   },
+   {
+    "event_ticker": "KXVALORANTGAME-26AUG221700G2BST",
+    "market_ticker": "KXVALORANTGAME-26AUG221700G2BST-BST",
+    "side": "yes"
+   },
+   {
+    "event_ticker": "KXVALORANTGAME-26AUG222000KRUSEN",
+    "market_ticker": "KXVALORANTGAME-26AUG222000KRUSEN-KRU",
+    "side": "yes"
+   },
+   {
+    "event_ticker": "KXXRP15M-26AUG221815",
+    "market_ticker": "KXXRP15M-26AUG221815-15",
+    "side": "no"
+   }
+  ],
+  "no_ask_dollars": "1.0000",
+  "no_bid_dollars": "0.0000",
+  "no_sub_title": "no Target Price: $76,868.56,no Target Price: $0.0917416,no Target Price: $2,408.20,no Target Price: $92.8672,yes BESTIA,yes KR\u00dc Esports,no Target Price: $1.4553",
+  "notional_value_dollars": "1.0000",
+  "open_interest_fp": "0.00",
+  "open_time": "2026-08-22T22:13:52Z",
+  "previous_price_dollars": "0.0000",
+  "previous_yes_ask_dollars": "0.0000",
+  "previous_yes_bid_dollars": "0.0000",
+  "price_level_structure": "deci_cent",
+  "price_ranges": [
+   {
+    "end": "1.0000",
+    "start": "0.0000",
+    "step": "0.0010"
+   }
+  ],
+  "result": "no",
+  "rules_primary": "",
+  "rules_secondary": "Kalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+  "settlement_bounds_type": "default",
+  "settlement_timer_seconds": 5,
+  "settlement_ts": "2026-08-22T22:15:37.146473Z",
+  "settlement_value_dollars": "0.0000",
+  "status": "finalized",
+  "strike_type": "custom",
+  "ticker": "KXMVECROSSCATEGORY-SHARD1-S20263F3EACBC6CC-4EAE364825A",
+  "title": "no Target Price: $76,868.56,no Target Price: $0.0917416,no Target Price: $2,408.20,no Target Price: $92.8672,yes BESTIA,yes KR\u00dc Esports,no Target Price: $1.4553",
+  "updated_time": "2026-08-22T22:15:37.308805Z",
+  "volume_24h_fp": "0.00",
+  "volume_fp": "909.09",
+  "yes_ask_dollars": "1.0000",
+  "yes_ask_size_fp": "0.00",
+  "yes_bid_dollars": "0.0000",
+  "yes_bid_size_fp": "0.00",
+  "yes_sub_title": "no Target Price: $76,868.56,no Target Price: $0.0917416,no Target Price: $2,408.20,no Target Price: $92.8672,yes BESTIA,yes KR\u00dc Esports,no Target Price: $1.4553"
+ }
+}

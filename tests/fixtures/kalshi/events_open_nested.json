@@ -1,0 +1,270 @@
+{
+ "cursor": "CgYI-Jns1gYSF0tYTkJBR0FNRS0yNk9DVDIyREVOT0tD",
+ "events": [
+  {
+   "category": "Sports",
+   "collateral_return_type": "MECNET",
+   "event_ticker": "KXNBAGAME-26OCT22CLEPHI",
+   "exchange_index": 3,
+   "last_updated_ts": "2026-10-15T23:03:55.343703Z",
+   "markets": [
+    {
+     "can_close_early": true,
+     "close_time": "2026-10-24T23:00:00Z",
+     "created_time": "2026-10-15T23:01:29.88355Z",
+     "custom_strike": {
+      "basketball_team": "90381a35-42a6-4975-851f-175418e4271a"
+     },
+     "early_close_condition": "This market will close and expire after a winner is declared.",
+     "event_ticker": "KXNBAGAME-26OCT22CLEPHI",
+     "exchange_index": 3,
+     "expected_expiration_time": "2026-10-23T02:00:00Z",
+     "expiration_time": "2026-10-24T23:00:00Z",
+     "expiration_value": "",
+     "last_price_dollars": "0.4200",
+     "latest_expiration_time": "2026-10-24T23:00:00Z",
+     "market_type": "binary",
+     "no_ask_dollars": "0.5900",
+     "no_bid_dollars": "0.5800",
+     "no_sub_title": "Cleveland",
+     "notional_value_dollars": "1.0000",
+     "occurrence_datetime": "2026-10-23T02:00:00Z",
+     "open_interest_fp": "12476.71",
+     "open_time": "2026-10-15T23:06:19.038339Z",
+     "previous_price_dollars": "0.4500",
+     "previous_yes_ask_dollars": "0.4500",
+     "previous_yes_bid_dollars": "0.4400",
+     "price_level_structure": "linear_cent",
+     "price_ranges": [
+      {
+       "end": "1.0000",
+       "start": "0.0000",
+       "step": "0.0100"
+      }
+     ],
+     "result": "",
+     "rules_primary": "If Cleveland wins the Cleveland vs Philadelphia Pro Basketball game originally scheduled for Oct 22, 2026, then the market resolves to Yes.",
+     "rules_secondary": "If the game is postponed but begins within 48 hours of its originally scheduled start time, the market will remain open and resolve based on the official final result. If the game is cancelled or not started within 48 hours of its originally scheduled start, all markets will resolve to a fair price.\n\nKalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+     "settlement_bounds_type": "default",
+     "settlement_timer_seconds": 45,
+     "status": "active",
+     "strike_type": "structured",
+     "ticker": "KXNBAGAME-26OCT22CLEPHI-CLE",
+     "title": "Cleveland wins",
+     "updated_time": "2026-10-15T23:06:20.040232Z",
+     "volume_24h_fp": "12524.88",
+     "volume_fp": "14253.29",
+     "yes_ask_dollars": "0.4200",
+     "yes_ask_size_fp": "621155.38",
+     "yes_bid_dollars": "0.4100",
+     "yes_bid_size_fp": "16068.71",
+     "yes_sub_title": "Cleveland"
+    },
+    {
+     "can_close_early": true,
+     "close_time": "2026-10-24T23:00:00Z",
+     "created_time": "2026-10-15T23:01:29.88355Z",
+     "custom_strike": {
+      "basketball_team": "0554528d-586b-461f-827b-801cf93e8a8e"
+     },
+     "early_close_condition": "This market will close and expire after a winner is declared.",
+     "event_ticker": "KXNBAGAME-26OCT22CLEPHI",
+     "exchange_index": 3,
+     "expected_expiration_time": "2026-10-23T02:00:00Z",
+     "expiration_time": "2026-10-24T23:00:00Z",
+     "expiration_value": "",
+     "last_price_dollars": "0.5900",
+     "latest_expiration_time": "2026-10-24T23:00:00Z",
+     "market_type": "binary",
+     "no_ask_dollars": "0.4200",
+     "no_bid_dollars": "0.4100",
+     "no_sub_title": "Philadelphia",
+     "notional_value_dollars": "1.0000",
+     "occurrence_datetime": "2026-10-23T02:00:00Z",
+     "open_interest_fp": "76254.59",
+     "open_time": "2026-10-15T23:06:19.038339Z",
+     "previous_price_dollars": "0.5700",
+     "previous_yes_ask_dollars": "0.5700",
+     "previous_yes_bid_dollars": "0.5600",
+     "price_level_structure": "linear_cent",
+     "price_ranges": [
+      {
+       "end": "1.0000",
+       "start": "0.0000",
+       "step": "0.0100"
+      }
+     ],
+     "result": "",
+     "rules_primary": "If Philadelphia wins the Cleveland vs Philadelphia Pro Basketball game originally scheduled for Oct 22, 2026, then the market resolves to Yes.",
+     "rules_secondary": "If the game is postponed but begins within 48 hours of its originally scheduled start time, the market will remain open and resolve based on the official final result. If the game is cancelled or not started within 48 hours of its originally scheduled start, all markets will resolve to a fair price.\n\nKalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+     "settlement_bounds_type": "default",
+     "settlement_timer_seconds": 45,
+     "status": "active",
+     "strike_type": "structured",
+     "ticker": "KXNBAGAME-26OCT22CLEPHI-PHI",
+     "title": "Philadelphia wins",
+     "updated_time": "2026-10-15T23:06:20.040232Z",
+     "volume_24h_fp": "73932.22",
+     "volume_fp": "80261.89",
+     "yes_ask_dollars": "0.5900",
+     "yes_ask_size_fp": "760739.58",
+     "yes_bid_dollars": "0.5800",
+     "yes_bid_size_fp": "22058.90",
+     "yes_sub_title": "Philadelphia"
+    }
+   ],
+   "mutually_exclusive": true,
+   "product_metadata": {
+    "competition": "Pro Basketball (M)",
+    "competition_scope": "Game"
+   },
+   "series_ticker": "KXNBAGAME",
+   "settlement_sources": [
+    {
+     "name": "the Governing League",
+     "url": "https://www.nba.com"
+    },
+    {
+     "name": "ESPN",
+     "url": "https://www.espn.com"
+    }
+   ],
+   "strike_period": "",
+   "sub_title": "CLE vs PHI (Oct 22)",
+   "title": "Cleveland vs Philadelphia"
+  },
+  {
+   "category": "Sports",
+   "collateral_return_type": "MECNET",
+   "event_ticker": "KXNBAGAME-26OCT22DENOKC",
+   "exchange_index": 3,
+   "last_updated_ts": "2026-10-16T01:32:57.120419Z",
+   "markets": [
+    {
+     "can_close_early": true,
+     "close_time": "2026-10-25T01:30:00Z",
+     "created_time": "2026-10-16T01:31:22.522502Z",
+     "custom_strike": {
+      "basketball_team": "ba2cb6be-9827-46a8-8e6f-d8661307ba77"
+     },
+     "early_close_condition": "This market will close and expire after a winner is declared.",
+     "event_ticker": "KXNBAGAME-26OCT22DENOKC",
+     "exchange_index": 3,
+     "expected_expiration_time": "2026-10-23T04:30:00Z",
+     "expiration_time": "2026-10-25T01:30:00Z",
+     "expiration_value": "",
+     "last_price_dollars": "0.2700",
+     "latest_expiration_time": "2026-10-25T01:30:00Z",
+     "market_type": "binary",
+     "no_ask_dollars": "0.7400",
+     "no_bid_dollars": "0.7300",
+     "no_sub_title": "Denver",
+     "notional_value_dollars": "1.0000",
+     "occurrence_datetime": "2026-10-23T04:30:00Z",
+     "open_interest_fp": "37358.65",
+     "open_time": "2026-10-16T01:36:02.589763Z",
+     "previous_price_dollars": "0.2800",
+     "previous_yes_ask_dollars": "0.2800",
+     "previous_yes_bid_dollars": "0.2700",
+     "price_level_structure": "linear_cent",
+     "price_ranges": [
+      {
+       "end": "1.0000",
+       "start": "0.0000",
+       "step": "0.0100"
+      }
+     ],
+     "result": "",
+     "rules_primary": "If Denver wins the Denver vs Oklahoma City Pro Basketball game originally scheduled for Oct 22, 2026, then the market resolves to Yes.",
+     "rules_secondary": "If the game is postponed but begins within 48 hours of its originally scheduled start time, the market will remain open and resolve based on the official final result. If the game is cancelled or not started within 48 hours of its originally scheduled start, all markets will resolve to a fair price.\n\nKalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+     "settlement_bounds_type": "default",
+     "settlement_timer_seconds": 45,
+     "status": "active",
+     "strike_type": "structured",
+     "ticker": "KXNBAGAME-26OCT22DENOKC-DEN",
+     "title": "Denver wins",
+     "updated_time": "2026-10-16T01:36:03.31706Z",
+     "volume_24h_fp": "29385.99",
+     "volume_fp": "40848.64",
+     "yes_ask_dollars": "0.2700",
+     "yes_ask_size_fp": "594417.30",
+     "yes_bid_dollars": "0.2600",
+     "yes_bid_size_fp": "15918.49",
+     "yes_sub_title": "Denver"
+    },
+    {
+     "can_close_early": true,
+     "close_time": "2026-10-25T01:30:00Z",
+     "created_time": "2026-10-16T01:31:22.522502Z",
+     "custom_strike": {
+      "basketball_team": "a85f6eca-2f3b-4f61-83ab-8d049f59ce2c"
+     },
+     "early_close_condition": "This market will close and expire after a winner is declared.",
+     "event_ticker": "KXNBAGAME-26OCT22DENOKC",
+     "exchange_index": 3,
+     "expected_expiration_time": "2026-10-23T04:30:00Z",
+     "expiration_time": "2026-10-25T01:30:00Z",
+     "expiration_value": "",
+     "last_price_dollars": "0.7400",
+     "latest_expiration_time": "2026-10-25T01:30:00Z",
+     "market_type": "binary",
+     "no_ask_dollars": "0.2700",
+     "no_bid_dollars": "0.2600",
+     "no_sub_title": "Oklahoma City",
+     "notional_value_dollars": "1.0000",
+     "occurrence_datetime": "2026-10-23T04:30:00Z",
+     "open_interest_fp": "34114.27",
+     "open_time": "2026-10-16T01:36:02.589763Z",
+     "previous_price_dollars": "0.7300",
+     "previous_yes_ask_dollars": "0.7400",
+     "previous_yes_bid_dollars": "0.7200",
+     "price_level_structure": "linear_cent",
+     "price_ranges": [
+      {
+       "end": "1.0000",
+       "start": "0.0000",
+       "step": "0.0100"
+      }
+     ],
+     "result": "",
+     "rules_primary": "If Oklahoma City wins the Denver vs Oklahoma City Pro Basketball game originally scheduled for Oct 22, 2026, then the market resolves to Yes.",
+     "rules_secondary": "If the game is postponed but begins within 48 hours of its originally scheduled start time, the market will remain open and resolve based on the official final result. If the game is cancelled or not started within 48 hours of its originally scheduled start, all markets will resolve to a fair price.\n\nKalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+     "settlement_bounds_type": "default",
+     "settlement_timer_seconds": 45,
+     "status": "active",
+     "strike_type": "structured",
+     "ticker": "KXNBAGAME-26OCT22DENOKC-OKC",
+     "title": "Oklahoma City wins",
+     "updated_time": "2026-10-16T01:36:03.31706Z",
+     "volume_24h_fp": "30512.29",
+     "volume_fp": "35411.32",
+     "yes_ask_dollars": "0.7400",
+     "yes_ask_size_fp": "178941.16",
+     "yes_bid_dollars": "0.7300",
+     "yes_bid_size_fp": "64545.44",
+     "yes_sub_title": "Oklahoma City"
+    }
+   ],
+   "mutually_exclusive": true,
+   "product_metadata": {
+    "competition": "Pro Basketball (M)",
+    "competition_scope": "Game"
+   },
+   "series_ticker": "KXNBAGAME",
+   "settlement_sources": [
+    {
+     "name": "the Governing League",
+     "url": "https://www.nba.com"
+    },
+    {
+     "name": "ESPN",
+     "url": "https://www.espn.com"
+    }
+   ],
+   "strike_period": "",
+   "sub_title": "DEN vs OKC (Oct 22)",
+   "title": "Denver vs Oklahoma City"
+  }
+ ],
+ "milestones": []
+}

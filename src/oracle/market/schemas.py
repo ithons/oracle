@@ -58,6 +58,8 @@ class KalshiMarket(OracleModel):
     series_ticker: str | None = None
     title: str
     subtitle: str | None = None
+    yes_sub_title: str | None = None
+    no_sub_title: str | None = None
     category: str | None = None
     rules_primary: str | None = None
     rules_secondary: str | None = None
@@ -65,10 +67,12 @@ class KalshiMarket(OracleModel):
     close_time: datetime | None = None
     expected_expiration_time: datetime | None = None
     latest_expiration_time: datetime | None = None
+    occurrence_datetime: datetime | None = None
     updated_time: datetime | None = None
     mve_collection_ticker: str | None = None
     mve_selected_legs: tuple[dict[str, JsonValue], ...] = ()
     is_provisional: bool = False
+    market_type: str | None = None
     price_level_structure: str | None = None
     notional_value: NonNegativeFloat | None = None
     can_close_early: bool = False

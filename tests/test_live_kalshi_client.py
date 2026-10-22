@@ -98,6 +98,19 @@ async def test_live_kalshi_market_client_reveals_prices_after_market_fetch(
                 status_code=200,
                 json={"series": {"ticker": "KXABC", "fee_multiplier": 0.5}},
             )
+        if request.url.path.endswith("/events/KXABC"):
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "event": {
+                        "event_ticker": "KXABC",
+                        "series_ticker": "KXABC",
+                        "category": "Economics",
+                        "settlement_sources": [{"name": "Official source", "url": "https://x.test"}],
+                    },
+                    "markets": [],
+                },
+            )
         if request.url.path.endswith("/markets/KXABC-26DEC31-T1"):
             return httpx.Response(
                 status_code=200,
@@ -153,8 +166,10 @@ async def test_live_kalshi_market_client_reveals_prices_after_market_fetch(
     assert reveal.diagnostics["visibility"] == "market_visible"
     assert reveal.diagnostics["fee_multiplier_source"] == "series:KXABC"
     assert depths == ["5"]
+    assert market.category == "Economics"
     assert calls == [
         "/trade-api/v2/markets/KXABC-26DEC31-T1",
+        "/trade-api/v2/events/KXABC",
         "/trade-api/v2/markets/KXABC-26DEC31-T1",
         "/trade-api/v2/markets/KXABC-26DEC31-T1/orderbook",
         "/trade-api/v2/series/KXABC",
@@ -209,6 +224,7 @@ async def test_kalshi_client_falls_back_to_single_market_event() -> None:
     assert market.settlement_sources == ("Official source: https://example.test/rules",)
     assert calls == [
         ("/trade-api/v2/markets/KXEVENT-26", None),
+        ("/trade-api/v2/historical/markets/KXEVENT-26", None),
         ("/trade-api/v2/events/KXEVENT-26", "true"),
     ]
 
@@ -261,7 +277,11 @@ async def test_live_client_reveals_resolved_event_market_ticker(tmp_path: Path) 
             return httpx.Response(
                 status_code=200,
                 json={
-                    "event": {"event_ticker": "KXEVENT-26", "series_ticker": "KXEVENT"},
+                    "event": {
+                        "event_ticker": "KXEVENT-26",
+                        "series_ticker": "KXEVENT",
+                        "category": "Sports",
+                    },
                     "markets": [
                         {
                             "ticker": "KXEVENT-26-YES",
@@ -318,6 +338,7 @@ async def test_live_client_reveals_resolved_event_market_ticker(tmp_path: Path) 
     assert reveal.market_ticker == "KXEVENT-26-YES"
     assert calls == [
         "/trade-api/v2/markets/KXEVENT-26",
+        "/trade-api/v2/historical/markets/KXEVENT-26",
         "/trade-api/v2/events/KXEVENT-26",
         "/trade-api/v2/markets/KXEVENT-26-YES",
         "/trade-api/v2/markets/KXEVENT-26-YES/orderbook",

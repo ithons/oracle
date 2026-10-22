@@ -8,7 +8,8 @@ from typing import Protocol, cast
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import parse_kalshi_market
+from oracle.market.kalshi_client import KalshiClientError, parse_kalshi_market
+from oracle.market.orderbook import OrderbookDepth, parse_exact_orderbook
 from oracle.market.schemas import KalshiMarket, MarketStatus
 from oracle.trading.fees import incremental_taker_fees_microdollars
 from oracle.trading.schemas import (
@@ -31,7 +32,9 @@ class PaperClock(Protocol):
 
 
 class PaperMarketClient(Protocol):
-    async def get_live_market_payload(self, ticker: str) -> dict[str, JsonValue]: ...
+    async def get_market_payload(self, ticker: str) -> dict[str, JsonValue]:
+        """Return {"market": ...} enriched exactly as the universe scan enriches it."""
+        ...
 
     async def get_orderbook_payload(
         self,
@@ -85,11 +88,7 @@ class PaperBroker:
         created = order_event(intent.id, 1, OrderEventKind.CREATED, intent.created_at)
         await self._clock.advance(self._dispatch_delay_seconds)
         now = self._clock.now()
-        market_payload = await self._market_client.get_live_market_payload(intent.ticker)
-        raw_market = market_payload.get("market", market_payload)
-        if not isinstance(raw_market, dict):
-            raise PaperOrderRejectedError("direct market payload is malformed")
-        market = parse_kalshi_market(raw_market)
+        market = await self._current_market(intent.ticker)
         _revalidate_market(market, expected_contract_hash=expected_contract_hash, now=now)
         if not self._risk_is_approved():
             raise PaperOrderRejectedError("risk approval changed during dispatch")
@@ -163,6 +162,16 @@ class PaperBroker:
             orderbook_hash=orderbook_hash,
         )
 
+    async def _current_market(self, ticker: str) -> KalshiMarket:
+        payload = await self._market_client.get_market_payload(ticker)
+        raw_market = payload.get("market", payload)
+        if not isinstance(raw_market, dict):
+            raise PaperOrderRejectedError("direct market payload is malformed")
+        try:
+            return parse_kalshi_market(raw_market)
+        except (KalshiClientError, ValueError) as exc:
+            raise PaperOrderRejectedError(f"market payload is invalid: {exc}") from exc
+
 
 def cross_orderbook(
     intent: OrderIntent,
@@ -190,54 +199,22 @@ def cross_orderbook(
 def exact_orderbook(
     payload: dict[str, JsonValue],
 ) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
-    fixed = payload.get("orderbook_fp")
-    if isinstance(fixed, dict):
-        return (
-            _exact_levels(fixed.get("yes"), fixed_point=True),
-            _exact_levels(fixed.get("no"), fixed_point=True),
-        )
-    legacy = payload.get("orderbook")
-    if not isinstance(legacy, dict):
-        raise PaperOrderRejectedError("order book payload has no supported depth")
-    return (
-        _exact_levels(legacy.get("yes"), fixed_point=False),
-        _exact_levels(legacy.get("no"), fixed_point=False),
-    )
+    """Return (yes_bids, no_bids) as (price_units, quantity_units), dropping empty levels."""
+    try:
+        book = parse_exact_orderbook(payload)
+        return _exact_levels(book.yes_bids), _exact_levels(book.no_bids)
+    except ValueError as exc:
+        raise PaperOrderRejectedError(f"order book is not exact: {exc}") from exc
 
 
-def _exact_levels(value: object, *, fixed_point: bool) -> tuple[tuple[int, int], ...]:
-    if value is None:
-        return ()
-    if not isinstance(value, list):
-        raise PaperOrderRejectedError("order book side is not a list")
-    levels: list[tuple[int, int]] = []
-    for raw in value:
-        if not isinstance(raw, list) or len(raw) < 2:
-            raise PaperOrderRejectedError("order book level is malformed")
-        try:
-            if fixed_point:
-                price_units = parse_price_units(_decimal_text(raw[0]))
-            else:
-                cents = Decimal(_decimal_text(raw[0]))
-                if cents != cents.to_integral_value():
-                    raise ValueError("legacy price is not integral cents")
-                price_units = parse_price_units(str(cents / Decimal(100)))
-            quantity_units = parse_quantity_units(_decimal_text(raw[1]))
-        except ValueError as exc:
-            raise PaperOrderRejectedError(f"order book level is not exact: {exc}") from exc
-        if quantity_units == 0:
-            continue
-        levels.append((price_units, quantity_units))
-    return tuple(levels)
-
-
-def _decimal_text(value: object) -> str:
-    if isinstance(value, bool) or not isinstance(value, int | float | str):
-        raise ValueError("order book value is not numeric")
-    decimal = Decimal(str(value))
-    if not decimal.is_finite():
-        raise ValueError("order book value is not finite")
-    return format(decimal, "f")
+def _exact_levels(levels: tuple[OrderbookDepth, ...]) -> tuple[tuple[int, int], ...]:
+    exact: list[tuple[int, int]] = []
+    for level in levels:
+        price_units = parse_price_units(format(level.price, "f"))
+        quantity_units = parse_quantity_units(format(level.quantity, "f"))
+        if quantity_units:
+            exact.append((price_units, quantity_units))
+    return tuple(exact)
 
 
 def _revalidate_market(
@@ -250,7 +227,10 @@ def _revalidate_market(
         raise PaperOrderRejectedError("market is no longer active")
     if market.close_time is None or market.close_time <= now:
         raise PaperOrderRejectedError("market is closed or lacks a close time")
-    current = build_contract_version(market, observed_at=now)
+    try:
+        current = build_contract_version(market, observed_at=now)
+    except ValueError as exc:
+        raise PaperOrderRejectedError(f"contract metadata is incomplete: {exc}") from exc
     if current.content_hash != expected_contract_hash:
         raise PaperOrderRejectedError("material contract terms changed before dispatch")
 
