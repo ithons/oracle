@@ -5541,7 +5541,7 @@ h3 {
 .performance-snapshot { padding: 0.35rem 0.45rem; border: 1px solid currentColor; font-weight: 700 !important; }
 .performance-terminal { color: var(--color-evidence) !important; }
 .performance-snapshot { color: var(--color-reveal) !important; }
-.strategy-return-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); background: #10232b; color: #f4fbfa; }
+.strategy-return-pair { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); background: #10232b; color: #f4fbfa; }
 .strategy-return-pair > div { padding: 1.25rem; border-right: 1px solid #29444c; }
 .strategy-return-pair strong { display: block; margin-top: 0.35rem; font: 1.3rem/1.15 var(--font-data); }
 .performance-ledger { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; }
@@ -5561,7 +5561,15 @@ h3 {
   .strategy-performance-grid { grid-template-columns: 1fr; }
 }
 
+.provisional-cost,
+.campaign-state { margin: 0; padding: 0.8rem 1.25rem; font-size: 0.78rem; }
+.provisional-cost { border-bottom: 1px solid var(--line); color: var(--muted); }
+.risk-violations,
+.quality-breakdown { margin: 0 1.25rem 0.8rem; width: calc(100% - 2.5rem); }
+.cockpit-returns { margin-top: 1rem; }
+
 @media (max-width: 420px) {
+  .strategy-return-pair { grid-template-columns: 1fr; }
   .performance-ledger { grid-template-columns: 1fr; }
   .promotion-cohort li { grid-template-columns: 3rem 1fr; }
   .promotion-cohort li small { grid-column: 1 / -1; }

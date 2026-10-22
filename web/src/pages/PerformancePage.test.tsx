@@ -8,6 +8,9 @@ it("keeps strategy economics isolated and labels open snapshots", async () => {
     const url = String(input);
     const payload = url.endsWith("/trading/promotion") ? { cohorts: [] } : {
       campaign_id: "mandate-1",
+      campaign_active: true,
+      mandate_expires_at: "2026-08-14T12:00:00Z",
+      mandate_ended_at: null,
       generated_at: "2026-07-31T12:00:00Z",
       strategies: [strategy("blind", "1.250000%"), strategy("price_aware", "0.750000%")],
       units: { money: "microdollar", money_scale: 1_000_000, price: "0.0001 USD", quantity: "0.01 contract" },
@@ -25,6 +28,11 @@ it("keeps strategy economics isolated and labels open snapshots", async () => {
   expect(screen.getAllByText("Open snapshot")).toHaveLength(2);
   expect(screen.getAllByText("Partial reconciliation")).toHaveLength(2);
   expect(await screen.findByRole("heading", { name: "No registered cohorts" })).toBeVisible();
+  expect(within(cards[0]!).getByText("0.750000%")).toBeVisible();
+  expect(within(cards[0]!).getByRole("note")).toHaveTextContent("Provider cost is provisional");
+  expect(within(cards[0]!).getByText("Fees exceed edge")).toBeVisible();
+  expect(within(cards[0]!).getByRole("table", { name: "blind by research quality" })).toBeVisible();
+  expect(screen.getByText("mandate-1 is active and refreshing.")).toBeVisible();
 });
 
 afterEach(() => vi.unstubAllGlobals());
@@ -39,6 +47,10 @@ function strategy(name: string, roi: string) {
     trading_pnl: "10.000000", all_in_pnl: "8.000000", conservative_all_in_pnl: "7.500000",
     trading_roi: roi, all_in_roi: "0.800000%", conservative_all_in_roi: "0.750000%",
     valuation_complete: true, reconciliation_status: "partial", terminal: false,
-    open_positions: 1, settled_positions: 0,
+    open_positions: 1, settled_positions: 0, drawdown_bps: 0, peak_equity: "1010.000000",
+    equity_marked_at: "2026-07-31T12:00:00Z", fallback_marked_positions: 0,
+    provider_cost_credit: "1.000000", provider_cost_net: "1.000000",
+    risk_violations: [{ code: "fees_exceed_edge", label: "Fees exceed edge", count: 1 }],
+    by_research_quality: [{ research_quality: "pass", open_positions: 1, settled_positions: 0, realized_pnl: "0.000000", unrealized_pnl: "10.000000", fees: "1.000000" }],
   };
 }

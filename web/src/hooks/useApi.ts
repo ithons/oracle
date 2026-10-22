@@ -56,6 +56,49 @@ export function useApi<T>(loader: (signal: AbortSignal) => Promise<T>, key: stri
   return state.key === key ? state.value : { status: "loading" };
 }
 
+export const LIVE_REFRESH_MS = 30_000;
+
+/**
+ * Like useApi, but while `isLive(data)` holds it refetches every `intervalMs`
+ * and keeps the last payload on screen until the next one arrives.
+ */
+export function useLiveApi<T>(
+  loader: (signal: AbortSignal) => Promise<T>,
+  key: string,
+  isLive: (data: T) => boolean,
+  intervalMs: number = LIVE_REFRESH_MS,
+): Loadable<T> {
+  const [generation, setGeneration] = useState(0);
+  const [state, setState] = useState<KeyedLoadable<T>>({ key, value: { status: "loading" } });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loader(controller.signal)
+      .then((data) => setState({ key, value: { status: "ready", data } }))
+      .catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        setState({
+          key,
+          value: {
+            status: "error",
+            error: error instanceof Error ? error : new Error("Unknown local service error."),
+          },
+        });
+      });
+    return () => controller.abort();
+  }, [key, generation]);
+
+  const value: Loadable<T> = state.key === key ? state.value : { status: "loading" };
+  const live = value.status === "ready" && isLive(value.data);
+  useEffect(() => {
+    if (!live) return undefined;
+    const timer = window.setInterval(() => setGeneration((current) => current + 1), intervalMs);
+    return () => window.clearInterval(timer);
+  }, [live, intervalMs]);
+
+  return value;
+}
+
 export function useRevalidationKey(baseKey: string): RevalidationKey {
   const [generation, setGeneration] = useState(0);
   const lastAttentionRefresh = useRef(Date.now());

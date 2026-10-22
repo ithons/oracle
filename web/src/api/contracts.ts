@@ -63,9 +63,11 @@ export interface TradingStatusResponse {
   readonly trading_mode: TradingMode;
   readonly account_environment: string;
   readonly campaign_id: string | null;
+  readonly campaign_active: boolean;
   readonly strategy: string | null;
   readonly feed_observed_at: string | null;
   readonly feed_age_seconds: string | null;
+  readonly feed_stale: boolean;
   readonly cash: string | null;
   readonly reserved_cash: string;
   readonly open_exposure: string;
@@ -179,6 +181,8 @@ export interface StrategyPerformanceResponse {
   readonly unrealized_pnl: string;
   readonly fees: string;
   readonly provider_cost_finalized: string;
+  readonly provider_cost_credit: string;
+  readonly provider_cost_net: string;
   readonly provider_cost_outstanding: string;
   readonly provider_cost_status: "finalized" | "provisional";
   readonly trading_pnl: string;
@@ -192,10 +196,34 @@ export interface StrategyPerformanceResponse {
   readonly terminal: boolean;
   readonly open_positions: number;
   readonly settled_positions: number;
+  readonly drawdown_bps: number;
+  readonly peak_equity: string | null;
+  readonly equity_marked_at: string | null;
+  readonly fallback_marked_positions: number;
+  readonly by_research_quality: readonly ResearchQualityPerformanceResponse[];
+  readonly risk_violations: readonly RiskViolationCountResponse[];
+}
+
+export interface ResearchQualityPerformanceResponse {
+  readonly research_quality: string;
+  readonly open_positions: number;
+  readonly settled_positions: number;
+  readonly realized_pnl: string;
+  readonly unrealized_pnl: string;
+  readonly fees: string;
+}
+
+export interface RiskViolationCountResponse {
+  readonly code: string;
+  readonly label: string;
+  readonly count: number;
 }
 
 export interface TradingPerformanceResponse {
   readonly campaign_id: string | null;
+  readonly campaign_active: boolean;
+  readonly mandate_expires_at: string | null;
+  readonly mandate_ended_at: string | null;
   readonly generated_at: string;
   readonly strategies: readonly StrategyPerformanceResponse[];
   readonly units: TradingStatusResponse["units"];
@@ -243,6 +271,22 @@ export interface TradingAlertResponse {
   readonly version: number;
 }
 
+export interface MandatePinResponse {
+  readonly status: "unchecked" | "match" | "mismatch" | "error";
+  readonly blocking: boolean;
+  readonly checked_at: string | null;
+  readonly detail: string | null;
+}
+
+export interface EquityMarkResponse {
+  readonly strategy: string;
+  readonly marked_at: string;
+  readonly equity: string;
+  readonly peak_equity: string;
+  readonly drawdown_bps: number;
+  readonly fallback_marked_positions: number;
+}
+
 export interface TradingSystemResponse {
   readonly runtime_version: number;
   readonly runtime_updated_at: string;
@@ -250,6 +294,11 @@ export interface TradingSystemResponse {
   readonly mandate_hash: string | null;
   readonly mandate_starts_at: string | null;
   readonly mandate_expires_at: string | null;
+  readonly mandate_active: boolean;
+  readonly mandate_ended_at: string | null;
+  readonly mandate_pin: MandatePinResponse | null;
+  readonly supervisor_last_tick_at: string | null;
+  readonly equity_marks: readonly EquityMarkResponse[];
   readonly latest_scan_at: string | null;
   readonly latest_contract_at: string | null;
   readonly latest_valuation_at: string | null;

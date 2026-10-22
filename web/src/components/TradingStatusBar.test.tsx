@@ -49,8 +49,9 @@ afterEach(() => vi.unstubAllGlobals());
 function status(stopped: boolean): TradingStatusResponse {
   return {
     version: 4, forecast_mode: "provider_backed", trading_mode: "PAPER",
-    account_environment: "none", campaign_id: "campaign-1", strategy: "blind",
-    feed_observed_at: "2026-07-31T12:00:00Z", feed_age_seconds: "12",
+    account_environment: "none", campaign_id: "campaign-1", campaign_active: true,
+    strategy: "blind", feed_observed_at: "2026-07-31T12:00:00Z", feed_age_seconds: "12",
+    feed_stale: false,
     cash: "900.000000", reserved_cash: "0.000000", open_exposure: "100.000000",
     equity: "1000.000000", drawdown_bps: null, risk_halted: stopped,
     emergency_stopped: stopped, open_alerts: 0,

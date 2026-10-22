@@ -1,11 +1,16 @@
 import { getTradingPerformance, getTradingPromotion } from "../api/client";
-import type { PromotionGateResponse, StrategyPerformanceResponse } from "../api/contracts";
+import type {
+  PromotionGateResponse,
+  StrategyPerformanceResponse,
+  TradingPerformanceResponse,
+} from "../api/contracts";
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
-import { useApi } from "../hooks/useApi";
+import { useApi, useLiveApi } from "../hooks/useApi";
+import { isLivePerformance } from "../utils/campaign";
 import { formatDate, sentenceCase } from "../utils/format";
 
 export function PerformancePage() {
-  const performance = useApi(getTradingPerformance, "trading-performance");
+  const performance = useLiveApi(getTradingPerformance, "trading-performance", isLivePerformance);
   const promotion = useApi(getTradingPromotion, "trading-promotion");
   return (
     <>
@@ -24,14 +29,17 @@ export function PerformancePage() {
         <ErrorState title="Performance unavailable" error={performance.error} />
       )}
       {performance.status === "ready" && performance.data.campaign_id === null && (
-        <EmptyState title="No active campaign" detail="Performance begins when a campaign mandate becomes active." />
+        <EmptyState title="No campaign yet" detail="Performance begins when a campaign mandate starts." />
       )}
       {performance.status === "ready" && performance.data.campaign_id !== null && (
-        <div className="strategy-performance-grid">
-          {performance.data.strategies.map((strategy) => (
-            <StrategyPerformance key={strategy.strategy} strategy={strategy} />
-          ))}
-        </div>
+        <>
+          <p className="campaign-state">{campaignState(performance.data)}</p>
+          <div className="strategy-performance-grid">
+            {performance.data.strategies.map((strategy) => (
+              <StrategyPerformance key={strategy.strategy} strategy={strategy} />
+            ))}
+          </div>
+        </>
       )}
       <section className="promotion-evidence" aria-labelledby="promotion-heading">
         <div className="section-heading">
@@ -56,11 +64,18 @@ export function PerformancePage() {
   );
 }
 
+function campaignState(performance: TradingPerformanceResponse): string {
+  if (performance.campaign_active) return `${performance.campaign_id} is active and refreshing.`;
+  const ended = performance.mandate_ended_at ?? performance.mandate_expires_at;
+  return `${performance.campaign_id} stopped new work ${formatDate(ended)}; open positions keep settling.`;
+}
+
 function PromotionGate({ gate }: { readonly gate: PromotionGateResponse }) {
   return <li><span>{gate.passed ? "Pass" : "Fail"}</span><strong>{sentenceCase(gate.code)}</strong><small>{gate.observed}; requires {gate.required}</small></li>;
 }
 
 function StrategyPerformance({ strategy }: { readonly strategy: StrategyPerformanceResponse }) {
+  const provisional = strategy.provider_cost_status === "provisional";
   return (
     <article className="strategy-performance-card">
       <header>
@@ -71,24 +86,49 @@ function StrategyPerformance({ strategy }: { readonly strategy: StrategyPerforma
       </header>
       <div className="strategy-return-pair">
         <Return label="Trading ROI" value={strategy.trading_roi} />
-        <Return label="All-in ROI" value={strategy.all_in_roi} />
+        <Return label="Conservative all-in ROI" value={strategy.conservative_all_in_roi} />
+        <Return label="All-in ROI (net cost)" value={strategy.all_in_roi} />
       </div>
+      {provisional && (
+        <p className="provisional-cost" role="note">
+          Provider cost is provisional: ${strategy.provider_cost_outstanding} is still reserved
+          for unfinished forecasts.
+        </p>
+      )}
       <dl className="performance-ledger">
         <Datum term="Starting bankroll" value={`$${strategy.starting_bankroll}`} />
         <Datum term="Equity" value={`$${strategy.equity}`} />
+        <Datum term="Peak equity" value={strategy.peak_equity === null ? "Not marked" : `$${strategy.peak_equity}`} />
+        <Datum term="Drawdown from peak" value={`${(strategy.drawdown_bps / 100).toFixed(2)}%`} />
         <Datum term="Cash" value={`$${strategy.cash}`} />
         <Datum term="Reserved cash" value={`$${strategy.reserved_cash}`} />
         <Datum term="Open exposure" value={`$${strategy.open_exposure}`} />
         <Datum term="Realized P&L" value={`$${strategy.realized_pnl}`} />
         <Datum term="Unrealized P&L" value={`$${strategy.unrealized_pnl}`} />
         <Datum term="Fees paid" value={`$${strategy.fees}`} />
-        <Datum term="Finalized provider cost" value={`$${strategy.provider_cost_finalized}`} />
+        <Datum term="Provider cost, gross" value={`$${strategy.provider_cost_finalized}`} />
+        <Datum term="Provider credit" value={`$${strategy.provider_cost_credit}`} />
+        <Datum term="Provider cost, net" value={`$${strategy.provider_cost_net}`} />
         <Datum term="Outstanding provider reserve" value={`$${strategy.provider_cost_outstanding}`} />
       </dl>
+      {strategy.risk_violations.length > 0 && (
+        <ul className="system-count-list risk-violations" aria-label={`${strategy.strategy} risk cuts`}>
+          {strategy.risk_violations.map((item) => <li key={item.code}><span>{item.label}</span><strong>{item.count}</strong></li>)}
+        </ul>
+      )}
+      {strategy.by_research_quality.length > 0 && (
+        <table className="trading-record-table quality-breakdown" aria-label={`${strategy.strategy} by research quality`}>
+          <thead><tr><th>Research</th><th>Open</th><th>Settled</th><th>Realized</th><th>Unrealized</th></tr></thead>
+          <tbody>{strategy.by_research_quality.map((item) => <tr key={item.research_quality}>
+            <th scope="row">{sentenceCase(item.research_quality)}</th><td>{item.open_positions}</td><td>{item.settled_positions}</td><td>${item.realized_pnl}</td><td>${item.unrealized_pnl}</td>
+          </tr>)}</tbody>
+        </table>
+      )}
       <footer>
         <span>{strategy.open_positions} open / {strategy.settled_positions} settled</span>
         <span>{strategy.valuation_complete ? "Executable marks complete" : "Incomplete executable marks"}</span>
         <span>{strategy.reconciliation_status === "complete" ? "Components reconcile" : "Partial reconciliation"}</span>
+        {strategy.fallback_marked_positions > 0 && <span>{strategy.fallback_marked_positions} marked at last executable value</span>}
       </footer>
     </article>
   );

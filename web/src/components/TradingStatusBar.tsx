@@ -49,14 +49,18 @@ export function TradingStatusBar({
       aria-label="Trading safety status"
     >
       <strong className="trading-mode">{status.trading_mode}</strong>
-      <StatusDatum label="Campaign" value={status.campaign_id ?? "No mandate"} />
+      <StatusDatum
+        label="Campaign"
+        value={status.campaign_id === null ? "No mandate" : `${status.campaign_id}${status.campaign_active ? "" : " (settling)"}`}
+      />
       <StatusDatum label="Strategy" value={status.strategy ?? "None"} />
       <StatusDatum
         label="Feed age"
-        value={status.feed_age_seconds === null ? "No feed" : `${status.feed_age_seconds}s`}
+        value={status.feed_age_seconds === null ? "No feed" : `${status.feed_age_seconds}s${status.feed_stale ? " STALE" : ""}`}
       />
       <StatusDatum label="Cash" value={money(status.cash)} />
       <StatusDatum label="Exposure" value={money(status.open_exposure)} />
+      <StatusDatum label="Drawdown" value={status.drawdown_bps === null ? "None" : `${(Number(status.drawdown_bps) / 100).toFixed(2)}%`} />
       <StatusDatum label="Risk" value={status.risk_halted ? "HALTED" : "Open"} />
       <button
         type="button"

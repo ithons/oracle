@@ -1,11 +1,13 @@
 import { getTradingOrders, getTradingPortfolio } from "../api/client";
+import type { OrderListResponse } from "../api/contracts";
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
-import { useApi } from "../hooks/useApi";
+import { useLiveApi } from "../hooks/useApi";
+import { isLivePortfolio } from "../utils/campaign";
 import { formatDate, sentenceCase } from "../utils/format";
 
 export function PortfolioPage() {
-  const portfolio = useApi(getTradingPortfolio, "trading-portfolio");
-  const orders = useApi(getTradingOrders, "trading-orders");
+  const portfolio = useLiveApi(getTradingPortfolio, "trading-portfolio", isLivePortfolio);
+  const orders = useLiveApi(getTradingOrders, "trading-orders", hasOpenOrders);
   const loading = portfolio.status === "loading" || orders.status === "loading";
 
   return (
@@ -14,7 +16,7 @@ export function PortfolioPage() {
         <div>
           <span className="eyebrow">Broker and ledger record</span>
           <h1>Portfolio</h1>
-          <p>Open positions, executable marks, order state, and simulated fills.</p>
+          <p>Open positions of the current campaign, executable marks, order state, and simulated fills.</p>
         </div>
       </header>
       {loading && <LoadingState label="Rebuilding portfolio view" />}
@@ -28,9 +30,13 @@ export function PortfolioPage() {
   );
 }
 
+function hasOpenOrders(orders: OrderListResponse): boolean {
+  return orders.orders.some((order) => !["filled", "cancelled", "rejected"].includes(order.latest_state));
+}
+
 function Positions({ positions }: { readonly positions: readonly import("../api/contracts").PositionResponse[] }) {
   if (positions.length === 0) {
-    return <EmptyState title="No open positions" detail="No fills have created a portfolio position." />;
+    return <EmptyState title="No open positions" detail="The current campaign holds no unsettled position." />;
   }
   return (
     <section className="record-panel" aria-labelledby="positions-heading">

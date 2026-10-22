@@ -1,11 +1,13 @@
 import { getTradingSystem } from "../api/client";
+import type { MandatePinResponse, TradingSystemResponse } from "../api/contracts";
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
 import { SystemNavigation } from "../components/SystemNavigation";
-import { useApi } from "../hooks/useApi";
+import { useLiveApi } from "../hooks/useApi";
+import { isLiveSystem } from "../utils/campaign";
 import { formatDate, sentenceCase } from "../utils/format";
 
 export function TradingSystemPage() {
-  const system = useApi(getTradingSystem, "trading-system");
+  const system = useLiveApi(getTradingSystem, "trading-system", isLiveSystem);
   return (
     <>
       <SystemNavigation />
@@ -22,14 +24,18 @@ export function TradingSystemPage() {
       )}
       {system.status === "ready" && (
         <div className="trading-system-layout">
+          {system.data.mandate_pin?.blocking === true && <PinAlert pin={system.data.mandate_pin} />}
           <section className="system-record" aria-labelledby="mandate-system-heading">
             <div className="section-heading"><h2 id="mandate-system-heading">Authority</h2><span>Runtime v{system.data.runtime_version}</span></div>
             <dl className="system-record-grid">
-              <Datum term="Campaign" value={system.data.campaign_id ?? "No active mandate"} />
+              <Datum term="Campaign" value={system.data.campaign_id ?? "No mandate"} />
+              <Datum term="State" value={mandateState(system.data)} />
+              <Datum term="Configuration pin" value={pinState(system.data.mandate_pin)} />
               <Datum term="Mandate hash" value={system.data.mandate_hash ?? "Unavailable"} />
               <Datum term="Starts" value={formatDate(system.data.mandate_starts_at)} />
               <Datum term="Expires" value={formatDate(system.data.mandate_expires_at)} />
               <Datum term="Runtime updated" value={formatDate(system.data.runtime_updated_at)} />
+              <Datum term="Supervisor tick" value={formatDate(system.data.supervisor_last_tick_at)} />
             </dl>
           </section>
           <section className="system-record" aria-labelledby="source-clocks-heading">
@@ -40,6 +46,15 @@ export function TradingSystemPage() {
               <Datum term="Executable valuation" value={formatDate(system.data.latest_valuation_at)} />
             </dl>
           </section>
+          {system.data.equity_marks.length > 0 && (
+            <section className="system-record" aria-labelledby="equity-marks-heading">
+              <div className="section-heading"><h2 id="equity-marks-heading">Drawdown marks</h2></div>
+              <ul className="system-count-list">{system.data.equity_marks.map((mark) => <li key={mark.strategy}>
+                <span>{sentenceCase(mark.strategy)}: ${mark.equity} of peak ${mark.peak_equity}{mark.fallback_marked_positions > 0 ? `, ${mark.fallback_marked_positions} at last executable value` : ""}</span>
+                <strong>{(mark.drawdown_bps / 100).toFixed(2)}%</strong>
+              </li>)}</ul>
+            </section>
+          )}
           <section className="system-record" aria-labelledby="scheduler-heading">
             <div className="section-heading"><h2 id="scheduler-heading">Forecast scheduler</h2></div>
             {Object.keys(system.data.forecast_jobs).length === 0 ? (
@@ -62,6 +77,27 @@ export function TradingSystemPage() {
       )}
     </>
   );
+}
+
+function PinAlert({ pin }: { readonly pin: MandatePinResponse }) {
+  return (
+    <section className="system-record system-alerts" role="alert" aria-labelledby="pin-alert-heading">
+      <div className="section-heading"><h2 id="pin-alert-heading">Campaign dispatch blocked</h2><span>Checked {formatDate(pin.checked_at)}</span></div>
+      <p>{pin.detail ?? "The live configuration no longer matches the mandate pin."}</p>
+    </section>
+  );
+}
+
+function mandateState(system: TradingSystemResponse): string {
+  if (system.campaign_id === null) return "No campaign";
+  if (system.mandate_active) return "Active";
+  return system.mandate_ended_at === null ? "Expired; settling" : `Ended ${formatDate(system.mandate_ended_at)}; settling`;
+}
+
+function pinState(pin: MandatePinResponse | null): string {
+  if (pin === null) return "Not applicable";
+  if (pin.status === "unchecked") return "Checked at next dispatch";
+  return pin.status === "match" ? "Matches" : `${sentenceCase(pin.status)}${pin.blocking ? ", blocking dispatch" : ""}`;
 }
 
 function Datum({ term, value }: { readonly term: string; readonly value: string }) {
