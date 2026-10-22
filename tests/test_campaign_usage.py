@@ -3,11 +3,14 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import create_engine
+from pytest import MonkeyPatch
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
 
 from oracle.config import GEMINI_MODEL
 from oracle.core.hashing import sha256_json
 from oracle.persistence.campaign_repositories import (
+    CampaignBudgetExceededError,
     CampaignMandateRepository,
     CampaignProviderBudgetRepository,
     ProviderBudgetEnvelope,
@@ -16,6 +19,7 @@ from oracle.persistence.models import (
     ForecastJobRow,
     ProviderAttemptReceiptRow,
     ProviderAttemptRow,
+    TradingAlertRow,
 )
 from oracle.persistence.rate_cards import ProviderRateCardRepository
 from oracle.persistence.session import create_schema, create_session_factory
@@ -28,6 +32,7 @@ from oracle.providers.rate_cards import (
     gemini_flash_list_cost_microdollars,
     gemini_flash_rate_card,
 )
+from oracle.services import campaign_usage
 from oracle.services.campaign_usage import (
     CampaignRunCost,
     CampaignUsageFinalizer,
@@ -114,12 +119,26 @@ def test_crashed_or_unparsed_calls_are_charged_the_reserved_maximum() -> None:
     missing_usage = _attempt_usage(_vertex_attempt(), None, _PER_CALL)
     retry_usage = _attempt_usage(_vertex_attempt(), unanswered, _PER_CALL)
 
-    assert (crash_usage.input_tokens, crash_usage.output_tokens) == _PER_CALL
+    three_caps = (3 * _PER_CALL[0], 3 * _PER_CALL[1])
+    assert (crash_usage.input_tokens, crash_usage.output_tokens) == three_caps
     assert crash_usage.estimated
-    assert (missing_usage.input_tokens, missing_usage.output_tokens) == _PER_CALL
+    assert (missing_usage.input_tokens, missing_usage.output_tokens) == three_caps
     assert missing_usage.provider_requests == 3
     assert (retry_usage.input_tokens, retry_usage.output_tokens) == (210_000, 36_768)
     assert retry_usage.estimated
+
+
+def test_a_call_whose_dispatches_all_timed_out_never_costs_less_than_one_that_answered() -> None:
+    all_timed_out = _vertex_receipt(finished_at=_CAPTURED, requests=(0, 3), tokens=None)
+    answered_last = _vertex_receipt(
+        finished_at=_CAPTURED, requests=(1, 3), tokens=(_PER_CALL[0], 0, _PER_CALL[1])
+    )
+
+    lost = _attempt_usage(_vertex_attempt(), all_timed_out, _PER_CALL)
+    answered = _attempt_usage(_vertex_attempt(), answered_last, _PER_CALL)
+
+    assert lost.input_tokens >= answered.input_tokens
+    assert lost.output_tokens >= answered.output_tokens
 
 
 def test_intro_credit_applies_by_finish_time_and_gross_stays_billed() -> None:
@@ -249,27 +268,27 @@ async def test_budget_finalization_is_idempotent_and_keeps_the_credit() -> None:
     ) == CampaignRunCost(400, 200, 200, 0)
 
 
-def _mandate(mandate_id: str, rate_card_hash: str) -> CampaignMandate:
+def _mandate(mandate_id: str, rate_card_hash: str, *, forecasts: int = 1) -> CampaignMandate:
     envelope = ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100, 20, 500)
     limits = ProviderLimits(
-        max_forecasts=1,
-        max_gemini_calls=envelope.gemini_calls,
-        max_provider_attempts=envelope.provider_attempts,
-        max_firecrawl_searches=envelope.firecrawl_searches,
-        max_firecrawl_scrapes=envelope.firecrawl_scrapes,
-        max_firecrawl_credits=envelope.firecrawl_credits,
-        max_input_tokens=envelope.input_tokens,
-        max_output_tokens=envelope.output_tokens,
-        max_cost_microdollars=envelope.cost_microdollars,
-        max_daily_forecasts=1,
-        max_daily_gemini_calls=envelope.gemini_calls,
-        max_daily_provider_attempts=envelope.provider_attempts,
-        max_daily_firecrawl_searches=envelope.firecrawl_searches,
-        max_daily_firecrawl_scrapes=envelope.firecrawl_scrapes,
-        max_daily_firecrawl_credits=envelope.firecrawl_credits,
-        max_daily_input_tokens=envelope.input_tokens,
-        max_daily_output_tokens=envelope.output_tokens,
-        max_daily_cost_microdollars=envelope.cost_microdollars,
+        max_forecasts=forecasts,
+        max_gemini_calls=envelope.gemini_calls * forecasts,
+        max_provider_attempts=envelope.provider_attempts * forecasts,
+        max_firecrawl_searches=envelope.firecrawl_searches * forecasts,
+        max_firecrawl_scrapes=envelope.firecrawl_scrapes * forecasts,
+        max_firecrawl_credits=envelope.firecrawl_credits * forecasts,
+        max_input_tokens=envelope.input_tokens * forecasts,
+        max_output_tokens=envelope.output_tokens * forecasts,
+        max_cost_microdollars=envelope.cost_microdollars * forecasts,
+        max_daily_forecasts=forecasts,
+        max_daily_gemini_calls=envelope.gemini_calls * forecasts,
+        max_daily_provider_attempts=envelope.provider_attempts * forecasts,
+        max_daily_firecrawl_searches=envelope.firecrawl_searches * forecasts,
+        max_daily_firecrawl_scrapes=envelope.firecrawl_scrapes * forecasts,
+        max_daily_firecrawl_credits=envelope.firecrawl_credits * forecasts,
+        max_daily_input_tokens=envelope.input_tokens * forecasts,
+        max_daily_output_tokens=envelope.output_tokens * forecasts,
+        max_daily_cost_microdollars=envelope.cost_microdollars * forecasts,
     )
     draft = CampaignMandate.model_construct(
         id=mandate_id,
@@ -287,3 +306,91 @@ def _mandate(mandate_id: str, rate_card_hash: str) -> CampaignMandate:
     return CampaignMandate.model_validate(
         {**draft.model_dump(), "mandate_hash": hash_model(draft, "mandate_hash")}
     )
+
+
+def _firecrawl(
+    operation: str, credits: int
+) -> tuple[ProviderAttemptRow, ProviderAttemptReceiptRow]:
+    attempt = ProviderAttemptRow(
+        provider="firecrawl",
+        provider_operation=operation,
+        authorized_request_limit=1,
+        authorized_firecrawl_credit_limit=2 if operation == "search" else 1,
+        started_at=_CAPTURED,
+    )
+    receipt = ProviderAttemptReceiptRow(
+        observed_request_count_min=1,
+        observed_request_count_max=1,
+        firecrawl_reported_credits=credits,
+        finished_at=_CAPTURED,
+    )
+    return attempt, receipt
+
+
+async def test_usage_above_the_reservation_finalizes_alerts_and_counts_against_capacity(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    cards = _cards()
+    binding = sha256_json(
+        {"model": cards.model.rate_card_hash, "firecrawl": cards.firecrawl.rate_card_hash}
+    )
+    mandate = _mandate("overrun", binding, forecasts=2)
+    with factory.begin() as session:
+        ProviderRateCardRepository(session).add(cards.model)
+        ProviderRateCardRepository(session).add(cards.firecrawl)
+        CampaignMandateRepository(session).save(mandate)
+    envelope = ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100, 20, 500)
+    scan = await UniverseEngine(
+        session_factory=factory,
+        market_client=FakeUniverseClient((_market("KX-OVER", category="Economics", volume=9),)),
+        per_forecast_budget=envelope,
+    ).scan(mandate, now=_CAPTURED + timedelta(minutes=1))
+    # Four 2-credit searches and five scrapes fill the 14-credit envelope; a stealth
+    # retry billed one more scrape at 5 credits.
+    rows = (
+        *(_firecrawl("search", 2) for _ in range(4)),
+        *(_firecrawl("scrape", 1) for _ in range(4)),
+        _firecrawl("scrape", 5),
+    )
+
+    def overrun_attempts(
+        session: Session, run_id: str
+    ) -> tuple[tuple[ProviderAttemptRow, ProviderAttemptReceiptRow | None], ...]:
+        del session, run_id
+        return rows
+
+    monkeypatch.setattr(campaign_usage, "_run_attempts", overrun_attempts)
+    job_id = scan.scheduled_job_ids[0]
+
+    cost = CampaignUsageFinalizer(factory).finalize(
+        job_id=job_id, run_id="run-overrun", now=_CAPTURED + timedelta(minutes=5)
+    )
+    again = CampaignUsageFinalizer(factory).finalize(
+        job_id=job_id, run_id="run-overrun", now=_CAPTURED + timedelta(hours=1)
+    )
+
+    assert cost.overrun == (("firecrawl_credits", 3),)
+    assert again.overrun == cost.overrun
+    with factory.begin() as session:
+        job = session.get(ForecastJobRow, job_id)
+        assert job is not None
+        repository = CampaignProviderBudgetRepository(session)
+        finalization = repository.finalization(job.provider_reservation_id)
+        assert finalization is not None
+        assert finalization.consumed.firecrawl_credits == 17
+        alerts = tuple(session.scalars(select(TradingAlertRow)))
+        assert [(alert.code, alert.severity) for alert in alerts] == [
+            ("campaign_usage_overrun", "warning")
+        ]
+        # 17 spent plus a fresh 14 exceeds the 28-credit campaign ceiling.
+        with pytest.raises(CampaignBudgetExceededError, match="firecrawl_credits"):
+            repository.reserve_forecast(
+                reservation_id="budget-next",
+                mandate=mandate,
+                job_id="job-next",
+                envelope=envelope,
+                now=_CAPTURED + timedelta(minutes=10),
+            )

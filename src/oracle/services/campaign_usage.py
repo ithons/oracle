@@ -13,6 +13,7 @@ from oracle.persistence.campaign_repositories import (
     CampaignProviderBudgetRepository,
     ProviderBudgetEnvelope,
     ProviderBudgetFinalization,
+    usage_overrun,
 )
 from oracle.persistence.models import (
     ForecastJobRow,
@@ -20,7 +21,9 @@ from oracle.persistence.models import (
     ProviderAttemptRow,
     ProviderRateCardRow,
 )
+from oracle.persistence.trading_repositories import record_trading_alert
 from oracle.providers.rate_cards import ProviderRateCard, ProviderRateUnit
+from oracle.trading.schemas import AlertSeverity
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,8 @@ class CampaignRunCost:
     credit_microdollars: int
     net_microdollars: int
     estimated_attempts: int
+    # Envelope fields whose observed usage exceeded the reservation, and by how much.
+    overrun: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +63,12 @@ class CampaignUsageFinalizer:
     def finalize(
         self, *, job_id: str, run_id: str | None, now: datetime
     ) -> CampaignRunCost:
-        """Price a terminal job once; later calls return the persisted result."""
+        """Price a terminal job once; later calls return the persisted result.
+
+        Usage above the reservation still finalizes at its observed amount, so
+        the reservation closes, later capacity checks count the overrun, and the
+        forecast can trade; the overrun raises an alert instead of an error.
+        """
         with self._session_factory.begin() as session:
             job = session.get(ForecastJobRow, job_id)
             if job is None:
@@ -67,7 +77,7 @@ class CampaignUsageFinalizer:
             authority = repository.authority(job.provider_reservation_id)
             existing = repository.finalization(authority.reservation_id)
             if existing is not None:
-                return _stored_cost(existing)
+                return _stored_cost(existing, authority.envelope)
             if run_id is None:
                 consumed = _failed_before_run_usage()
                 cost = CampaignRunCost(0, 0, 0, 0)
@@ -82,6 +92,8 @@ class CampaignUsageFinalizer:
                 now=now,
                 credit_microdollars=cost.credit_microdollars,
             )
+            if cost.overrun:
+                _alert_overrun(session, job_id=job_id, overrun=cost.overrun, now=now)
         if cost.estimated_attempts:
             logger.warning(
                 "campaign job %s charged %d provider attempts at their reserved maximum",
@@ -108,7 +120,9 @@ class CampaignUsageFinalizer:
             )
 
 
-def _stored_cost(finalization: ProviderBudgetFinalization) -> CampaignRunCost:
+def _stored_cost(
+    finalization: ProviderBudgetFinalization, reserved: ProviderBudgetEnvelope
+) -> CampaignRunCost:
     gross = finalization.consumed.cost_microdollars
     credit = finalization.credit_microdollars or 0
     return CampaignRunCost(
@@ -116,7 +130,32 @@ def _stored_cost(finalization: ProviderBudgetFinalization) -> CampaignRunCost:
         credit_microdollars=credit,
         net_microdollars=gross - credit,
         estimated_attempts=0,
+        overrun=tuple(usage_overrun(reserved, finalization.consumed).items()),
     )
+
+
+def _alert_overrun(
+    session: Session,
+    *,
+    job_id: str,
+    overrun: tuple[tuple[str, int], ...],
+    now: datetime,
+) -> None:
+    # Spend above the reserved ceiling is the operator's concern; a token or attempt
+    # overrun within the cost ceiling is routine after transport retries.
+    money = any(field == "cost_microdollars" for field, _ in overrun)
+    detail = ", ".join(f"{field} +{amount}" for field, amount in overrun)
+    record_trading_alert(
+        session,
+        code="campaign_usage_overrun",
+        severity=AlertSeverity.CRITICAL if money else AlertSeverity.WARNING,
+        detail=f"job {job_id} used more than its reservation: {detail}",
+        related_type="forecast_job",
+        related_id=job_id,
+        dedupe_key="finalization",
+        now=now,
+    )
+    logger.warning("campaign job %s exceeded its reservation: %s", job_id, detail)
 
 
 def _mandate_rate_cards(session: Session, mandate_id: str) -> _MandateRateCards:
@@ -148,16 +187,7 @@ def _consumed_usage(
     reserved: ProviderBudgetEnvelope,
     cards: _MandateRateCards,
 ) -> tuple[ProviderBudgetEnvelope, CampaignRunCost]:
-    attempts = tuple(
-        session.execute(
-            select(ProviderAttemptRow, ProviderAttemptReceiptRow)
-            .outerjoin(
-                ProviderAttemptReceiptRow,
-                ProviderAttemptReceiptRow.attempt_id == ProviderAttemptRow.attempt_id,
-            )
-            .where(ProviderAttemptRow.run_id == run_id)
-        ).all()
-    )
+    attempts = _run_attempts(session, run_id)
     per_call = _per_call_maximum(reserved)
     usages = tuple(
         (attempt, _attempt_usage(attempt, receipt, per_call)) for attempt, receipt in attempts
@@ -175,18 +205,28 @@ def _consumed_usage(
         output_tokens=sum(usage.output_tokens for usage in vertex),
         cost_microdollars=gross,
     )
-    if any(
-        actual > maximum
-        for actual, maximum in zip(consumed.as_tuple(), reserved.as_tuple(), strict=True)
-    ):
-        raise ValueError("observed provider usage exceeded its campaign reservation")
     credit = min(gross, _promotional_credit(tuple(usage for _, usage in usages), cards))
     return consumed, CampaignRunCost(
         gross_microdollars=gross,
         credit_microdollars=credit,
         net_microdollars=gross - credit,
         estimated_attempts=sum(usage.estimated for _, usage in usages),
+        overrun=tuple(usage_overrun(reserved, consumed).items()),
     )
+
+
+def _run_attempts(
+    session: Session, run_id: str
+) -> tuple[tuple[ProviderAttemptRow, ProviderAttemptReceiptRow | None], ...]:
+    rows = session.execute(
+        select(ProviderAttemptRow, ProviderAttemptReceiptRow)
+        .outerjoin(
+            ProviderAttemptReceiptRow,
+            ProviderAttemptReceiptRow.attempt_id == ProviderAttemptRow.attempt_id,
+        )
+        .where(ProviderAttemptRow.run_id == run_id)
+    ).all()
+    return tuple((attempt, receipt) for attempt, receipt in rows)
 
 
 def _gross_cost(usages: tuple[_AttemptUsage, ...], cards: _MandateRateCards) -> int:
@@ -252,22 +292,24 @@ def _vertex_usage(
 ) -> _AttemptUsage:
     input_cap, output_cap = per_call
     if receipt is None:
+        # No receipt: every authorized request may have been dispatched and billed.
+        limit = attempt.authorized_request_limit
         return _AttemptUsage(
-            attempt.authorized_request_limit, input_cap, output_cap, 0, attempt.started_at, True
+            limit, limit * input_cap, limit * output_cap, 0, attempt.started_at, True
         )
     maximum = receipt.observed_request_count_max
     requests = attempt.authorized_request_limit if maximum is None else int(maximum)
     if receipt.gemini_total_tokens is None:
-        # Crashed or unparsed calls may still have been billed once; charge the
-        # reserved per-call maximum instead of treating unknown usage as free.
-        possibly_billed = requests > 0
+        # Without token counts every dispatched request may have been billed, so each
+        # is charged the per-call maximum. This keeps an all-timeout call charged at
+        # least as much as a call that timed out and then answered.
         return _AttemptUsage(
             requests,
-            input_cap if possibly_billed else 0,
-            output_cap if possibly_billed else 0,
+            requests * input_cap,
+            requests * output_cap,
             0,
             receipt.finished_at,
-            possibly_billed,
+            requests > 0,
         )
     unanswered = requests - int(receipt.observed_request_count_min)
     return _AttemptUsage(

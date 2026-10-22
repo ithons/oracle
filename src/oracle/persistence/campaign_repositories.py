@@ -231,15 +231,8 @@ class CampaignProviderBudgetRepository:
         )
         if reservation is None or reservation.reservation_hash != authority.reservation_hash:
             raise ValueError("provider budget authority is not durably registered")
-        if any(
-            actual > reserved
-            for actual, reserved in zip(
-                consumed.as_tuple(),
-                authority.envelope.as_tuple(),
-                strict=True,
-            )
-        ):
-            raise ValueError("provider budget consumption exceeds its reservation")
+        # Usage above the reservation is recorded as observed, never refused: the
+        # finalization is the true spend, and capacity checks sum it for later work.
         if credit_microdollars is not None and not (
             0 <= credit_microdollars <= consumed.cost_microdollars
         ):
@@ -317,6 +310,33 @@ class CampaignProviderBudgetRepository:
         if budget_date is not None:
             statement = statement.where(reservation.budget_date == budget_date.isoformat())
         return ProviderBudgetEnvelope(*map(int, self._session.execute(statement).one()))
+
+
+def usage_overrun(
+    reserved: ProviderBudgetEnvelope, consumed: ProviderBudgetEnvelope
+) -> dict[str, int]:
+    """Each envelope field whose consumption exceeded its reservation, by how much."""
+    return {
+        field: actual - limit
+        for field, actual, limit in zip(
+            _ENVELOPE_FIELDS, consumed.as_tuple(), reserved.as_tuple(), strict=True
+        )
+        if actual > limit
+    }
+
+
+def campaign_job_idempotency_key(job_id: str, generation: int = 0) -> str:
+    """The operation key of one dispatch of a campaign job.
+
+    Generation 0 keeps the original key so operations dispatched before
+    re-dispatch existed still reconcile.
+    """
+    if generation < 0:
+        raise ValueError("dispatch generation must be nonnegative")
+    if generation == 0:
+        return f"campaign-forecast-{sha256_json(job_id)[:32]}"
+    digest = sha256_json({"job": job_id, "generation": generation})
+    return f"campaign-forecast-{digest[:32]}"
 
 
 _ENVELOPE_FIELDS = (
