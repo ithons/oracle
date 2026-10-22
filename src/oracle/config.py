@@ -47,6 +47,8 @@ class ToolSettings(OracleModel):
     live_api_enabled: bool = False
     live_web_enabled: bool = False
     firecrawl_api_key_env: str = "FIRECRAWL_API_KEY"
+    # Must outlast the 15s server-side scrape timeout sent with every request.
+    firecrawl_timeout_seconds: PositiveFloat = Field(default=20.0, gt=15.0)
 
 
 class KalshiSettings(OracleModel):

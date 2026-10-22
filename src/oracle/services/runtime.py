@@ -299,14 +299,14 @@ def _build_live_tool(
         return FirecrawlSearchTool(
             spec,
             api_key=firecrawl_api_key,
-            timeout_seconds=settings.kalshi.timeout_seconds,
+            timeout_seconds=settings.tools.firecrawl_timeout_seconds,
             provider_journal=provider_journal,
         )
     if spec.tool_id == "web_fetch":
         return FirecrawlScrapeTool(
             spec,
             api_key=firecrawl_api_key,
-            timeout_seconds=settings.kalshi.timeout_seconds,
+            timeout_seconds=settings.tools.firecrawl_timeout_seconds,
             provider_journal=provider_journal,
         )
     return None
