@@ -1973,3 +1973,38 @@ async def test_tool_cache_quarantines_a_truncated_index_entry(tmp_path: Path) ->
         f"{first.cache_key}.json",
         f"{first.cache_key}.json.corrupt",
     ]
+
+
+class _PriceBearingWebToolError:
+    def __init__(self, spec: ToolSpec) -> None:
+        self.spec = spec
+
+    async def run(self, request: ToolRequest) -> ToolResultPayload:
+        del request
+        raise WebToolError("Kalshi yes price is 63 cents")
+
+
+async def test_tool_executor_drops_price_bearing_web_tool_error_detail() -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=0,
+    )
+
+    result = await ToolExecutor(
+        registry=ToolRegistry((spec,)),
+        tools=(_PriceBearingWebToolError(spec),),
+    ).execute(
+        ToolRequest(
+            request_id="price_detail",
+            tool_id="web_search",
+            phase=ForecastPhase.BLIND,
+            query="current evidence",
+        )
+    )
+
+    assert result.error == "WebToolError: tool execution failed"
+    assert "63" not in result.model_dump_json()
