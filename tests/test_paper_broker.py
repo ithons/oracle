@@ -379,12 +379,15 @@ async def test_paper_fill_after_tip_off_is_rejected_and_releases_its_reservation
 
     with factory() as session:
         projection = TradingLedgerRepository(session).rebuild("blind-portfolio")
-        assert all(
-            amount == 0
-            for account, amount in projection.balances_microdollars.items()
+        reserved_account = next(
+            account
+            for account in projection.balances_microdollars
             if account.value == "reserved_cash"
         )
+        assert projection.balances_microdollars[reserved_account] == 0
         assert session.scalar(select(func.count()).select_from(FillRow)) == 0
+        kinds = session.scalars(select(OrderEventRow.kind).order_by(OrderEventRow.sequence)).all()
+        assert list(kinds) == ["created", "rejected"]
 
 
 def test_accounting_transactions_conserve_reservation_and_settlement() -> None:
