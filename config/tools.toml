@@ -31,4 +31,5 @@ aliases = ["fetch", "document"]
 blind_allowed = true
 market_visible_allowed = true
 cache_ttl_seconds = 86400
+fresh_cache_ttl_seconds = 3600
 version = "firecrawl-scrape-v1"

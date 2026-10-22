@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from types import TracebackType
@@ -48,6 +49,15 @@ FIRECRAWL_SCRAPE_CREDIT_ESTIMATE = 1
 
 _FIRECRAWL_SERVER_TIMEOUT_MS = 15_000
 _FIRECRAWL_SCRAPE_MAX_AGE_MS = 86_400_000
+_FIRECRAWL_FRESH_SCRAPE_MAX_AGE_MS = 3_600_000
+_BINARY_CONTENT_TYPE_PREFIXES = (
+    "application/pdf",
+    "application/octet-stream",
+    "image/",
+    "audio/",
+    "video/",
+)
+_BASE64_RUN = re.compile(r"[A-Za-z0-9+/=]{1000,}")
 _MAX_SCRAPE_CHARACTERS = 20_000
 _PREDICTION_MARKET_DOMAINS = (
     "kalshi.com",
@@ -107,6 +117,10 @@ class CleanEvidenceRejectedError(CleanEvidenceRejectedMarker, WebToolError):
 
 class FirecrawlResponseError(ToolProviderResponseError, WebToolError):
     """A safely redacted Firecrawl rejection with observed spend metadata."""
+
+
+class FirecrawlCleanEvidenceRejectedError(ToolProviderResponseError, CleanEvidenceRejectedError):
+    """Firecrawl answered correctly, but the blind quarantine refused the content."""
 
 
 class FirecrawlSearchTool:
@@ -184,11 +198,14 @@ class FirecrawlScrapeTool:
             "url": source_url,
             "formats": ["markdown"],
             "onlyMainContent": True,
-            "maxAge": _FIRECRAWL_SCRAPE_MAX_AGE_MS,
+            "maxAge": (
+                _FIRECRAWL_FRESH_SCRAPE_MAX_AGE_MS
+                if request.freshness_required
+                else _FIRECRAWL_SCRAPE_MAX_AGE_MS
+            ),
             "timeout": _FIRECRAWL_SERVER_TIMEOUT_MS,
             "removeBase64Images": True,
             "blockAds": True,
-            "proxy": "basic",
             "parsers": [],
             "storeInCache": True,
         }
@@ -278,6 +295,27 @@ async def _run_firecrawl(
         )
         journal.append_terminal(receipt)
         raise
+    except CleanEvidenceRejectedError as exc:
+        if response is None:
+            raise
+        journal.append_terminal(
+            _firecrawl_response_receipt(
+                start,
+                terminal_status=ProviderTerminalStatus.SUCCEEDED,
+                response=response,
+                reported_credits=reported_credits,
+                estimated_credits=estimated_credits,
+                credit_signal_incomplete=credit_signal_incomplete,
+            )
+        )
+        raise FirecrawlCleanEvidenceRejectedError(
+            str(exc),
+            provider="firecrawl",
+            operation=operation,
+            credits_used=reported_credits,
+            estimated_credits=estimated_credits,
+            provider_attempt_id=attempt_id,
+        ) from exc
     except Exception as exc:
         error, error_code = _safe_firecrawl_error(
             exc,
@@ -627,6 +665,7 @@ def _scrape_result_from_payload(
     markdown = _required_text(data.get("markdown"), "Firecrawl scrape markdown")
     metadata = _optional_object(data.get("metadata"))
     final_url = _scrape_final_url(metadata, fallback=source_url)
+    _reject_binary_scrape(metadata, markdown)
     truncated = len(markdown) > _MAX_SCRAPE_CHARACTERS
     content = markdown[:_MAX_SCRAPE_CHARACTERS]
     warning, warning_redacted = _safe_provider_warning(data.get("warning"))
@@ -886,6 +925,19 @@ def _search_document(
     except PriceLeakageError:
         return None, "price_quarantine"
     return document, None
+
+
+def _reject_binary_scrape(metadata: dict[object, object], markdown: str) -> None:
+    """PDFs are refused by URL suffix before dispatch; this catches the rest.
+
+    With parsers disabled, Firecrawl returns PDFs as base64, which is noise to
+    extraction and would spend the task's character share.
+    """
+    content_type = (_first_text(metadata, ("contentType",)) or "").lower()
+    if content_type.startswith(_BINARY_CONTENT_TYPE_PREFIXES):
+        raise WebToolError("Firecrawl scrape refuses non-text page content")
+    if markdown.startswith(("JVBERi0", "data:application/pdf")) or _BASE64_RUN.search(markdown):
+        raise WebToolError("Firecrawl scrape refuses base64-encoded page content")
 
 
 def _scrape_final_url(metadata: dict[object, object], *, fallback: str) -> str:

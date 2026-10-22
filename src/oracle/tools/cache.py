@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import logging
+import os
+import tempfile
 from datetime import timedelta
 from pathlib import Path
 from typing import cast
+
+from pydantic import ValidationError
 
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, OracleModel, VisibilityPhase
 from oracle.persistence.blob_store import BlobStore
 from oracle.tools.schemas import ToolCacheEntry, ToolResultPayload
+
+logger = logging.getLogger(__name__)
 
 
 class ToolCacheHit(OracleModel):
@@ -35,7 +42,9 @@ class LocalToolCache:
         path = self._entry_path(key)
         if not path.exists():
             return None
-        entry = ToolCacheEntry.model_validate_json(path.read_text(encoding="utf-8"))
+        entry = self._read_entry(path)
+        if entry is None:
+            return None
         if (
             entry.key != key
             or entry.namespace != namespace
@@ -48,8 +57,26 @@ class LocalToolCache:
         now = utc_now()
         if entry.expires_at is not None and entry.expires_at <= now:
             return None
-        payload = ToolResultPayload.model_validate(self._blob_store.get_json(entry.artifact_hash))
+        try:
+            stored = self._blob_store.get_json(entry.artifact_hash)
+        except FileNotFoundError:
+            _quarantine(path, reason="its payload blob is missing")
+            return None
+        payload = ToolResultPayload.model_validate(stored)
         return ToolCacheHit(entry=entry, payload=payload)
+
+    @staticmethod
+    def _read_entry(path: Path) -> ToolCacheEntry | None:
+        """Parse an index entry; an unreadable one is quarantined and becomes a miss.
+
+        A well-formed entry whose identity or hash disagrees still fails closed in
+        get(), because that indicates tampering rather than an interrupted write.
+        """
+        try:
+            return ToolCacheEntry.model_validate_json(path.read_bytes())
+        except (ValidationError, UnicodeDecodeError) as exc:
+            _quarantine(path, reason=f"it could not be parsed ({type(exc).__name__})")
+            return None
 
     def put(
         self,
@@ -74,7 +101,7 @@ class LocalToolCache:
         )
         entry = entry.model_copy(update={"integrity_hash": _entry_integrity_hash(entry)})
         self._root.mkdir(parents=True, exist_ok=True)
-        self._entry_path(key).write_text(entry.model_dump_json(), encoding="utf-8")
+        _atomic_write(self._entry_path(key), entry.model_dump_json().encode("utf-8"))
         return entry
 
     def _entry_path(self, key: str) -> Path:
@@ -87,3 +114,27 @@ def _entry_integrity_hash(entry: ToolCacheEntry) -> str:
         entry.model_dump(mode="json", exclude={"integrity_hash"}),
     )
     return sha256_json(payload)
+
+
+def _atomic_write(path: Path, content: bytes) -> None:
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _quarantine(path: Path, *, reason: str) -> None:
+    target = path.with_name(f"{path.name}.corrupt")
+    os.replace(path, target)
+    logger.warning("Tool cache entry %s was quarantined because %s", path.name, reason)
