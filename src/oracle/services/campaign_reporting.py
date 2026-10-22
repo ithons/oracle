@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from oracle.persistence.models import (
+    AllocationPlanRow,
     CampaignMandateEndingRow,
     CampaignMandateRow,
     FillRow,
@@ -17,10 +18,12 @@ from oracle.persistence.models import (
     PositionRow,
     ProviderBudgetFinalizationRow,
     ProviderBudgetReservationRow,
+    RiskDecisionRow,
     SettlementVersionRow,
     ValuationRow,
 )
 from oracle.persistence.trading_repositories import TradingLedgerRepository
+from oracle.services.campaign_decisions import latest_equity_mark
 from oracle.trading.portfolio import campaign_portfolio_id
 from oracle.trading.schemas import LedgerAccount
 from oracle.trading.types import PRICE_SCALE
@@ -85,6 +88,28 @@ class QualityBreakdown:
     fees_microdollars: int
 
 
+RISK_VIOLATION_LABELS = {
+    "active_order_exists": "Already ordered on this market",
+    "drawdown_halt": "Drawdown halt",
+    "emergency_stop": "Emergency stop",
+    "empty_allocation": "No executable depth within the limit",
+    "exposure_reduced": "Reduced to exposure caps",
+    "fees_exceed_edge": "Fees exceed edge",
+    "missing_risk_context": "Missing risk context",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class EquityMark:
+    """The latest risk-engine equity observation; its peak is the drawdown high-water mark."""
+
+    marked_at: datetime
+    equity_microdollars: int
+    peak_equity_microdollars: int
+    drawdown_bps: int
+    fallback_marked_positions: int
+
+
 @dataclass(frozen=True, slots=True)
 class StrategyPnl:
     mandate_id: str
@@ -105,6 +130,8 @@ class StrategyPnl:
     valuation_complete: bool
     provider: ProviderCost
     by_quality: tuple[QualityBreakdown, ...] = field(default=())
+    equity_mark: EquityMark | None = None
+    risk_violations: tuple[tuple[str, int], ...] = ()
 
     @property
     def equity_microdollars(self) -> int:
@@ -135,7 +162,12 @@ class StrategyPnl:
 
     @property
     def drawdown_bps(self) -> int:
-        """Loss from the starting bankroll, the same fixed peak the risk engine uses."""
+        """Peak-to-mark drawdown as the risk engine last measured it.
+
+        Before the first equity mark the bankroll is the peak.
+        """
+        if self.equity_mark is not None:
+            return self.equity_mark.drawdown_bps
         loss = max(0, self.bankroll_microdollars - self.equity_microdollars)
         return loss * 10_000 // self.bankroll_microdollars
 
@@ -316,9 +348,9 @@ def _strategy_pnl(
     provider: ProviderCost,
     positions: tuple[PositionEconomics, ...],
 ) -> StrategyPnl:
-    projection = TradingLedgerRepository(session).rebuild(
-        campaign_portfolio_id(mandate.id, strategy)
-    )
+    portfolio_id = campaign_portfolio_id(mandate.id, strategy)
+    projection = TradingLedgerRepository(session).rebuild(portfolio_id)
+    mark = latest_equity_mark(session, portfolio_id)
     balances = projection.balances_microdollars
     funded = projection.as_of_sequence > 0
     # An unfunded portfolio has not drawn its bankroll yet; its cash is the bankroll.
@@ -354,7 +386,37 @@ def _strategy_pnl(
         ),
         provider=provider,
         by_quality=_by_quality(positions),
+        equity_mark=(
+            None
+            if mark is None
+            else EquityMark(
+                marked_at=mark.marked_at,
+                equity_microdollars=mark.equity_microdollars,
+                peak_equity_microdollars=mark.peak_equity_microdollars,
+                drawdown_bps=mark.drawdown_bps,
+                fallback_marked_positions=mark.fallback_marked_positions,
+            )
+        ),
+        risk_violations=risk_violation_counts(session, mandate.id, strategy),
     )
+
+
+def risk_violation_counts(
+    session: Session, mandate_id: str, strategy: str
+) -> tuple[tuple[str, int], ...]:
+    """How often each risk rule cut or blocked this strategy's allocations."""
+    counts: dict[str, int] = {}
+    for payload in session.scalars(
+        select(RiskDecisionRow.payload)
+        .join(AllocationPlanRow, AllocationPlanRow.id == RiskDecisionRow.allocation_plan_id)
+        .where(AllocationPlanRow.mandate_id == mandate_id, AllocationPlanRow.strategy == strategy)
+    ):
+        violations = payload.get("violations") if isinstance(payload, dict) else None
+        for violation in violations if isinstance(violations, list) else ():
+            code = violation.get("code") if isinstance(violation, dict) else None
+            if isinstance(code, str):
+                counts[code] = counts.get(code, 0) + 1
+    return tuple(sorted(counts.items()))
 
 
 def _by_quality(positions: tuple[PositionEconomics, ...]) -> tuple[QualityBreakdown, ...]:

@@ -129,6 +129,21 @@ class ResearchQualityPerformancePayload(OracleModel):
     fees: str
 
 
+class RiskViolationCountPayload(OracleModel):
+    code: str
+    label: str
+    count: int = Field(ge=1)
+
+
+class EquityMarkPayload(OracleModel):
+    strategy: str
+    marked_at: AwareDatetime
+    equity: str
+    peak_equity: str
+    drawdown_bps: int = Field(ge=0, le=10_000)
+    fallback_marked_positions: int = Field(ge=0)
+
+
 class StrategyPerformancePayload(OracleModel):
     mandate_id: str
     strategy: str
@@ -158,7 +173,11 @@ class StrategyPerformancePayload(OracleModel):
     open_positions: int = Field(ge=0)
     settled_positions: int = Field(ge=0)
     drawdown_bps: int = Field(default=0, ge=0, le=10_000)
+    peak_equity: str | None = None
+    equity_marked_at: AwareDatetime | None = None
+    fallback_marked_positions: int = Field(default=0, ge=0)
     by_research_quality: tuple[ResearchQualityPerformancePayload, ...] = ()
+    risk_violations: tuple[RiskViolationCountPayload, ...] = ()
 
 
 class TradingPerformancePayload(OracleModel):
@@ -240,6 +259,7 @@ class TradingSystemPayload(OracleModel):
     mandate_ended_at: AwareDatetime | None = None
     mandate_pin: MandatePinPayload | None = None
     supervisor_last_tick_at: AwareDatetime | None = None
+    equity_marks: tuple[EquityMarkPayload, ...] = ()
     latest_scan_at: AwareDatetime | None
     latest_contract_at: AwareDatetime | None
     latest_valuation_at: AwareDatetime | None

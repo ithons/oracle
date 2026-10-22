@@ -35,6 +35,7 @@ from oracle.services.campaign_mandates import (
     start_campaign,
 )
 from oracle.services.campaign_reporting import (
+    RISK_VIOLATION_LABELS,
     MandateSummary,
     StrategyPnl,
     mandate_for_reporting,
@@ -494,6 +495,11 @@ def render_pnl_report(
             ).rstrip()
         )
     for item in strategies:
+        if item.risk_violations:
+            lines.append("")
+            lines.append(f"{item.strategy} risk cuts and rejections:")
+            for code, count in item.risk_violations:
+                lines.append(f"  {RISK_VIOLATION_LABELS.get(code, code)} ({code}): {count}")
         if not item.by_quality:
             continue
         lines.append("")
@@ -542,7 +548,19 @@ _PNL_ROWS: tuple[tuple[str, Callable[[StrategyPnl], str]], ...] = (
         "Conservative all-in ROI",
         lambda item: _roi(item.conservative_all_in_pnl_microdollars, item.bankroll_microdollars),
     ),
-    ("Drawdown from bankroll", lambda item: f"{item.drawdown_bps / 100:.2f}%"),
+    ("Drawdown from peak", lambda item: f"{item.drawdown_bps / 100:.2f}%"),
+    (
+        "Peak equity",
+        lambda item: (
+            _money(item.equity_mark.peak_equity_microdollars)
+            if item.equity_mark is not None
+            else _money(item.bankroll_microdollars)
+        ),
+    ),
+    (
+        "Fallback-marked positions",
+        lambda item: str(item.equity_mark.fallback_marked_positions if item.equity_mark else 0),
+    ),
     ("Open positions", lambda item: str(item.open_positions)),
     ("Settled positions", lambda item: str(item.settled_positions)),
     ("Marks complete", lambda item: "yes" if item.valuation_complete else "no"),

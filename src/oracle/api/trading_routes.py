@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.api.trading_schemas import (
     EmergencyStopRequest,
+    EquityMarkPayload,
     FillPayload,
     MandatePinPayload,
     OrderListPayload,
@@ -18,6 +19,7 @@ from oracle.api.trading_schemas import (
     PositionPayload,
     ReconciliationPayload,
     ResearchQualityPerformancePayload,
+    RiskViolationCountPayload,
     StrategyPerformancePayload,
     TradingAlertPayload,
     TradingEventListPayload,
@@ -64,6 +66,7 @@ from oracle.persistence.models import (
 )
 from oracle.persistence.trading_repositories import TradingRuntimeRepository
 from oracle.services.campaign_reporting import (
+    RISK_VIOLATION_LABELS,
     MandateSummary,
     StrategyPnl,
     latest_valuations,
@@ -398,6 +401,7 @@ def trading_system_payload(session: Session, *, now: datetime) -> TradingSystemP
         str(status): int(count) for status, count in session.execute(job_query).all()
     }
     supervisor = session.get(CampaignSupervisorStateRow, 1)
+    strategies = mandate_pnl(session, mandate) if mandate is not None else ()
     reconciliation_rows = session.execute(
         select(ReconciliationRunRow).order_by(
             ReconciliationRunRow.broker,
@@ -426,6 +430,18 @@ def trading_system_payload(session: Session, *, now: datetime) -> TradingSystemP
         mandate_ended_at=mandate.ended_at if mandate is not None else None,
         mandate_pin=_mandate_pin_payload(supervisor, mandate, now=now),
         supervisor_last_tick_at=supervisor.last_tick_at if supervisor is not None else None,
+        equity_marks=tuple(
+            EquityMarkPayload(
+                strategy=item.strategy,
+                marked_at=mark.marked_at,
+                equity=microdollars_to_decimal_string(mark.equity_microdollars),
+                peak_equity=microdollars_to_decimal_string(mark.peak_equity_microdollars),
+                drawdown_bps=mark.drawdown_bps,
+                fallback_marked_positions=mark.fallback_marked_positions,
+            )
+            for item in strategies
+            if (mark := item.equity_mark) is not None
+        ),
         latest_scan_at=session.scalar(select(func.max(UniverseScanRow.completed_at))),
         latest_contract_at=session.scalar(select(func.max(ContractVersionRow.observed_at))),
         latest_valuation_at=session.scalar(select(func.max(ValuationRow.valued_at))),
@@ -495,6 +511,19 @@ def _strategy_performance(pnl: StrategyPnl) -> StrategyPerformancePayload:
         open_positions=pnl.open_positions,
         settled_positions=pnl.settled_positions,
         drawdown_bps=pnl.drawdown_bps,
+        peak_equity=(
+            microdollars_to_decimal_string(mark.peak_equity_microdollars)
+            if (mark := pnl.equity_mark) is not None
+            else None
+        ),
+        equity_marked_at=mark.marked_at if mark is not None else None,
+        fallback_marked_positions=mark.fallback_marked_positions if mark is not None else 0,
+        risk_violations=tuple(
+            RiskViolationCountPayload(
+                code=code, label=RISK_VIOLATION_LABELS.get(code, code), count=count
+            )
+            for code, count in pnl.risk_violations
+        ),
         by_research_quality=tuple(
             ResearchQualityPerformancePayload(
                 research_quality=item.research_quality,
@@ -628,9 +657,7 @@ def trading_status_payload(session: Session, *, now: datetime) -> TradingStatusP
     open_alerts = session.scalar(
         select(func.count()).select_from(TradingAlertRow).where(TradingAlertRow.status == "open")
     )
-    bankroll = sum(item.bankroll_microdollars for item in strategies)
     equity = sum(item.equity_microdollars for item in strategies)
-    loss = max(0, bankroll - equity)
     return TradingStatusPayload(
         version=runtime.version,
         forecast_mode=runtime.modes.forecast_mode.value,
@@ -654,7 +681,10 @@ def trading_status_payload(session: Session, *, now: datetime) -> TradingStatusP
             sum(item.open_exposure_microdollars for item in strategies)
         ),
         equity=microdollars_to_decimal_string(equity) if strategies else None,
-        drawdown_bps=str(loss * 10_000 // bankroll) if bankroll > 0 else None,
+        # The worst strategy governs: each portfolio halts on its own drawdown.
+        drawdown_bps=(
+            str(max(item.drawdown_bps for item in strategies)) if strategies else None
+        ),
         risk_halted=runtime.risk_halted,
         emergency_stopped=runtime.emergency_stopped,
         open_alerts=int(open_alerts or 0),

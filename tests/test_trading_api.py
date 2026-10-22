@@ -12,10 +12,13 @@ from oracle.api.app import create_app
 from oracle.api.security import BrowserSecurity
 from oracle.config import DatabaseSettings, Settings, load_settings
 from oracle.core.hashing import sha256_json
-from oracle.persistence.campaign_repositories import _ENVELOPE_FIELDS, ProviderBudgetEnvelope
+from oracle.persistence.campaign_repositories import (
+    _ENVELOPE_FIELDS,
+    CampaignMandateRepository,
+    ProviderBudgetEnvelope,
+)
 from oracle.persistence.models import (
     AllocationPlanRow,
-    CampaignMandateRow,
     ContractVersionRow,
     FillRow,
     ForecastJobRow,
@@ -41,13 +44,16 @@ from oracle.trading.accounting import (
 )
 from oracle.trading.portfolio import campaign_portfolio_id
 from oracle.trading.schemas import (
+    CampaignMandate,
     Fill,
     OutcomeSide,
     Position,
     SettlementResult,
     SettlementVersion,
     StrategyId,
+    hash_model,
 )
+from tests.test_campaign_universe import _mandate
 
 
 def test_trading_status_uses_exact_strings_and_emergency_stop_is_versioned() -> None:
@@ -117,6 +123,23 @@ _BLIND = "blind_aggregate"
 _AWARE = "price_aware_aggregate"
 
 
+def _seed_mandate() -> CampaignMandate:
+    draft = _mandate(max_daily_forecasts=2, max_forecasts=2).model_copy(
+        update={
+            "id": "mandate-1",
+            "created_at": _NOW - timedelta(hours=1),
+            "starts_at": _NOW - timedelta(hours=1),
+            "expires_at": _NOW + timedelta(days=1),
+        }
+    )
+    return CampaignMandate.model_validate(
+        {**draft.model_dump(), "mandate_hash": hash_model(draft, "mandate_hash")}
+    )
+
+
+_SEED_MANDATE = _seed_mandate()
+
+
 def test_trading_reads_expose_exact_universe_portfolio_and_order_records() -> None:
     factory = _factory()
     _seed_trading_reads(factory)
@@ -181,6 +204,10 @@ def test_trading_reads_expose_exact_universe_portfolio_and_order_records() -> No
     assert blind["open_positions"] == 1
     assert blind["settled_positions"] == 1
     assert blind["by_research_quality"][0]["research_quality"] == "pass"
+    assert blind["risk_violations"] == [
+        {"code": "fees_exceed_edge", "label": "Fees exceed edge", "count": 2}
+    ]
+    assert blind["fallback_marked_positions"] == 0
     assert aware["cash"] == "1000.000000"
     assert aware["equity"] == "1000.000000"
 
@@ -192,7 +219,7 @@ def test_trading_reads_expose_exact_universe_portfolio_and_order_records() -> No
     assert status.json()["feed_stale"] is False
     assert system.status_code == 200
     assert system.json()["campaign_id"] == "mandate-1"
-    assert system.json()["mandate_hash"] == "m" * 64
+    assert system.json()["mandate_hash"] == _SEED_MANDATE.mandate_hash
     assert system.json()["mandate_active"] is False
     assert system.json()["mandate_pin"]["status"] == "unchecked"
     assert system.json()["latest_scan_at"] == "2026-07-31T12:00:00Z"
@@ -259,18 +286,7 @@ def _seed_trading_reads(factory: sessionmaker[Session]) -> None:
     now = _NOW
     portfolio = campaign_portfolio_id("mandate-1", _BLIND)
     with factory.begin() as session:
-        session.add(
-            CampaignMandateRow(
-                id="mandate-1",
-                version=1,
-                created_at=now - timedelta(hours=1),
-                starts_at=now - timedelta(hours=1),
-                expires_at=now + timedelta(days=1),
-                bankroll_microdollars=_BANKROLL,
-                mandate_hash="m" * 64,
-                payload={"strategies": [_BLIND, _AWARE]},
-            )
-        )
+        CampaignMandateRepository(session).save(_SEED_MANDATE)
         for contract_id, ticker, event in (
             ("contract-1", "KX-TEST", "KX-EVENT"),
             ("contract-2", "KX-DONE", "KX-DONE-EVENT"),
@@ -425,7 +441,7 @@ def _seed_order(
             risk_state_version=1,
             decided_at=now,
             decision_hash=sha256_json(["risk", order_id]),
-            payload={},
+            payload={"violations": [{"code": "fees_exceed_edge", "detail": "test"}]},
         )
     )
     session.flush()
@@ -444,7 +460,7 @@ def _seed_order(
             limit_price_units=6_000,
             broker="paper",
             created_at=now,
-            mandate_hash="m" * 64,
+            mandate_hash=_SEED_MANDATE.mandate_hash,
             intent_hash=sha256_json(["intent", order_id]),
         )
     )
@@ -531,7 +547,7 @@ def _seed_finalized_job(
         ProviderBudgetReservationRow(
             id=f"reservation-{job_id}",
             mandate_id="mandate-1",
-            mandate_hash="m" * 64,
+            mandate_hash=_SEED_MANDATE.mandate_hash,
             job_id=job_id,
             budget_date=_NOW.date().isoformat(),
             reserved_at=_NOW,

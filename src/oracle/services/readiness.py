@@ -268,7 +268,7 @@ def _kalshi_demo_credentials_check(settings: Settings) -> ReadinessCheck:
     return ReadinessCheck(
         "kalshi demo credentials",
         "ok",
-        "demo RSA signing credential is locally valid",
+        "demo signing credential (RSA or Ed25519) is locally valid",
     )
 
 
