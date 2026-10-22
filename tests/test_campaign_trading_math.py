@@ -1,0 +1,449 @@
+from __future__ import annotations
+
+import asyncio
+import copy
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import Any, cast
+
+import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from oracle.core.types import JsonValue
+from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
+from oracle.persistence.campaign_repositories import CampaignMandateRepository
+from oracle.persistence.decision_repositories import TradingDecisionRepository
+from oracle.persistence.models import (
+    ContractVersionRow,
+    FillRow,
+    ForecastRunRow,
+    MarketRow,
+    OrderEventRow,
+    PortfolioEquityMarkRow,
+)
+from oracle.persistence.session import create_schema, create_session_factory
+from oracle.persistence.trading_repositories import (
+    TradingLedgerRepository,
+    TradingRuntimeRepository,
+)
+from oracle.services.campaign_decisions import (
+    CampaignDecision,
+    CampaignDecisionService,
+    latest_equity_mark,
+    record_equity_mark,
+)
+from oracle.services.campaign_paper import CampaignPaperExecutor
+from oracle.services.campaign_valuation import CampaignValuationService
+from oracle.services.paper_execution import PaperExecutionService
+from oracle.trading.fees import incremental_taker_fees_microdollars
+from oracle.trading.paper import PaperBroker, PaperClock, PaperOrderRejectedError
+from oracle.trading.schemas import (
+    AccountEnvironment,
+    AlphaSignal,
+    ForecastMode,
+    LedgerAccount,
+    OperatingModes,
+    OrderEventKind,
+    OutcomeSide,
+    RiskDisposition,
+    StrategyId,
+    TradingMode,
+    hash_model,
+)
+from oracle.trading.universe import build_contract_version
+from tests.support.kalshi_fixtures import BASE_URL, RECORDED_AT, RecordedKalshi, load_fixture
+from tests.test_campaign_universe import _mandate
+
+_TICKER = "KXNBAGAME-26OCT22CLEPHI-CLE"
+_CONTRACT_ID = "contract-nba"
+
+
+class _RecordedClock(PaperClock):
+    def __init__(self) -> None:
+        self.current = RECORDED_AT
+
+    def now(self) -> datetime:
+        return self.current
+
+    async def advance(self, seconds: int) -> None:
+        self.current += timedelta(seconds=seconds)
+
+
+class _CancellingClock(_RecordedClock):
+    async def advance(self, seconds: int) -> None:
+        raise asyncio.CancelledError
+
+
+@dataclass
+class _Harness:
+    recorded: RecordedKalshi
+    client: KalshiClient
+    factory: sessionmaker[Session]
+    clock: _RecordedClock
+
+    def decisions(self) -> CampaignDecisionService:
+        return CampaignDecisionService(
+            session_factory=self.factory,
+            market_client=self.client,
+            clock=self.clock.now,
+        )
+
+    def executor(self, clock: PaperClock | None = None) -> CampaignPaperExecutor:
+        return CampaignPaperExecutor(
+            session_factory=self.factory,
+            market_client=self.client,
+            clock=clock or self.clock,
+        )
+
+    def add_signal(
+        self,
+        signal_id: str,
+        *,
+        limit: int,
+        lower: int,
+        probability: int,
+        side: OutcomeSide = OutcomeSide.YES,
+    ) -> str:
+        draft = AlphaSignal.model_construct(
+            id=signal_id,
+            mandate_id="campaign-1",
+            run_id="run-nba",
+            strategy=StrategyId.BLIND_AGGREGATE,
+            contract_version_id=_CONTRACT_ID,
+            quote_reference="q" * 64,
+            probability_bps=probability,
+            interval_lower_bps=lower,
+            interval_upper_bps=min(10_000, probability + 500),
+            side=side,
+            limit_price_units=limit,
+            fee_microdollars=0,
+            point_edge_bps=probability - limit,
+            conservative_edge_bps=lower - limit,
+            created_at=RECORDED_AT,
+            signal_hash="0" * 64,
+        )
+        signal = AlphaSignal.model_validate(
+            {**draft.model_dump(), "signal_hash": hash_model(draft, "signal_hash")}
+        )
+        with self.factory.begin() as session:
+            TradingDecisionRepository(session).save_signal(signal)
+        return signal.id
+
+    def balance(self, portfolio_id: str, account: LedgerAccount) -> int:
+        with self.factory() as session:
+            projection = TradingLedgerRepository(session).rebuild(portfolio_id)
+            assert projection.conserved
+            return projection.balances_microdollars.get(account, 0)
+
+    def latest_event_kind(self, intent_id: str) -> str:
+        with self.factory() as session:
+            kind = session.execute(
+                select(OrderEventRow.kind)
+                .where(OrderEventRow.order_intent_id == intent_id)
+                .order_by(OrderEventRow.sequence.desc())
+                .limit(1)
+            ).scalar_one()
+            return str(kind)
+
+
+async def _harness(recorded: RecordedKalshi | None = None) -> _Harness:
+    recorded = recorded or RecordedKalshi()
+    client = KalshiClient(BASE_URL, transport=recorded.transport, retry_delay_seconds=0)
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    payload = await client.get_market_payload(_TICKER)
+    market = parse_kalshi_market(cast(dict[str, Any], payload["market"]))
+    contract = build_contract_version(market, observed_at=RECORDED_AT)
+    mandate = _mandate(max_daily_forecasts=1, max_forecasts=1)
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+        session.add(MarketRow(ticker=_TICKER, title=contract.title))
+        session.add(
+            ForecastRunRow(
+                id="run-nba",
+                requested_market=_TICKER,
+                market_ticker=_TICKER,
+                status="completed",
+                execution_mode="live",
+                config_hash=mandate.forecast_config_hash,
+                created_at=RECORDED_AT,
+                completed_at=RECORDED_AT,
+                error_type=None,
+                error_message=None,
+            )
+        )
+        session.add(
+            ContractVersionRow(
+                id=_CONTRACT_ID,
+                ticker=_TICKER,
+                event_ticker=contract.event_ticker,
+                category=contract.category,
+                close_time=contract.close_time,
+                observed_at=RECORDED_AT,
+                content_hash=contract.content_hash,
+                supersedes_id=None,
+                payload={},
+            )
+        )
+        runtime_repository = TradingRuntimeRepository(session)
+        runtime = runtime_repository.get_or_create()
+        runtime_repository.set_modes(
+            OperatingModes(
+                forecast_mode=ForecastMode.PROVIDER_BACKED,
+                trading_mode=TradingMode.PAPER,
+                account_environment=AccountEnvironment.NONE,
+            ),
+            expected_version=runtime.version,
+        )
+    return _Harness(recorded, client, factory, _RecordedClock())
+
+
+def _fractional_book() -> dict[str, JsonValue]:
+    response = load_fixture("orderbook_fractional.json")["response"]
+    assert isinstance(response, dict)
+    return response
+
+
+async def _decide(harness: _Harness, signal_id: str) -> CampaignDecision:
+    decision = await harness.decisions().decide(
+        mandate=_mandate(max_daily_forecasts=1, max_forecasts=1),
+        signal_id=signal_id,
+    )
+    assert decision is not None
+    return decision
+
+
+async def test_partial_take_of_a_deep_level_reserves_the_fee_actually_charged() -> None:
+    # The recorded book offers 621k YES contracts at $0.42; the 5% market cap takes ~118.
+    harness = await _harness()
+    signal_id = harness.add_signal("signal-deep", limit=4_200, lower=5_500, probability=6_000)
+
+    decision = await _decide(harness, signal_id)
+    assert decision.intent is not None
+    assert 0 < decision.intent.quantity_units < 62_115_538
+    assert decision.risk.approved_reservation_microdollars <= 50_000_000
+
+    execution = await harness.executor().execute(decision)
+
+    assert execution is not None
+    spent = sum(fill.principal_microdollars + fill.fee_microdollars for fill in execution.fills)
+    assert sum(fill.quantity_units for fill in execution.fills) == decision.intent.quantity_units
+    assert spent == decision.risk.approved_reservation_microdollars
+    assert harness.balance(decision.portfolio_id, LedgerAccount.RESERVED_CASH) == 0
+
+
+async def test_dust_levels_are_priced_exactly_instead_of_crashing() -> None:
+    # A 0.25-contract YES offer at $0.77 costs $0.20 once cent rounding is charged, which is
+    # the whole conservative payout; the old per-level fee made MarginalBlock raise here.
+    recorded = RecordedKalshi()
+    recorded.orderbook = _fractional_book()
+    harness = await _harness(recorded)
+    signal_id = harness.add_signal("signal-dust", limit=7_700, lower=8_000, probability=8_500)
+
+    decision = await _decide(harness, signal_id)
+
+    assert decision.intent is None
+    assert decision.risk.disposition is RiskDisposition.REJECTED
+    assert [violation.code for violation in decision.risk.violations] == ["fees_exceed_edge"]
+
+
+async def test_multi_level_allocation_is_approved_and_fills_across_levels() -> None:
+    recorded = RecordedKalshi()
+    recorded.orderbook = _fractional_book()
+    harness = await _harness(recorded)
+    signal_id = harness.add_signal("signal-ladder", limit=8_600, lower=9_300, probability=9_500)
+
+    decision = await _decide(harness, signal_id)
+
+    assert decision.risk.disposition is RiskDisposition.APPROVED
+    assert decision.intent is not None
+    assert decision.intent.quantity_units == 225
+    execution = await harness.executor().execute(decision)
+    assert execution is not None
+    assert [(fill.price_units, fill.quantity_units) for fill in execution.fills] == [
+        (7_700, 25),
+        (8_400, 100),
+        (8_600, 100),
+    ]
+    spent = sum(fill.principal_microdollars + fill.fee_microdollars for fill in execution.fills)
+    assert spent == decision.risk.approved_reservation_microdollars
+
+
+async def test_series_fee_multiplier_prices_allocation_fills_and_marks() -> None:
+    recorded = RecordedKalshi()
+    series = copy.deepcopy(recorded.series)
+    cast(dict[str, JsonValue], series["series"])["fee_multiplier"] = 0.5
+    recorded.series = series
+    harness = await _harness(recorded)
+    signal_id = harness.add_signal("signal-half", limit=4_200, lower=5_500, probability=6_000)
+
+    decision = await _decide(harness, signal_id)
+    execution = await harness.executor().execute(decision)
+
+    assert execution is not None
+    fills = tuple((fill.price_units, fill.quantity_units) for fill in execution.fills)
+    expected = incremental_taker_fees_microdollars(fills, fee_multiplier=Decimal("0.5"))
+    assert tuple(fill.fee_microdollars for fill in execution.fills) == expected
+    assert expected != incremental_taker_fees_microdollars(fills)
+    spent = sum(fill.principal_microdollars + fill.fee_microdollars for fill in execution.fills)
+    assert spent == decision.risk.approved_reservation_microdollars
+    valued = await CampaignValuationService(
+        session_factory=harness.factory,
+        market_client=harness.client,
+        clock=harness.clock.now,
+    ).poll()
+    assert valued == 1
+
+
+async def test_flat_fee_series_is_not_traded() -> None:
+    recorded = RecordedKalshi()
+    series = copy.deepcopy(recorded.series)
+    cast(dict[str, JsonValue], series["series"])["fee_type"] = "flat"
+    recorded.series = series
+    harness = await _harness(recorded)
+    signal_id = harness.add_signal("signal-flat", limit=4_200, lower=5_500, probability=6_000)
+
+    decision = await _decide(harness, signal_id)
+
+    assert decision.intent is None
+    assert [violation.code for violation in decision.risk.violations] == ["empty_allocation"]
+
+
+async def test_paused_exchange_index_rejects_the_paper_fill_and_allows_reentry() -> None:
+    recorded = RecordedKalshi()
+    status = copy.deepcopy(recorded.exchange_status)
+    for entry in cast(list[dict[str, JsonValue]], status["exchange_index_statuses"]):
+        if entry["exchange_index"] == 3:
+            entry["trading_active"] = False
+    recorded.exchange_status = status
+    harness = await _harness(recorded)
+    first = await _decide(
+        harness, harness.add_signal("signal-paused", limit=4_200, lower=5_500, probability=6_000)
+    )
+    assert first.intent is not None
+
+    with pytest.raises(PaperOrderRejectedError, match="exchange index 3"):
+        await harness.executor().execute(first)
+
+    assert harness.latest_event_kind(first.intent.id) == OrderEventKind.REJECTED.value
+    assert harness.balance(first.portfolio_id, LedgerAccount.RESERVED_CASH) == 0
+    second = await _decide(
+        harness, harness.add_signal("signal-retry", limit=4_200, lower=5_500, probability=6_000)
+    )
+    assert second.intent is not None
+    assert "active_order_exists" not in {violation.code for violation in second.risk.violations}
+
+
+async def test_cancelled_dispatch_rejects_and_releases_its_reservation() -> None:
+    harness = await _harness()
+    decision = await _decide(
+        harness, harness.add_signal("signal-cancel", limit=4_200, lower=5_500, probability=6_000)
+    )
+    assert decision.intent is not None
+
+    with pytest.raises(asyncio.CancelledError):
+        await harness.executor(_CancellingClock()).execute(decision)
+
+    assert harness.latest_event_kind(decision.intent.id) == OrderEventKind.REJECTED.value
+    assert harness.balance(decision.portfolio_id, LedgerAccount.RESERVED_CASH) == 0
+
+
+async def test_redeciding_after_a_crash_releases_the_stranded_reservation() -> None:
+    harness = await _harness()
+    signal_id = harness.add_signal("signal-crash", limit=4_200, lower=5_500, probability=6_000)
+    decision = await _decide(harness, signal_id)
+    assert decision.intent is not None
+    # A process kill after the reservation commit leaves only the CREATED event behind.
+    PaperExecutionService(
+        session_factory=harness.factory,
+        broker=PaperBroker(
+            market_client=harness.client,
+            clock=harness.clock,
+            risk_is_approved=lambda: True,
+        ),
+        now=harness.clock.now,
+    )._persist_reservation(
+        decision.intent,
+        portfolio_id=decision.portfolio_id,
+        reservation_microdollars=decision.risk.approved_reservation_microdollars,
+    )
+    assert harness.balance(decision.portfolio_id, LedgerAccount.RESERVED_CASH) > 0
+
+    again = await harness.decisions().decide(
+        mandate=_mandate(max_daily_forecasts=1, max_forecasts=1),
+        signal_id=signal_id,
+    )
+
+    assert again is None
+    assert harness.latest_event_kind(decision.intent.id) == OrderEventKind.REJECTED.value
+    assert harness.balance(decision.portfolio_id, LedgerAccount.RESERVED_CASH) == 0
+    assert harness.balance(decision.portfolio_id, LedgerAccount.CASH) == 1_000_000_000
+
+
+async def test_closed_market_marks_keep_the_last_executable_value_for_drawdown() -> None:
+    harness = await _harness()
+    decision = await _decide(
+        harness, harness.add_signal("signal-open", limit=4_200, lower=5_500, probability=6_000)
+    )
+    await harness.executor().execute(decision)
+    valuation = CampaignValuationService(
+        session_factory=harness.factory,
+        market_client=harness.client,
+        clock=harness.clock.now,
+    )
+    assert await valuation.poll() == 1
+    # A closed market awaiting settlement serves this live empty book.
+    harness.recorded.orderbook = {"orderbook_fp": {"no_dollars": [], "yes_dollars": []}}
+    harness.clock.current += timedelta(minutes=15)
+    assert await valuation.poll() == 1
+
+    later = await _decide(
+        harness, harness.add_signal("signal-later", limit=4_200, lower=5_500, probability=6_000)
+    )
+
+    codes = {violation.code for violation in later.risk.violations}
+    assert "drawdown_halt" not in codes
+    with harness.factory() as session:
+        mark = latest_equity_mark(session, decision.portfolio_id)
+        assert mark is not None
+        assert mark.fallback_marked_positions == 1
+        assert mark.peak_equity_microdollars == 1_000_000_000
+        # The fill marks at the recorded $0.41 bid less exit fees: a spread loss, not a total
+        # loss of the ~$50 position.
+        assert 0 < mark.drawdown_bps < 100
+        runtime = TradingRuntimeRepository(session).get_or_create()
+        assert not runtime.risk_halted
+
+
+def test_equity_marks_carry_a_running_peak() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    observed = (1_000_000_000, 1_200_000_000, 1_100_000_000, 1_250_000_000, 1_000_000_000)
+    with factory.begin() as session:
+        rows = [
+            record_equity_mark(
+                session,
+                portfolio_id="portfolio-peak",
+                bankroll_microdollars=1_000_000_000,
+                equity_microdollars=equity,
+                fallback_marked_positions=0,
+                marked_at=RECORDED_AT + timedelta(minutes=index),
+            )
+            for index, equity in enumerate(observed)
+        ]
+        assert [row.peak_equity_microdollars for row in rows] == [
+            1_000_000_000,
+            1_200_000_000,
+            1_200_000_000,
+            1_250_000_000,
+            1_250_000_000,
+        ]
+        assert rows[-1].drawdown_bps == 2_000
+        assert [row.sequence for row in rows] == [1, 2, 3, 4, 5]
+    with factory() as session:
+        assert session.query(PortfolioEquityMarkRow).count() == 5
+        assert session.query(FillRow).count() == 0

@@ -17,7 +17,9 @@ from oracle.trading.fees import (
     UnsupportedFeePolicyError,
     accumulate_order_rounding,
     fee_policy_from_metadata,
+    incremental_taker_fees_microdollars,
     taker_fee_steps,
+    taker_trade_fee_microdollars,
     taker_trade_fee_per_unit_microdollars,
 )
 from tests.support.kalshi_fixtures import load_fixture
@@ -141,6 +143,13 @@ def test_fragmented_fractional_fills_never_produce_negative_fees(
     trade = sum(step.trade_fee_microdollars for step in steps)
     total = sum(step.net_fee_microdollars for step in steps)
     assert total == trade + steps[-1].accumulator_after_microdollars
+
+
+def test_per_contract_gate_fee_excludes_single_fill_cent_rounding() -> None:
+    # A lone one-contract fill at $0.455 pays $0.025 after cent alignment; sized orders
+    # converge to the $0.017359 model fee per contract.
+    assert incremental_taker_fees_microdollars(((4_550, 100),)) == (25_000,)
+    assert taker_trade_fee_microdollars(4_550, 100, Decimal(1)) == 17_359
 
 
 def test_per_unit_trade_fee_is_the_rounded_up_model_fee() -> None:

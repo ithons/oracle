@@ -189,6 +189,15 @@ def taker_order_cost_microdollars(
     return sum(_principal(price, quantity) for price, quantity in fills) + sum(fees)
 
 
+def taker_trade_fee_microdollars(
+    price_units: int,
+    quantity_units: int,
+    fee_multiplier: Decimal,
+) -> int:
+    """Model fee of one fill rounded up to $0.000001, before any balance rounding."""
+    return _trade_fee_microdollars(price_units, quantity_units, fee_multiplier)
+
+
 def taker_trade_fee_per_unit_microdollars(price_units: int, fee_multiplier: Decimal) -> int:
     """Model fee for one 0.01-contract unit, rounded up, without balance rounding.
 
