@@ -30,6 +30,9 @@ provider credit on usage finalizations. Version 25 adds append-only per-portfoli
 whose running peak is the drawdown high-water mark. Version 26 stores each forecast job's trade
 cutoff, the moment its event starts or its result is due, so dispatch and expiry stop at the event
 rather than at a post-event close.
+Version 27 adds append-only per-portfolio drawdown halts, moving any legacy
+runtime-wide drawdown latch onto the portfolio its alert names, and adds a dispatch
+generation, dispatch time and trade retry time to forecast jobs.
 Migrations run inside one explicit transaction with foreign-key checks compared before and after,
 so a failing migration leaves the schema unchanged.
 

@@ -134,6 +134,31 @@ def test_forecast_persistence_rechecks_pre_registered_artifact_bytes(
         )
 
 
+def test_per_portfolio_halt_migration_upgrades_a_version_26_database() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    with engine.begin() as connection:
+        # Rewind to the version 26 shape: no halt table and no dispatch columns.
+        connection.exec_driver_sql("DROP TABLE portfolio_risk_halts")
+        for column in ("dispatch_generation", "dispatched_at", "retry_after"):
+            connection.exec_driver_sql(f"ALTER TABLE forecast_jobs DROP COLUMN {column}")
+        connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version = 27")
+
+    create_schema(engine)
+
+    columns = {column["name"] for column in inspect(engine).get_columns("forecast_jobs")}
+    assert {"dispatch_generation", "dispatched_at", "retry_after"} <= columns
+    assert "portfolio_risk_halts" in inspect(engine).get_table_names()
+    with engine.connect() as connection:
+        triggers = set(
+            connection.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' "
+                "AND tbl_name = 'portfolio_risk_halts'"
+            ).scalars()
+        )
+    assert len(triggers) == 2
+
+
 def test_create_schema_records_version_and_is_idempotent() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
 
@@ -176,6 +201,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (24, "campaign_lifecycle"),
         (25, "portfolio_equity_high_water_marks"),
         (26, "forecast_job_trade_cutoff"),
+        (27, "per_portfolio_halts_and_dispatch_generations"),
     ]
     assert [row.version for row in first] == [migration.version for migration in MIGRATIONS]
 

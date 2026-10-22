@@ -984,6 +984,11 @@ class ForecastJobRow(Base):
     research_quality: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # Null on jobs scheduled before migration 26; those fall back to the contract close.
     trade_cutoff_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    # A restart can interrupt a dispatch before paid work starts; the job is then
+    # re-dispatched under the next generation's idempotency key.
+    dispatch_generation: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    dispatched_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    retry_after: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
 class AlphaSignalRow(Base):
@@ -1249,6 +1254,19 @@ class PortfolioEquityMarkRow(Base):
     peak_equity_microdollars: Mapped[int] = mapped_column(BigInteger)
     drawdown_bps: Mapped[int] = mapped_column(Integer)
     fallback_marked_positions: Mapped[int] = mapped_column(Integer)
+
+
+class PortfolioRiskHaltRow(Base):
+    """A durable drawdown halt for one strategy portfolio; siblings keep trading."""
+
+    __tablename__ = "portfolio_risk_halts"
+
+    portfolio_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    mandate_id: Mapped[str] = mapped_column(ForeignKey("campaign_mandates.id"), index=True)
+    strategy: Mapped[str] = mapped_column(String(64))
+    halted_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    risk_decision_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    detail: Mapped[str] = mapped_column(Text)
 
 
 class SettlementVersionRow(Base):

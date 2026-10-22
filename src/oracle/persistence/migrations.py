@@ -1881,6 +1881,7 @@ def core_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition
         *campaign_integrity_sqlite_trigger_definitions(),
         *campaign_lifecycle_sqlite_trigger_definitions(),
         *portfolio_equity_mark_sqlite_trigger_definitions(),
+        *portfolio_risk_halt_sqlite_trigger_definitions(),
     )
 
 
@@ -1888,6 +1889,60 @@ def portfolio_equity_mark_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDef
     return tuple(
         _sqlite_trigger_definition(_immutable_trigger_sql("portfolio_equity_marks", operation))
         for operation in ("UPDATE", "DELETE")
+    )
+
+
+def portfolio_risk_halt_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
+    return tuple(
+        _sqlite_trigger_definition(_immutable_trigger_sql("portfolio_risk_halts", operation))
+        for operation in ("UPDATE", "DELETE")
+    )
+
+
+_DISPATCH_GENERATION_COLUMNS = (
+    ("forecast_jobs", "dispatch_generation", "INTEGER NOT NULL DEFAULT 0"),
+    ("forecast_jobs", "dispatched_at", "DATETIME"),
+    ("forecast_jobs", "retry_after", "DATETIME"),
+)
+
+
+def _add_portfolio_halts(connection: Connection) -> None:
+    for table_name, column, ddl in _DISPATCH_GENERATION_COLUMNS:
+        columns = {item["name"] for item in inspect(connection).get_columns(table_name)}
+        if column not in columns:
+            connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN {column} {ddl}")
+    Base.metadata.tables["portfolio_risk_halts"].create(connection, checkfirst=True)
+    if connection.dialect.name == "sqlite":
+        for definition in portfolio_risk_halt_sqlite_trigger_definitions():
+            _install_validated_sqlite_trigger(connection, definition)
+    _localize_legacy_drawdown_halts(connection)
+
+
+def _localize_legacy_drawdown_halts(connection: Connection) -> None:
+    """Move the old global drawdown latch onto the portfolio that tripped it.
+
+    Before this migration a drawdown halt set the runtime-wide flag, which stopped
+    sibling strategies and every later mandate. Each latch wrote a drawdown_halt
+    alert naming its risk decision, which identifies the portfolio.
+    """
+    connection.exec_driver_sql(
+        "INSERT INTO portfolio_risk_halts "
+        "(portfolio_id, mandate_id, strategy, halted_at, risk_decision_id, detail) "
+        "SELECT 'portfolio_' || plans.mandate_id || '_' || plans.strategy, plans.mandate_id, "
+        "plans.strategy, MIN(alerts.created_at), MIN(decisions.id), "
+        "'drawdown halt carried over from the global runtime latch' "
+        "FROM trading_alerts AS alerts "
+        "JOIN risk_decisions AS decisions ON decisions.id = alerts.related_id "
+        "JOIN allocation_plans AS plans ON plans.id = decisions.allocation_plan_id "
+        "WHERE alerts.code = 'drawdown_halt' AND alerts.related_type = 'risk_decision' "
+        "AND 'portfolio_' || plans.mandate_id || '_' || plans.strategy NOT IN "
+        "(SELECT portfolio_id FROM portfolio_risk_halts) "
+        "GROUP BY plans.mandate_id, plans.strategy"
+    )
+    # An emergency stop sets both flags and stays global; only a bare latch is cleared.
+    connection.exec_driver_sql(
+        "UPDATE trading_runtime_state SET risk_halted = FALSE "
+        "WHERE risk_halted = TRUE AND emergency_stopped = FALSE"
     )
 
 
@@ -2450,6 +2505,7 @@ MIGRATIONS = (
     # 24 is reserved for a concurrent change.
     Migration(25, "portfolio_equity_high_water_marks", _add_portfolio_equity_marks),
     Migration(26, "forecast_job_trade_cutoff", _add_forecast_job_trade_cutoff),
+    Migration(27, "per_portfolio_halts_and_dispatch_generations", _add_portfolio_halts),
 )
 
 
