@@ -22,7 +22,7 @@ production_credentials_path = "~/.config/oracle/kalshi-production.key"
 
 [llm]
 provider = "vertex"
-model = "gemini-3.6-flash"
+model = "gemini-3.8-flash"
 thinking_level = "high"
 vertex_project_env = "GOOGLE_VERTEX_PROJECT"
 vertex_location = "global"
@@ -32,7 +32,7 @@ timeout_seconds = 120.0
 max_retries = 2
 retry_base_delay_seconds = 0.5
 max_input_bytes = 200000
-max_output_tokens = 8192
+max_output_tokens = 32768
 
 [forecasting]
 min_recommendation_edge = 0.02

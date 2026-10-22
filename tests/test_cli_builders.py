@@ -230,7 +230,7 @@ def test_init_db_is_explicit_and_idempotent(
 
     assert first.exit_code == 0
     assert second.exit_code == 0
-    assert "schema 22" in first.output
+    assert "schema 23" in first.output
     assert database_path.is_file()
 
 
@@ -445,13 +445,20 @@ def test_build_research_tools_uses_live_web_tools_when_enabled(
     assert scrape._provider_journal is provider_journal
 
 
-def test_build_llm_client_binds_provider_journal(
+def test_build_llm_client_binds_provider_journal_and_token_limits(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
 ) -> None:
     registry_path = tmp_path / "tools.toml"
     registry_path.write_text("tools = []\n", encoding="utf-8")
-    settings = _settings(tmp_path=tmp_path, registry_path=registry_path)
+    base_settings = _settings(tmp_path=tmp_path, registry_path=registry_path)
+    settings = base_settings.model_copy(
+        update={
+            "llm": base_settings.llm.model_copy(
+                update={"max_input_bytes": 12_345, "max_output_tokens": 16_384}
+            )
+        }
+    )
     runtime_inputs = capture_runtime_inputs(settings)
     bound_inputs = replace(
         runtime_inputs,
@@ -492,6 +499,8 @@ def test_build_llm_client_binds_provider_journal(
 
     assert built is client
     assert captured["provider_journal"] is provider_journal
+    assert captured["max_input_bytes"] == 12_345
+    assert captured["max_output_tokens"] == 16_384
 
 
 def test_default_paid_runtime_exposes_exact_blind_tool_set(
@@ -545,7 +554,7 @@ def test_paid_runtime_rejects_regional_location_before_credential_provider(
     assert "captured runtime does not use Vertex location 'global'" in blockers
     with pytest.raises(
         RuntimeConfigurationError,
-        match=r"gemini-3\.6-flash requires Vertex location 'global'",
+        match=r"gemini-3\.8-flash requires Vertex location 'global'",
     ):
         build_llm_client(settings, runtime_inputs=regional_inputs)
     assert provider_calls == 0

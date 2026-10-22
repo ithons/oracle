@@ -7,7 +7,13 @@ from typing import Literal, cast
 
 from pydantic import Field, field_validator, model_validator
 
-from oracle.config import GEMINI_MODEL
+from oracle.config import (
+    GEMINI_THINKING_LEVEL,
+    HISTORICAL_GEMINI_MODELS,
+    VERTEX_LOCATION,
+    GeminiThinkingLevel,
+    VertexLocation,
+)
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue, OracleModel
 
@@ -122,8 +128,8 @@ class ProviderAuthorization(OracleModel):
 
 
 class RedactedProviderStartMetadata(OracleModel):
-    region: Literal["global"] | None = None
-    thinking_level: Literal["high"] | None = None
+    region: VertexLocation | None = None
+    thinking_level: GeminiThinkingLevel | None = None
     tool_id: Literal["web_search", "web_fetch"] | None = None
 
 
@@ -230,16 +236,18 @@ class ProviderAttemptStart(OracleModel):
         if self.provider is ProviderName.VERTEX:
             if self.provider_operation is not ProviderOperation.GENERATE_CONTENT:
                 raise ValueError("Vertex starts must identify generate_content")
-            if self.model != GEMINI_MODEL:
-                raise ValueError(f"Vertex starts must use {GEMINI_MODEL}")
+            # Structural check only: historical rows stay readable, while new
+            # reservations are pinned to GEMINI_MODEL by the paid-work gate.
+            if self.model not in HISTORICAL_GEMINI_MODELS:
+                raise ValueError("Vertex starts must use an authorized Gemini model")
             if (
                 self.authorization.firecrawl_credit_estimate is not None
                 or self.authorization.firecrawl_credit_limit is not None
             ):
                 raise ValueError("Vertex starts cannot authorize Firecrawl credits")
             if self.metadata != RedactedProviderStartMetadata(
-                region="global",
-                thinking_level="high",
+                region=VERTEX_LOCATION,
+                thinking_level=GEMINI_THINKING_LEVEL,
             ):
                 raise ValueError("Vertex starts require the configured global high-thinking route")
             return self
@@ -574,7 +582,7 @@ def _validate_vertex_usage(
         metadata.finish_reason is not ProviderFinishReason.STOP
         or metadata.provider_response_id_hash is None
         or metadata.provider_model_version != start.model
-        or start.model != GEMINI_MODEL
+        or start.model not in HISTORICAL_GEMINI_MODELS
     ):
         raise ValueError(
             "successful Vertex receipts require a STOP finish reason, the authorized "

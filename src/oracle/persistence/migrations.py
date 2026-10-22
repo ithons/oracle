@@ -1624,6 +1624,12 @@ def _add_append_only_provider_attempt_journal(connection: Connection) -> None:
 
 
 def _require_exact_sqlite_table(connection: Connection, table: Table) -> None:
+    issue = _sqlite_table_shape_issue(connection, table)
+    if issue is not None:
+        raise SchemaMigrationError(issue)
+
+
+def _sqlite_table_shape_issue(connection: Connection, table: Table) -> str | None:
     existing_table_sql = connection.exec_driver_sql(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
         (table.name,),
@@ -1632,25 +1638,30 @@ def _require_exact_sqlite_table(connection: Connection, table: Table) -> None:
     if not isinstance(existing_table_sql, str) or normalize_sqlite_ddl(
         existing_table_sql
     ) != normalize_sqlite_ddl(expected_table_sql):
-        raise SchemaMigrationError(f"SQLite table {table.name!r} has an unexpected definition")
+        return f"SQLite table {table.name!r} has an unexpected definition"
 
-    existing_indexes = {
-        str(name): str(sql)
-        for name, sql in connection.exec_driver_sql(
-            "SELECT name, sql FROM sqlite_master "
-            "WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
-            (table.name,),
-        )
-    }
+    existing_indexes = _named_sqlite_indexes(connection, table.name)
     expected_indexes = {
         str(index.name): str(CreateIndex(index).compile(dialect=connection.dialect))
         for index in table.indexes
     }
     if set(existing_indexes) != set(expected_indexes):
-        raise SchemaMigrationError(f"SQLite table {table.name!r} has an unexpected index set")
+        return f"SQLite table {table.name!r} has an unexpected index set"
     for name, expected_sql in expected_indexes.items():
         if normalize_sqlite_ddl(existing_indexes[name]) != normalize_sqlite_ddl(expected_sql):
-            raise SchemaMigrationError(f"SQLite index {name!r} has an unexpected definition")
+            return f"SQLite index {name!r} has an unexpected definition"
+    return None
+
+
+def _named_sqlite_indexes(connection: Connection, table_name: str) -> dict[str, str]:
+    return {
+        str(name): str(sql)
+        for name, sql in connection.exec_driver_sql(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL",
+            (table_name,),
+        )
+    }
 
 
 def _require_migration_columns(
@@ -2280,6 +2291,63 @@ def normalize_sqlite_ddl(sql: str) -> str:
     return "".join(normalized)
 
 
+_PROVIDER_ATTEMPT_CHILD_TABLES = ("provider_attempt_receipts", *_PROVIDER_ATTEMPT_TRACE_TABLES)
+
+
+def _relax_provider_attempt_constants(connection: Connection) -> None:
+    """Rebuild provider_attempts so its CHECK admits every authorized Gemini model."""
+
+    if connection.dialect.name != "sqlite":
+        return
+    table = Base.metadata.tables["provider_attempts"]
+    if _sqlite_table_shape_issue(connection, table) is None:
+        return
+    if connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() != 0:
+        raise SchemaMigrationError(
+            "provider_attempts rebuild must run through create_schema with foreign keys off"
+        )
+    _require_migration_columns(
+        connection,
+        table_name=table.name,
+        required_columns={column.name for column in table.columns},
+    )
+    triggers = tuple(
+        (str(name), str(sql))
+        for name, sql in connection.exec_driver_sql(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type = 'trigger' AND tbl_name = 'provider_attempts' ORDER BY name"
+        )
+    )
+    for name, _ in triggers:
+        connection.exec_driver_sql(f'DROP TRIGGER "{name}"')
+    for name in _named_sqlite_indexes(connection, table.name):
+        connection.exec_driver_sql(f'DROP INDEX "{name}"')
+    legacy_name = "_provider_attempts_before_v22"
+    # Legacy rename keeps child foreign keys pointing at "provider_attempts", and
+    # creating the replacement from metadata keeps its DDL identical to a fresh build.
+    connection.exec_driver_sql("PRAGMA legacy_alter_table=ON")
+    try:
+        connection.exec_driver_sql(f"ALTER TABLE provider_attempts RENAME TO {legacy_name}")
+    finally:
+        connection.exec_driver_sql("PRAGMA legacy_alter_table=OFF")
+    table.create(connection)
+    columns = ", ".join(column.name for column in table.columns)
+    connection.exec_driver_sql(
+        f"INSERT INTO provider_attempts ({columns}) SELECT {columns} FROM {legacy_name}"
+    )
+    connection.exec_driver_sql(f"DROP TABLE {legacy_name}")
+    for _, sql in triggers:
+        connection.exec_driver_sql(sql)
+    _require_exact_sqlite_table(connection, table)
+    _require_provider_attempt_children_resolve(connection)
+
+
+def _require_provider_attempt_children_resolve(connection: Connection) -> None:
+    for child in ("provider_attempts", *_PROVIDER_ATTEMPT_CHILD_TABLES):
+        if connection.exec_driver_sql(f"PRAGMA foreign_key_check({child})").first():
+            raise SchemaMigrationError(f"provider_attempts rebuild orphaned rows in {child}")
+
+
 MIGRATIONS = (
     Migration(1, "initial_runtime_schema", _create_initial_schema),
     Migration(2, "market_reveal_purpose", _add_market_reveal_purpose),
@@ -2323,6 +2391,11 @@ MIGRATIONS = (
     Migration(20, "immutable_trading_promotion_evidence", _add_trading_promotion_evidence),
     Migration(21, "immutable_provider_rate_cards", _add_immutable_provider_rate_cards),
     Migration(22, "live_kalshi_contract_layer", _add_live_kalshi_contract_layer),
+    Migration(
+        23,
+        "authorized_gemini_model_allowlist",
+        _relax_provider_attempt_constants,
+    ),
 )
 
 
@@ -2361,6 +2434,13 @@ def migrate_schema(connection: Connection) -> None:
                 applied_at=utc_now(),
             )
         )
+
+
+def has_pending_migrations(connection: Connection) -> bool:
+    if _SCHEMA_MIGRATIONS.name not in inspect(connection).get_table_names():
+        return True
+    applied = set(connection.execute(select(_SCHEMA_MIGRATIONS.c.version)).scalars())
+    return any(migration.version not in applied for migration in MIGRATIONS)
 
 
 def current_schema_version(connection: Connection) -> int:

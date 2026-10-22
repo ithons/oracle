@@ -20,7 +20,7 @@ from oracle.config import (
 def test_llm_settings_fix_supported_model_and_thinking_level() -> None:
     settings = LLMSettings()
 
-    assert settings.model == "gemini-3.6-flash"
+    assert settings.model == "gemini-3.8-flash"
     assert settings.thinking_level == "high"
     assert settings.vertex_location == "global"
 

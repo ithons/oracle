@@ -104,7 +104,7 @@ async def test_preflight_rejects_regional_vertex_environment_before_adc_capture(
 
     assert not result.ready
     assert result.blockers == (
-        "forecast configuration: gemini-3.6-flash requires Vertex location 'global'",
+        "forecast configuration: gemini-3.8-flash requires Vertex location 'global'",
     )
     assert capture_calls == 0
 

@@ -74,7 +74,7 @@ describe("ControlRoomPage", () => {
     expect(screen.getByText("Resolves Yes only if the official condition is met.")).toBeVisible();
     expect(screen.getByText("Official publication")).toBeVisible();
     expect(screen.getByText("The source may revise preliminary values.")).toBeVisible();
-    expect(screen.getByText("Gemini 3.6 Flash")).toBeVisible();
+    expect(screen.getByText("Gemini 3.8 Flash")).toBeVisible();
     expect(screen.getByText("High thinking")).toBeVisible();
     const envelope = screen.getByRole("heading", { name: "Execution envelope" }).parentElement;
     expect(envelope).not.toBeNull();
@@ -375,7 +375,7 @@ function preflightResponse(
     config_fingerprint: "a".repeat(64),
     authorization_fingerprint: "b".repeat(64),
     provider: "vertex",
-    model: "gemini-3.6-flash",
+    model: "gemini-3.8-flash",
     thinking_level: "high",
     agent_count: 2,
     agent_roster_fingerprint: "d".repeat(64),

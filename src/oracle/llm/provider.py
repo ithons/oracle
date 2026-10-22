@@ -24,6 +24,13 @@ class StructuredLLMClient(Protocol):
 
 
 class LLMCallRecord(OracleModel):
+    """Execution trace of one call.
+
+    token_output counts response candidates only. Billed output also includes
+    thinking tokens, so cost must come from provider_attempt_receipts
+    (gemini_thought_tokens + gemini_output_tokens), never from this record.
+    """
+
     sequence: int = Field(ge=1)
     provider_attempt_id: str | None = Field(
         default=None,

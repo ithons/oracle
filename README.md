@@ -18,8 +18,13 @@ uv sync --all-groups
 uv run oracle init-db
 ```
 
-Live work uses Vertex AI with Gemini 3.6 Flash at `high`, the maximum supported thinking level
-for this configuration. It uses Firecrawl for web research.
+Live work uses Vertex AI with Gemini 3.8 Flash (`gemini-3.8-flash`, global endpoint) at `high`
+thinking. It uses Firecrawl for web research. Gemini 3.6 Flash retires on Vertex on 2026-11-19;
+provider journal rows recorded under it stay readable, but new paid work must use 3.8.
+
+Before the first paid pilot on 3.8, run one journaled smoke forecast call once ADC is configured
+and confirm the receipt's served `modelVersion` is exactly `gemini-3.8-flash` and its
+`usageMetadata` reconciles. The client rejects any other served model as an invalid response.
 
 ```bash
 gcloud auth application-default login
@@ -98,7 +103,7 @@ Every paid dispatch first reserves an immutable provider-attempt start. A termin
 the request range, Gemini token evidence or Firecrawl credit evidence, served model metadata, and
 sanitized failure status. Startup closes abandoned reservations as crashed with an explicitly open
 usage range. Successful Gemini responses are accepted only when Vertex reports the authorized
-`gemini-3.6-flash` model. The provider workbench shows requested and served models separately.
+`gemini-3.8-flash` model. The provider workbench shows requested and served models separately.
 Reusing an idempotency key returns the prior reservation and cannot dispatch twice.
 
 Deterministic replay validates temporal provenance and rejects resolution leakage, but it does not

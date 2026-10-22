@@ -267,7 +267,7 @@ def test_custody_audit_includes_trading_tables_and_ledger_conservation(tmp_path:
     )
 
     assert audit.ok
-    assert audit.schema_version == 22
+    assert audit.schema_version == 23
     assert "ledger.conservation" in audit.integrity_checks
     assert {count.table for count in audit.table_counts} >= {
         "campaign_mandates",
@@ -334,7 +334,7 @@ def test_schema_seventeen_upgrades_a_version_sixteen_store_idempotently() -> Non
                 "SELECT name FROM sqlite_master WHERE type = 'trigger'"
             )
         }
-    assert version == 22
+    assert version == 23
     assert set(trading_tables) <= tables
     assert {definition.name for definition in trading_integrity_sqlite_trigger_definitions()} <= (
         triggers

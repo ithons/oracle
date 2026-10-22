@@ -290,7 +290,7 @@ def test_schema_twenty_two_admits_scalar_settlements_on_an_upgraded_store() -> N
         connection.exec_driver_sql(_SCALAR_INSERT)
         rows = connection.execute(text("SELECT id, result FROM settlement_versions")).all()
         version = connection.execute(text("SELECT MAX(version) FROM schema_migrations"))
-        assert version.scalar_one() == 22
+        assert version.scalar_one() == 23
     assert sorted(rows) == [("settlement-new", "scalar"), ("settlement-old", "yes")]
     columns = {column["name"] for column in inspect(engine).get_columns("universe_scans")}
     assert "funnel" in columns
@@ -328,4 +328,4 @@ def _downgrade_to_schema_twenty_one(connection: Any) -> None:
             "SELECT RAISE(ABORT, 'settlement_versions is append-only'); END"
         )
     connection.exec_driver_sql("ALTER TABLE universe_scans DROP COLUMN funnel")
-    connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version = 22")
+    connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version >= 22")

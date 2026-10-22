@@ -108,5 +108,5 @@ def test_maximum_forecast_envelope_is_finite_and_conservative(tmp_path: Path) ->
     assert envelope.provider_attempts == 78
     assert envelope.firecrawl_credits == 14
     assert envelope.input_tokens == 5_200_000
-    assert envelope.output_tokens == 212_992
-    assert envelope.cost_microdollars == 9_397_440
+    assert envelope.output_tokens == 851_968
+    assert envelope.cost_microdollars == 14_189_760

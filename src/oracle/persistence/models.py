@@ -19,7 +19,10 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
+from oracle.config import HISTORICAL_GEMINI_MODELS
 from oracle.persistence.datetime_type import UTCDateTime
+
+_HISTORICAL_GEMINI_MODEL_SQL = ", ".join(f"'{model}'" for model in HISTORICAL_GEMINI_MODELS)
 
 
 class Base(DeclarativeBase):
@@ -462,19 +465,18 @@ class ProviderAttemptRow(Base):
             "authorized_at <= started_at AND started_at <= recorded_at",
             name="ck_provider_attempt_timestamp_order",
         ),
+        # Changing HISTORICAL_GEMINI_MODELS requires a provider_attempts rebuild
+        # migration; exact credit envelopes are enforced by the start validator.
         CheckConstraint(
             "(provider = 'vertex' AND provider_operation = 'generate_content' "
-            "AND model = 'gemini-3.6-flash' "
+            f"AND model IN ({_HISTORICAL_GEMINI_MODEL_SQL}) "
             "AND authorized_firecrawl_credit_estimate IS NULL "
             "AND authorized_firecrawl_credit_limit IS NULL) OR "
             "(provider = 'firecrawl' AND model IS NULL "
-            "AND authorized_request_limit = 1 AND ("
-            "(provider_operation = 'search' "
-            "AND authorized_firecrawl_credit_estimate = 2 "
-            "AND authorized_firecrawl_credit_limit = 2) OR "
-            "(provider_operation = 'scrape' "
-            "AND authorized_firecrawl_credit_estimate = 1 "
-            "AND authorized_firecrawl_credit_limit = 1)))",
+            "AND authorized_request_limit = 1 "
+            "AND provider_operation IN ('search', 'scrape') "
+            "AND authorized_firecrawl_credit_estimate >= 1 "
+            "AND authorized_firecrawl_credit_limit >= authorized_firecrawl_credit_estimate)",
             name="ck_provider_attempt_provider_shape",
         ),
         UniqueConstraint(

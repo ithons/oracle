@@ -825,7 +825,7 @@ function forecastPreflight(
     config_fingerprint: "a".repeat(64),
     authorization_fingerprint: "b".repeat(64),
     provider: "vertex",
-    model: "gemini-3.6-flash",
+    model: "gemini-3.8-flash",
     thinking_level: "high",
     agent_count: 2,
     agent_roster_fingerprint: "d".repeat(64),

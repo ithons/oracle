@@ -60,13 +60,17 @@ from oracle.persistence.models import (
     ArtifactRow,
     ConfigSnapshotRow,
     ForecastRunRow,
+    LedgerPostingRow,
+    LedgerTransactionRow,
     LLMCallRow,
     OperationEventRow,
     OperationRow,
     OperationStatus,
+    OrderEventRow,
     ProviderAttemptReceiptRow,
     ProviderAttemptRow,
     ToolCallRow,
+    TradingEventRow,
 )
 from oracle.persistence.provider_receipts import (
     ProviderPaidWorkAuthorizationError,
@@ -78,6 +82,7 @@ from oracle.persistence.provider_receipts import (
 )
 from oracle.persistence.repositories import OperationRepository, OperationStateError
 from oracle.persistence.session import create_schema
+from oracle.trading.schemas import LedgerTransaction, OrderEvent
 
 _BACKUP_SCHEMA = "oracle.custody.backup.v1"
 _BACKUP_DATABASE_NAME = "database.sqlite3"
@@ -392,6 +397,43 @@ def provider_journal_integrity_adapter() -> SnapshotIntegrityAdapter:
         check_id=_PROVIDER_JOURNAL_CHECK_ID,
         validate=_provider_journal_findings,
         required_triggers=_PROVIDER_TRIGGER_REQUIREMENTS,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CustodyHealth:
+    """Cheap readiness signal; the full audit_store remains the authority."""
+
+    quick_check_ok: bool
+    untraced_terminal_attempt_ids: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return self.quick_check_ok and not self.untraced_terminal_attempt_ids
+
+
+def custody_health(engine: Engine) -> CustodyHealth:
+    """Check page structure and finished runs for billed attempts with no trace."""
+
+    if engine.dialect.name != "sqlite":
+        raise CustodyError("custody health supports SQLite stores only")
+    with _sqlite_read_snapshot(engine) as connection:
+        quick_check = connection.exec_driver_sql("PRAGMA quick_check").scalars().all()
+        untraced = connection.exec_driver_sql(
+            "SELECT receipts.attempt_id FROM provider_attempt_receipts AS receipts "
+            "JOIN provider_attempts AS attempts ON attempts.attempt_id = receipts.attempt_id "
+            "JOIN forecast_runs AS runs ON runs.id = attempts.run_id "
+            "WHERE receipts.terminal_status IN ('succeeded', 'error') "
+            "AND runs.status IN ('completed', 'failed', 'invalidated') "
+            "AND NOT EXISTS (SELECT 1 FROM llm_calls "
+            "WHERE llm_calls.provider_attempt_id = receipts.attempt_id) "
+            "AND NOT EXISTS (SELECT 1 FROM tool_calls "
+            "WHERE tool_calls.provider_attempt_id = receipts.attempt_id) "
+            "ORDER BY receipts.attempt_id"
+        ).scalars().all()
+    return CustodyHealth(
+        quick_check_ok=list(quick_check) == ["ok"],
+        untraced_terminal_attempt_ids=tuple(str(attempt_id) for attempt_id in untraced),
     )
 
 
@@ -798,6 +840,7 @@ def _audit_connection(
     findings.extend(schema_findings)
     findings.extend(_stored_hash_findings(connection))
     findings.extend(_trading_ledger_findings(connection))
+    findings.extend(_trading_hash_findings(connection))
     findings.extend(_adapter_findings(connection, integrity_adapters))
 
     records = _artifact_inventory(connection)
@@ -1466,6 +1509,109 @@ def _trading_ledger_findings(connection: Connection) -> list[AuditFinding]:
             )
         prior_by_portfolio[str(portfolio_id)] = (int(sequence), str(digest))
     return findings
+
+
+def _trading_hash_findings(connection: Connection) -> list[AuditFinding]:
+    tables = set(inspect(connection).get_table_names())
+    findings: list[AuditFinding] = []
+    if {"ledger_transactions", "ledger_postings"} <= tables:
+        findings.extend(_ledger_hash_findings(connection))
+    if "order_events" in tables:
+        findings.extend(_order_event_hash_findings(connection))
+    if "trading_events" in tables:
+        findings.extend(_trading_event_chain_findings(connection))
+    return findings
+
+
+def _ledger_hash_findings(connection: Connection) -> list[AuditFinding]:
+    postings: dict[str, list[dict[str, object]]] = {}
+    for row in connection.execute(
+        select(LedgerPostingRow.__table__).order_by(
+            LedgerPostingRow.transaction_id, LedgerPostingRow.posting_index
+        )
+    ).mappings():
+        postings.setdefault(str(row["transaction_id"]), []).append(
+            {
+                key: row[key]
+                for key in ("account", "amount_microdollars", "reference_type", "reference_id")
+            }
+        )
+    findings: list[AuditFinding] = []
+    for row in connection.execute(select(LedgerTransactionRow.__table__)).mappings():
+        try:
+            LedgerTransaction.model_validate(
+                {
+                    **dict(row),
+                    "postings": postings.get(str(row["id"]), []),
+                }
+            )
+        except ValueError:
+            findings.append(
+                AuditFinding(
+                    code="ledger_transaction_hash_mismatch",
+                    severity=FindingSeverity.ERROR,
+                    subject=f"ledger_transaction/{row['id']}",
+                    detail="ledger transaction content does not match its stored hash",
+                )
+            )
+    return findings
+
+
+def _order_event_hash_findings(connection: Connection) -> list[AuditFinding]:
+    findings: list[AuditFinding] = []
+    prior: dict[str, tuple[int, str]] = {}
+    for row in connection.execute(
+        select(OrderEventRow.__table__).order_by(
+            OrderEventRow.order_intent_id, OrderEventRow.sequence
+        )
+    ).mappings():
+        intent_id = str(row["order_intent_id"])
+        subject = f"order_event/{intent_id}/{row['sequence']}"
+        try:
+            OrderEvent.model_validate(dict(row))
+        except ValueError:
+            findings.append(_trading_finding("order_event_hash_mismatch", subject))
+        previous = prior.get(intent_id)
+        expected = (1, None) if previous is None else (previous[0] + 1, previous[1])
+        if (row["sequence"], row["previous_hash"]) != expected:
+            findings.append(_trading_finding("order_event_chain_invalid", subject))
+        prior[intent_id] = (int(row["sequence"]), str(row["event_hash"]))
+    return findings
+
+
+def _trading_event_chain_findings(connection: Connection) -> list[AuditFinding]:
+    findings: list[AuditFinding] = []
+    previous_hash: str | None = None
+    for row in connection.execute(
+        select(TradingEventRow.__table__).order_by(TradingEventRow.sequence)
+    ).mappings():
+        subject = f"trading_event/{row['sequence']}"
+        expected_hash = sha256_json(
+            {
+                "topic": row["topic"],
+                "resource_type": row["resource_type"],
+                "resource_id": row["resource_id"],
+                "resource_version": row["resource_version"],
+                "payload": cast(JsonValue, row["payload"]),
+                "created_at": utc_iso(row["created_at"]),
+                "previous_hash": row["previous_hash"],
+            }
+        )
+        if row["event_hash"] != expected_hash:
+            findings.append(_trading_finding("trading_event_hash_mismatch", subject))
+        if row["previous_hash"] != previous_hash:
+            findings.append(_trading_finding("trading_event_chain_invalid", subject))
+        previous_hash = str(row["event_hash"])
+    return findings
+
+
+def _trading_finding(code: str, subject: str) -> AuditFinding:
+    return AuditFinding(
+        code=code,
+        severity=FindingSeverity.ERROR,
+        subject=subject,
+        detail="trading evidence does not match its hash chain",
+    )
 
 
 def _stored_hash_findings(connection: Connection) -> list[AuditFinding]:
@@ -2599,6 +2745,8 @@ def _online_sqlite_backup(source: Path, destination: Path) -> None:
         ):
             source_connection.execute("PRAGMA query_only=ON")
             source_connection.backup(destination_connection)
+            # The bundle must be one self-contained file even when the live store uses WAL.
+            destination_connection.execute("PRAGMA journal_mode=DELETE")
             destination_connection.execute("PRAGMA foreign_keys=ON")
             destination_connection.commit()
     except sqlite3.Error as exc:

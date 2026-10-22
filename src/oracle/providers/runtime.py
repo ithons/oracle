@@ -7,7 +7,7 @@ from typing import Protocol
 
 from sqlalchemy.orm import Session, sessionmaker
 
-from oracle.config import GEMINI_MODEL
+from oracle.config import GEMINI_MODEL, GEMINI_THINKING_LEVEL, VERTEX_LOCATION
 from oracle.core.time import utc_now
 from oracle.observability.provider_receipts import (
     ProviderAttemptDescriptor,
@@ -98,8 +98,8 @@ class ProviderExecutionContext:
                 request_limit=self._vertex_request_limit,
             ),
             metadata=RedactedProviderStartMetadata(
-                region="global",
-                thinking_level="high",
+                region=VERTEX_LOCATION,
+                thinking_level=GEMINI_THINKING_LEVEL,
             ),
         )
         return self._reserve(descriptor)

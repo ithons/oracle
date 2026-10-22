@@ -5,7 +5,13 @@ from typing import Any, Literal, Protocol, cast
 
 from pydantic import Field, model_validator
 
-from oracle.config import GEMINI_MODEL, GEMINI_THINKING_LEVEL, Settings
+from oracle.config import (
+    GEMINI_MODEL,
+    GEMINI_THINKING_LEVEL,
+    GeminiModel,
+    GeminiThinkingLevel,
+    Settings,
+)
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue, OracleModel
 from oracle.forecasting.schemas import AgentSpec
@@ -66,8 +72,8 @@ class ForecastPreflight(OracleModel):
         pattern=r"^[0-9a-f]{64}$",
     )
     provider: str
-    model: Literal["gemini-3.6-flash"] = GEMINI_MODEL
-    thinking_level: Literal["high"] = GEMINI_THINKING_LEVEL
+    model: GeminiModel = GEMINI_MODEL
+    thinking_level: GeminiThinkingLevel = GEMINI_THINKING_LEVEL
     agent_count: int = Field(ge=0)
     agent_roster_fingerprint: str | None = Field(
         default=None,

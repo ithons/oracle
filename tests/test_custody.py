@@ -46,6 +46,7 @@ from oracle.persistence.custody import (
     TriggerRequirement,
     audit_store,
     create_backup_bundle,
+    custody_health,
     provider_journal_integrity_adapter,
     restore_backup_bundle,
     validate_backup_bundle,
@@ -587,6 +588,32 @@ def test_provider_journal_audit_rejects_run_that_was_never_running(
         finding.code == "provider_start_authorization_error" and "never running" in finding.detail
         for finding in audit.findings
     )
+
+
+def test_custody_health_flags_untraced_attempts_only_after_the_run_ends(
+    tmp_path: Path,
+) -> None:
+    _, engine, _ = _new_store(tmp_path)
+    start, receipt = _provider_record()
+    _authorize_provider_record(engine, start)
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        repository = ProviderAttemptReceiptRepository(session)
+        repository.reserve_start(start)
+        repository.append_terminal(receipt)
+
+    assert custody_health(engine).ok
+
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE forecast_runs SET status = 'failed' WHERE id = ?",
+            (start.run_id,),
+        )
+
+    health = custody_health(engine)
+    assert health.quick_check_ok
+    assert health.untraced_terminal_attempt_ids == (start.identity.attempt_id,)
+    assert not health.ok
 
 
 def test_provider_journal_audit_rejects_orphaned_and_reused_attempts(
