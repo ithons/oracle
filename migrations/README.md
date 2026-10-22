@@ -19,11 +19,17 @@ retry, token, and terminal-status evidence.
 Version 10 databases containing legacy tool-call rows must be reinitialized because their payload
 hashes were not guaranteed durable. Startup rejects an unversioned non-empty database rather than
 guessing that its schema matches.
-Version 25 adds append-only per-portfolio equity marks, whose running peak is the drawdown
-high-water mark. Version 24 is reserved for concurrent work: history validation requires every
-version defined in the registry up to the newest applied one, so a reserved number that is not
-yet defined is not a gap, but a database migrated to 25 must receive 24 before it can start on a
-build that defines 24.
+Versions 17 through 21 add the paper-trading foundations: contract versions, the campaign
+universe, orders, fills, the double-entry ledger, positions, valuations, settlements, durable
+trading browser events, promotion evidence, and immutable provider rate cards.
+Version 22 records the universe scan funnel and accepts scalar settlements. Version 23 rebuilds the
+provider-attempt journal so its model CHECK allows the historical `gemini-3.6-flash` and the
+current `gemini-3.8-flash`. Version 24 adds campaign lifecycle state: job attempts and errors,
+research quality on jobs and positions, append-only mandate endings, supervisor state, and stored
+provider credit on usage finalizations. Version 25 adds append-only per-portfolio equity marks,
+whose running peak is the drawdown high-water mark.
+Migrations run inside one explicit transaction with foreign-key checks compared before and after,
+so a failing migration leaves the schema unchanged.
 
 Add every schema change as a new numbered `Migration`. Never edit, rename, or reorder an applied
 migration. Verify both a fresh database and an upgrade from the immediately previous version.

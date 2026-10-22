@@ -27,6 +27,12 @@ the blind aggregate is locked.
 - `services` owns forecast, outcome, replay, experiment, readiness, and execution boundaries.
 - `api` exposes a loopback-only operation and inspection surface with Host, origin, CSRF, and
   content-security enforcement.
+- `trading` holds the exact paper-trading primitives: contract versions, universe eligibility,
+  Kalshi fee policy and rounding, ladder allocation, risk limits, the paper broker, double-entry
+  accounting, valuation, and the Kalshi demo broker (not used by paper campaigns).
+- `services/campaign_*` run approved mandates: the supervisor scans, dispatches budgeted forecast
+  jobs, materializes signals, decides, fills on paper, values, settles, finalizes provider usage,
+  and reports PnL.
 - `web` is the primary operating interface for forecasts, operations, outcomes, replay,
   experiments, evaluation, provider accounting, custody, and system readiness.
 
@@ -38,6 +44,26 @@ remain supported and are labeled as such in System. Runtime inputs prefer worksp
 when present, then packaged defaults, while explicit configuration files take precedence over
 both. Packaged assets and owner-maintained workspace state are carried as separate frozen path
 types so changing the process directory cannot redirect a running workbench.
+
+## Paper Campaign Boundary
+
+A campaign mandate is created only through `oracle campaign start` with an approval token that
+binds its size, bankroll, research-quality floor, universe rules, provider envelope, rate cards,
+and a configuration pin (code, config, prompts, roster, project, principal; volatile credential
+artifacts excluded). The supervisor ticks on a fixed cadence. Each step, job, signal, position,
+and contract is isolated: a failure raises an alert and counts an attempt instead of wedging the
+queue. Scanning, dispatch, and trading require an active, unhalted mandate; reconciliation,
+valuation, settlement, usage finalization, and outcome sync run every tick regardless, so open
+positions settle after a campaign ends.
+
+The universe scan pages a light event index from the live API, expands only events that pass the
+rules within a budget, and enriches each market with its event and series metadata. Contract hashes
+are built from that enriched payload at scan and again at paper dispatch, so a changed contract is
+rejected. Paper fills walk the live order book with exact series fee policy and are capped by the
+decision-time reservation. Positions are marked to executable bids, peak equity is an append-only
+high-water mark, and settlement books only `finalized` results from `settlement_value_dollars`.
+Provider cost is priced from the mandate's persisted rate cards, reported gross and net of credit,
+and split evenly across strategies.
 
 ## Durable Operation Boundary
 

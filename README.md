@@ -5,13 +5,16 @@ the market. Six Gemini forecasters answer a price-blind question, critique and r
 beliefs, and lock a blind aggregate before Oracle reveals a fresh executable quote. The final
 recommendation then applies fee, freshness, quantity, uncertainty, and edge gates.
 
-Oracle does not place orders or observe fills. Policy results are counterfactual one-contract
-quote returns, not portfolio ROI. No persisted result currently establishes that Oracle beats
-the market.
+Oracle also runs approved paper campaigns: a persistent supervisor scans live Kalshi markets,
+dispatches forecasts within a daily budget, sizes simulated orders against the live order book,
+marks positions to executable bids, and settles them from finalized exchange results. Two
+isolated portfolios compare the blind aggregate with the price-aware aggregate. Oracle places no
+demo or production orders in a paper campaign. No persisted result currently establishes that
+Oracle beats the market.
 
 ## Setup
 
-Provision the repository environment and initialize schema 16 explicitly:
+Provision the repository environment (Python 3.12) and initialize the schema explicitly:
 
 ```bash
 uv sync --all-groups
@@ -34,16 +37,34 @@ export FIRECRAWL_API_KEY=your-firecrawl-api-key
 uv run oracle doctor
 ```
 
-`doctor` checks configuration without retrieving an ADC token or spending Firecrawl credits.
+`doctor` fails when the ADC file is missing, checks custody health and any active mandate's
+configuration pin, and never retrieves a token or spends Firecrawl credits.
 Keep all credentials outside the repository.
+
+## Paper Campaigns
+
+```bash
+uv run oracle campaign scan --dry-run          # live universe funnel; no database, no providers
+uv run oracle campaign report                  # mandate, expected cost, hard ceiling, approval token
+uv run oracle campaign start --approve <token> # same flags as the report
+uv run oracle supervisor                       # persistent supervisor and browser cockpit
+uv run oracle campaign report-pnl              # per-strategy PnL with fees and gross/net provider cost
+uv run oracle campaign end                     # stop new work; open positions keep settling
+```
+
+`report` defaults to 10 forecasts per day for 14 days with $1,000 per strategy. Flags set the
+size, bankroll, research-quality floor (`--min-research-quality pass|degraded`), close window, and
+category or series filters; the approval token binds every flag and the configuration pin. The
+pin covers code, configuration, prompts, roster, project, and principal, so any code or config
+change during a campaign blocks dispatch until the campaign is ended and a new one is approved.
+Signals trade only when the run's research quality meets the mandate floor. Settlement and
+valuation keep running after a campaign ends, halts, or expires until every position settles.
+The universe scan is checked by an opt-in live contract test:
+`ORACLE_LIVE_KALSHI=1 uv run pytest tests/test_kalshi_live_contract.py`.
 
 ## Browser Workbench
 
-Start the primary interface:
-
-```bash
-uv run oracle gui
-```
+`oracle supervisor` (alias `oracle gui`) starts the primary interface:
 
 The launcher validates and serves the precompiled React client, binds a single durable worker to
 `127.0.0.1`, and opens the browser. Use `--no-open` when needed. The server refuses a missing or
@@ -54,7 +75,7 @@ Use an explicit workspace to make configuration and state independent of the lau
 ```bash
 uv run oracle init-db --workspace /path/to/oracle-workspace
 uv run oracle doctor --workspace /path/to/oracle-workspace
-uv run oracle gui --workspace /path/to/oracle-workspace
+uv run oracle supervisor --workspace /path/to/oracle-workspace
 ```
 
 Relative database, blob, cache, experiment, and replay paths are bound to the canonical workspace.
@@ -63,7 +84,7 @@ the workspace, packaged defaults, or an explicit absolute path. Only `init-db` c
 explicit workspace.
 
 Installed wheels include the default configuration, prompts, replay catalog, and verified compiled
-frontend assets. `oracle gui` never installs Node packages or builds code at runtime. In a source
+frontend assets. `oracle supervisor` never installs Node packages or builds code at runtime. In a source
 checkout, run `cd web && npm ci && npm run build` after cloning or changing the client.
 Packaged replay examples remain available under `examples:*`; the workbench also discovers local
 datasets in `<workspace>/data/replays` as `replays:*` and local experiment configs in
@@ -94,8 +115,9 @@ The workbench provides:
 Only a confirmed live forecast or experiment can spend provider resources. Forecast preflight
 computes Gemini generation calls and maximum HTTP attempts from the current roster and retry
 configuration. A standard forecast can use up to four Firecrawl searches and six selected-page
-scrapes, with a hard 14-credit pre-cache ceiling. PDF parsing is disabled and the basic proxy is
-required so one scrape cannot expand into per-page or enhanced-proxy charges. Experiment
+scrapes, with a hard 14-credit pre-cache ceiling. PDF parsing is disabled and binary or PDF
+content is refused so one scrape cannot expand into per-page charges. The Gemini call ceiling is
+2 + 7 per agent: four calls per agent plus one re-ask for each of its three forecast outputs. Experiment
 preflight computes a separate exact campaign envelope before confirmation. Gemini ceilings bound
 calls and attempts, not input/output tokens or dollar spend.
 
