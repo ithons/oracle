@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from pydantic import BaseModel
 
@@ -534,23 +535,37 @@ def _summary_with_notes(summary: str, notes: tuple[str | None, ...]) -> str:
     return " ".join((summary, *(note for note in notes if note is not None)))
 
 
+@dataclass(frozen=True, slots=True)
+class _DroppedCitations:
+    unknown: int
+    duplicate: int
+
+
 def _known_claim_ids(
     evidence: EvidenceGraph,
     claim_ids: tuple[str, ...],
-) -> tuple[tuple[str, ...], int]:
-    """Keep citations that resolve; an invented ID is dropped rather than fatal."""
+) -> tuple[tuple[str, ...], _DroppedCitations]:
+    """Keep each citation that resolves once; invented or repeated IDs are not fatal."""
     known_claim_ids = {claim.claim_id for claim in evidence.claims}
-    known = tuple(claim_id for claim_id in claim_ids if claim_id in known_claim_ids)
-    return known, len(claim_ids) - len(known)
-
-
-def _dropped_citation_notes(dropped: int) -> tuple[str, ...]:
-    if dropped == 0:
-        return ()
-    # The invented IDs are not echoed: they are model text and could carry prices.
-    return (
-        f"Engine removed {dropped} cited evidence ID(s) that are not in the evidence graph.",
+    resolved = tuple(claim_id for claim_id in claim_ids if claim_id in known_claim_ids)
+    known = tuple(dict.fromkeys(resolved))
+    return known, _DroppedCitations(
+        unknown=len(claim_ids) - len(resolved),
+        duplicate=len(resolved) - len(known),
     )
+
+
+def _dropped_citation_notes(dropped: _DroppedCitations) -> tuple[str, ...]:
+    # The invented IDs are not echoed: they are model text and could carry prices.
+    notes: list[str] = []
+    if dropped.unknown:
+        notes.append(
+            f"Engine removed {dropped.unknown} cited evidence ID(s) that are not in the "
+            "evidence graph."
+        )
+    if dropped.duplicate:
+        notes.append(f"Engine removed {dropped.duplicate} repeated cited evidence ID(s).")
+    return tuple(notes)
 
 
 def _forecast_retry_reason(exc: Exception) -> str | None:

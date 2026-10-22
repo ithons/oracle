@@ -298,6 +298,22 @@ async def test_forecasting_engine_drops_unknown_evidence_references() -> None:
     )
 
 
+async def test_forecasting_engine_deduplicates_repeated_evidence_references() -> None:
+    engine = StructuredLLMForecastingEngine(
+        client=DuplicateEvidenceLLMClient(),
+        prompts=PromptRegistry.from_dir(Path("prompts")),
+        agents=(_agent(),),
+    )
+
+    (forecast,) = await engine.blind_forecasts(_question(), _evidence_graph())
+
+    assert forecast.evidence_ids == ("claim_1", "claim_2")
+    assert forecast.reasoning_summary.endswith(
+        "Engine removed 1 cited evidence ID(s) that are not in the evidence graph. "
+        "Engine removed 1 repeated cited evidence ID(s)."
+    )
+
+
 async def test_critique_drops_unknown_missed_evidence_references() -> None:
     engine = StructuredLLMForecastingEngine(
         client=UnknownCritiqueEvidenceLLMClient(),
@@ -506,6 +522,8 @@ class FailingCritiqueLLMClient(FakeStructuredLLMClient):
 
 
 class UnknownEvidenceLLMClient(FakeStructuredLLMClient):
+    cited_evidence_ids: tuple[str, ...] = ("missing_claim",)
+
     async def complete_schema(
         self,
         *,
@@ -524,7 +542,7 @@ class UnknownEvidenceLLMClient(FakeStructuredLLMClient):
                     interval_upper=0.64,
                     confidence=0.7,
                     reasoning_summary="Cites a missing claim.",
-                    evidence_ids=("missing_claim",),
+                    evidence_ids=self.cited_evidence_ids,
                 ),
             )
         return await super().complete_schema(
@@ -534,6 +552,10 @@ class UnknownEvidenceLLMClient(FakeStructuredLLMClient):
             response_model=response_model,
             metadata=metadata,
         )
+
+
+class DuplicateEvidenceLLMClient(UnknownEvidenceLLMClient):
+    cited_evidence_ids = ("claim_1", "claim_2", "claim_1", "missing_claim")
 
 
 class UnknownCritiqueEvidenceLLMClient(FakeStructuredLLMClient):
