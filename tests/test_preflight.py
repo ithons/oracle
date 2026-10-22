@@ -16,14 +16,18 @@ from oracle.config import DatabaseSettings, Settings, StorageSettings, load_sett
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
 from oracle.llm.gemini import ADCCredentialBinding
-from oracle.market.kalshi_client import KalshiClientError
+from oracle.market.ingestion import MarketIngestionService
+from oracle.market.kalshi_client import KalshiClient, KalshiClientError
+from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.services.preflight import (
     ForecastPreflightService,
     forecast_gemini_call_ceiling,
     forecast_gemini_call_floor,
+    forecast_question_from_preflight,
 )
 from oracle.services.readiness import ReadinessCheck, ReadinessReport, ReadinessService
+from tests.support.kalshi_fixtures import BASE_URL, RecordedKalshi
 
 _CSRF_TOKEN = "preflight-test-token"
 
@@ -275,7 +279,7 @@ class FakeMarketMetadataClient:
         self._payload = payload
         self.calls: list[str] = []
 
-    async def get_live_market_payload(self, ticker: str) -> dict[str, JsonValue]:
+    async def get_market_payload(self, ticker: str) -> dict[str, JsonValue]:
         self.calls.append(ticker)
         return self._payload
 
@@ -284,7 +288,7 @@ class FailingMarketMetadataClient:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    async def get_live_market_payload(self, ticker: str) -> dict[str, JsonValue]:
+    async def get_market_payload(self, ticker: str) -> dict[str, JsonValue]:
         self.calls.append(ticker)
         raise KalshiClientError(
             f"Kalshi request failed with 404: market {ticker}",
@@ -383,3 +387,22 @@ def test_call_ceiling_covers_one_reask_per_forecast_output() -> None:
     assert forecast_gemini_call_floor(6) == 26
     assert forecast_gemini_call_ceiling(6) == 44
     assert forecast_gemini_call_ceiling(0) == 0
+
+
+async def test_authorized_question_equals_the_question_execution_compiles(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    # Preflight once compiled from the raw market while execution compiled from the
+    # event-enriched one, so every live forecast failed its contract check.
+    settings = _ready_settings(tmp_path, monkeypatch)
+    ticker = "KXNBAGAME-26OCT22CLEPHI-CLE"
+    client = KalshiClient(BASE_URL, transport=RecordedKalshi().transport)
+    preflight = await ForecastPreflightService(settings, market_client=client).inspect(ticker)
+    executed = MarketIngestionService(blob_store=BlobStore(tmp_path / "blobs")).ingest_payload(
+        raw_market=await client.get_market_payload(ticker)
+    )
+
+    assert forecast_question_from_preflight(preflight) == executed.question
+    assert executed.question.category == "Sports"
+    assert executed.question.settlement_sources

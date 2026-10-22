@@ -68,7 +68,8 @@ def forecast_gemini_call_ceiling(agent_count: int) -> int:
 
 
 class MarketMetadataClient(Protocol):
-    async def get_live_market_payload(self, ticker: str) -> dict[str, JsonValue]:
+    # Enriched like ingestion's fetch, so the authorized question equals the executed one.
+    async def get_market_payload(self, ticker: str) -> dict[str, JsonValue]:
         raise NotImplementedError
 
 
@@ -183,7 +184,7 @@ class ForecastPreflightService:
 
     async def inspect(self, market_input: str) -> ForecastPreflight:
         identifier = parse_market_identifier(market_input)
-        payload = await self._market_client.get_live_market_payload(identifier.ticker)
+        payload = await self._market_client.get_market_payload(identifier.ticker)
         raw_market = payload.get("market", payload)
         if not isinstance(raw_market, dict):
             raise ValueError("Kalshi market response does not contain a market object")

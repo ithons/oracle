@@ -103,7 +103,7 @@ class ExperimentProviderContractError(RuntimeError):
 
 
 class ExperimentMarketClient(MarketListingClient, Protocol):
-    async def get_live_market_payload(self, ticker: str) -> dict[str, JsonValue]:
+    async def get_market_payload(self, ticker: str) -> dict[str, JsonValue]:
         raise NotImplementedError
 
 
@@ -763,7 +763,7 @@ class EdgeAuditExperimentService:
                     raise ExperimentProviderContractError(
                         "market availability response did not match the configured ticker"
                     )
-                raw_payload = await self._listing_client.get_live_market_payload(spec.ticker)
+                raw_payload = await self._listing_client.get_market_payload(spec.ticker)
                 raw_market = raw_payload.get("market", raw_payload)
                 if not isinstance(raw_market, dict):
                     raise ExperimentProviderContractError(

@@ -157,7 +157,7 @@ class FakeListingClient:
         listed = sorted(ticker for ticker in self.open_tickers if ticker in tickers)
         return {"markets": [{"ticker": ticker} for ticker in listed]}
 
-    async def get_live_market_payload(self, ticker: str) -> dict[str, JsonValue]:
+    async def get_market_payload(self, ticker: str) -> dict[str, JsonValue]:
         self.market_calls.append(ticker)
         return self.market_payloads[ticker]
 
