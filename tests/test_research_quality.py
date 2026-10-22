@@ -45,7 +45,7 @@ from oracle.research.quality import (
 )
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 from oracle.research.source_cache import SourceCache, SourceDocument
-from oracle.research.verification import verify_supporting_excerpt
+from oracle.research.verification import excerpt_appears_in, verify_supporting_excerpt
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -406,6 +406,36 @@ def test_excerpt_verification_tolerates_markdown_link_and_emphasis_syntax(
     assert verified("Vote 218")
     assert not verified("The Senate passed the bill on Friday.")
     assert not verified("house.gov/vote passed")
+
+
+@pytest.mark.parametrize(
+    ("excerpt", "content"),
+    (
+        ("according to Reuters, the vote passed", "according to *Reuters*, the vote passed"),
+        ("The vote was 52-48.", "The vote was **52-48**."),
+        ("according to Reuters, the vote", "according to [Reuters](https://r.com/a), the vote"),
+        ("according to Reuters, the vote", "according to **[Reuters](https://r.com/a)**, the vote"),
+        ("the `vote` passed (narrowly).", "the `vote` passed (_narrowly_)."),
+        ("Powell's remarks", "Powell\u2019s remarks"),
+        ("\u201cno change\u201d \u2013 he said", '"no change" - he said'),
+        ("| Vote | 218 |", "| Vote | 218 |"),
+    ),
+)
+def test_excerpt_matches_when_markdown_touches_punctuation(excerpt: str, content: str) -> None:
+    assert excerpt_appears_in(excerpt, content)
+
+
+@pytest.mark.parametrize(
+    ("excerpt", "content"),
+    (
+        ("according to AP, the vote passed", "according to *Reuters*, the vote passed"),
+        ("The vote was 52-47.", "The vote was **52-48**."),
+        ("Powell's remarks", "Yellen\u2019s remarks"),
+        ("according to Reuters", "according to [AP](https://reuters.com/a)"),
+    ),
+)
+def test_excerpt_with_altered_words_still_fails(excerpt: str, content: str) -> None:
+    assert not excerpt_appears_in(excerpt, content)
 
 
 def test_single_unverified_excerpt_among_verified_claims_degrades(tmp_path: Path) -> None:
