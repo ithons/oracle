@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 import httpx
 import pytest
@@ -10,6 +11,8 @@ from oracle.core.types import VisibilityPhase
 from oracle.market.kalshi_client import KalshiClient, KalshiClientError
 from oracle.market.live_client import LiveKalshiMarketClient, RecommendationMarketRefresher
 from oracle.persistence.blob_store import BlobStore
+from oracle.services.campaign_decisions import resolve_fee_policy
+from tests.support.kalshi_fixtures import BASE_URL, RecordedKalshi
 
 
 async def test_kalshi_market_pagination_uses_close_window_without_open_status() -> None:
@@ -410,3 +413,39 @@ async def test_kalshi_client_does_not_retry_permanent_read_failures() -> None:
         await client.get_markets_payload(status="open")
 
     assert calls == 1
+
+
+@pytest.mark.parametrize(
+    ("event_override", "series_change", "multiplier", "source", "fee_type"),
+    [
+        ({}, {}, 1.0, "series:KXNBAGAME", "quadratic_with_maker_fees"),
+        (
+            {"fee_multiplier_override": 0},
+            {},
+            0.0,
+            "event:KXNBAGAME-26OCT22CLEPHI",
+            "quadratic_with_maker_fees",
+        ),
+        ({}, {"fee_type": "flat"}, 1.0, "series:KXNBAGAME", "flat"),
+    ],
+)
+async def test_reveal_fee_matches_the_policy_decisions_and_fills_resolve(
+    tmp_path: Path,
+    event_override: dict[str, object],
+    series_change: dict[str, object],
+    multiplier: float,
+    source: str,
+    fee_type: str,
+) -> None:
+    recorded = RecordedKalshi()
+    cast(dict[str, object], recorded._event["event"]).update(event_override)
+    cast(dict[str, object], recorded.series["series"]).update(series_change)
+    kalshi = KalshiClient(BASE_URL, transport=recorded.transport)
+    client = LiveKalshiMarketClient(client=kalshi, blob_store=BlobStore(tmp_path))
+
+    reveal = await client.reveal_market("KXNBAGAME-26OCT22CLEPHI-CLE")
+    policy = await resolve_fee_policy(kalshi, "KXNBAGAME-26OCT22CLEPHI")
+
+    assert reveal.fee_multiplier == multiplier == float(policy.multiplier)
+    assert reveal.diagnostics["fee_multiplier_source"] == source == policy.source
+    assert reveal.diagnostics["fee_type"] == fee_type == policy.fee_type.value

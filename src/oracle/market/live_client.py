@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
+import logging
+from collections.abc import Awaitable, Callable
+from decimal import Decimal
 from typing import Protocol, cast, runtime_checkable
 
 from oracle.core.types import JsonValue, VisibilityPhase
@@ -9,14 +11,24 @@ from oracle.market.kalshi_client import KalshiClientError, parse_kalshi_orderboo
 from oracle.market.schemas import KalshiMarket, OrderbookLevel, PriceSnapshot
 from oracle.persistence.blob_store import BlobStore
 from oracle.recommendation.schemas import MarketReveal
+from oracle.trading.fees import (
+    GENERAL_FEE_POLICY,
+    FeePolicy,
+    UnsupportedFeePolicyError,
+    fee_policy_from_metadata,
+)
+
+logger = logging.getLogger(__name__)
+
+UNSUPPORTED_FEE_TYPE = "unsupported"
 
 
 @runtime_checkable
-class SeriesFeeMetadataClient(Protocol):
-    async def get_event_payload(self, event_ticker: str) -> dict[str, JsonValue]:
+class FeeMetadataClient(Protocol):
+    async def get_event_metadata(self, event_ticker: str) -> dict[str, JsonValue]:
         raise NotImplementedError
 
-    async def get_series_payload(self, series_ticker: str) -> dict[str, JsonValue]:
+    async def get_series_metadata(self, series_ticker: str) -> dict[str, JsonValue]:
         raise NotImplementedError
 
 
@@ -42,7 +54,6 @@ class LiveKalshiMarketClient:
         self._reveal_orderbook_depth = reveal_orderbook_depth
         self._ingestions: list[MarketIngestionResult] = []
         self._resolved_tickers: dict[str, str] = {}
-        self._series_by_event: dict[str, str | None] = {}
 
     @property
     def ingestions(self) -> tuple[MarketIngestionResult, ...]:
@@ -68,51 +79,60 @@ class LiveKalshiMarketClient:
         )
         result = result.model_copy(update={"visibility": VisibilityPhase.MARKET_VISIBLE})
         self._ingestions.append(result)
-        fee_multiplier, fee_multiplier_source = await self._fee_multiplier(result.market)
+        policy = await self._fee_policy(result.market)
+        if isinstance(policy, UnsupportedFeePolicyError):
+            # The general table keeps manual forecasts working; campaign signals skip the market.
+            return market_reveal_from_ingestion(
+                result,
+                fee_multiplier_source=f"unsupported: {policy}",
+                fee_type=UNSUPPORTED_FEE_TYPE,
+            )
         return market_reveal_from_ingestion(
             result,
-            fee_multiplier=fee_multiplier,
-            fee_multiplier_source=fee_multiplier_source,
+            fee_multiplier=float(policy.multiplier),
+            fee_multiplier_source=policy.source,
+            fee_type=policy.fee_type.value,
         )
 
     async def refresh_market_for_recommendation(self, ticker: str) -> MarketReveal:
         return await self.reveal_market(ticker)
 
-    async def _fee_multiplier(self, market: KalshiMarket) -> tuple[float, str]:
-        if not isinstance(self._client, SeriesFeeMetadataClient):
-            return 1.0, "general_schedule"
-        metadata_client = cast(SeriesFeeMetadataClient, self._client)
-        series_ticker = market.series_ticker
-        if series_ticker is None and market.event_ticker is not None:
-            series_ticker = await self._series_ticker(
-                market.event_ticker,
-                metadata_client,
-            )
-        if series_ticker is None:
-            return 1.0, "general_schedule"
-        payload = await metadata_client.get_series_payload(series_ticker)
-        multiplier = _series_fee_multiplier(payload)
-        return multiplier, f"series:{series_ticker}"
-
-    async def _series_ticker(
-        self,
-        event_ticker: str,
-        client: SeriesFeeMetadataClient,
-    ) -> str | None:
-        if event_ticker in self._series_by_event:
-            return self._series_by_event[event_ticker]
+    async def _fee_policy(self, market: KalshiMarket) -> FeePolicy | UnsupportedFeePolicyError:
+        """The event-override-aware policy that decisions, fills and valuation also resolve."""
+        if not isinstance(self._client, FeeMetadataClient):
+            return GENERAL_FEE_POLICY
+        client = cast(FeeMetadataClient, self._client)
+        event: dict[str, JsonValue] = {}
+        if market.event_ticker is not None:
+            event = await _metadata_or_empty(client.get_event_metadata, market.event_ticker)
+        series_ticker = market.series_ticker or _text(event.get("series_ticker"))
+        series = (
+            await _metadata_or_empty(client.get_series_metadata, series_ticker)
+            if series_ticker is not None
+            else {}
+        )
         try:
-            payload = await client.get_event_payload(event_ticker)
-        except KalshiClientError as exc:
-            if exc.status_code != 404:
-                raise
-            self._series_by_event[event_ticker] = None
-            return None
-        event = payload.get("event")
-        raw_series_ticker = event.get("series_ticker") if isinstance(event, dict) else None
-        series_ticker = raw_series_ticker if isinstance(raw_series_ticker, str) else None
-        self._series_by_event[event_ticker] = series_ticker
-        return series_ticker
+            return fee_policy_from_metadata(event, series or None)
+        except UnsupportedFeePolicyError as exc:
+            logger.warning("Kalshi fee policy for %s is not modeled: %s", market.ticker, exc)
+            return exc
+
+
+async def _metadata_or_empty(
+    fetch: Callable[[str], Awaitable[dict[str, JsonValue]]],
+    ticker: str,
+) -> dict[str, JsonValue]:
+    try:
+        return await fetch(ticker)
+    except KalshiClientError as exc:
+        if exc.status_code != 404:
+            raise
+        logger.warning("Kalshi fee metadata %s is missing; using the general schedule", ticker)
+        return {}
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
 
 
 def market_reveal_from_ingestion(
@@ -120,6 +140,7 @@ def market_reveal_from_ingestion(
     *,
     fee_multiplier: float = 1.0,
     fee_multiplier_source: str = "general_schedule",
+    fee_type: str = "quadratic",
 ) -> MarketReveal:
     snapshot = result.price_snapshot
     diagnostics = _diagnostics(
@@ -127,6 +148,7 @@ def market_reveal_from_ingestion(
         snapshot,
         fee_multiplier_source=fee_multiplier_source,
     )
+    diagnostics["fee_type"] = fee_type
     orderbook = (
         parse_kalshi_orderbook(result.raw_orderbook_payload)
         if result.raw_orderbook_payload is not None
@@ -225,19 +247,3 @@ def _diagnostics(
             }
         )
     return diagnostics
-
-
-def _series_fee_multiplier(payload: dict[str, JsonValue]) -> float:
-    series = payload.get("series", payload)
-    value = series.get("fee_multiplier") if isinstance(series, dict) else None
-    if value is None:
-        return 1.0
-    if isinstance(value, bool) or not isinstance(value, int | float | str):
-        raise KalshiClientError("Kalshi series fee_multiplier is not numeric")
-    try:
-        multiplier = Decimal(str(value))
-    except InvalidOperation as exc:
-        raise KalshiClientError("Kalshi series fee_multiplier is not numeric") from exc
-    if not multiplier.is_finite() or multiplier < 0:
-        raise KalshiClientError("Kalshi series fee_multiplier must be finite and non-negative")
-    return float(multiplier)

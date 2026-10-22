@@ -105,10 +105,29 @@ async def test_campaign_signal_thresholds_come_from_run_config() -> None:
     assert signal_ids == ()
 
 
+@pytest.mark.parametrize(
+    ("fee_type", "expected"), [("quadratic", 2), ("flat", 0), ("unsupported", 0)]
+)
+async def test_campaign_signals_skip_fee_policies_execution_cannot_price(
+    fee_type: str, expected: int
+) -> None:
+    factory, job_id, idempotency_key = await _completed_campaign_run(
+        quality_status="PASS", fee_type=fee_type
+    )
+
+    signal_ids = CampaignSignalMaterializer(factory).materialize(
+        job_id=job_id,
+        idempotency_key=idempotency_key,
+    )
+
+    assert len(signal_ids) == expected
+
+
 async def _completed_campaign_run(
     *,
     quality_status: str | None,
     min_recommendation_edge: float = 0.02,
+    fee_type: str | None = None,
 ) -> tuple[sessionmaker[Session], str, str]:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(engine)
@@ -135,6 +154,7 @@ async def _completed_campaign_run(
         yes_ask=0.40,
         no_bid=0.59,
         no_ask=0.60,
+        diagnostics={} if fee_type is None else {"fee_type": fee_type},
     )
     with factory.begin() as session:
         config_hash = ConfigSnapshotRepository(session).save(
