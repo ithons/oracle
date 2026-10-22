@@ -110,6 +110,7 @@ RISK_VIOLATION_LABELS = {
     "exposure_reduced": "Reduced to exposure caps",
     "fees_exceed_edge": "Fees exceed edge",
     "missing_risk_context": "Missing risk context",
+    "risk_halted": "Portfolio halted",
 }
 
 
