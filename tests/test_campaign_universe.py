@@ -45,7 +45,13 @@ from oracle.trading.schemas import (
     UniverseRules,
     hash_model,
 )
-from oracle.trading.universe import UniverseReason, assess_market, build_contract_version
+from oracle.trading.universe import (
+    UniverseReason,
+    assess_market,
+    build_contract_version,
+    trade_cutoff,
+    trading_window_closed,
+)
 from tests.support.kalshi_fixtures import (
     BASE_URL,
     RECORDED_AT,
@@ -328,8 +334,40 @@ def test_live_binary_market_is_eligible_and_horizon_uses_the_game_time() -> None
     assert assess_market(market, now=RECORDED_AT, rules=rules).included
     in_play = cast(datetime, market.occurrence_datetime) - timedelta(hours=1)
     late = assess_market(market, now=in_play, rules=rules)
-    assert late.reason is UniverseReason.CLOSE_HORIZON
+    assert late.reason is UniverseReason.IN_PLAY
     assert cast(datetime, market.close_time) - in_play > timedelta(days=1)
+
+
+def test_game_admission_needs_the_mandate_lead_before_tip_off() -> None:
+    # The recorded CLE at PHI game tips off at 23:00Z; occurrence is the expected end, 02:00Z.
+    market = parse_kalshi_market(_enriched_recorded_market())
+    tip_off = datetime(2026, 10, 22, 23, tzinfo=UTC)
+    rules = UniverseRules()
+
+    assert trade_cutoff(market) == tip_off
+    assert assess_market(market, now=tip_off - timedelta(hours=2), rules=rules).included
+    near = assess_market(market, now=tip_off - timedelta(hours=1), rules=rules)
+    assert near.reason is UniverseReason.CLOSE_HORIZON
+    assert assess_market(market, now=tip_off, rules=rules).reason is UniverseReason.IN_PLAY
+
+
+def test_backstop_free_market_keeps_its_close_as_the_cutoff() -> None:
+    # KXHIGHNY shape: trading closes before the observation the market settles on.
+    payload = {
+        **_enriched_recorded_market(),
+        "close_time": "2026-10-23T05:00:00Z",
+        "occurrence_datetime": "2026-10-23T14:00:00Z",
+        "expected_expiration_time": "2026-10-23T19:00:00Z",
+    }
+    market = parse_kalshi_market(payload)
+
+    assert trade_cutoff(market) == datetime(2026, 10, 23, 5, tzinfo=UTC)
+    assert not trading_window_closed(
+        cutoff=trade_cutoff(market),
+        close_time=market.close_time,
+        now=datetime(2026, 10, 23, 3, tzinfo=UTC),
+        lead=timedelta(hours=1),
+    )
 
 
 @pytest.mark.parametrize(

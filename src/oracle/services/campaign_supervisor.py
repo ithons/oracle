@@ -59,6 +59,7 @@ from oracle.trading.schemas import (
     ForecastMode,
     TradingMode,
 )
+from oracle.trading.universe import trading_window_closed
 
 logger = logging.getLogger(__name__)
 
@@ -371,7 +372,12 @@ class CampaignSupervisor:
                         ForecastJobRow.status == "scheduled",
                     )
                 ).all()
-                if close_time <= now + MIN_DISPATCH_LEAD
+                if trading_window_closed(
+                    cutoff=job.trade_cutoff_at,
+                    close_time=close_time,
+                    now=now,
+                    lead=MIN_DISPATCH_LEAD,
+                )
                 or job.scheduled_at <= now - STALE_SCHEDULED_JOB_AGE
             )
             for job in stale:
@@ -426,9 +432,16 @@ class CampaignSupervisor:
             return
 
     def _scheduled_jobs(self, mandate_id: str) -> tuple[tuple[str, str], ...]:
+        # Expiry ran earlier in the tick; a slow forecast can carry a job past its cutoff since.
+        now = self._clock()
         with self._session_factory() as session:
             rows = session.execute(
-                select(ForecastJobRow.id, ContractVersionRow.ticker)
+                select(
+                    ForecastJobRow.id,
+                    ContractVersionRow.ticker,
+                    ForecastJobRow.trade_cutoff_at,
+                    ContractVersionRow.close_time,
+                )
                 .join(
                     ContractVersionRow,
                     ContractVersionRow.id == ForecastJobRow.contract_version_id,
@@ -439,7 +452,13 @@ class CampaignSupervisor:
                 )
                 .order_by(ForecastJobRow.scheduled_at, ForecastJobRow.rank, ForecastJobRow.id)
             ).all()
-        return tuple((str(job_id), str(ticker)) for job_id, ticker in rows)
+        return tuple(
+            (str(job_id), str(ticker))
+            for job_id, ticker, cutoff, close_time in rows
+            if not trading_window_closed(
+                cutoff=cutoff, close_time=close_time, now=now, lead=MIN_DISPATCH_LEAD
+            )
+        )
 
     def _operation_active(self) -> bool:
         with self._session_factory() as session:

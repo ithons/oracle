@@ -171,6 +171,7 @@ class UniverseRepository:
         provider_reservation_id: str,
         scheduled_at: datetime,
         rank: int,
+        trade_cutoff_at: datetime | None = None,
     ) -> None:
         self._session.add(
             ForecastJobRow(
@@ -183,6 +184,7 @@ class UniverseRepository:
                 scheduled_at=scheduled_at,
                 rank=rank,
                 status="scheduled",
+                trade_cutoff_at=trade_cutoff_at,
             )
         )
         self._session.flush()

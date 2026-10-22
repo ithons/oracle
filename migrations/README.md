@@ -27,7 +27,9 @@ provider-attempt journal so its model CHECK allows the historical `gemini-3.6-fl
 current `gemini-3.8-flash`. Version 24 adds campaign lifecycle state: job attempts and errors,
 research quality on jobs and positions, append-only mandate endings, supervisor state, and stored
 provider credit on usage finalizations. Version 25 adds append-only per-portfolio equity marks,
-whose running peak is the drawdown high-water mark.
+whose running peak is the drawdown high-water mark. Version 26 stores each forecast job's trade
+cutoff, the moment its event starts or its result is due, so dispatch and expiry stop at the event
+rather than at a post-event close.
 Migrations run inside one explicit transaction with foreign-key checks compared before and after,
 so a failing migration leaves the schema unchanged.
 

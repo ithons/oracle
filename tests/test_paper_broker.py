@@ -95,6 +95,14 @@ class FakePaperMarketClient:
                     "status": "active",
                     "market_type": "binary",
                     "notional_value_dollars": "1.0000",
+                    **{
+                        key: value.isoformat()
+                        for key, value in (
+                            ("occurrence_datetime", self.market.occurrence_datetime),
+                            ("expected_expiration_time", self.market.expected_expiration_time),
+                        )
+                        if value is not None
+                    },
                 }
             },
         )
@@ -334,6 +342,49 @@ async def test_paper_execution_service_rebuilds_ledger_and_position() -> None:
         )
         assert replay == result
         assert client.depths == [None]
+
+
+async def test_paper_fill_after_tip_off_is_rejected_and_releases_its_reservation() -> None:
+    # Live game shape: close is a backstop two days out, occurrence is the expected game end.
+    market = _market().model_copy(
+        update={
+            "close_time": _NOW + timedelta(days=2),
+            "occurrence_datetime": _NOW + timedelta(hours=2),
+            "expected_expiration_time": _NOW + timedelta(hours=2),
+        }
+    )
+    clock = ManualPaperClock()
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    with factory.begin() as session:
+        _seed_order_parents(session, market)
+    service = PaperExecutionService(
+        session_factory=factory,
+        broker=PaperBroker(
+            market_client=FakePaperMarketClient(market, _book(no=[["0.6000", "0.50"]])),
+            clock=clock,
+            risk_is_approved=lambda: True,
+        ),
+        now=clock.now,
+    )
+
+    with pytest.raises(PaperOrderRejectedError, match="event has started"):
+        await service.execute(
+            _intent(OutcomeSide.YES, quantity=100, limit=4_000),
+            portfolio_id="blind-portfolio",
+            reservation_microdollars=500_000,
+            expected_contract_hash=build_contract_version(market, observed_at=_NOW).content_hash,
+        )
+
+    with factory() as session:
+        projection = TradingLedgerRepository(session).rebuild("blind-portfolio")
+        assert all(
+            amount == 0
+            for account, amount in projection.balances_microdollars.items()
+            if account.value == "reserved_cash"
+        )
+        assert session.scalar(select(func.count()).select_from(FillRow)) == 0
 
 
 def test_accounting_transactions_conserve_reservation_and_settlement() -> None:

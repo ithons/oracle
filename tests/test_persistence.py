@@ -175,6 +175,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (23, "authorized_gemini_model_allowlist"),
         (24, "campaign_lifecycle"),
         (25, "portfolio_equity_high_water_marks"),
+        (26, "forecast_job_trade_cutoff"),
     ]
     assert [row.version for row in first] == [migration.version for migration in MIGRATIONS]
 

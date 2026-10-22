@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import cast
 
@@ -15,6 +15,7 @@ class UniverseReason(StrEnum):
     INCLUDED = "included"
     INACTIVE = "inactive"
     CLOSE_HORIZON = "close_horizon"
+    IN_PLAY = "in_play"
     MULTIVARIATE = "multivariate"
     PROVISIONAL = "provisional"
     UNSUPPORTED_PAYOUT = "unsupported_payout"
@@ -61,6 +62,39 @@ def horizon_time(market: KalshiMarket) -> datetime | None:
     return min(times) if times else None
 
 
+# Kalshi game series set occurrence and expected expiration to the scheduled start plus three
+# hours (NBA, NFL, MLB, NHL, NCAAF, EPL, ATP in the October 2026 listings), so the event itself
+# begins about this long before its horizon.
+EVENT_DURATION_ALLOWANCE = timedelta(hours=3)
+
+
+def trade_cutoff(market: KalshiMarket) -> datetime | None:
+    """Latest moment a pre-event forecast may still be dispatched or traded.
+
+    When the event horizon precedes close_time, close is a post-event backstop and the
+    horizon marks the expected end of a live event, so the cutoff backs off to its start.
+    """
+    horizon = horizon_time(market)
+    if horizon is None:
+        return None
+    if market.close_time is not None and horizon < market.close_time:
+        return horizon - EVENT_DURATION_ALLOWANCE
+    return horizon
+
+
+def trading_window_closed(
+    *,
+    cutoff: datetime | None,
+    close_time: datetime | None,
+    now: datetime,
+    lead: timedelta = timedelta(0),
+) -> bool:
+    """Whether a stored job or order is past its trade cutoff (or close) less a lead."""
+    _require_aware(now)
+    bounds = tuple(value for value in (cutoff, close_time) if value is not None)
+    return not bounds or min(bounds) <= now + lead
+
+
 def rule_exclusion(
     *,
     category: str | None,
@@ -93,10 +127,13 @@ def assess_market(
     if market.status is not MarketStatus.ACTIVE:
         return _excluded(UniverseReason.INACTIVE, "market is not active")
     horizon = horizon_time(market)
-    if horizon is None:
+    cutoff = trade_cutoff(market)
+    if horizon is None or cutoff is None:
         return _excluded(UniverseReason.CLOSE_HORIZON, "market has no close time")
+    if cutoff <= now:
+        return _excluded(UniverseReason.IN_PLAY, "event has started or its result is due")
     seconds = (horizon - now).total_seconds()
-    if seconds < rules.min_close_seconds:
+    if (cutoff - now).total_seconds() < rules.min_close_seconds:
         return _excluded(UniverseReason.CLOSE_HORIZON, "market resolves before mandate window")
     if seconds > rules.max_close_seconds:
         return _excluded(UniverseReason.CLOSE_HORIZON, "market resolves after mandate window")

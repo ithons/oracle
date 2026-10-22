@@ -38,6 +38,7 @@ from oracle.trading.universe import (
     horizon_time,
     rule_exclusion,
     select_diverse_candidates,
+    trade_cutoff,
 )
 
 T = TypeVar("T")
@@ -533,6 +534,7 @@ class UniverseEngine:
                 provider_reservation_id=authority.reservation_id,
                 scheduled_at=now,
                 rank=rank,
+                trade_cutoff_at=trade_cutoff(candidate.market),
             )
             scheduled.append(job_id)
         return tuple(scheduled)
