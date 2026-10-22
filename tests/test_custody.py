@@ -15,6 +15,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 import oracle.persistence.custody as custody
+from oracle.api.jobs import _close_open_provider_starts
 from oracle.config import GEMINI_MODEL
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
@@ -614,6 +615,76 @@ def test_custody_health_flags_untraced_attempts_only_after_the_run_ends(
     assert health.quick_check_ok
     assert health.untraced_terminal_attempt_ids == (start.identity.attempt_id,)
     assert not health.ok
+
+
+def _interrupt_forecast_process(engine: Engine, *, interrupted_at: datetime) -> None:
+    """Run the restart recovery ForecastOperationManager.start() performs."""
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        _close_open_provider_starts(session, detected_at=interrupted_at)
+        OperationRepository(session).reconcile_interrupted(interrupted_at=interrupted_at)
+
+
+@pytest.mark.parametrize("record", (_provider_record, _vertex_provider_record))
+def test_interrupted_forecast_keeps_custody_audit_and_backups_working(
+    tmp_path: Path,
+    record: object,
+) -> None:
+    assert callable(record)
+    database, engine, blob_store = _new_store(tmp_path)
+    start, receipt = record()
+    open_start, _ = _sibling_record(start, "custody-in-flight-call")
+    _authorize_provider_record(engine, start)
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        repository = ProviderAttemptReceiptRepository(session)
+        repository.reserve_start(start)
+        repository.append_terminal(receipt)
+        repository.reserve_start(open_start)
+
+    _interrupt_forecast_process(engine, interrupted_at=utc_now())
+
+    audit = _audit_store(engine, blob_store)
+    assert audit.ok, [finding.detail for finding in audit.findings]
+    assert [finding.code for finding in audit.findings] == [
+        "provider_terminal_trace_interrupted"
+    ]
+    assert custody_health(engine).ok
+    backup = create_backup_bundle(
+        database,
+        blob_store,
+        tmp_path / "custody" / "after-interrupt.oracle-backup",
+        integrity_adapters=(_PROVIDER_ADAPTER,),
+    )
+    assert backup.audit.ok
+
+
+def test_receipt_finished_after_the_interruption_still_needs_a_trace(tmp_path: Path) -> None:
+    _, engine, blob_store = _new_store(tmp_path)
+    start, receipt = _provider_record()
+    _authorize_provider_record(engine, start)
+    factory = create_session_factory(engine)
+    with session_scope(factory) as session:
+        repository = ProviderAttemptReceiptRepository(session)
+        repository.reserve_start(start)
+        repository.append_terminal(receipt)
+
+    _interrupt_forecast_process(engine, interrupted_at=receipt.finished_at - timedelta(seconds=1))
+
+    audit = _audit_store(engine, blob_store)
+    assert not audit.ok
+    assert any(
+        finding.code == "provider_terminal_trace_missing" for finding in audit.findings
+    )
+
+
+def _sibling_record(
+    start: ProviderAttemptStart,
+    idempotency_key: str,
+) -> tuple[ProviderAttemptStart, ProviderAttemptReceipt]:
+    identity = ProviderAttemptIdentity.from_idempotency_key(idempotency_key)
+    sibling = start.model_copy(update={"identity": identity})
+    return sibling, _firecrawl_receipt(sibling)
 
 
 def test_provider_journal_audit_rejects_orphaned_and_reused_attempts(

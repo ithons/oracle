@@ -425,6 +425,8 @@ def custody_health(engine: Engine) -> CustodyHealth:
             "JOIN forecast_runs AS runs ON runs.id = attempts.run_id "
             "WHERE receipts.terminal_status IN ('succeeded', 'error') "
             "AND runs.status IN ('completed', 'failed', 'invalidated') "
+            "AND NOT (runs.status = 'failed' AND COALESCE(runs.error_type, '') IN "
+            f"({', '.join(repr(value) for value in _INTERRUPTED_RUN_ERROR_TYPES)})) "
             "AND NOT EXISTS (SELECT 1 FROM llm_calls "
             "WHERE llm_calls.provider_attempt_id = receipts.attempt_id) "
             "AND NOT EXISTS (SELECT 1 FROM tool_calls "
@@ -2262,18 +2264,63 @@ def _provider_trace_correlation_findings(
                 )
             )
 
+    interrupted_runs = _interrupted_run_completions(connection, table_names)
     for attempt_id, receipt in sorted(receipts.items()):
         status = receipt.terminal_status.value
-        if status in {"succeeded", "error"} and references.get(attempt_id, 0) == 0:
+        if status not in {"succeeded", "error"} or references.get(attempt_id, 0) != 0:
+            continue
+        start = starts.get(attempt_id)
+        interrupted_at = interrupted_runs.get(start.run_id) if start is not None else None
+        if interrupted_at is not None and receipt.finished_at <= interrupted_at:
             findings.append(
                 AuditFinding(
-                    code="provider_terminal_trace_missing",
-                    severity=FindingSeverity.ERROR,
+                    code="provider_terminal_trace_interrupted",
+                    severity=FindingSeverity.WARNING,
                     subject=f"provider_attempt/{attempt_id}/terminal",
-                    detail="terminal provider attempt has no execution trace",
+                    detail=(
+                        "terminal provider attempt finished before its run was interrupted, "
+                        "so no execution trace was written"
+                    ),
                 )
             )
+            continue
+        findings.append(
+            AuditFinding(
+                code="provider_terminal_trace_missing",
+                severity=FindingSeverity.ERROR,
+                subject=f"provider_attempt/{attempt_id}/terminal",
+                detail="terminal provider attempt has no execution trace",
+            )
+        )
     return findings
+
+
+# Run traces are written only when a run ends, so a run stopped by a process
+# exit or cancellation keeps billed receipts without traces. Its failed run row
+# is the durable crash record that accounts for them.
+_INTERRUPTED_RUN_ERROR_TYPES = ("ProcessInterrupted", "CancelledError")
+
+
+def _interrupted_run_completions(
+    connection: Connection,
+    table_names: set[str],
+) -> dict[str, datetime]:
+    if "forecast_runs" not in table_names or not _has_columns(
+        connection,
+        "forecast_runs",
+        {"id", "status", "error_type", "completed_at"},
+    ):
+        return {}
+    statement = select(ForecastRunRow.id, ForecastRunRow.completed_at).where(
+        ForecastRunRow.status == "failed",
+        ForecastRunRow.error_type.in_(_INTERRUPTED_RUN_ERROR_TYPES),
+        ForecastRunRow.completed_at.is_not(None),
+    )
+    return {
+        str(run_id): normalize_utc(completed_at)
+        for run_id, completed_at in connection.execute(statement)
+        if completed_at is not None
+    }
 
 
 def _llm_receipt_correlation_findings(
