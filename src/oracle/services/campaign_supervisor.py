@@ -502,7 +502,9 @@ class CampaignSupervisor:
             logger.exception("could not record campaign alert %s", code)
 
     async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
         while not self._stop.is_set():
+            started = loop.time()
             try:
                 await self.run_once()
             except asyncio.CancelledError:
@@ -511,11 +513,10 @@ class CampaignSupervisor:
                 logger.exception(
                     "Oracle campaign tick failed; the next interval remains scheduled."
                 )
+            # Ticks start on a fixed cadence; a long scan shortens the wait, not the rate.
+            remaining = self._scan_interval.total_seconds() - (loop.time() - started)
             with suppress(TimeoutError):
-                await asyncio.wait_for(
-                    self._stop.wait(),
-                    timeout=self._scan_interval.total_seconds(),
-                )
+                await asyncio.wait_for(self._stop.wait(), timeout=max(1.0, remaining))
 
 
 def _trading_enabled(runtime: TradingRuntimeState) -> bool:

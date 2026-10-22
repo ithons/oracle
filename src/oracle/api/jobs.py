@@ -932,7 +932,7 @@ class ForecastOperationManager:
         try:
             market = _required_string(operation.request, "market", maximum=512)
             authorized_preflight = _validate_forecast_cost_boundary(operation.request)
-            self._require_live_readiness("Forecast execution")
+            await asyncio.to_thread(self._require_live_readiness, "Forecast execution")
             await self._verified_forecast_preflight(
                 market=authorized_preflight.requested_market,
                 expected_config_fingerprint=_required_sha256(
