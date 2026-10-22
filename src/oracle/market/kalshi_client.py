@@ -100,6 +100,9 @@ class KalshiClient:
     async def get_live_market_payload(self, ticker: str) -> dict[str, JsonValue]:
         return await self._get_json(f"/markets/{ticker}")
 
+    async def get_exchange_status_payload(self) -> dict[str, JsonValue]:
+        return await self._get_json("/exchange/status")
+
     async def enrich_market(self, market: dict[str, JsonValue]) -> dict[str, JsonValue]:
         event_ticker = market.get("event_ticker")
         if not isinstance(event_ticker, str) or not event_ticker:

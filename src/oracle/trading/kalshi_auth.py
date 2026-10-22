@@ -8,13 +8,16 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 
 from oracle.config import KalshiSettings
 
 
 class KalshiCredentialError(RuntimeError):
     pass
+
+
+KalshiPrivateKey = rsa.RSAPrivateKey | ed25519.Ed25519PrivateKey
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,15 +40,17 @@ class KalshiCredentials:
             private_key = serialization.load_pem_private_key(key_data, password=None)
         except (OSError, ValueError, TypeError) as exc:
             raise KalshiCredentialError("Kalshi private key file is not a valid PEM key") from exc
-        if not isinstance(private_key, rsa.RSAPrivateKey):
-            raise KalshiCredentialError("Kalshi private key must be RSA")
+        # Kalshi issues Ed25519 keys by default and RSA on request; both PEMs can be PKCS#8, so
+        # the type comes from the parsed key, never the PEM header.
+        if not isinstance(private_key, rsa.RSAPrivateKey | ed25519.Ed25519PrivateKey):
+            raise KalshiCredentialError("Kalshi private key must be Ed25519 or RSA")
         return KalshiRequestSigner(api_key_id=key_id, private_key=private_key)
 
 
 @dataclass(frozen=True, slots=True)
 class KalshiRequestSigner:
     api_key_id: str
-    private_key: rsa.RSAPrivateKey
+    private_key: KalshiPrivateKey
 
     def headers(self, *, timestamp_ms: int, method: str, url: str) -> dict[str, str]:
         if timestamp_ms < 0:
@@ -55,19 +60,25 @@ class KalshiRequestSigner:
             raise ValueError("signed Kalshi path must include /trade-api/v2/")
         normalized_method = method.upper()
         message = f"{timestamp_ms}{normalized_method}{path}".encode()
-        signature = self.private_key.sign(
-            message,
-            padding.PSS(
-                mgf=padding.MGF1(hashes.SHA256()),
-                salt_length=padding.PSS.DIGEST_LENGTH,
-            ),
-            hashes.SHA256(),
-        )
+        signature = _sign(self.private_key, message)
         return {
             "KALSHI-ACCESS-KEY": self.api_key_id,
             "KALSHI-ACCESS-TIMESTAMP": str(timestamp_ms),
             "KALSHI-ACCESS-SIGNATURE": base64.b64encode(signature).decode("ascii"),
         }
+
+
+def _sign(private_key: KalshiPrivateKey, message: bytes) -> bytes:
+    if isinstance(private_key, ed25519.Ed25519PrivateKey):
+        return private_key.sign(message)
+    return private_key.sign(
+        message,
+        padding.PSS(
+            mgf=padding.MGF1(hashes.SHA256()),
+            salt_length=padding.PSS.DIGEST_LENGTH,
+        ),
+        hashes.SHA256(),
+    )
 
 
 def demo_credentials_from_settings(

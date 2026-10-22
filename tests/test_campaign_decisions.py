@@ -38,12 +38,28 @@ from oracle.trading.schemas import (
     hash_model,
 )
 from oracle.trading.universe import build_contract_version
+from tests.support.kalshi_fixtures import load_fixture
 from tests.test_campaign_universe import _NOW, _mandate, _market
 
 
 class _BookClient:
     def __init__(self) -> None:
         self.market = _market("KX-DECIDE", category="Economics", volume=200)
+        self.series = load_fixture("series_nba_game.json")["series"]
+        self.exchange_status = load_fixture("exchange_status.json")
+
+    async def get_event_metadata(self, event_ticker: str) -> dict[str, JsonValue]:
+        event = load_fixture("event_nba_game_plain.json")["event"]
+        assert isinstance(event, dict)
+        return event
+
+    async def get_series_metadata(self, series_ticker: str) -> dict[str, JsonValue]:
+        assert series_ticker == "KXNBAGAME"
+        assert isinstance(self.series, dict)
+        return self.series
+
+    async def get_exchange_status_payload(self) -> dict[str, JsonValue]:
+        return self.exchange_status
 
     async def get_live_market_payload(self, ticker: str) -> dict[str, JsonValue]:
         assert ticker == "KX-DECIDE"

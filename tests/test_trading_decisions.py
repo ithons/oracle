@@ -263,3 +263,37 @@ def _risk_state(*, existing: int, equity: int = 1_000_000_000) -> PortfolioRiskS
         event_exposure_microdollars={"event": existing},
         category_exposure_microdollars={"category": existing},
     )
+
+
+def test_multi_level_lines_are_clipped_by_their_worst_unit_capital() -> None:
+    blocks = (
+        _block("signal", "ticker", "event", "category", quantity=100, price=5_200),
+        _block("signal", "ticker", "event", "category", quantity=50, price=5_300),
+    )
+    plan = allocate_blocks(
+        mandate_id="campaign-1",
+        strategy=StrategyId.BLIND_AGGREGATE,
+        blocks=blocks,
+        capacity=AllocationCapacity(
+            available_cash_microdollars=1_000_000_000,
+            market_limits={"ticker": 1_000_000_000},
+            event_limits={"event": 1_000_000_000},
+            category_limits={"category": 1_000_000_000},
+            total_limit_microdollars=1_000_000_000,
+        ),
+        created_at=_NOW,
+    )
+    line = plan.lines[0]
+    assert line.worst_case_loss_microdollars % line.quantity_units
+
+    decision = evaluate_risk(
+        plan,
+        contexts={"signal": RiskLineContext("signal", "ticker", "event", "category")},
+        state=_risk_state(existing=0),
+        caps=RiskCaps(),
+        decided_at=_NOW,
+    )
+
+    assert decision.disposition is RiskDisposition.APPROVED
+    assert decision.approved_quantity_units == 150
+    assert decision.approved_reservation_microdollars >= plan.reserved_microdollars

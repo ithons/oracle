@@ -3,16 +3,33 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from datetime import datetime
+from typing import Protocol
 
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.core.time import utc_now
 from oracle.persistence.models import ContractVersionRow, RiskDecisionRow
 from oracle.persistence.trading_repositories import TradingRuntimeRepository
-from oracle.services.campaign_decisions import CampaignDecision
+from oracle.services.campaign_decisions import (
+    CampaignDecision,
+    FeeMetadataClient,
+    resolve_fee_policy,
+)
 from oracle.services.paper_execution import PaperExecutionService
-from oracle.trading.paper import PaperBroker, PaperClock, PaperExecutionResult, PaperMarketClient
+from oracle.trading.paper import (
+    ExchangeStatusClient,
+    PaperBroker,
+    PaperClock,
+    PaperExecutionResult,
+    PaperMarketClient,
+)
 from oracle.trading.schemas import RiskDisposition, TradingMode
+
+
+class CampaignPaperMarketClient(
+    PaperMarketClient, FeeMetadataClient, ExchangeStatusClient, Protocol
+):
+    pass
 
 
 class SystemPaperClock(PaperClock):
@@ -31,7 +48,7 @@ class CampaignPaperExecutor:
         self,
         *,
         session_factory: sessionmaker[Session],
-        market_client: PaperMarketClient,
+        market_client: CampaignPaperMarketClient,
         clock: PaperClock | None = None,
     ) -> None:
         self._session_factory = session_factory
@@ -47,10 +64,14 @@ class CampaignPaperExecutor:
             if contract is None:
                 raise ValueError("paper intent contract version is missing")
             expected_contract_hash = contract.content_hash
+            event_ticker = contract.event_ticker
+        # The same resolver priced the decision; fills use the policy current at dispatch.
+        fee_policy = await resolve_fee_policy(self._market_client, event_ticker)
         broker = PaperBroker(
             market_client=self._market_client,
             clock=self._clock,
             risk_is_approved=lambda: self._risk_is_approved(decision),
+            exchange_status=self._market_client,
         )
         service = PaperExecutionService(
             session_factory=self._session_factory,
@@ -62,6 +83,7 @@ class CampaignPaperExecutor:
             portfolio_id=decision.portfolio_id,
             reservation_microdollars=decision.risk.approved_reservation_microdollars,
             expected_contract_hash=expected_contract_hash,
+            fee_multiplier=fee_policy.taker_multiplier,
         )
 
     def _risk_is_approved(self, decision: CampaignDecision) -> bool:

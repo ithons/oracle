@@ -6,7 +6,12 @@ from datetime import datetime
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.persistence.order_repositories import OrderRepository
-from oracle.trading.kalshi_demo import DemoSubmission, KalshiDemoBroker, SubmissionUnknownError
+from oracle.trading.kalshi_demo import (
+    DemoSubmission,
+    KalshiDemoBroker,
+    OrderLookupStatus,
+    SubmissionUnknownError,
+)
 from oracle.trading.paper import order_event
 from oracle.trading.schemas import OrderEventKind, OrderIntent
 
@@ -82,8 +87,15 @@ class DemoExecutionService:
         return result
 
     async def reconcile_unknown(self, intent: OrderIntent) -> dict[str, object] | None:
-        order = await self._broker.reconcile_client_order(intent.client_order_id)
-        if order is None:
+        """Acknowledge a found order.
+
+        None leaves the intent submission_unknown; it never means the order is safe to resubmit.
+        """
+        lookup = await self._broker.reconcile_client_order(
+            intent.client_order_id, ticker=intent.ticker
+        )
+        order = lookup.order
+        if lookup.status is not OrderLookupStatus.FOUND or order is None:
             return None
         broker_order_id = order.get("order_id")
         if not isinstance(broker_order_id, str) or not broker_order_id:

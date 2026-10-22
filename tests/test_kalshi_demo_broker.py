@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
@@ -26,7 +26,11 @@ from oracle.trading.kalshi_auth import (
     KalshiCredentials,
     demo_credentials_from_settings,
 )
-from oracle.trading.kalshi_demo import KalshiDemoBroker, SubmissionUnknownError
+from oracle.trading.kalshi_demo import (
+    KalshiDemoBroker,
+    OrderLookupStatus,
+    SubmissionUnknownError,
+)
 from oracle.trading.schemas import (
     BrokerId,
     OrderIntent,
@@ -118,18 +122,134 @@ async def test_demo_broker_submits_fixed_point_ioc_and_reconciles(tmp_path: Path
         timestamp_ms=lambda: 1234,
     )
     submission = await broker.submit_ioc(_intent())
-    reconciled = await broker.reconcile_client_order("client-1")
+    reconciled = await broker.reconcile_client_order("client-1", ticker="KX-TEST")
 
     assert submission.order_id == "order-1"
-    assert reconciled == {"order_id": "order-1", "client_order_id": "client-1"}
+    assert reconciled.status is OrderLookupStatus.FOUND
+    assert reconciled.order == {"order_id": "order-1", "client_order_id": "client-1"}
     assert requests[0].url.path == "/trade-api/v2/portfolio/events/orders"
     assert requests[0].headers["KALSHI-ACCESS-KEY"] == "key-id"
+    # V2 quotes from the YES leg: buying NO at <= $0.35 is selling YES at >= $0.65, and an
+    # omitted exchange_index auto-routes by ticker.
     assert requests[0].read().decode() == (
         '{"ticker":"KX-TEST","client_order_id":"client-1","side":"ask",'
-        '"count":"2.00","price":"0.3500","time_in_force":"immediate_or_cancel",'
+        '"count":"2.00","price":"0.6500","time_in_force":"immediate_or_cancel",'
         '"self_trade_prevention_type":"taker_at_cross","post_only":false,'
-        '"cancel_order_on_pause":true,"reduce_only":false,"subaccount":0,'
-        '"exchange_index":0}'
+        '"cancel_order_on_pause":true,"reduce_only":false,"subaccount":0}'
+    )
+    assert requests[1].url.params["ticker"] == "KX-TEST"
+
+
+@pytest.mark.asyncio
+async def test_demo_broker_bids_yes_at_its_limit_on_the_market_shard(tmp_path: Path) -> None:
+    _, key_path = _private_key(tmp_path)
+    bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.read())
+        return httpx.Response(
+            201,
+            json={
+                "order_id": "order-1",
+                "client_order_id": "client-1",
+                "fill_count": "0.00",
+                "remaining_count": "2.00",
+                "ts_ms": 1234,
+            },
+        )
+
+    broker = KalshiDemoBroker(
+        signer=KalshiCredentials("key-id", key_path).load_signer(),
+        base_url="https://demo.test/trade-api/v2",
+        transport=httpx.MockTransport(handler),
+    )
+    await broker.submit_ioc(_intent(side=OutcomeSide.YES), exchange_index=3)
+
+    assert b'"side":"bid"' in bodies[0]
+    assert b'"price":"0.3500"' in bodies[0]
+    assert bodies[0].endswith(b'"exchange_index":3}')
+
+
+@pytest.mark.asyncio
+async def test_reconciliation_pages_live_orders_then_falls_back_to_history(
+    tmp_path: Path,
+) -> None:
+    _, key_path = _private_key(tmp_path)
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        path = request.url.path.removeprefix("/trade-api/v2")
+        if path == "/portfolio/orders" and "cursor" not in request.url.params:
+            return httpx.Response(200, json={"orders": [{"client_order_id": "x"}], "cursor": "p2"})
+        if path == "/portfolio/orders":
+            return httpx.Response(200, json={"orders": [], "cursor": ""})
+        if request.url.params.get("ticker") == "KX-OLD":
+            order = {"order_id": "order-9", "client_order_id": "client-1"}
+            return httpx.Response(200, json={"orders": [order], "cursor": ""})
+        return httpx.Response(200, json={"orders": [], "cursor": ""})
+
+    broker = KalshiDemoBroker(
+        signer=KalshiCredentials("key-id", key_path).load_signer(),
+        base_url="https://demo.test/trade-api/v2",
+        transport=httpx.MockTransport(handler),
+    )
+
+    archived = await broker.reconcile_client_order("client-1", ticker="KX-OLD")
+    missing = await broker.reconcile_client_order("client-1", ticker="KX-NONE")
+
+    assert archived.status is OrderLookupStatus.FOUND
+    assert archived.source == "/historical/orders"
+    assert [request.url.params.get("cursor") for request in requests[:2]] == [None, "p2"]
+    assert missing.status is OrderLookupStatus.NOT_FOUND
+    assert missing.order is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_names_the_market_so_kalshi_can_route_the_shard(tmp_path: Path) -> None:
+    _, key_path = _private_key(tmp_path)
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200, json={"order_id": "order-1", "client_order_id": "client-1", "reduced_by": "1"}
+        )
+
+    broker = KalshiDemoBroker(
+        signer=KalshiCredentials("key-id", key_path).load_signer(),
+        base_url="https://demo.test/trade-api/v2",
+        transport=httpx.MockTransport(handler),
+    )
+    await broker.cancel("order-1", market_ticker="KX-TEST")
+
+    assert requests[0].method == "DELETE"
+    assert requests[0].url.path == "/trade-api/v2/portfolio/events/orders/order-1"
+    assert requests[0].url.params["market_ticker"] == "KX-TEST"
+    assert "exchange_index" not in requests[0].url.params
+
+
+def test_signer_signs_the_pre_sign_text_directly_with_ed25519(tmp_path: Path) -> None:
+    private_key = ed25519.Ed25519PrivateKey.generate()
+    key_path = tmp_path / "ed25519.key"
+    key_path.write_bytes(
+        private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    key_path.chmod(0o600)
+
+    headers = KalshiCredentials("key-id", key_path).load_signer().headers(
+        timestamp_ms=1234,
+        method="post",
+        url="https://external-api.demo.kalshi.co/trade-api/v2/portfolio/events/orders",
+    )
+
+    private_key.public_key().verify(
+        base64.b64decode(headers["KALSHI-ACCESS-SIGNATURE"]),
+        b"1234POST/trade-api/v2/portfolio/events/orders",
     )
 
 
@@ -214,7 +334,7 @@ def _private_key(tmp_path: Path) -> tuple[rsa.RSAPrivateKey, Path]:
     return private_key, key_path
 
 
-def _intent() -> OrderIntent:
+def _intent(side: OutcomeSide = OutcomeSide.NO) -> OrderIntent:
     unhashed = OrderIntent.model_construct(
         id="intent-1",
         client_order_id="client-1",
@@ -224,7 +344,7 @@ def _intent() -> OrderIntent:
         risk_decision_id="risk-1",
         contract_version_id="contract-1",
         ticker="KX-TEST",
-        side=OutcomeSide.NO,
+        side=side,
         quantity_units=200,
         limit_price_units=3500,
         broker=BrokerId.KALSHI_DEMO,

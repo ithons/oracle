@@ -34,8 +34,9 @@ class RecordedKalshi:
         self._events = cast(list[dict[str, JsonValue]], nested["events"])
         self._market = recorded_market("market_nba_game.json")
         self._event = load_fixture("event_nba_game_plain.json")
-        self._series = load_fixture("series_nba_game.json")
-        self._orderbook = load_fixture("orderbook_nba_game.json")
+        self.series = load_fixture("series_nba_game.json")
+        self.orderbook = load_fixture("orderbook_nba_game.json")
+        self.exchange_status = load_fixture("exchange_status.json")
 
     @property
     def transport(self) -> httpx.MockTransport:
@@ -48,9 +49,10 @@ class RecordedKalshi:
             return httpx.Response(200, json=self._events_response(request))
         routes: dict[str, dict[str, JsonValue]] = {
             f"/markets/{self._market['ticker']}": {"market": self._market},
-            f"/markets/{self._market['ticker']}/orderbook": self._orderbook,
+            f"/markets/{self._market['ticker']}/orderbook": self.orderbook,
             f"/events/{self._market['event_ticker']}": self._event,
-            "/series/KXNBAGAME": self._series,
+            "/series/KXNBAGAME": self.series,
+            "/exchange/status": self.exchange_status,
         }
         if path in routes:
             return httpx.Response(200, json=routes[path])

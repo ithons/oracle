@@ -32,6 +32,7 @@ from oracle.llm.gemini import ADCCredentialBinding
 from oracle.market.kalshi_client import KalshiClient
 from oracle.market.schemas import ForecastQuestion
 from oracle.persistence.blob_store import BlobStore
+from oracle.persistence.migrations import MIGRATIONS
 from oracle.providers.runtime import ProviderAttemptJournal
 from oracle.recommendation.fees import KalshiMemberType
 from oracle.research.drafts import EvidenceGraphDraft
@@ -230,7 +231,7 @@ def test_init_db_is_explicit_and_idempotent(
 
     assert first.exit_code == 0
     assert second.exit_code == 0
-    assert "schema 23" in first.output
+    assert f"schema {MIGRATIONS[-1].version}" in first.output
     assert database_path.is_file()
 
 

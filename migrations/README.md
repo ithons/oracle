@@ -19,6 +19,11 @@ retry, token, and terminal-status evidence.
 Version 10 databases containing legacy tool-call rows must be reinitialized because their payload
 hashes were not guaranteed durable. Startup rejects an unversioned non-empty database rather than
 guessing that its schema matches.
+Version 25 adds append-only per-portfolio equity marks, whose running peak is the drawdown
+high-water mark. Version 24 is reserved for concurrent work: history validation requires every
+version defined in the registry up to the newest applied one, so a reserved number that is not
+yet defined is not a gap, but a database migrated to 25 must receive 24 before it can start on a
+build that defines 24.
 
 Add every schema change as a new numbered `Migration`. Never edit, rename, or reorder an applied
 migration. Verify both a fresh database and an upgrade from the immediately previous version.
