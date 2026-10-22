@@ -64,6 +64,7 @@ from oracle.research.gathering import (
 from oracle.runtime_assets import runtime_asset_root
 from oracle.runtime_inputs import RuntimeInputs, capture_runtime_inputs
 from oracle.services.forecasting import ForecastRequest, ForecastResponse, ForecastService
+from oracle.services.preflight import forecast_gemini_call_ceiling, forecast_gemini_call_floor
 from oracle.services.runtime import paid_runtime_input_blockers
 from oracle.tools.schemas import ToolCostCeilingError, ToolResultPayload
 from oracle.tools.web import (
@@ -73,8 +74,6 @@ from oracle.tools.web import (
 
 EXPERIMENT_CATALOG_DIRECTORY: Final = Path("config/experiments")
 MAX_EXPERIMENT_CONFIG_BYTES: Final = 256 * 1024
-RESEARCH_GEMINI_CALLS_PER_MARKET: Final = 2
-GEMINI_CALLS_PER_AGENT_PER_MARKET: Final = 4
 EDGE_AUDIT_ARTIFACT_SCHEMA: Final = "oracle.edge_audit.summary.v1"
 logger = logging.getLogger(__name__)
 
@@ -305,7 +304,8 @@ class _ValidatedMarketRunner:
         )
         _validate_market_execution(
             execution,
-            expected_calls=self.expected_gemini_calls,
+            min_calls=forecast_gemini_call_floor(self.runner.agent_count),
+            max_calls=self.expected_gemini_calls,
             max_retries=self.runner.max_retries,
         )
         return execution
@@ -812,10 +812,7 @@ class EdgeAuditExperimentService:
             and all(market.available for market in availability)
         )
         market_count = entry.basket_size if entry.valid and all_markets_verified else 0
-        calls_per_market = (
-            RESEARCH_GEMINI_CALLS_PER_MARKET
-            + GEMINI_CALLS_PER_AGENT_PER_MARKET * self._market_runner.agent_count
-        )
+        calls_per_market = forecast_gemini_call_ceiling(self._market_runner.agent_count)
         gemini_calls = calls_per_market * market_count
         search_requests = MAX_SEARCH_REQUESTS_PER_RUN * market_count
         scrape_requests = MAX_SCRAPE_REQUESTS_PER_RUN * market_count
@@ -1331,7 +1328,8 @@ def validate_observed_usage(
 def _validate_market_execution(
     execution: EdgeAuditForecastExecution,
     *,
-    expected_calls: int,
+    min_calls: int,
+    max_calls: int,
     max_retries: int,
 ) -> None:
     result = execution.result
@@ -1340,10 +1338,11 @@ def _validate_market_execution(
             f"run {execution.run_id!r} did not use experiment execution mode"
         )
     calls = result.llm_calls
-    if len(calls) != expected_calls:
+    # Re-asks of unusable forecast outputs add calls up to the confirmed ceiling.
+    if not min_calls <= len(calls) <= max_calls:
         raise ExperimentProviderContractError(
             f"run {execution.run_id!r} recorded {len(calls)} Gemini calls; "
-            f"expected {expected_calls}"
+            f"expected {min_calls} to {max_calls}"
         )
     unexpected_models = sorted({call.model for call in calls if call.model != GEMINI_MODEL})
     if unexpected_models:

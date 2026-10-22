@@ -49,8 +49,7 @@ from oracle.services.campaign_valuation import CampaignValuationService
 from oracle.services.execution import OperationBusyError
 from oracle.services.preflight import (
     FIRECRAWL_CREDIT_CEILING,
-    GEMINI_CALLS_PER_AGENT_PER_FORECAST,
-    RESEARCH_GEMINI_CALLS_PER_FORECAST,
+    forecast_gemini_call_ceiling,
 )
 from oracle.services.signal_materialization import CampaignSignalMaterializer
 from oracle.services.universe import UniverseEngine
@@ -63,9 +62,6 @@ from oracle.trading.schemas import (
 
 logger = logging.getLogger(__name__)
 
-# The engine re-asks once for each blind, blind-revision and market-aware
-# forecast whose output is unusable (llm_engine._forecast); critiques never retry.
-FORECAST_REASKS_PER_AGENT = 3
 MAX_JOB_ATTEMPTS = 3
 # A forecast takes minutes; a market this close to closing is no longer worth one.
 MIN_DISPATCH_LEAD = timedelta(hours=1)
@@ -618,17 +614,11 @@ def build_campaign_supervisor(
     )
 
 
-def forecast_gemini_call_ceiling(agent_count: int) -> int:
-    """Worst-case logical Gemini calls for one forecast with the given roster."""
-    if agent_count < 1:
-        raise ValueError("a forecast needs at least one agent")
-    per_agent = GEMINI_CALLS_PER_AGENT_PER_FORECAST + FORECAST_REASKS_PER_AGENT
-    return RESEARCH_GEMINI_CALLS_PER_FORECAST + per_agent * agent_count
-
-
 def maximum_forecast_envelope(settings: Settings) -> ProviderBudgetEnvelope:
     roster_path = resolve_runtime_path(settings.forecasting.agent_registry_path)
     agents = parse_agent_roster(roster_path.read_bytes(), source=roster_path)
+    if not agents:
+        raise ValueError("a forecast needs at least one agent")
     calls = forecast_gemini_call_ceiling(len(agents))
     # Input is capped in UTF-8 bytes, and a token is never smaller than a byte.
     input_tokens = calls * settings.llm.max_input_bytes

@@ -18,7 +18,11 @@ from oracle.core.types import JsonValue
 from oracle.llm.gemini import ADCCredentialBinding
 from oracle.market.kalshi_client import KalshiClientError
 from oracle.persistence.session import create_schema, create_session_factory
-from oracle.services.preflight import ForecastPreflightService
+from oracle.services.preflight import (
+    ForecastPreflightService,
+    forecast_gemini_call_ceiling,
+    forecast_gemini_call_floor,
+)
 from oracle.services.readiness import ReadinessCheck, ReadinessReport, ReadinessService
 
 _CSRF_TOKEN = "preflight-test-token"
@@ -45,13 +49,13 @@ async def test_preflight_reads_one_market_without_exposing_prices(
     assert result.agent_count == 6
     assert result.agent_roster_fingerprint is not None
     assert result.max_retries == 2
-    assert result.gemini_call_ceiling == 26
-    assert result.gemini_provider_request_ceiling == 78
+    assert result.gemini_call_ceiling == 44
+    assert result.gemini_provider_request_ceiling == 132
     assert result.firecrawl_search_request_ceiling == 4
     assert result.firecrawl_scrape_request_ceiling == 6
     assert result.firecrawl_credit_ceiling == 14
-    assert "26 Gemini logical generation calls" in result.confirmation_text
-    assert "78 provider HTTP attempts" in result.confirmation_text
+    assert "44 Gemini logical generation calls" in result.confirmation_text
+    assert "132 provider HTTP attempts" in result.confirmation_text
     assert "14 Firecrawl credits" in result.confirmation_text
     assert not {"price_snapshot", "yes_bid", "yes_ask", "no_bid", "no_ask"} & payload.keys()
     assert "0.73" not in result.model_dump_json()
@@ -127,7 +131,7 @@ async def test_preflight_blocks_a_non_active_market(
 
     assert not result.ready
     assert result.authorization_fingerprint is None
-    assert result.gemini_call_ceiling == 26
+    assert result.gemini_call_ceiling == 44
     assert "current status is closed" in result.blockers[0]
     assert "0.73" not in result.model_dump_json()
 
@@ -367,3 +371,15 @@ def _sqlite_memory_factory() -> sessionmaker[Session]:
     )
     create_schema(engine)
     return create_session_factory(engine)
+
+
+def test_call_ceiling_covers_one_reask_per_forecast_output() -> None:
+    # Blind, blind-revision and market-aware outputs may each be re-asked once;
+    # a ceiling without that headroom fails the run on the last paid call.
+    for agents in (1, 2, 6):
+        assert forecast_gemini_call_ceiling(agents) - forecast_gemini_call_floor(agents) == (
+            3 * agents
+        )
+    assert forecast_gemini_call_floor(6) == 26
+    assert forecast_gemini_call_ceiling(6) == 44
+    assert forecast_gemini_call_ceiling(0) == 0

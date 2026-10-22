@@ -378,14 +378,14 @@ async def test_preflight_has_exact_basket_and_provider_ceilings_without_paid_cal
     assert preflight.thinking_level == "high"
     assert preflight.authorization_fingerprint is not None
     assert preflight.runtime_config_fingerprint == runner.runtime_config_fingerprint
-    assert preflight.gemini_calls_per_market == 26
-    assert preflight.gemini_call_ceiling == 52
-    assert preflight.gemini_provider_request_ceiling == 156
+    assert preflight.gemini_calls_per_market == 44
+    assert preflight.gemini_call_ceiling == 88
+    assert preflight.gemini_provider_request_ceiling == 264
     assert preflight.firecrawl_search_request_ceiling == 8
     assert preflight.firecrawl_scrape_request_ceiling == 12
     assert preflight.firecrawl_credit_ceiling == 28
-    assert "52 Gemini logical generation calls" in preflight.confirmation_text
-    assert "156 provider HTTP attempts including retries" in preflight.confirmation_text
+    assert "88 Gemini logical generation calls" in preflight.confirmation_text
+    assert "264 provider HTTP attempts including retries" in preflight.confirmation_text
     assert listing.calls == 2
     assert listing.market_calls == list(tickers)
     assert runner.calls == []
@@ -1571,7 +1571,7 @@ def _experiment_operation_request(
     contract_fingerprint: str,
 ) -> dict[str, JsonValue]:
     market_count = 1
-    gemini_calls_per_market = 2 + 4 * runner.agent_count
+    gemini_calls_per_market = 2 + 7 * runner.agent_count
     authorization_payload: dict[str, JsonValue] = {
         "catalog_id": "experiment_test",
         "config_fingerprint": "d" * 64,

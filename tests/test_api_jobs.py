@@ -122,8 +122,8 @@ async def test_manager_submission_is_idempotent_and_rejects_competing_work(
     assert repeated.request["preflight_hash"] == sha256_json(
         preflight_service.current.model_dump(mode="json")
     )
-    assert repeated.request["gemini_call_ceiling"] == 10
-    assert repeated.request["gemini_provider_request_ceiling"] == 30
+    assert repeated.request["gemini_call_ceiling"] == 16
+    assert repeated.request["gemini_provider_request_ceiling"] == 48
     assert repeated.request["firecrawl_credit_ceiling"] == 14
     assert repeated.request["authorized_preflight"] == (
         preflight_service.current.model_dump(mode="json")
@@ -1517,12 +1517,12 @@ def _forecast_preflight() -> ForecastPreflight:
         agent_count=2,
         agent_roster_fingerprint="b" * 64,
         max_retries=2,
-        gemini_call_ceiling=10,
-        gemini_provider_request_ceiling=30,
+        gemini_call_ceiling=16,
+        gemini_provider_request_ceiling=48,
         ready=False,
         blockers=(),
         confirmation_text=(
-            "This run can make 10 Gemini logical generation calls (30 provider HTTP "
+            "This run can make 16 Gemini logical generation calls (48 provider HTTP "
             "attempts including retries), 4 Firecrawl searches, and 6 Firecrawl "
             "scrapes, using at most 14 Firecrawl credits before cache hits."
         ),

@@ -44,13 +44,13 @@ from oracle.services.campaign_settlement import CampaignSettlementService
 from oracle.services.campaign_supervisor import (
     MAX_JOB_ATTEMPTS,
     CampaignSupervisor,
-    forecast_gemini_call_ceiling,
     job_idempotency_key,
     maximum_forecast_envelope,
 )
 from oracle.services.campaign_usage import CampaignRunCost, CampaignUsageFinalizer
 from oracle.services.campaign_valuation import CampaignValuationService
 from oracle.services.execution import OperationBusyError
+from oracle.services.preflight import forecast_gemini_call_ceiling
 from oracle.services.signal_materialization import CampaignSignalMaterializer
 from oracle.services.universe import UniverseEngine
 from oracle.trading.schemas import (

@@ -46,6 +46,25 @@ LIVE_COST_CONFIRMATION_TEXT = (
 )
 RESEARCH_GEMINI_CALLS_PER_FORECAST = 2
 GEMINI_CALLS_PER_AGENT_PER_FORECAST = 4
+# Each of an agent's three forecast outputs may be re-asked once (llm_engine).
+FORECAST_REASKS_PER_AGENT = 3
+
+
+def forecast_gemini_call_floor(agent_count: int) -> int:
+    """Logical Gemini calls for one forecast when no output needs a re-ask."""
+    if agent_count < 1:
+        raise ValueError("a forecast needs at least one agent")
+    return RESEARCH_GEMINI_CALLS_PER_FORECAST + GEMINI_CALLS_PER_AGENT_PER_FORECAST * agent_count
+
+
+def forecast_gemini_call_ceiling(agent_count: int) -> int:
+    """Worst-case logical Gemini calls for one forecast with the given roster."""
+    if agent_count < 0:
+        raise ValueError("agent count cannot be negative")
+    if agent_count == 0:
+        return 0
+    per_agent = GEMINI_CALLS_PER_AGENT_PER_FORECAST + FORECAST_REASKS_PER_AGENT
+    return RESEARCH_GEMINI_CALLS_PER_FORECAST + per_agent * agent_count
 
 
 class MarketMetadataClient(Protocol):
@@ -100,10 +119,7 @@ class ForecastPreflight(OracleModel):
             if self.authorization_fingerprint is not None:
                 raise ValueError("blocked forecast preflight cannot authorize a provider envelope")
             return self
-        expected_calls = (
-            RESEARCH_GEMINI_CALLS_PER_FORECAST
-            + GEMINI_CALLS_PER_AGENT_PER_FORECAST * self.agent_count
-        )
+        expected_calls = forecast_gemini_call_ceiling(self.agent_count)
         if self.blockers:
             raise ValueError("ready forecast preflight cannot contain blockers")
         if (
@@ -190,11 +206,7 @@ class ForecastPreflightService:
         roster_fingerprint = runtime.roster_fingerprint
         agents = runtime.agents
         blockers = list(dict.fromkeys(blockers))
-        gemini_calls = (
-            RESEARCH_GEMINI_CALLS_PER_FORECAST + GEMINI_CALLS_PER_AGENT_PER_FORECAST * len(agents)
-            if agents
-            else 0
-        )
+        gemini_calls = forecast_gemini_call_ceiling(len(agents))
         provider_requests = gemini_calls * (self._settings.llm.max_retries + 1)
         confirmation_text = _confirmation_text(
             gemini_calls=gemini_calls,

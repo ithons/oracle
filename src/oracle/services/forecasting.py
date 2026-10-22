@@ -56,9 +56,8 @@ from oracle.research.gathering import (
 )
 from oracle.runtime_inputs import capture_runtime_inputs
 from oracle.services.preflight import (
-    GEMINI_CALLS_PER_AGENT_PER_FORECAST,
-    RESEARCH_GEMINI_CALLS_PER_FORECAST,
     ForecastPreflight,
+    forecast_gemini_call_ceiling,
     forecast_question_from_preflight,
 )
 from oracle.services.readiness import validate_real_forecast_mode
@@ -661,10 +660,7 @@ def _validate_experiment_operation_authorization(
         "firecrawl_scrape_request_ceiling": firecrawl_scrape_request_ceiling,
         "firecrawl_credit_ceiling": firecrawl_credit_ceiling,
     }
-    expected_calls_per_market = (
-        RESEARCH_GEMINI_CALLS_PER_FORECAST
-        + GEMINI_CALLS_PER_AGENT_PER_FORECAST * agent_count
-    )
+    expected_calls_per_market = forecast_gemini_call_ceiling(agent_count)
     expected_search_requests = MAX_SEARCH_REQUESTS_PER_RUN * market_count
     expected_scrape_requests = MAX_SCRAPE_REQUESTS_PER_RUN * market_count
     expected_firecrawl_credits = (
