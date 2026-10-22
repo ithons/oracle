@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -9,6 +10,7 @@ import pytest
 
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, VisibilityPhase
+from oracle.evidence.schemas import ResearchCoverage, ResearchTaskCoverage
 from oracle.market.kalshi_client import KalshiClient
 from oracle.market.quarantine import PriceLeakageError, assert_price_blind
 from oracle.observability.provider_receipts import (
@@ -32,7 +34,17 @@ from oracle.persistence.provider_receipts import (
     ProviderDispatchAuthority,
 )
 from oracle.providers.runtime import ProviderJournalRequiredError
-from oracle.research.gathering import ResearchDocumentGatherer, ResearchGatheringError
+from oracle.research.extraction import DeterministicEvidenceExtractor
+from oracle.research.gathering import (
+    InsufficientCleanEvidenceError,
+    ResearchDocumentGatherer,
+    ResearchGatheringError,
+)
+from oracle.research.quality import (
+    ResearchQualityIssueCode,
+    ResearchQualityStatus,
+    evaluate_research_quality,
+)
 from oracle.research.schemas import (
     ResearchPlan,
     ResearchTask,
@@ -729,11 +741,10 @@ async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metada
             "url": "https://example.test/report",
             "formats": ["markdown"],
             "onlyMainContent": True,
-            "maxAge": 86_400_000,
+            "maxAge": 3_600_000,
             "timeout": 15_000,
             "removeBase64Images": True,
             "blockAds": True,
-            "proxy": "basic",
             "parsers": [],
             "storeInCache": True,
         }
@@ -802,6 +813,180 @@ async def test_firecrawl_scrape_tool_requires_targeted_url_and_whitelists_metada
     assert receipt.observed_usage.firecrawl_reported_credits == 1
     assert receipt.observed_usage.firecrawl_unresolved_credits_min == 0
     assert receipt.observed_usage.firecrawl_unresolved_credits_max == 0
+
+
+_PUBLISHED_PAGE_METADATA: dict[str, dict[str, object]] = {
+    "https://agency.example/report": {
+        "publishedTime": "2026-07-29T14:00:00Z",
+        "modifiedTime": "2026-07-30T09:00:00Z",
+    },
+    "https://newsroom.example/story": {
+        "article:published_time": ["2026-07-28T08:00:00-04:00"],
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("metadata_by_url", "expected_status"),
+    (
+        (_PUBLISHED_PAGE_METADATA, ResearchQualityStatus.PASS),
+        ({url: {} for url in _PUBLISHED_PAGE_METADATA}, ResearchQualityStatus.DEGRADED),
+    ),
+)
+async def test_firecrawl_publication_metadata_makes_fresh_research_verifiable(
+    tmp_path: Path,
+    metadata_by_url: dict[str, dict[str, object]],
+    expected_status: ResearchQualityStatus,
+) -> None:
+    spec = ToolSpec(
+        tool_id="web_fetch",
+        domain="retrieval",
+        aliases=("fetch",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = json.loads(request.content)["url"]
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "markdown": f"The official record at {url} documents the event state.",
+                    "metadata": {
+                        "title": "Record",
+                        "url": url,
+                        "statusCode": 200,
+                        "contentType": "text/html",
+                        **metadata_by_url[url],
+                    },
+                },
+            },
+        )
+
+    tasks = tuple(
+        ResearchTask(
+            task_id=f"task-{index}",
+            question=f"Find the current state for task {index}.",
+            priority=SourcePriority.PRIMARY,
+            tool_domains=("web",),
+            freshness_required=True,
+            dedup_key=f"market:task-{index}",
+        )
+        for index in range(len(metadata_by_url))
+    )
+    plan = ResearchPlan(market_ticker="KXDATE-26", tasks=tasks)
+    documents: list[SourceDocument] = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        tool = FirecrawlScrapeTool(
+            spec,
+            api_key="test-key",
+            endpoint="https://firecrawl.test/v2/scrape",
+            client=client,
+            provider_journal=RecordingProviderJournal(),
+        )
+        for task, url in zip(tasks, metadata_by_url, strict=True):
+            result = await tool.run(
+                ToolRequest(
+                    request_id=f"fetch-{task.task_id}",
+                    tool_id="web_fetch",
+                    phase=ForecastPhase.BLIND,
+                    query=task.question,
+                    parameters={"url": url},
+                )
+            )
+            assert_price_blind(result)
+            documents.extend(
+                document.model_copy(
+                    update={"metadata": {**document.metadata, "task_id": task.task_id}}
+                )
+                for document in result.documents
+            )
+
+    cached = SourceCache(BlobStore(tmp_path)).put_many(tuple(documents))
+    coverage = ResearchCoverage(
+        tasks=tuple(
+            ResearchTaskCoverage(
+                task_id=task.task_id,
+                status=ResearchTaskStatus.COMPLETED,
+                attempted_tool_ids=("web_fetch",),
+                successful_tool_ids=("web_fetch",),
+                document_count=1,
+            )
+            for task in tasks
+        ),
+        degraded=False,
+    )
+    graph = DeterministicEvidenceExtractor().extract(
+        plan=plan,
+        documents=cached,
+        coverage=coverage,
+    )
+    report = evaluate_research_quality(plan=plan, evidence=graph)
+
+    assert report.status is expected_status
+    if expected_status is ResearchQualityStatus.PASS:
+        assert report.issues == ()
+        assert {fetch.published_at for fetch in graph.fetches} == {
+            datetime(2026, 7, 29, 14, 0, tzinfo=UTC),
+            datetime(2026, 7, 28, 12, 0, tzinfo=UTC),
+        }
+        assert documents[0].metadata["published_at_source"] == "publishedTime"
+        assert documents[0].metadata["provider_modified_at"] == "2026-07-30T09:00:00+00:00"
+    else:
+        assert {issue.code for issue in report.issues} == {
+            ResearchQualityIssueCode.FRESHNESS_UNVERIFIED
+        }
+
+
+@pytest.mark.parametrize(
+    "published",
+    ("2999-01-01T00:00:00Z", "1970-01-01", "next Tuesday", 20260101),
+)
+async def test_firecrawl_scrape_ignores_implausible_publication_dates(published: object) -> None:
+    spec = ToolSpec(
+        tool_id="web_fetch",
+        domain="retrieval",
+        aliases=("fetch",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "markdown": "Evidence text.",
+                    "metadata": {"url": "https://example.test/report", "publishedTime": published},
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await FirecrawlScrapeTool(
+            spec,
+            api_key="test-key",
+            endpoint="https://firecrawl.test/v2/scrape",
+            client=client,
+            provider_journal=RecordingProviderJournal(),
+        ).run(
+            ToolRequest(
+                request_id="fetch_1",
+                tool_id="web_fetch",
+                phase=ForecastPhase.BLIND,
+                query="Fetch report",
+                parameters={"url": "https://example.test/report"},
+            )
+        )
+
+    assert result.documents[0].published_at is None
+    assert "published_at_source" not in result.documents[0].metadata
 
 
 @pytest.mark.parametrize(
@@ -1072,6 +1257,7 @@ async def test_firecrawl_executor_preserves_reported_spend_after_rejection(
             },
         }
 
+    journal = RecordingProviderJournal()
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(
             lambda request: httpx.Response(200, json=response)
@@ -1082,14 +1268,14 @@ async def test_firecrawl_executor_preserves_reported_spend_after_rejection(
                 spec,
                 api_key="test-key",
                 client=client,
-                provider_journal=RecordingProviderJournal(),
+                provider_journal=journal,
             )
             if tool_id == "web_search"
             else FirecrawlScrapeTool(
                 spec,
                 api_key="test-key",
                 client=client,
-                provider_journal=RecordingProviderJournal(),
+                provider_journal=journal,
             )
         )
         result = await ToolExecutor(
@@ -1111,7 +1297,12 @@ async def test_firecrawl_executor_preserves_reported_spend_after_rejection(
 
     assert not result.succeeded
     assert result.payload.raw_output["credits_used"] == (2 if tool_id == "web_search" else 1)
-    serialized = result.payload.model_dump_json()
+    assert result.error is not None
+    assert result.error.startswith("InsufficientCleanEvidence: blind-safe source rejected")
+    assert result.provider_attempt_id == journal.starts[0].identity.attempt_id
+    assert journal.receipts[0].terminal_status is ProviderTerminalStatus.SUCCEEDED
+    assert journal.receipts[0].terminal_error_code is None
+    serialized = result.model_dump_json()
     assert "63" not in serialized
     assert "test-secret" not in serialized
     assert_price_blind(result.payload)
@@ -1511,3 +1702,309 @@ class SemanticPriceLeakTool:
     async def run(self, request: ToolRequest) -> ToolResultPayload:
         del request
         return ToolResultPayload(raw_output={"body": '{"yes_bid": 63}'})
+
+
+async def test_quarantined_firecrawl_search_reports_insufficient_clean_evidence() -> None:
+    search_spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=0,
+    )
+    response = {
+        "success": True,
+        "data": {
+            "web": [
+                {
+                    "url": "https://example.test/odds",
+                    "description": "Kalshi market price is 63 cents.",
+                }
+            ]
+        },
+        "id": "search-quarantined",
+        "creditsUsed": 2,
+    }
+    journal = RecordingProviderJournal()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=response))
+    ) as client:
+        gatherer = ResearchDocumentGatherer(
+            ToolExecutor(
+                registry=ToolRegistry((search_spec,)),
+                tools=(
+                    FirecrawlSearchTool(
+                        search_spec,
+                        api_key="test-key",
+                        client=client,
+                        provider_journal=journal,
+                    ),
+                ),
+            ),
+            allow_bootstrap_fallback=False,
+        )
+        plan = ResearchPlan(
+            market_ticker="KXCLEAN-26",
+            tasks=(
+                ResearchTask(
+                    task_id="task",
+                    question="Find current evidence.",
+                    priority=SourcePriority.PRIMARY,
+                    tool_domains=("web",),
+                    dedup_key="KXCLEAN-26:task",
+                ),
+            ),
+        )
+        with pytest.raises(InsufficientCleanEvidenceError):
+            await gatherer.gather_documents(plan)
+
+    (result,) = gatherer.tool_results
+    assert result.payload.raw_output["credits_used"] == 2
+    assert journal.receipts[0].terminal_status is ProviderTerminalStatus.SUCCEEDED
+    assert journal.receipts[0].usage_status is ProviderUsageStatus.EXACT
+
+
+async def test_tool_executor_keeps_redacted_web_tool_error_detail() -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=0,
+    )
+    tool = FirecrawlSearchTool(
+        spec,
+        api_key="test-key",
+        provider_journal=RecordingProviderJournal(),
+    )
+
+    result = await ToolExecutor(registry=ToolRegistry((spec,)), tools=(tool,)).execute(
+        ToolRequest(
+            request_id="search_too_long",
+            tool_id="web_search",
+            phase=ForecastPhase.BLIND,
+            query="x" * 501,
+        )
+    )
+
+    assert result.error == (
+        "WebToolError: tool execution failed: "
+        "Firecrawl search query must not exceed 500 characters"
+    )
+    assert result.payload.raw_output["error"] == result.error
+
+
+@pytest.mark.parametrize(
+    ("content_type", "markdown"),
+    (
+        ("application/pdf", "Readable text."),
+        ("text/html", "JVBERi0xLjcKJeLjz9MK"),
+        ("text/html", "A" * 1_200),
+    ),
+)
+async def test_firecrawl_scrape_refuses_binary_content_from_any_url(
+    content_type: str,
+    markdown: str,
+) -> None:
+    spec = ToolSpec(
+        tool_id="web_fetch",
+        domain="retrieval",
+        aliases=("fetch",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+    journal = RecordingProviderJournal()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "markdown": markdown,
+                    "metadata": {
+                        "url": "https://agency.example/memo",
+                        "contentType": content_type,
+                    },
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        tool = FirecrawlScrapeTool(
+            spec,
+            api_key="test-key",
+            client=client,
+            provider_journal=journal,
+        )
+        with pytest.raises(WebToolError, match="refuses"):
+            await tool.run(
+                ToolRequest(
+                    request_id="fetch_memo",
+                    tool_id="web_fetch",
+                    phase=ForecastPhase.BLIND,
+                    query="Fetch memo",
+                    parameters={"url": "https://agency.example/memo"},
+                )
+            )
+
+    assert journal.receipts[0].terminal_status is ProviderTerminalStatus.ERROR
+
+
+async def test_firecrawl_scrape_max_age_follows_freshness_requirement() -> None:
+    spec = ToolSpec(
+        tool_id="web_fetch",
+        domain="retrieval",
+        aliases=("fetch",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+    max_ages: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        max_ages.append(json.loads(request.content)["maxAge"])
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "markdown": "Evidence text.",
+                    "metadata": {"url": "https://example.test/report"},
+                },
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        tool = FirecrawlScrapeTool(
+            spec,
+            api_key="test-key",
+            client=client,
+            provider_journal=RecordingProviderJournal(),
+        )
+        for fresh in (True, False):
+            await tool.run(
+                ToolRequest(
+                    request_id=f"fetch_{fresh}",
+                    tool_id="web_fetch",
+                    phase=ForecastPhase.BLIND,
+                    query="Fetch report",
+                    freshness_required=fresh,
+                    parameters={"url": "https://example.test/report"},
+                )
+            )
+
+    assert max_ages == [3_600_000, 86_400_000]
+
+
+async def test_tool_executor_shortens_cache_ttl_for_fresh_requests(tmp_path: Path) -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=86_400,
+        fresh_cache_ttl_seconds=3_600,
+    )
+    executor = ToolExecutor(
+        registry=ToolRegistry((spec,)),
+        tools=(SyntheticResearchTool(spec),),
+        cache=LocalToolCache(
+            root=tmp_path / "tool-cache",
+            blob_store=BlobStore(tmp_path / "blobs"),
+        ),
+    )
+
+    lifetimes = []
+    for fresh in (True, False):
+        result = await executor.execute(
+            ToolRequest(
+                request_id=f"search_{fresh}",
+                tool_id="web_search",
+                phase=ForecastPhase.BLIND,
+                query="current evidence",
+                freshness_required=fresh,
+            )
+        )
+        assert result.cache_created_at is not None and result.cache_expires_at is not None
+        lifetimes.append((result.cache_expires_at - result.cache_created_at).total_seconds())
+
+    assert lifetimes == [3_600, 86_400]
+
+
+async def test_tool_cache_quarantines_a_truncated_index_entry(tmp_path: Path) -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=300,
+    )
+    cache_root = tmp_path / "tool-cache"
+    tool = SyntheticResearchTool(spec)
+    executor = ToolExecutor(
+        registry=ToolRegistry((spec,)),
+        tools=(tool,),
+        cache=LocalToolCache(root=cache_root, blob_store=BlobStore(tmp_path / "blobs")),
+    )
+    request = ToolRequest(
+        request_id="search_cached",
+        tool_id="web_search",
+        phase=ForecastPhase.BLIND,
+        query="current evidence",
+    )
+    first = await executor.execute(request)
+    entry_path = cache_root / f"{first.cache_key}.json"
+    content = entry_path.read_bytes()
+    entry_path.write_bytes(content[: len(content) // 2])
+
+    refetched = await executor.execute(request)
+
+    assert refetched.succeeded and not refetched.cached
+    assert (cache_root / f"{first.cache_key}.json.corrupt").exists()
+    assert (await executor.execute(request)).cached
+    assert sorted(path.name for path in cache_root.iterdir()) == [
+        f"{first.cache_key}.json",
+        f"{first.cache_key}.json.corrupt",
+    ]
+
+
+class _PriceBearingWebToolError:
+    def __init__(self, spec: ToolSpec) -> None:
+        self.spec = spec
+
+    async def run(self, request: ToolRequest) -> ToolResultPayload:
+        del request
+        raise WebToolError("Kalshi yes price is 63 cents")
+
+
+async def test_tool_executor_drops_price_bearing_web_tool_error_detail() -> None:
+    spec = ToolSpec(
+        tool_id="web_search",
+        domain="general",
+        aliases=("web",),
+        blind_allowed=True,
+        market_visible_allowed=True,
+        cache_ttl_seconds=0,
+    )
+
+    result = await ToolExecutor(
+        registry=ToolRegistry((spec,)),
+        tools=(_PriceBearingWebToolError(spec),),
+    ).execute(
+        ToolRequest(
+            request_id="price_detail",
+            tool_id="web_search",
+            phase=ForecastPhase.BLIND,
+            query="current evidence",
+        )
+    )
+
+    assert result.error == "WebToolError: tool execution failed"
+    assert "63" not in result.model_dump_json()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import unicodedata
 from collections.abc import Iterable
 from datetime import datetime
@@ -22,6 +23,12 @@ from oracle.evidence.schemas import (
 from oracle.research.schemas import ResearchPlan, SourcePriority
 
 RESEARCH_QUALITY_VERSION: Literal[1] = 1
+# One unverifiable excerpt among otherwise verified claims degrades the run
+# (which still blocks live recommendations and campaign signals) instead of
+# failing it. Any second unverified excerpt, or too few verified claims, is a
+# systematic provenance problem and fails the run.
+MAX_TOLERATED_UNVERIFIED_EXCERPTS = 1
+MIN_VERIFIED_CLAIMS_FOR_TOLERANCE = 4
 
 
 class ResearchQualityStatus(StrEnum):
@@ -127,6 +134,7 @@ def evaluate_research_quality(
             )
         )
 
+    unverified_severity = _unverified_excerpt_severity(evidence.claims)
     eligible_claims: list[EvidenceClaim] = []
     for claim in evidence.claims:
         fetch = fetches.get(claim.fetch_id) if claim.fetch_id is not None else None
@@ -137,7 +145,7 @@ def evaluate_research_quality(
             issues.append(
                 _issue(
                     ResearchQualityIssueCode.EXCERPT_UNVERIFIED,
-                    ResearchQualityStatus.FAIL,
+                    unverified_severity,
                     "The supporting excerpt was not found in the declared cached fetch.",
                     claim_id=claim.claim_id,
                     source_id=claim.source_id,
@@ -255,6 +263,19 @@ def missing_research_quality_report(
     return evaluated.model_copy(update={"status": ResearchQualityStatus.FAIL, "issues": issues})
 
 
+def _unverified_excerpt_severity(
+    claims: tuple[EvidenceClaim, ...],
+) -> ResearchQualityStatus:
+    unverified = sum(not claim.excerpt_verified for claim in claims)
+    verified = len(claims) - unverified
+    if (
+        unverified <= MAX_TOLERATED_UNVERIFIED_EXCERPTS
+        and verified >= MIN_VERIFIED_CLAIMS_FOR_TOLERANCE
+    ):
+        return ResearchQualityStatus.DEGRADED
+    return ResearchQualityStatus.FAIL
+
+
 def _claim_provenance_issue(
     claim: EvidenceClaim,
     fetch: SourceFetch | None,
@@ -336,15 +357,44 @@ def _fetch_is_truncated(fetch: SourceFetch) -> bool:
     )
 
 
+# Second-level labels that registries sell under country codes (bbc.co.uk,
+# abc.net.au). Without a bundled public-suffix list this keeps the common cases
+# from collapsing every publisher in a country into one identity.
+_COUNTRY_SECOND_LEVEL_LABELS = frozenset(
+    {"ac", "co", "com", "edu", "gov", "govt", "ltd", "net", "nic", "org", "plc", "sch"}
+)
+
+
+def registrable_domain(host: str) -> str | None:
+    """Map a hostname to the domain one publisher controls (edition.cnn.com -> cnn.com)."""
+    normalized = host.casefold().rstrip(".")
+    try:
+        ipaddress.ip_address(normalized)
+    except ValueError:
+        pass
+    else:
+        return normalized
+    labels = [label for label in normalized.split(".") if label]
+    if not labels:
+        return None
+    if len(labels) <= 2:
+        return ".".join(labels)
+    if len(labels[-1]) == 2 and labels[-2] in _COUNTRY_SECOND_LEVEL_LABELS:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
 def _publisher_identity(source: Source) -> str | None:
     if source.publisher:
         normalized = unicodedata.normalize("NFKC", source.publisher).casefold()
         collapsed = " ".join(normalized.split())
+        if collapsed and " " not in collapsed and "." in collapsed:
+            return registrable_domain(collapsed)
         return collapsed or None
     host = urlparse(source.uri).hostname
     if host is None:
         return None
-    return host.casefold().removeprefix("www.").rstrip(".") or None
+    return registrable_domain(host)
 
 
 def _issue(

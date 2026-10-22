@@ -139,3 +139,13 @@ def test_contextualized_research_question_keeps_person_market_resolution() -> No
 
     assert "Gavin Newsom" in text
     assert "term beginning in 2029" in text
+
+
+def test_domain_inference_matches_whole_words_only() -> None:
+    domains = expand_tool_domains_for_text(
+        ("web",),
+        "Will Ukraine accept the budget constraint in the second quarter?",
+    )
+
+    assert domains == ("web",)
+    assert "weather" in expand_tool_domains_for_text(("web",), "Heavy rains in NYC")

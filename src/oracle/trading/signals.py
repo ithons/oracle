@@ -13,9 +13,37 @@ from oracle.trading.schemas import (
 )
 from oracle.trading.types import PriceUnits
 
-MINIMUM_EDGE_BPS = 200
-UNCERTAINTY_BUFFER_BPS = 100
 MICRODOLLARS_PER_CONTRACT_BPS = 100
+_BPS_PER_PROBABILITY = 10_000
+
+
+@dataclass(frozen=True, slots=True)
+class SignalEdgePolicy:
+    """Campaign edge thresholds, sourced from [forecasting] in the run's config.
+
+    Edge definitions differ deliberately from recommendation/engine.py: here the
+    uncertainty buffer is subtracted from both the point and the conservative
+    edge, while the engine subtracts it from the conservative edge only. Because
+    the point probability never sits below the conservative bound, both paths
+    reduce to the same gate, conservative_p - price - fee - buffer >= min_edge,
+    so this is a reporting difference in point_edge_bps, not a divergence.
+    """
+
+    min_edge_bps: int
+    uncertainty_buffer_bps: int
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.min_edge_bps <= _BPS_PER_PROBABILITY:
+            raise ValueError("signal minimum edge must be within [0, 10000] bps")
+        if not 0 <= self.uncertainty_buffer_bps <= _BPS_PER_PROBABILITY:
+            raise ValueError("signal uncertainty buffer must be within [0, 10000] bps")
+
+    @classmethod
+    def from_probabilities(cls, *, min_edge: float, uncertainty_buffer: float) -> SignalEdgePolicy:
+        return cls(
+            min_edge_bps=round(min_edge * _BPS_PER_PROBABILITY),
+            uncertainty_buffer_bps=round(uncertainty_buffer * _BPS_PER_PROBABILITY),
+        )
 
 
 def materialize_signal(
@@ -31,6 +59,7 @@ def materialize_signal(
     yes_fee_microdollars: int,
     no_fee_microdollars: int,
     created_at: datetime,
+    policy: SignalEdgePolicy,
 ) -> AlphaSignal | None:
     probability_bps = _probability_bps(aggregation.probability)
     lower_bps = _probability_bps(aggregation.interval_lower)
@@ -42,6 +71,7 @@ def materialize_signal(
             lower_bps,
             yes_price_units,
             yes_fee_microdollars,
+            policy.uncertainty_buffer_bps,
         ),
         _candidate(
             OutcomeSide.NO,
@@ -49,13 +79,14 @@ def materialize_signal(
             10_000 - upper_bps,
             no_price_units,
             no_fee_microdollars,
+            policy.uncertainty_buffer_bps,
         ),
     )
     eligible = tuple(
         candidate
         for candidate in candidates
-        if candidate.point_edge_bps >= MINIMUM_EDGE_BPS
-        and candidate.conservative_edge_bps >= MINIMUM_EDGE_BPS
+        if candidate.point_edge_bps >= policy.min_edge_bps
+        and candidate.conservative_edge_bps >= policy.min_edge_bps
     )
     if not eligible:
         return None
@@ -110,6 +141,7 @@ def _candidate(
     conservative_probability_bps: int,
     price_units: PriceUnits,
     fee_microdollars: int,
+    buffer_bps: int,
 ) -> _Candidate:
     if fee_microdollars < 0:
         raise ValueError("signal fee must be non-negative")
@@ -118,13 +150,13 @@ def _candidate(
         side,
         price_units,
         fee_microdollars,
-        point_probability_bps - price_units - fee_bps - UNCERTAINTY_BUFFER_BPS,
-        conservative_probability_bps - price_units - fee_bps - UNCERTAINTY_BUFFER_BPS,
+        point_probability_bps - price_units - fee_bps - buffer_bps,
+        conservative_probability_bps - price_units - fee_bps - buffer_bps,
     )
 
 
 def _probability_bps(value: float) -> int:
-    return round(value * 10_000)
+    return round(value * _BPS_PER_PROBABILITY)
 
 
 def _ceiling_division(numerator: int, denominator: int) -> int:

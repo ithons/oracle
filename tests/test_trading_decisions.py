@@ -9,9 +9,10 @@ from oracle.core.types import ForecastPhase
 from oracle.trading.allocation import AllocationCapacity, MarginalBlock, allocate_blocks
 from oracle.trading.risk import PortfolioRiskState, RiskLineContext, evaluate_risk
 from oracle.trading.schemas import RiskCaps, RiskDisposition, StrategyId
-from oracle.trading.signals import materialize_signal
+from oracle.trading.signals import SignalEdgePolicy, materialize_signal
 
 _NOW = datetime(2026, 7, 31, 12, 0, tzinfo=UTC)
+_POLICY = SignalEdgePolicy(min_edge_bps=200, uncertainty_buffer_bps=100)
 
 
 def test_signal_requires_point_and_conservative_edge_after_buffer_and_fees() -> None:
@@ -27,6 +28,7 @@ def test_signal_requires_point_and_conservative_edge_after_buffer_and_fees() -> 
         yes_fee_microdollars=10_000,
         no_fee_microdollars=10_000,
         created_at=_NOW,
+        policy=_POLICY,
     )
 
     assert signal is not None
@@ -47,6 +49,7 @@ def test_signal_requires_point_and_conservative_edge_after_buffer_and_fees() -> 
         yes_fee_microdollars=0,
         no_fee_microdollars=0,
         created_at=_NOW,
+        policy=_POLICY,
     )
     assert rejected is None
 
@@ -64,6 +67,7 @@ def test_blind_and_price_aware_signals_are_independent_immutable_records() -> No
         yes_fee_microdollars=0,
         no_fee_microdollars=0,
         created_at=_NOW,
+        policy=_POLICY,
     )
     aware = materialize_signal(
         mandate_id="campaign-1",
@@ -77,6 +81,7 @@ def test_blind_and_price_aware_signals_are_independent_immutable_records() -> No
         yes_fee_microdollars=0,
         no_fee_microdollars=0,
         created_at=_NOW,
+        policy=_POLICY,
     )
 
     assert blind is not None and aware is not None

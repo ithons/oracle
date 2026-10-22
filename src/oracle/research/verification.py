@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import unicodedata
 from dataclasses import dataclass
 
@@ -7,6 +8,12 @@ from oracle.evidence.schemas import ClaimProvenanceIssue
 from oracle.research.source_cache import CachedSourceDocument
 
 MAX_SUPPORTING_EXCERPT_CHARS = 500
+
+_MARKDOWN_IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+_MARKDOWN_INLINE_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_MARKDOWN_REFERENCE_LINK = re.compile(r"\[([^\]]+)\]\[[^\]]*\]")
+_MARKDOWN_LINE_PREFIX = re.compile(r"(?m)^[ \t]*(?:#{1,6}|>+)[ \t]*")
+_MARKDOWN_EMPHASIS_AND_TABLE = re.compile(r"[*_`~|]+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,6 +27,33 @@ class ExcerptVerification:
 def normalize_evidence_text(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value).casefold()
     return " ".join(normalized.split())
+
+
+def normalize_markdown_evidence_text(value: str) -> str:
+    """Reduce Firecrawl markdown to the prose a reader, or a model, would quote.
+
+    Link targets, image syntax, emphasis, code ticks, table pipes, heading and
+    quote markers are removed from both sides of the comparison, so a quote of
+    link text still has to appear verbatim in the rendered page.
+    """
+    text = _MARKDOWN_IMAGE.sub(r"\1", value)
+    text = _MARKDOWN_INLINE_LINK.sub(r"\1", text)
+    text = _MARKDOWN_REFERENCE_LINK.sub(r"\1", text)
+    text = _MARKDOWN_LINE_PREFIX.sub(" ", text)
+    text = _MARKDOWN_EMPHASIS_AND_TABLE.sub(" ", text)
+    return normalize_evidence_text(text)
+
+
+def excerpt_appears_in(excerpt: str, content: str) -> bool:
+    strict_excerpt = normalize_evidence_text(excerpt)
+    if not strict_excerpt:
+        return False
+    if strict_excerpt in normalize_evidence_text(content):
+        return True
+    markdown_excerpt = normalize_markdown_evidence_text(excerpt)
+    return bool(markdown_excerpt) and markdown_excerpt in normalize_markdown_evidence_text(
+        content
+    )
 
 
 def verify_supporting_excerpt(
@@ -54,11 +88,9 @@ def verify_supporting_excerpt(
             provenance_issue=ClaimProvenanceIssue.SOURCE_FETCH_MISMATCH,
         )
 
-    normalized_excerpt = normalize_evidence_text(supporting_excerpt)
-    normalized_document = normalize_evidence_text(cached.document.content)
     return ExcerptVerification(
         source_id=source_id,
         fetch_id=fetch_id,
-        verified=bool(normalized_excerpt) and normalized_excerpt in normalized_document,
+        verified=excerpt_appears_in(supporting_excerpt, cached.document.content),
         provenance_issue=None,
     )

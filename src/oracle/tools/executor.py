@@ -12,13 +12,14 @@ from oracle.research.source_cache import normalize_source_uri
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.registry import ToolRegistry, ToolSpec
 from oracle.tools.schemas import (
+    CleanEvidenceRejectedError,
     ToolCostCeilingError,
     ToolExecutionResult,
     ToolProviderResponseError,
     ToolRequest,
     ToolResultPayload,
 )
-from oracle.tools.web import CleanEvidenceRejectedError
+from oracle.tools.web import WebToolError
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +66,8 @@ class ToolExecutor:
 
         visibility = visibility_for_phase(request.phase)
         cache_key = build_tool_cache_key(spec, request, visibility)
-        if self._cache is not None and spec.cache_ttl_seconds > 0:
+        cache_ttl_seconds = spec.cache_ttl_for(freshness_required=request.freshness_required)
+        if self._cache is not None and cache_ttl_seconds > 0:
             hit = self._cache.get(
                 cache_key,
                 namespace=spec.tool_id,
@@ -91,9 +93,36 @@ class ToolExecutor:
             _assert_blind_safe(request, payload)
         except FatalProviderJournalError:
             raise
+        except CleanEvidenceRejectedError as exc:
+            latency_ms = int((perf_counter() - started) * 1000)
+            error = _with_detail("InsufficientCleanEvidence: blind-safe source rejected", exc)
+            spend = exc.spend_payload() if isinstance(exc, ToolProviderResponseError) else {}
+            failure_payload = ToolResultPayload(
+                raw_output={**spend, "error": error, "tool_id": spec.tool_id}
+            )
+            _assert_blind_safe(request, failure_payload)
+            return ToolExecutionResult(
+                request=request,
+                provider_attempt_id=(
+                    exc.provider_attempt_id
+                    if isinstance(exc, ToolProviderResponseError)
+                    else None
+                ),
+                visibility=visibility,
+                cache_key=cache_key,
+                cached=False,
+                succeeded=False,
+                error=error,
+                latency_ms=latency_ms,
+                artifact_hash=None,
+                payload=failure_payload,
+            )
         except ToolProviderResponseError as exc:
             latency_ms = int((perf_counter() - started) * 1000)
-            error = f"{type(exc).__name__}: provider response rejected after receipt"
+            error = _with_detail(
+                f"{type(exc).__name__}: provider response rejected after receipt",
+                exc,
+            )
             failure_payload = ToolResultPayload(
                 raw_output={
                     **exc.spend_payload(),
@@ -120,30 +149,12 @@ class ToolExecutor:
             return result
         except PriceLeakageError:
             raise
-        except CleanEvidenceRejectedError:
-            latency_ms = int((perf_counter() - started) * 1000)
-            error = "InsufficientCleanEvidence: blind-safe source rejected"
-            return ToolExecutionResult(
-                request=request,
-                visibility=visibility,
-                cache_key=cache_key,
-                cached=False,
-                succeeded=False,
-                error=error,
-                latency_ms=latency_ms,
-                artifact_hash=None,
-                payload=ToolResultPayload(
-                    raw_output={"error": error, "tool_id": spec.tool_id}
-                ),
-            )
         except Exception as exc:
             latency_ms = int((perf_counter() - started) * 1000)
-            logger.warning(
-                "Tool %s execution failed with %s",
-                spec.tool_id,
-                type(exc).__name__,
-            )
             error = f"{type(exc).__name__}: tool execution failed"
+            if isinstance(exc, WebToolError):
+                error = _with_detail(error, exc)
+            logger.warning("Tool %s execution failed: %s", spec.tool_id, error)
             failure_payload = ToolResultPayload(
                 raw_output={
                     "error": error,
@@ -164,14 +175,14 @@ class ToolExecutor:
             )
         latency_ms = int((perf_counter() - started) * 1000)
         entry = None
-        if self._cache is not None and spec.cache_ttl_seconds > 0:
+        if self._cache is not None and cache_ttl_seconds > 0:
             try:
                 entry = self._cache.put(
                     key=cache_key,
                     namespace=spec.tool_id,
                     visibility=visibility,
                     payload=payload,
-                    ttl_seconds=spec.cache_ttl_seconds,
+                    ttl_seconds=cache_ttl_seconds,
                 )
             except Exception:
                 error = "ToolCacheWriteError: tool result could not be durably cached"
@@ -220,10 +231,11 @@ def build_tool_cache_key(
     request: ToolRequest,
     visibility: VisibilityPhase,
 ) -> str:
+    cache_ttl_seconds = spec.cache_ttl_for(freshness_required=request.freshness_required)
     identity: dict[str, JsonValue] = {
             "tool_id": spec.tool_id,
             "tool_version": spec.version,
-            "cache_ttl_seconds": spec.cache_ttl_seconds,
+            "cache_ttl_seconds": cache_ttl_seconds,
             "visibility": visibility.value,
             "phase": request.phase.value,
             "query": request.query,
@@ -236,7 +248,7 @@ def build_tool_cache_key(
             identity = {
                 "tool_id": spec.tool_id,
                 "tool_version": spec.version,
-                "cache_ttl_seconds": spec.cache_ttl_seconds,
+                "cache_ttl_seconds": cache_ttl_seconds,
                 "visibility": visibility.value,
                 "phase": request.phase.value,
                 "canonical_url": normalize_source_uri(url),
@@ -244,6 +256,25 @@ def build_tool_cache_key(
             }
     digest = sha256_json(identity)
     return f"tool_{digest[:40]}"
+
+
+_MAX_ERROR_DETAIL_CHARACTERS = 240
+
+
+def _with_detail(summary: str, exc: Exception) -> str:
+    """Append a tool's own redacted message, which never carries provider content.
+
+    Web tool messages are fixed strings plus status codes and limits. The detail
+    is still dropped if it would trip the price quarantine.
+    """
+    detail = " ".join(str(exc).split())[:_MAX_ERROR_DETAIL_CHARACTERS]
+    if not detail:
+        return summary
+    try:
+        assert_price_blind(detail)
+    except PriceLeakageError:
+        return summary
+    return f"{summary}: {detail}"
 
 
 def _assert_blind_safe(request: ToolRequest, payload: ToolResultPayload) -> None:

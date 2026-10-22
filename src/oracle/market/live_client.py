@@ -162,9 +162,24 @@ def market_reveal_from_ingestion(
         no_bid_quantity=best_no_bid.quantity if best_no_bid is not None else None,
         no_ask_quantity=best_yes_bid.quantity if best_yes_bid is not None else None,
         spread=_spread(yes_bid, yes_ask),
+        depth=_two_sided_top_depth(best_yes_bid, best_no_bid) if orderbook is not None else None,
         fee_multiplier=fee_multiplier,
         diagnostics=diagnostics,
     )
+
+
+def _two_sided_top_depth(
+    best_yes_bid: OrderbookLevel | None,
+    best_no_bid: OrderbookLevel | None,
+) -> float:
+    """Contracts executable at the touch on the thinner side of the book.
+
+    A one-sided book has no two-sided depth, so it reports 0.0 rather than None:
+    the orderbook was observed, it is simply empty on one side.
+    """
+    if best_yes_bid is None or best_no_bid is None:
+        return 0.0
+    return min(best_yes_bid.quantity, best_no_bid.quantity)
 
 
 def _spread(bid: float | None, ask: float | None) -> float | None:

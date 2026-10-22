@@ -38,10 +38,39 @@ class InsufficientCleanEvidenceError(ResearchGatheringError):
 
 @dataclass
 class _RetrievalBudget:
+    """Run-wide retrieval budget with a fair share reserved for later tasks.
+
+    Each task may spend only what leaves every later task that can still search
+    an equal share of the remaining characters and at least one scrape, so plan
+    order (counterevidence usually comes last) cannot starve a task.
+    """
+
     seen_hosts: set[str] = field(default_factory=set)
     search_count: int = 0
     scrape_count: int = 0
     scraped_characters: int = 0
+    task_scrape_ceiling: int = MAX_SCRAPE_REQUESTS_PER_RUN
+    task_character_ceiling: int = MAX_SCRAPED_CHARACTERS_PER_RUN
+
+    def begin_task(self, *, later_task_count: int) -> None:
+        searches_left_after = max(MAX_SEARCH_REQUESTS_PER_RUN - self.search_count - 1, 0)
+        scrapes_left_after = max(MAX_SCRAPE_REQUESTS_PER_RUN - self.scrape_count - 1, 0)
+        reserved_tasks = min(later_task_count, searches_left_after, scrapes_left_after)
+        remaining_characters = max(MAX_SCRAPED_CHARACTERS_PER_RUN - self.scraped_characters, 0)
+        share = remaining_characters // (reserved_tasks + 1)
+        self.task_character_ceiling = MAX_SCRAPED_CHARACTERS_PER_RUN - reserved_tasks * share
+        self.task_scrape_ceiling = MAX_SCRAPE_REQUESTS_PER_RUN - reserved_tasks
+
+    def fetch_capacity_error(self) -> str | None:
+        if self.scrape_count >= MAX_SCRAPE_REQUESTS_PER_RUN:
+            return f"run scrape limit of {MAX_SCRAPE_REQUESTS_PER_RUN} reached"
+        if self.scraped_characters >= MAX_SCRAPED_CHARACTERS_PER_RUN:
+            return f"run document character limit of {MAX_SCRAPED_CHARACTERS_PER_RUN} reached"
+        if self.scrape_count >= self.task_scrape_ceiling:
+            return "remaining scrapes are reserved for later research tasks"
+        if self.scraped_characters >= self.task_character_ceiling:
+            return "remaining document characters are reserved for later research tasks"
+        return None
 
 
 class ResearchDocumentGatherer:
@@ -76,7 +105,9 @@ class ResearchDocumentGatherer:
         task_coverage: list[ResearchTaskCoverage] = []
         retrieval_budget = _RetrievalBudget()
         fetch_spec = _available_web_fetch_spec(self._tool_executor)
-        for task in plan.tasks:
+        ordered_tasks = _execution_order(plan.tasks)
+        for index, task in enumerate(ordered_tasks):
+            retrieval_budget.begin_task(later_task_count=len(ordered_tasks) - index - 1)
             task_documents, coverage = await self._gather_task(
                 plan=plan,
                 task=task,
@@ -85,7 +116,7 @@ class ResearchDocumentGatherer:
             )
             documents.extend(task_documents)
             task_coverage.append(coverage)
-        self._coverage = _coverage(tuple(task_coverage))
+        self._coverage = _coverage(_in_plan_order(plan.tasks, task_coverage))
         if documents:
             deduplicated = _deduplicate_documents(tuple(documents))
             assert_price_blind(deduplicated)
@@ -128,6 +159,11 @@ class ResearchDocumentGatherer:
                     "web_search skipped: run search limit of "
                     f"{MAX_SEARCH_REQUESTS_PER_RUN} reached"
                 )
+                continue
+            if spec.tool_id == "web_search" and (
+                capacity_error := retrieval_budget.fetch_capacity_error()
+            ) is not None:
+                errors.append(f"web_search skipped: {capacity_error}")
                 continue
             if spec.tool_id == "web_search":
                 retrieval_budget.search_count += 1
@@ -230,17 +266,9 @@ class ResearchDocumentGatherer:
             if host in retrieval_budget.seen_hosts:
                 duplicate_hosts += 1
                 continue
-            if retrieval_budget.scrape_count >= MAX_SCRAPE_REQUESTS_PER_RUN:
-                budget_error = (
-                    "web_fetch skipped: run scrape limit of "
-                    f"{MAX_SCRAPE_REQUESTS_PER_RUN} reached"
-                )
-                break
-            if retrieval_budget.scraped_characters >= MAX_SCRAPED_CHARACTERS_PER_RUN:
-                budget_error = (
-                    "web_fetch skipped: run document character limit of "
-                    f"{MAX_SCRAPED_CHARACTERS_PER_RUN} reached"
-                )
+            capacity_error = retrieval_budget.fetch_capacity_error()
+            if capacity_error is not None:
+                budget_error = f"web_fetch skipped: {capacity_error}"
                 break
 
             retrieval_budget.seen_hosts.add(host)
@@ -606,6 +634,21 @@ def _normalized_http_host(uri: str) -> str | None:
     return host.removeprefix("www.")
 
 
+def _execution_order(tasks: tuple[ResearchTask, ...]) -> tuple[ResearchTask, ...]:
+    """Run primary tasks first so the search budget cannot skip a primary task."""
+    return tuple(
+        sorted(tasks, key=lambda task: task.priority is not SourcePriority.PRIMARY)
+    )
+
+
+def _in_plan_order(
+    tasks: tuple[ResearchTask, ...],
+    coverage: list[ResearchTaskCoverage],
+) -> tuple[ResearchTaskCoverage, ...]:
+    by_task = {entry.task_id: entry for entry in coverage}
+    return tuple(by_task[task.task_id] for task in tasks)
+
+
 def _retrieval_limit(priority: SourcePriority) -> int:
     return 2 if priority is SourcePriority.PRIMARY else 1
 
@@ -617,10 +660,10 @@ def _admit_scraped_documents(
     admitted: list[SourceDocument] = []
     errors: list[str] = []
     for document in documents:
-        remaining = MAX_SCRAPED_CHARACTERS_PER_RUN - budget.scraped_characters
+        remaining = budget.task_character_ceiling - budget.scraped_characters
         if remaining <= 0:
             errors.append(
-                "web_fetch page content omitted because the run document character limit "
+                "web_fetch page content omitted because the task document character share "
                 "was reached"
             )
             break
@@ -640,12 +683,13 @@ def _admit_scraped_documents(
                         "gathering_truncated": True,
                         "gathering_original_characters": len(document.content),
                         "gathering_character_limit": MAX_SCRAPED_CHARACTERS_PER_RUN,
+                        "gathering_task_character_share": remaining,
                     },
                 }
             )
         )
-        budget.scraped_characters = MAX_SCRAPED_CHARACTERS_PER_RUN
-        errors.append("web_fetch page content truncated at the run document character limit")
+        budget.scraped_characters = budget.task_character_ceiling
+        errors.append("web_fetch page content truncated at the task document character share")
         break
     return tuple(admitted), tuple(errors)
 

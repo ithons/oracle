@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import pytest
@@ -223,3 +223,10 @@ def test_recommendation_requires_active_fresh_executable_quantity(
 def _shadow_policies_by_id(result: Recommendation) -> dict[ShadowPolicyId, dict[str, object]]:
     policies = cast(list[dict[str, object]], result.diagnostics["shadow_policies"])
     return {ShadowPolicyId(cast(str, item["policy_id"])): item for item in policies}
+
+
+def test_market_reveal_does_not_claim_a_zero_fee_by_default() -> None:
+    reveal = MarketReveal(market_ticker="KXFEE", revealed_at=datetime(2026, 7, 31, tzinfo=UTC))
+
+    assert reveal.fee_per_contract is None
+    assert '"fee_per_contract":null' in reveal.model_dump_json()

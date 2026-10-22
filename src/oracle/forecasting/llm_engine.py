@@ -8,7 +8,7 @@ from oracle.aggregation.schemas import AggregationResult
 from oracle.core.hashing import sha256_text
 from oracle.core.probability import clamp_probability, validate_interval
 from oracle.core.time import utc_now
-from oracle.core.types import ForecastPhase
+from oracle.core.types import ForecastPhase, JsonValue
 from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.drafts import CritiqueDraft, ForecastDraft
 from oracle.forecasting.schemas import (
@@ -18,10 +18,11 @@ from oracle.forecasting.schemas import (
     ForecastEstimate,
     GenerationMode,
 )
-from oracle.llm.prompts import PromptRegistry
+from oracle.llm.prompts import PromptRegistry, RenderedPrompt
 from oracle.llm.provider import LLMTraceProvider, StructuredLLMClient
-from oracle.market.quarantine import assert_price_blind
+from oracle.market.quarantine import PriceLeakageError, assert_price_blind
 from oracle.market.schemas import ForecastQuestion
+from oracle.observability.provider_receipts import ProviderErrorCode
 from oracle.persistence.provider_receipts import FatalProviderJournalError
 from oracle.recommendation.schemas import MarketReveal
 
@@ -116,17 +117,13 @@ class StructuredLLMForecastingEngine:
                 _assert_critique_text_blind(fallback)
                 critiques.append(fallback)
                 continue
-            _validated_evidence_source_ids(
-                evidence,
-                draft.missed_evidence_ids,
-                reference_owner=f"critique for {forecast.forecast_id}",
-            )
+            missed_evidence_ids, dropped = _known_claim_ids(evidence, draft.missed_evidence_ids)
             critique = Critique(
                 critique_id=_stable_id("critique", forecast.forecast_id, rendered.input_hash),
                 critic_agent_id=critic_agent_id,
                 target_forecast_id=forecast.forecast_id,
-                issues=draft.issues,
-                missed_evidence_ids=draft.missed_evidence_ids,
+                issues=(*draft.issues, *_dropped_citation_notes(dropped)),
+                missed_evidence_ids=missed_evidence_ids,
                 overconfidence_risk=draft.overconfidence_risk,
                 settlement_rule_risk=draft.settlement_rule_risk,
                 recommended_revision=draft.recommended_revision,
@@ -218,11 +215,47 @@ class StructuredLLMForecastingEngine:
         context: Mapping[str, str],
     ) -> ForecastEstimate:
         rendered = self._prompts.get(prompt_name).render(context)
-        metadata = {
+        metadata: dict[str, JsonValue] = {
             "agent_id": agent.agent_id,
             "phase": phase.value,
             "input_hash": rendered.input_hash,
         }
+        try:
+            return await self._forecast_attempt(
+                rendered=rendered,
+                phase=phase,
+                agent=agent,
+                evidence=evidence,
+                context=context,
+                metadata=metadata,
+            )
+        except FatalProviderJournalError:
+            raise
+        except (PriceLeakageError, RuntimeError) as exc:
+            retry_reason = _forecast_retry_reason(exc)
+            if retry_reason is None:
+                raise
+        # One fresh sample replaces a single unusable output; a second failure
+        # aborts as before, so the blind quarantine still fails closed.
+        return await self._forecast_attempt(
+            rendered=rendered,
+            phase=phase,
+            agent=agent,
+            evidence=evidence,
+            context=context,
+            metadata={**metadata, "retry_reason": retry_reason},
+        )
+
+    async def _forecast_attempt(
+        self,
+        *,
+        rendered: RenderedPrompt,
+        phase: ForecastPhase,
+        agent: AgentSpec,
+        evidence: EvidenceGraph,
+        context: Mapping[str, str],
+        metadata: dict[str, JsonValue],
+    ) -> ForecastEstimate:
         prior_call_sequences = _trace_sequences(self._client)
         draft = await self._client.complete_schema(
             prompt_name=rendered.name,
@@ -247,11 +280,8 @@ class StructuredLLMForecastingEngine:
             interval_upper=draft.interval_upper,
             raw_aggregation=raw_aggregation,
         )
-        evidence_source_ids = _validated_evidence_source_ids(
-            evidence,
-            draft.evidence_ids,
-            reference_owner=f"forecast draft for {agent.agent_id}",
-        )
+        evidence_ids, dropped = _known_claim_ids(evidence, draft.evidence_ids)
+        evidence_source_ids = tuple(sorted(evidence.source_overlap(evidence_ids)))
         estimate = ForecastEstimate(
             forecast_id=_stable_id("forecast", agent.agent_id, phase.value, rendered.input_hash),
             agent_id=agent.agent_id,
@@ -274,12 +304,12 @@ class StructuredLLMForecastingEngine:
             strongest_opposing_evidence=draft.strongest_opposing_evidence,
             failure_modes=draft.failure_modes,
             important_unknowns=draft.important_unknowns,
-            reasoning_summary=_summary_with_probability_note(
+            reasoning_summary=_summary_with_notes(
                 draft.reasoning_summary,
-                probability_note,
+                (probability_note, *_dropped_citation_notes(dropped)),
             ),
             estimated_calibration=draft.estimated_calibration,
-            evidence_ids=draft.evidence_ids,
+            evidence_ids=evidence_ids,
             evidence_source_ids=evidence_source_ids,
             generation_mode=GenerationMode.LLM,
             llm_call_sequence=_exact_new_call_sequence(
@@ -500,10 +530,35 @@ def _capped_probability(limit: float, *, proposed_probability: float) -> tuple[f
     )
 
 
-def _summary_with_probability_note(summary: str, note: str | None) -> str:
-    if note is None:
-        return summary
-    return f"{summary} {note}"
+def _summary_with_notes(summary: str, notes: tuple[str | None, ...]) -> str:
+    return " ".join((summary, *(note for note in notes if note is not None)))
+
+
+def _known_claim_ids(
+    evidence: EvidenceGraph,
+    claim_ids: tuple[str, ...],
+) -> tuple[tuple[str, ...], int]:
+    """Keep citations that resolve; an invented ID is dropped rather than fatal."""
+    known_claim_ids = {claim.claim_id for claim in evidence.claims}
+    known = tuple(claim_id for claim_id in claim_ids if claim_id in known_claim_ids)
+    return known, len(claim_ids) - len(known)
+
+
+def _dropped_citation_notes(dropped: int) -> tuple[str, ...]:
+    if dropped == 0:
+        return ()
+    # The invented IDs are not echoed: they are model text and could carry prices.
+    return (
+        f"Engine removed {dropped} cited evidence ID(s) that are not in the evidence graph.",
+    )
+
+
+def _forecast_retry_reason(exc: Exception) -> str | None:
+    if isinstance(exc, PriceLeakageError):
+        return "blind_text_quarantine"
+    if getattr(exc, "provider_error_code", None) is ProviderErrorCode.INVALID_RESPONSE:
+        return "invalid_structured_response"
+    return None
 
 
 def _sanitized_interval(

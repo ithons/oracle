@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import re
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from urllib.parse import urlparse
 
@@ -48,6 +49,15 @@ FIRECRAWL_SCRAPE_CREDIT_ESTIMATE = 1
 
 _FIRECRAWL_SERVER_TIMEOUT_MS = 15_000
 _FIRECRAWL_SCRAPE_MAX_AGE_MS = 86_400_000
+_FIRECRAWL_FRESH_SCRAPE_MAX_AGE_MS = 3_600_000
+_BINARY_CONTENT_TYPE_PREFIXES = (
+    "application/pdf",
+    "application/octet-stream",
+    "image/",
+    "audio/",
+    "video/",
+)
+_BASE64_RUN = re.compile(r"[A-Za-z0-9+/=]{1000,}")
 _MAX_SCRAPE_CHARACTERS = 20_000
 _PREDICTION_MARKET_DOMAINS = (
     "kalshi.com",
@@ -70,6 +80,31 @@ _BOOKMAKER_AND_ODDS_DOMAINS = (
 _BLIND_RESEARCH_BLOCKED_DOMAINS = tuple(
     sorted((*_PREDICTION_MARKET_DOMAINS, *_BOOKMAKER_AND_ODDS_DOMAINS))
 )
+# Firecrawl copies article:published_time into publishedTime and Dublin Core
+# dates into dc* keys, and passes every other <meta> tag through under its own
+# name, property or itemprop. Only tags that declare publication are trusted;
+# modification times are recorded separately and never treated as publication.
+_PUBLICATION_DATE_KEYS = (
+    "publishedTime",
+    "article:published_time",
+    "og:article:published_time",
+    "datePublished",
+    "dcTermsCreated",
+    "dcterms.created",
+    "dcterms.issued",
+    "dcDateCreated",
+    "dc.date.created",
+    "dc.date.issued",
+    "dcDate",
+    "dc.date",
+    "citation_publication_date",
+    "parsely-pub-date",
+    "sailthru.date",
+    "pubdate",
+)
+_MODIFICATION_DATE_KEYS = ("modifiedTime", "article:modified_time", "dateModified")
+_PUBLICATION_CLOCK_SKEW = timedelta(minutes=5)
+_EARLIEST_PUBLICATION_YEAR = 1990
 
 
 class WebToolError(ValueError):
@@ -82,6 +117,10 @@ class CleanEvidenceRejectedError(CleanEvidenceRejectedMarker, WebToolError):
 
 class FirecrawlResponseError(ToolProviderResponseError, WebToolError):
     """A safely redacted Firecrawl rejection with observed spend metadata."""
+
+
+class FirecrawlCleanEvidenceRejectedError(ToolProviderResponseError, CleanEvidenceRejectedError):
+    """Firecrawl answered correctly, but the blind quarantine refused the content."""
 
 
 class FirecrawlSearchTool:
@@ -159,11 +198,14 @@ class FirecrawlScrapeTool:
             "url": source_url,
             "formats": ["markdown"],
             "onlyMainContent": True,
-            "maxAge": _FIRECRAWL_SCRAPE_MAX_AGE_MS,
+            "maxAge": (
+                _FIRECRAWL_FRESH_SCRAPE_MAX_AGE_MS
+                if request.freshness_required
+                else _FIRECRAWL_SCRAPE_MAX_AGE_MS
+            ),
             "timeout": _FIRECRAWL_SERVER_TIMEOUT_MS,
             "removeBase64Images": True,
             "blockAds": True,
-            "proxy": "basic",
             "parsers": [],
             "storeInCache": True,
         }
@@ -253,6 +295,27 @@ async def _run_firecrawl(
         )
         journal.append_terminal(receipt)
         raise
+    except CleanEvidenceRejectedError as exc:
+        if response is None:
+            raise
+        journal.append_terminal(
+            _firecrawl_response_receipt(
+                start,
+                terminal_status=ProviderTerminalStatus.SUCCEEDED,
+                response=response,
+                reported_credits=reported_credits,
+                estimated_credits=estimated_credits,
+                credit_signal_incomplete=credit_signal_incomplete,
+            )
+        )
+        raise FirecrawlCleanEvidenceRejectedError(
+            str(exc),
+            provider="firecrawl",
+            operation=operation,
+            credits_used=reported_credits,
+            estimated_credits=estimated_credits,
+            provider_attempt_id=attempt_id,
+        ) from exc
     except Exception as exc:
         error, error_code = _safe_firecrawl_error(
             exc,
@@ -602,6 +665,7 @@ def _scrape_result_from_payload(
     markdown = _required_text(data.get("markdown"), "Firecrawl scrape markdown")
     metadata = _optional_object(data.get("metadata"))
     final_url = _scrape_final_url(metadata, fallback=source_url)
+    _reject_binary_scrape(metadata, markdown)
     truncated = len(markdown) > _MAX_SCRAPE_CHARACTERS
     content = markdown[:_MAX_SCRAPE_CHARACTERS]
     warning, warning_redacted = _safe_provider_warning(data.get("warning"))
@@ -614,12 +678,19 @@ def _scrape_result_from_payload(
         warning_redacted=warning_redacted,
     )
     fetched_at = utc_now()
+    published = _metadata_datetime(metadata, _PUBLICATION_DATE_KEYS, not_after=fetched_at)
+    modified = _metadata_datetime(metadata, _MODIFICATION_DATE_KEYS, not_after=fetched_at)
+    if published is not None:
+        document_metadata["published_at_source"] = published[0]
+    if modified is not None:
+        document_metadata["provider_modified_at"] = modified[1].isoformat()
     document = SourceDocument(
         uri=final_url,
         title=_first_text(metadata, ("title",)),
         publisher=_hostname(final_url),
         content=content,
         content_type="text/markdown",
+        published_at=published[1] if published is not None else None,
         fetched_at=fetched_at,
         credibility=0.5,
         metadata=document_metadata,
@@ -856,6 +927,19 @@ def _search_document(
     return document, None
 
 
+def _reject_binary_scrape(metadata: dict[object, object], markdown: str) -> None:
+    """PDFs are refused by URL suffix before dispatch; this catches the rest.
+
+    With parsers disabled, Firecrawl returns PDFs as base64, which is noise to
+    extraction and would spend the task's character share.
+    """
+    content_type = (_first_text(metadata, ("contentType",)) or "").lower()
+    if content_type.startswith(_BINARY_CONTENT_TYPE_PREFIXES):
+        raise WebToolError("Firecrawl scrape refuses non-text page content")
+    if markdown.startswith(("JVBERi0", "data:application/pdf")) or _BASE64_RUN.search(markdown):
+        raise WebToolError("Firecrawl scrape refuses base64-encoded page content")
+
+
 def _scrape_final_url(metadata: dict[object, object], *, fallback: str) -> str:
     for key in ("url", "sourceURL"):
         value = metadata.get(key)
@@ -890,6 +974,49 @@ def _scrape_metadata(
     _copy_int(metadata, "provider_num_pages", provider_metadata.get("numPages"))
     _copy_int(metadata, "provider_total_pages", provider_metadata.get("totalPages"))
     return metadata
+
+
+def _metadata_datetime(
+    metadata: dict[object, object],
+    keys: tuple[str, ...],
+    *,
+    not_after: datetime,
+) -> tuple[str, datetime] | None:
+    for key in keys:
+        for candidate in _metadata_text_values(metadata.get(key)):
+            parsed = _parse_metadata_datetime(candidate)
+            if parsed is not None and _plausible_publication_time(parsed, not_after=not_after):
+                return key, parsed
+    return None
+
+
+def _metadata_text_values(value: object) -> tuple[str, ...]:
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, list):
+        return tuple(item for item in value if isinstance(item, str))
+    return ()
+
+
+def _parse_metadata_datetime(value: str) -> datetime | None:
+    text = value.strip()
+    if not text or len(text) > 64:
+        return None
+    if len(text) == 10 and text[4] == "/" and text[7] == "/":
+        text = text.replace("/", "-")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    # A date without an offset carries no zone; UTC is the documented reading.
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _plausible_publication_time(value: datetime, *, not_after: datetime) -> bool:
+    return (
+        value.year >= _EARLIEST_PUBLICATION_YEAR
+        and value <= not_after + _PUBLICATION_CLOCK_SKEW
+    )
 
 
 def _validate_public_http_url(value: str) -> str:

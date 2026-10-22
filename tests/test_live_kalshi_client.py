@@ -156,7 +156,7 @@ async def test_live_kalshi_market_client_reveals_prices_after_market_fetch(
     assert reveal.spread == pytest.approx(0.04)
     assert reveal.yes_ask_quantity == 12.25
     assert reveal.no_ask_quantity == 10.5
-    assert reveal.depth is None
+    assert reveal.depth == 10.5
     assert reveal.quoted_at == reveal.revealed_at
     assert reveal.market_status == "active"
     assert reveal.fee_multiplier == 0.5

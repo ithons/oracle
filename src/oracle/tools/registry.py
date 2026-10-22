@@ -22,6 +22,7 @@ class ToolSpec(OracleModel):
     blind_allowed: bool
     market_visible_allowed: bool
     cache_ttl_seconds: int = Field(ge=0)
+    fresh_cache_ttl_seconds: int | None = Field(default=None, ge=0)
     requires_auth: bool = False
     version: str = "v1"
     aliases: tuple[str, ...] = ()
@@ -32,6 +33,11 @@ class ToolSpec(OracleModel):
         if self.price_bearing and self.blind_allowed:
             raise ToolRegistryError("price-bearing tools must not be blind-stage allowed")
         return self
+
+    def cache_ttl_for(self, *, freshness_required: bool) -> int:
+        if not freshness_required or self.fresh_cache_ttl_seconds is None:
+            return self.cache_ttl_seconds
+        return min(self.cache_ttl_seconds, self.fresh_cache_ttl_seconds)
 
     def is_allowed(self, phase: ForecastPhase) -> bool:
         if phase in {ForecastPhase.BLIND, ForecastPhase.BLIND_REVISION}:

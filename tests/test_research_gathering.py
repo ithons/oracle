@@ -4,6 +4,7 @@ from collections.abc import Callable
 
 import pytest
 
+from oracle.research import gathering
 from oracle.research.gathering import (
     InsufficientCleanEvidenceError,
     ResearchDocumentGatherer,
@@ -222,10 +223,13 @@ async def test_gatherer_caps_scrapes_at_six_and_preserves_search_results() -> No
     assert len(fetch_tool.requests) == 6
     assert sum(1 for result in gatherer.tool_results if result.request.tool_id == "web_search") == 4
     assert sum(1 for result in gatherer.tool_results if result.request.tool_id == "web_fetch") == 6
+    assert [coverage.document_count for coverage in gatherer.coverage.tasks] == [2, 2, 1, 1]
+    assert gatherer.coverage.tasks[2].errors == (
+        "web_fetch skipped: remaining scrapes are reserved for later research tasks",
+    )
     final_coverage = gatherer.coverage.tasks[-1]
-    assert final_coverage.status is ResearchTaskStatus.FAILED
-    assert final_coverage.attempted_tool_ids == ("web_search",)
-    assert final_coverage.successful_tool_ids == ("web_search",)
+    assert final_coverage.status is ResearchTaskStatus.DEGRADED
+    assert final_coverage.attempted_tool_ids == ("web_search", "web_fetch")
     assert final_coverage.errors == ("web_fetch skipped: run scrape limit of 6 reached",)
 
 
@@ -323,7 +327,7 @@ async def test_gatherer_reports_exhausted_price_blind_evidence() -> None:
         await gatherer.gather_documents(_plan(_task("task", SourcePriority.PRIMARY)))
 
 
-async def test_gatherer_caps_scraped_content_at_eighty_thousand_characters() -> None:
+async def test_gatherer_reserves_character_share_for_later_tasks() -> None:
     search_spec = _search_spec()
     fetch_spec = _fetch_spec()
     tasks = tuple(_task(f"task-{index}", SourcePriority.SECONDARY) for index in range(4))
@@ -339,7 +343,7 @@ async def test_gatherer_caps_scraped_content_at_eighty_thousand_characters() -> 
             for index, task in enumerate(tasks)
         },
     )
-    fetch_tool = _FetchTool(fetch_spec, content=lambda _: "x" * 35_000)
+    fetch_tool = _FetchTool(fetch_spec, content=lambda url: (url * 2_000)[:35_000])
     gatherer = ResearchDocumentGatherer(
         ToolExecutor(
             registry=ToolRegistry((search_spec, fetch_spec)),
@@ -350,25 +354,122 @@ async def test_gatherer_caps_scraped_content_at_eighty_thousand_characters() -> 
 
     documents = await gatherer.gather_documents(_plan(*tasks))
 
-    assert len(fetch_tool.requests) == 3
-    assert [len(document.content) for document in documents] == [35_000, 10_000]
-    assert documents[0].metadata["source_aliases"] == [
-        "https://content-0.example/report",
-        "https://content-1.example/report",
-    ]
-    assert sum(len(document.content) for document in documents) == 45_000
-    assert documents[-1].metadata["gathering_truncated"] is True
+    assert len(fetch_tool.requests) == 4
+    assert [len(document.content) for document in documents] == [20_000] * 4
+    assert sum(len(document.content) for document in documents) == 80_000
+    assert all(document.metadata["gathering_truncated"] is True for document in documents)
     fetch_results = tuple(
         result for result in gatherer.tool_results if result.request.tool_id == "web_fetch"
     )
     assert len(fetch_results[-1].payload.documents[0].content) == 35_000
-    assert gatherer.coverage.tasks[2].errors == (
-        "web_fetch page content truncated at the run document character limit",
+    assert all(
+        coverage.errors
+        == ("web_fetch page content truncated at the task document character share",)
+        for coverage in gatherer.coverage.tasks
     )
-    assert gatherer.coverage.tasks[3].status is ResearchTaskStatus.FAILED
-    assert gatherer.coverage.tasks[3].errors == (
-        "web_fetch skipped: run document character limit of 80000 reached",
+
+
+async def test_last_task_gets_evidence_when_every_page_fills_the_page_cap() -> None:
+    search_spec = _search_spec()
+    fetch_spec = _fetch_spec()
+    tasks = (
+        _task("resolution", SourcePriority.PRIMARY),
+        _task("base_rates", SourcePriority.SECONDARY),
+        _task("current_state", SourcePriority.PRIMARY),
+        _task("counterevidence", SourcePriority.SECONDARY),
     )
+    discovery_tool = _DiscoveryTool(
+        search_spec,
+        {
+            task.task_id: tuple(
+                _search_excerpt(f"https://{task.task_id}-{rank}.example/page", rank=rank)
+                for rank in (1, 2)
+            )
+            for task in tasks
+        },
+    )
+    fetch_tool = _FetchTool(fetch_spec, content=lambda url: (url * 1_000)[:20_000])
+    gatherer = ResearchDocumentGatherer(
+        ToolExecutor(
+            registry=ToolRegistry((search_spec, fetch_spec)),
+            tools=(discovery_tool, fetch_tool),
+        ),
+        allow_bootstrap_fallback=False,
+    )
+
+    await gatherer.gather_documents(_plan(*tasks))
+
+    coverage = {entry.task_id: entry for entry in gatherer.coverage.tasks}
+    assert all(entry.document_count == 1 for entry in coverage.values())
+    assert coverage["counterevidence"].status is ResearchTaskStatus.COMPLETED
+    assert len(fetch_tool.requests) == 4
+    assert [entry.task_id for entry in gatherer.coverage.tasks] == [
+        task.task_id for task in tasks
+    ]
+
+
+async def test_search_is_skipped_when_no_fetch_capacity_remains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(gathering, "MAX_SCRAPE_REQUESTS_PER_RUN", 1)
+    search_spec = _search_spec()
+    fetch_spec = _fetch_spec()
+    tasks = tuple(_task(f"task-{index}", SourcePriority.PRIMARY) for index in range(2))
+    discovery_tool = _DiscoveryTool(
+        search_spec,
+        {
+            task.task_id: (_search_excerpt(f"https://{task.task_id}.example/page", rank=1),)
+            for task in tasks
+        },
+    )
+    gatherer = ResearchDocumentGatherer(
+        ToolExecutor(
+            registry=ToolRegistry((search_spec, fetch_spec)),
+            tools=(discovery_tool, _FetchTool(fetch_spec)),
+        ),
+        allow_bootstrap_fallback=False,
+    )
+
+    await gatherer.gather_documents(_plan(*tasks))
+
+    assert [request.task_id for request in discovery_tool.requests] == ["task-0"]
+    assert gatherer.coverage.tasks[1].status is ResearchTaskStatus.FAILED
+    assert gatherer.coverage.tasks[1].errors == (
+        "web_search skipped: run scrape limit of 1 reached",
+    )
+
+
+async def test_primary_tasks_run_before_secondary_tasks_exhaust_searches() -> None:
+    search_spec = _search_spec()
+    fetch_spec = _fetch_spec()
+    tasks = (
+        *(_task(f"secondary-{index}", SourcePriority.SECONDARY) for index in range(4)),
+        _task("primary-last", SourcePriority.PRIMARY),
+    )
+    discovery_tool = _DiscoveryTool(
+        search_spec,
+        {
+            task.task_id: (_search_excerpt(f"https://{task.task_id}.example/page", rank=1),)
+            for task in tasks
+        },
+    )
+    gatherer = ResearchDocumentGatherer(
+        ToolExecutor(
+            registry=ToolRegistry((search_spec, fetch_spec)),
+            tools=(discovery_tool, _FetchTool(fetch_spec)),
+        ),
+        allow_bootstrap_fallback=False,
+    )
+
+    await gatherer.gather_documents(_plan(*tasks))
+
+    assert discovery_tool.requests[0].task_id == "primary-last"
+    coverage = {entry.task_id: entry for entry in gatherer.coverage.tasks}
+    assert coverage["primary-last"].status is ResearchTaskStatus.COMPLETED
+    assert coverage["secondary-3"].errors == (
+        "web_search skipped: run search limit of 4 reached",
+    )
+    assert gatherer.coverage.tasks[-1].task_id == "primary-last"
 
 
 class _DiscoveryTool:

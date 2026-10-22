@@ -56,7 +56,10 @@ class MarketReveal(OracleModel):
     no_ask_quantity: NonNegativeFloat | None = None
     spread: NonNegativeFloat | None = None
     depth: NonNegativeFloat | None = None
-    fee_per_contract: NonNegativeFloat = 0.0
+    # Unknown unless a caller sets it: the fee depends on side, price and size,
+    # so recommend() quotes it from the fee schedule. None keeps the
+    # market-aware prompt from reading an unset field as a zero fee.
+    fee_per_contract: NonNegativeFloat | None = None
     fee_multiplier: NonNegativeFloat = 1.0
     fee_schedule_id: str = CURRENT_KALSHI_FEE_SCHEDULE.schedule_id
     staleness_seconds: NonNegativeFloat = 0.0
