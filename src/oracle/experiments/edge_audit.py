@@ -21,7 +21,6 @@ from oracle.recommendation.schemas import (
     TradeCandidate,
 )
 
-_MAX_MARKET_LISTING_PAGES = 100
 NonNegativeCount = Annotated[int, Field(ge=0)]
 
 
@@ -110,7 +109,7 @@ class MarketListingClient(Protocol):
         status: str | None = None,
         series_ticker: str | None = None,
         limit: int | None = None,
-        cursor: str | None = None,
+        tickers: tuple[str, ...] = (),
     ) -> dict[str, JsonValue]:
         raise NotImplementedError
 
@@ -173,28 +172,16 @@ async def resolve_edge_audit_ticker(
     spec: EdgeAuditMarketSpec,
     client: MarketListingClient,
 ) -> str:
-    cursor: str | None = None
-    seen_cursors: set[str] = set()
-    for _ in range(_MAX_MARKET_LISTING_PAGES):
-        payload = await client.get_markets_payload(
-            status="open",
-            series_ticker=spec.series_ticker,
-            limit=200,
-            cursor=cursor,
-        )
-        if spec.ticker in _open_market_tickers(payload):
-            return spec.ticker
-        cursor_value = payload.get("cursor")
-        if cursor_value is None or cursor_value == "":
-            break
-        if not isinstance(cursor_value, str):
-            raise ValueError("market listing returned a malformed pagination cursor")
-        if cursor_value in seen_cursors:
-            raise ValueError("market listing repeated its pagination cursor")
-        seen_cursors.add(cursor_value)
-        cursor = cursor_value
-    else:
-        raise ValueError("market listing exceeded its bounded pagination limit")
+    # Filter by ticker server-side: unfiltered open listings are flooded by
+    # multivariate parlays, so paging them misses real tickers.
+    payload = await client.get_markets_payload(
+        status="open",
+        series_ticker=spec.series_ticker,
+        limit=1,
+        tickers=(spec.ticker,),
+    )
+    if spec.ticker in _open_market_tickers(payload):
+        return spec.ticker
     raise ValueError(
         f"configured market is not open: {spec.ticker}; update the campaign explicitly"
     )

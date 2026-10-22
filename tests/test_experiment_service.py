@@ -151,10 +151,11 @@ class FakeListingClient:
         status: str | None = None,
         series_ticker: str | None = None,
         limit: int | None = None,
-        cursor: str | None = None,
+        tickers: tuple[str, ...] = (),
     ) -> dict[str, JsonValue]:
         self.calls += 1
-        return {"markets": [{"ticker": ticker} for ticker in sorted(self.open_tickers)]}
+        listed = sorted(ticker for ticker in self.open_tickers if ticker in tickers)
+        return {"markets": [{"ticker": ticker} for ticker in listed]}
 
     async def get_live_market_payload(self, ticker: str) -> dict[str, JsonValue]:
         self.market_calls.append(ticker)

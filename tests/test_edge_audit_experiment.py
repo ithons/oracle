@@ -34,51 +34,29 @@ from oracle.recommendation.schemas import (
 
 
 class FakeListingClient:
+    def __init__(self, open_tickers: tuple[str, ...]) -> None:
+        self.open_tickers = open_tickers
+        self.requests: list[dict[str, object]] = []
+
     async def get_markets_payload(
         self,
         *,
         status: str | None = None,
         series_ticker: str | None = None,
         limit: int | None = None,
-        cursor: str | None = None,
+        tickers: tuple[str, ...] = (),
     ) -> dict[str, JsonValue]:
+        self.requests.append(
+            {"status": status, "series": series_ticker, "limit": limit, "tickers": tickers}
+        )
         return {
             "markets": [
-                {
-                    "ticker": "KXSERIES-ALT",
-                    "yes_bid": 40,
-                    "yes_ask": 45,
-                    "no_bid": 55,
-                    "no_ask": 60,
-                },
-                {
-                    "ticker": "KXSERIES-OTHER",
-                    "yes_bid": 0,
-                    "yes_ask": 1,
-                },
-            ]
+                {"ticker": ticker, "status": "active"}
+                for ticker in self.open_tickers
+                if ticker in tickers
+            ],
+            "cursor": "",
         }
-
-
-class PaginatedListingClient:
-    def __init__(self) -> None:
-        self.cursors: list[str | None] = []
-
-    async def get_markets_payload(
-        self,
-        *,
-        status: str | None = None,
-        series_ticker: str | None = None,
-        limit: int | None = None,
-        cursor: str | None = None,
-    ) -> dict[str, JsonValue]:
-        self.cursors.append(cursor)
-        if cursor is None:
-            return {
-                "markets": [{"ticker": "KXSERIES-OTHER"}],
-                "cursor": "next-page",
-            }
-        return {"markets": [{"ticker": "KXSERIES-TARGET"}]}
 
 
 async def test_resolve_edge_audit_ticker_refuses_implicit_replacement() -> None:
@@ -88,31 +66,22 @@ async def test_resolve_edge_audit_ticker_refuses_implicit_replacement() -> None:
     )
 
     with pytest.raises(ValueError, match="update the campaign explicitly"):
-        await resolve_edge_audit_ticker(spec, FakeListingClient())
+        await resolve_edge_audit_ticker(spec, FakeListingClient(("KXSERIES-ALT",)))
 
 
-async def test_resolve_edge_audit_ticker_keeps_exact_open_market() -> None:
+async def test_resolve_edge_audit_ticker_filters_by_exact_ticker() -> None:
+    client = FakeListingClient(("KXSERIES-ALT", "KXSERIES-OTHER"))
     spec = EdgeAuditMarketSpec(
         ticker="KXSERIES-ALT",
         series_ticker="KXSERIES",
     )
 
-    resolved = await resolve_edge_audit_ticker(spec, FakeListingClient())
-
-    assert resolved == "KXSERIES-ALT"
-
-
-async def test_resolve_edge_audit_ticker_checks_bounded_pagination() -> None:
-    client = PaginatedListingClient()
-    spec = EdgeAuditMarketSpec(
-        ticker="KXSERIES-TARGET",
-        series_ticker="KXSERIES",
-    )
-
     resolved = await resolve_edge_audit_ticker(spec, client)
 
-    assert resolved == spec.ticker
-    assert client.cursors == [None, "next-page"]
+    assert resolved == "KXSERIES-ALT"
+    assert client.requests == [
+        {"status": "open", "series": "KXSERIES", "limit": 1, "tickers": ("KXSERIES-ALT",)}
+    ]
 
 
 async def test_edge_audit_record_jsonl_and_table(tmp_path: Path) -> None:
