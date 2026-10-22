@@ -1,0 +1,463 @@
+"""Operator-approved paper campaign mandates: report, start, end.
+
+The approval token is a digest of every mandate parameter, the per-forecast
+envelope, the rate terms and the credential-free configuration pin. A token
+printed by ``report`` only starts the identical campaign.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+
+from sqlalchemy.orm import Session, sessionmaker
+
+from oracle.config import GEMINI_MODEL, Settings
+from oracle.core.hashing import sha256_json
+from oracle.core.types import JsonValue
+from oracle.orchestration.workflow import RunExecutionMode
+from oracle.persistence.campaign_repositories import (
+    CampaignMandateRepository,
+    ProviderBudgetEnvelope,
+)
+from oracle.persistence.manifest import (
+    build_run_config_snapshot,
+    current_mandate_fingerprint,
+    mandate_config_fingerprint,
+)
+from oracle.persistence.rate_cards import ProviderRateCardRepository
+from oracle.persistence.trading_repositories import (
+    TradingLedgerRepository,
+    TradingRuntimeRepository,
+)
+from oracle.providers.rate_cards import (
+    ProviderRate,
+    ProviderRateCard,
+    ProviderRateUnit,
+    build_rate_card,
+    gemini_flash_rate_card,
+)
+from oracle.runtime_inputs import capture_runtime_inputs
+from oracle.services.campaign_supervisor import maximum_forecast_envelope
+from oracle.services.readiness import ReadinessService
+from oracle.trading.accounting import opening_balance_transaction
+from oracle.trading.portfolio import campaign_portfolio_id
+from oracle.trading.schemas import (
+    AccountEnvironment,
+    CampaignMandate,
+    ForecastMode,
+    OperatingModes,
+    ProviderLimits,
+    ResearchQualityFloor,
+    RiskCaps,
+    StrategyId,
+    TradingMode,
+    UniverseRules,
+    hash_model,
+)
+
+FIRECRAWL_PROMOTIONAL_SOURCE = "https://www.firecrawl.dev/pricing"
+# Measured on gemini-3.8-flash paid runs at list (standard) rates; the ceiling
+# below is the enforced bound, this is only the planning estimate.
+MEASURED_GROSS_COST_PER_FORECAST_MICRODOLLARS = 720_000
+MAX_FORECASTS_PER_DAY = 96
+MAX_CAMPAIGN_DAYS = 90
+STRATEGIES = (StrategyId.BLIND_AGGREGATE, StrategyId.PRICE_AWARE_AGGREGATE)
+
+
+@dataclass(frozen=True, slots=True)
+class CampaignTerms:
+    forecasts_per_day: int = 10
+    days: int = 14
+    bankroll_per_strategy_microdollars: int = 1_000_000_000
+    min_research_quality: ResearchQualityFloor = ResearchQualityFloor.PASS
+    universe_rules: UniverseRules = field(default_factory=UniverseRules)
+    risk_caps: RiskCaps = field(default_factory=RiskCaps)
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.forecasts_per_day <= MAX_FORECASTS_PER_DAY:
+            # One dispatch per 15-minute tick bounds a day at 96 forecasts.
+            raise ValueError(f"forecasts per day must be 1 through {MAX_FORECASTS_PER_DAY}")
+        if not 1 <= self.days <= MAX_CAMPAIGN_DAYS:
+            raise ValueError(f"campaign days must be 1 through {MAX_CAMPAIGN_DAYS}")
+        if self.bankroll_per_strategy_microdollars <= 0:
+            raise ValueError("bankroll per strategy must be positive")
+
+    @property
+    def total_forecasts(self) -> int:
+        return self.forecasts_per_day * self.days
+
+    @property
+    def duration(self) -> timedelta:
+        return timedelta(days=self.days)
+
+    def mandate_universe_rules(self) -> UniverseRules:
+        return self.universe_rules.model_copy(
+            update={"max_daily_forecasts": self.forecasts_per_day}
+        )
+
+    def as_json(self) -> dict[str, JsonValue]:
+        return {
+            "forecasts_per_day": self.forecasts_per_day,
+            "days": self.days,
+            "bankroll_microdollars_per_strategy": self.bankroll_per_strategy_microdollars,
+            "strategies": [strategy.value for strategy in STRATEGIES],
+            "min_research_quality": self.min_research_quality.value,
+            "universe_rules": self.mandate_universe_rules().model_dump(mode="json"),
+            "risk_caps": self.risk_caps.model_dump(mode="json"),
+        }
+
+
+PILOT_TERMS = CampaignTerms(forecasts_per_day=2, days=1)
+
+
+@dataclass(frozen=True, slots=True)
+class CampaignProposal:
+    terms: CampaignTerms
+    config_pin: str
+    approval_token: str
+    envelope: ProviderBudgetEnvelope
+    expected_gross_microdollars: int
+    expected_net_microdollars: int
+    ceiling_microdollars: int
+    daily_ceiling_microdollars: int
+    report: str
+
+
+def build_campaign_proposal(
+    settings: Settings,
+    terms: CampaignTerms,
+    *,
+    now: datetime,
+) -> CampaignProposal:
+    _require_aware(now)
+    config_pin = _credential_free_pin(settings)
+    envelope = maximum_forecast_envelope(settings)
+    model_card = gemini_flash_rate_card(model=GEMINI_MODEL, captured_at=now)
+    payload: dict[str, JsonValue] = {
+        "kind": "oracle.paper-campaign.v1",
+        "terms": terms.as_json(),
+        "config_pin": config_pin,
+        "per_forecast_envelope": list(envelope.as_tuple()),
+        "model": GEMINI_MODEL,
+        "model_rates": _rate_terms(model_card),
+        "firecrawl_monetary_cost_microdollars": 0,
+    }
+    approval_token = sha256_json(payload)
+    expected_gross = MEASURED_GROSS_COST_PER_FORECAST_MICRODOLLARS * terms.total_forecasts
+    expected_net = _expected_net(terms, model_card, now=now)
+    ceiling = envelope.cost_microdollars * terms.total_forecasts
+    daily_ceiling = envelope.cost_microdollars * terms.forecasts_per_day
+    return CampaignProposal(
+        terms=terms,
+        config_pin=config_pin,
+        approval_token=approval_token,
+        envelope=envelope,
+        expected_gross_microdollars=expected_gross,
+        expected_net_microdollars=expected_net,
+        ceiling_microdollars=ceiling,
+        daily_ceiling_microdollars=daily_ceiling,
+        report=_report(
+            terms=terms,
+            envelope=envelope,
+            config_pin=config_pin,
+            approval_token=approval_token,
+            expected_gross=expected_gross,
+            expected_net=expected_net,
+            ceiling=ceiling,
+            daily_ceiling=daily_ceiling,
+        ),
+    )
+
+
+def start_campaign(
+    *,
+    settings: Settings,
+    session_factory: sessionmaker[Session],
+    terms: CampaignTerms,
+    approval_token: str,
+    now: datetime,
+) -> CampaignMandate:
+    proposal = build_campaign_proposal(settings, terms, now=now)
+    if approval_token != proposal.approval_token:
+        raise ValueError(
+            "approval token does not match these campaign terms and the current build; "
+            "run `oracle campaign report` with the same flags"
+        )
+    blockers = ReadinessService(settings).paid_forecast_blockers()
+    if blockers:
+        raise ValueError(f"campaign readiness is blocked: {'; '.join(blockers)}")
+    # Binding Vertex credentials here proves ADC works before any money is reserved.
+    forecast_pin = current_mandate_fingerprint(settings)
+    model_card = gemini_flash_rate_card(model=GEMINI_MODEL, captured_at=now)
+    firecrawl_card = _firecrawl_card(now)
+    mandate = _mandate(
+        terms,
+        envelope=proposal.envelope,
+        forecast_pin=forecast_pin,
+        rate_card_hash=sha256_json(
+            {"model": model_card.rate_card_hash, "firecrawl": firecrawl_card.rate_card_hash}
+        ),
+        now=now,
+    )
+    with session_factory.begin() as session:
+        mandates = CampaignMandateRepository(session)
+        if mandates.active(at=now) is not None:
+            raise ValueError("another campaign mandate is already active")
+        ProviderRateCardRepository(session).add(model_card)
+        ProviderRateCardRepository(session).add(firecrawl_card)
+        mandates.save(mandate)
+        _fund_portfolios(session, mandate)
+        runtime_repository = TradingRuntimeRepository(session)
+        runtime = runtime_repository.get_or_create()
+        runtime_repository.set_modes(
+            OperatingModes(
+                forecast_mode=ForecastMode.PROVIDER_BACKED,
+                trading_mode=TradingMode.PAPER,
+                account_environment=AccountEnvironment.NONE,
+            ),
+            expected_version=runtime.version,
+        )
+    return mandate
+
+
+@dataclass(frozen=True, slots=True)
+class CampaignEnding:
+    mandate_id: str | None
+    ended_at: datetime | None
+    trading_disabled: bool
+
+
+def end_campaign(
+    *,
+    session_factory: sessionmaker[Session],
+    now: datetime,
+    reason: str = "operator ended the campaign",
+) -> CampaignEnding:
+    """Stop new scans, forecasts and trades; settlement and valuation continue."""
+    _require_aware(now)
+    with session_factory.begin() as session:
+        mandates = CampaignMandateRepository(session)
+        mandate = mandates.active(at=now)
+        ended_at = mandates.end(mandate.id, at=now, reason=reason) if mandate else None
+        repository = TradingRuntimeRepository(session)
+        runtime = repository.get_or_create()
+        disabled = runtime.modes.trading_mode is TradingMode.DISABLED
+        if not disabled and not runtime.emergency_stopped:
+            repository.set_modes(
+                OperatingModes(
+                    forecast_mode=runtime.modes.forecast_mode,
+                    trading_mode=TradingMode.DISABLED,
+                    account_environment=AccountEnvironment.NONE,
+                ),
+                expected_version=runtime.version,
+            )
+            disabled = True
+    return CampaignEnding(
+        mandate_id=mandate.id if mandate is not None else None,
+        ended_at=ended_at,
+        trading_disabled=disabled or runtime.emergency_stopped,
+    )
+
+
+def _credential_free_pin(settings: Settings) -> str:
+    inputs = capture_runtime_inputs(settings)
+    snapshot = build_run_config_snapshot(
+        settings,
+        execution_mode=RunExecutionMode.LIVE,
+        runtime_inputs=inputs,
+    )
+    return mandate_config_fingerprint(snapshot, include_credentials=False)
+
+
+def _mandate(
+    terms: CampaignTerms,
+    *,
+    envelope: ProviderBudgetEnvelope,
+    forecast_pin: str,
+    rate_card_hash: str,
+    now: datetime,
+) -> CampaignMandate:
+    draft = CampaignMandate.model_construct(
+        id=f"paper-campaign-{now.strftime('%Y%m%dT%H%M%SZ')}",
+        version=1,
+        created_at=now,
+        starts_at=now,
+        expires_at=now + terms.duration,
+        bankroll_microdollars=terms.bankroll_per_strategy_microdollars,
+        strategies=STRATEGIES,
+        provider_limits=provider_limits(
+            envelope,
+            total_forecasts=terms.total_forecasts,
+            daily_forecasts=terms.forecasts_per_day,
+        ),
+        risk_caps=terms.risk_caps,
+        universe_rules=terms.mandate_universe_rules(),
+        min_research_quality=terms.min_research_quality,
+        forecast_config_hash=forecast_pin,
+        rate_card_hash=rate_card_hash,
+        mandate_hash="0" * 64,
+    )
+    return CampaignMandate.model_validate(
+        {**draft.model_dump(), "mandate_hash": hash_model(draft, "mandate_hash")}
+    )
+
+
+def provider_limits(
+    envelope: ProviderBudgetEnvelope,
+    *,
+    total_forecasts: int,
+    daily_forecasts: int,
+) -> ProviderLimits:
+    total = [value * total_forecasts for value in envelope.as_tuple()]
+    daily = [value * daily_forecasts for value in envelope.as_tuple()]
+    return ProviderLimits(
+        max_forecasts=total[0],
+        max_gemini_calls=total[1],
+        max_provider_attempts=total[2],
+        max_firecrawl_searches=total[3],
+        max_firecrawl_scrapes=total[4],
+        max_firecrawl_credits=total[5],
+        max_input_tokens=total[6],
+        max_output_tokens=total[7],
+        max_cost_microdollars=total[8],
+        max_daily_forecasts=daily[0],
+        max_daily_gemini_calls=daily[1],
+        max_daily_provider_attempts=daily[2],
+        max_daily_firecrawl_searches=daily[3],
+        max_daily_firecrawl_scrapes=daily[4],
+        max_daily_firecrawl_credits=daily[5],
+        max_daily_input_tokens=daily[6],
+        max_daily_output_tokens=daily[7],
+        max_daily_cost_microdollars=daily[8],
+    )
+
+
+def _fund_portfolios(session: Session, mandate: CampaignMandate) -> None:
+    # Funding at start keeps cash equal to the ledger from the first report.
+    ledger = TradingLedgerRepository(session)
+    for strategy in mandate.strategies:
+        portfolio_id = campaign_portfolio_id(mandate.id, strategy.value)
+        if ledger.rebuild(portfolio_id).as_of_sequence:
+            continue
+        ledger.append(
+            opening_balance_transaction(
+                portfolio_id=portfolio_id,
+                mandate_id=mandate.id,
+                bankroll_microdollars=mandate.bankroll_microdollars,
+                occurred_at=mandate.starts_at,
+            )
+        )
+
+
+def _firecrawl_card(now: datetime) -> ProviderRateCard:
+    return build_rate_card(
+        id=f"firecrawl-promotional-{now.strftime('%Y%m%dT%H%M%SZ')}",
+        provider="firecrawl",
+        service="promotional-credits",
+        effective_at=now,
+        captured_at=now,
+        source_url=FIRECRAWL_PROMOTIONAL_SOURCE,
+        rates=(ProviderRate(unit=ProviderRateUnit.CREDIT, microdollars_per_million_units=0),),
+    )
+
+
+def _rate_terms(card: ProviderRateCard) -> JsonValue:
+    # Rates and credit windows, not the card identity, which embeds capture time.
+    return {
+        "rates": [rate.model_dump(mode="json") for rate in card.rates],
+        "credit_windows": [window.model_dump(mode="json") for window in card.credit_windows],
+    }
+
+
+def _expected_net(terms: CampaignTerms, card: ProviderRateCard, *, now: datetime) -> int:
+    per_day = MEASURED_GROSS_COST_PER_FORECAST_MICRODOLLARS * terms.forecasts_per_day
+    total = 0
+    for day in range(terms.days):
+        credit = card.credit_basis_points_at(now + timedelta(days=day))
+        total += per_day - per_day * credit // 10_000
+    return total
+
+
+def _report(
+    *,
+    terms: CampaignTerms,
+    envelope: ProviderBudgetEnvelope,
+    config_pin: str,
+    approval_token: str,
+    expected_gross: int,
+    expected_net: int,
+    ceiling: int,
+    daily_ceiling: int,
+) -> str:
+    rules = terms.mandate_universe_rules()
+    bankroll = terms.bankroll_per_strategy_microdollars
+    quality = (
+        "PASS only"
+        if terms.min_research_quality is ResearchQualityFloor.PASS
+        else "PASS or DEGRADED (FAIL never trades)"
+    )
+    lines = (
+        f"Oracle paper campaign: {terms.forecasts_per_day} forecasts/day for {terms.days} days",
+        "",
+        "Funds: two isolated simulated portfolios of "
+        f"${_dollars(bankroll)} each, blind aggregate and price-aware aggregate. "
+        "No demo or production account orders.",
+        f"Universe: binary, non-combo Kalshi markets closing in "
+        f"{_hours(rules.min_close_seconds)} to {_hours(rules.max_close_seconds)}"
+        f"{_filters(rules)}. Scanned at startup and every 15 minutes.",
+        f"Schedule: at most {terms.forecasts_per_day} forecasts per UTC day and "
+        f"{terms.total_forecasts} in total; one dispatch at a time.",
+        f"Research quality admitted to trading: {quality}.",
+        "Risk per portfolio: 5% per market, 10% per event, 20% per category, 50% total "
+        "open exposure, and a durable halt at 10% drawdown. Hold to settlement.",
+        "Settlement: finalized exchange results only. Settlement and valuation keep "
+        "running after the campaign ends until every position settles.",
+        "",
+        f"Expected provider cost: ${_dollars(expected_gross)} gross at standard rates "
+        f"(~${_dollars(MEASURED_GROSS_COST_PER_FORECAST_MICRODOLLARS)} per forecast "
+        f"measured), ~${_dollars(expected_net)} net while the 50% credit applies.",
+        f"Hard ceiling: ${_dollars(ceiling)} Gemini cost "
+        f"(${_dollars(daily_ceiling)} per day), {envelope.gemini_calls} calls and "
+        f"{envelope.provider_attempts} HTTP attempts per forecast, "
+        f"{envelope.firecrawl_credits * terms.total_forecasts} Firecrawl credits. "
+        "This bounds reservations; it is not expected spend.",
+        f"Per-forecast envelope: {envelope.gemini_calls} Gemini calls including one "
+        "re-ask per forecast output, inputs up to "
+        f"{envelope.input_tokens // max(envelope.gemini_calls, 1):,} tokens and outputs up to "
+        f"{envelope.output_tokens // max(envelope.gemini_calls, 1):,} tokens per call, "
+        f"${_dollars(envelope.cost_microdollars)} maximum.",
+        "",
+        f"Configuration pin (credentials excluded): {config_pin}",
+        f"Approval token: {approval_token}",
+        "Start with the same flags: oracle campaign start --approve <token>",
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _filters(rules: UniverseRules) -> str:
+    parts = [
+        f"{label} {', '.join(values)}"
+        for label, values in (
+            ("including categories", rules.include_categories),
+            ("excluding categories", rules.exclude_categories),
+            ("including series", rules.include_series),
+            ("excluding series", rules.exclude_series),
+        )
+        if values
+    ]
+    return "" if not parts else "; " + "; ".join(parts)
+
+
+def _hours(seconds: int) -> str:
+    hours = seconds / 3_600
+    return f"{hours:g} hours" if hours < 48 else f"{hours / 24:g} days"
+
+
+def _dollars(microdollars: int) -> str:
+    return f"{microdollars / 1_000_000:,.2f}"
+
+
+def _require_aware(value: datetime) -> None:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("campaign timestamps must be timezone-aware")

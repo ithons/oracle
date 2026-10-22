@@ -1,0 +1,245 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from pytest import MonkeyPatch
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.orm import Session, sessionmaker
+
+from oracle.cli.main import render_pnl_report
+from oracle.config import Settings
+from oracle.persistence.campaign_repositories import CampaignMandateRepository
+from oracle.persistence.models import CampaignMandateRow, ProviderRateCardRow
+from oracle.persistence.session import create_schema, create_session_factory
+from oracle.persistence.trading_repositories import (
+    TradingLedgerRepository,
+    TradingRuntimeRepository,
+)
+from oracle.providers.rate_cards import ProviderRateCard
+from oracle.services.campaign_mandates import (
+    PILOT_TERMS,
+    CampaignTerms,
+    build_campaign_proposal,
+    end_campaign,
+    start_campaign,
+)
+from oracle.services.campaign_reporting import mandate_for_reporting, mandate_pnl
+from oracle.services.campaign_supervisor import maximum_forecast_envelope
+from oracle.services.campaign_usage import _mandate_rate_cards
+from oracle.trading.portfolio import campaign_portfolio_id
+from oracle.trading.schemas import LedgerAccount, ResearchQualityFloor, TradingMode, UniverseRules
+from tests.test_cli_builders import _settings
+from tests.test_trading_api import _NOW as _TRADING_NOW
+from tests.test_trading_api import _factory as _trading_factory
+from tests.test_trading_api import _seed_trading_reads
+
+_NOW = datetime(2026, 10, 22, 12, 0, tzinfo=UTC)
+_PIN = "e" * 64
+
+
+def _campaign_settings(tmp_path: Path) -> Settings:
+    registry = tmp_path / "tools.toml"
+    registry.write_text("tools = []\n", encoding="utf-8")
+    return _settings(tmp_path=tmp_path, registry_path=registry)
+
+
+def _memory_factory() -> sessionmaker[Session]:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    return create_session_factory(engine)
+
+
+def _ready(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "oracle.services.campaign_mandates.ReadinessService.paid_forecast_blockers",
+        lambda _self: (),
+    )
+    monkeypatch.setattr(
+        "oracle.services.campaign_mandates.current_mandate_fingerprint", lambda _s: _PIN
+    )
+
+
+def test_default_report_prices_ten_forecasts_a_day_for_two_weeks(tmp_path: Path) -> None:
+    settings = _campaign_settings(tmp_path)
+    proposal = build_campaign_proposal(settings, CampaignTerms(), now=_NOW)
+    envelope = maximum_forecast_envelope(settings)
+
+    assert proposal.terms.total_forecasts == 140
+    assert proposal.expected_gross_microdollars == 100_800_000
+    assert proposal.expected_net_microdollars == 50_400_000
+    assert proposal.ceiling_microdollars == envelope.cost_microdollars * 140
+    assert proposal.daily_ceiling_microdollars == envelope.cost_microdollars * 10
+    assert "10 forecasts/day for 14 days" in proposal.report
+    assert "$100.80 gross" in proposal.report
+    assert "~$50.40 net" in proposal.report
+    assert f"Approval token: {proposal.approval_token}" in proposal.report
+
+
+def test_expected_net_stops_crediting_after_the_promotion_ends(tmp_path: Path) -> None:
+    settings = _campaign_settings(tmp_path)
+    late = build_campaign_proposal(
+        settings,
+        CampaignTerms(forecasts_per_day=1, days=2),
+        now=datetime(2026, 12, 31, 12, tzinfo=UTC),
+    )
+
+    assert late.expected_gross_microdollars == 1_440_000
+    assert late.expected_net_microdollars == 360_000 + 720_000
+
+
+def test_approval_token_binds_every_parameter_but_not_the_clock(tmp_path: Path) -> None:
+    settings = _campaign_settings(tmp_path)
+    base = CampaignTerms()
+    variants = (
+        replace(base, forecasts_per_day=9),
+        replace(base, days=13),
+        replace(base, bankroll_per_strategy_microdollars=999_000_000),
+        replace(base, min_research_quality=ResearchQualityFloor.DEGRADED),
+        replace(base, universe_rules=UniverseRules(exclude_series=("KXNFLGAME",))),
+        replace(base, universe_rules=UniverseRules(max_close_seconds=3 * 86_400)),
+    )
+
+    token = build_campaign_proposal(settings, base, now=_NOW).approval_token
+    later = build_campaign_proposal(settings, base, now=_NOW + timedelta(hours=5))
+    others = {
+        build_campaign_proposal(settings, terms, now=_NOW).approval_token for terms in variants
+    }
+
+    assert later.approval_token == token
+    assert token not in others
+    assert len(others) == len(variants)
+
+
+def test_campaign_terms_reject_out_of_range_values() -> None:
+    with pytest.raises(ValueError, match="forecasts per day"):
+        CampaignTerms(forecasts_per_day=0)
+    with pytest.raises(ValueError, match="forecasts per day"):
+        CampaignTerms(forecasts_per_day=97)
+    with pytest.raises(ValueError, match="campaign days"):
+        CampaignTerms(days=0)
+
+
+def test_start_requires_the_exact_token_and_ready_credentials(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    settings = _campaign_settings(tmp_path)
+    factory = _memory_factory()
+    proposal = build_campaign_proposal(settings, CampaignTerms(), now=_NOW)
+
+    with pytest.raises(ValueError, match="approval token does not match"):
+        start_campaign(
+            settings=settings,
+            session_factory=factory,
+            terms=replace(CampaignTerms(), days=7),
+            approval_token=proposal.approval_token,
+            now=_NOW,
+        )
+    monkeypatch.setattr(
+        "oracle.services.campaign_mandates.ReadinessService.paid_forecast_blockers",
+        lambda _self: ("credentials: Application Default Credentials are missing",),
+    )
+    with pytest.raises(ValueError, match="Application Default Credentials are missing"):
+        start_campaign(
+            settings=settings,
+            session_factory=factory,
+            terms=CampaignTerms(),
+            approval_token=proposal.approval_token,
+            now=_NOW,
+        )
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(CampaignMandateRow)) == 0
+
+
+def test_start_persists_a_funded_credit_priced_mandate(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    settings = _campaign_settings(tmp_path)
+    factory = _memory_factory()
+    _ready(monkeypatch)
+    terms = CampaignTerms(min_research_quality=ResearchQualityFloor.DEGRADED)
+    proposal = build_campaign_proposal(settings, terms, now=_NOW)
+    envelope = maximum_forecast_envelope(settings)
+
+    mandate = start_campaign(
+        settings=settings,
+        session_factory=factory,
+        terms=terms,
+        approval_token=proposal.approval_token,
+        now=_NOW,
+    )
+
+    assert mandate.forecast_config_hash == _PIN
+    assert mandate.min_research_quality is ResearchQualityFloor.DEGRADED
+    assert mandate.expires_at - mandate.starts_at == timedelta(days=14)
+    assert mandate.universe_rules.max_daily_forecasts == 10
+    assert mandate.provider_limits.max_forecasts == 140
+    assert mandate.provider_limits.max_daily_forecasts == 10
+    assert mandate.provider_limits.max_cost_microdollars == envelope.cost_microdollars * 140
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(ProviderRateCardRow)) == 2
+        cards = _mandate_rate_cards(session, mandate.id)
+        assert cards.model.credit_basis_points_at(_NOW) == 5_000
+        assert ProviderRateCard.model_validate(cards.model.model_dump()) == cards.model
+        assert TradingRuntimeRepository(session).get_or_create().modes.trading_mode is (
+            TradingMode.PAPER
+        )
+        for strategy in mandate.strategies:
+            balances = TradingLedgerRepository(session).rebuild(
+                campaign_portfolio_id(mandate.id, strategy.value)
+            ).balances_microdollars
+            assert balances[LedgerAccount.CASH] == mandate.bankroll_microdollars
+
+
+def test_ending_a_campaign_frees_the_slot_and_keeps_it_reportable(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    settings = _campaign_settings(tmp_path)
+    factory = _memory_factory()
+    _ready(monkeypatch)
+    token = build_campaign_proposal(settings, PILOT_TERMS, now=_NOW).approval_token
+    first = start_campaign(
+        settings=settings,
+        session_factory=factory,
+        terms=PILOT_TERMS,
+        approval_token=token,
+        now=_NOW,
+    )
+
+    ending = end_campaign(session_factory=factory, now=_NOW + timedelta(hours=1))
+    second = start_campaign(
+        settings=settings,
+        session_factory=factory,
+        terms=PILOT_TERMS,
+        approval_token=token,
+        now=_NOW + timedelta(hours=2),
+    )
+
+    assert ending.mandate_id == first.id
+    assert ending.trading_disabled
+    assert second.id != first.id
+    with factory() as session:
+        assert CampaignMandateRepository(session).active(at=_NOW + timedelta(hours=3)) == second
+        ended = mandate_for_reporting(session, now=_NOW, mandate_id=first.id)
+        assert ended is not None
+        assert ended.ended_at == _NOW + timedelta(hours=1)
+        assert not ended.active_at(_NOW + timedelta(hours=1))
+
+
+def test_pnl_report_prints_every_strategy_with_costs_and_quality() -> None:
+    factory = _trading_factory()
+    _seed_trading_reads(factory)
+    with factory() as session:
+        mandate = mandate_for_reporting(session, now=_TRADING_NOW)
+        assert mandate is not None
+        report = render_pnl_report(mandate, mandate_pnl(session, mandate), now=_TRADING_NOW)
+
+    assert "blind_aggregate" in report
+    assert "price_aware_aggregate" in report
+    assert "Provider cost net" in report
+    assert "0.200000" in report
+    assert "Settled positions" in report
+    assert "blind_aggregate by research quality:" in report
+    assert "pass" in report

@@ -4,7 +4,9 @@ import asyncio
 import threading
 import time
 import webbrowser
+from collections.abc import Callable
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Annotated
 
@@ -25,15 +27,24 @@ from oracle.runtime_assets import (
     RuntimeAssetError,
     validated_frontend_dist_dir,
 )
-from oracle.services.campaign_supervisor import build_campaign_supervisor
-from oracle.services.pilot_campaign import (
-    build_pilot_proposal,
-    end_pilot,
-    start_pilot,
+from oracle.services.campaign_mandates import (
+    PILOT_TERMS,
+    CampaignTerms,
+    build_campaign_proposal,
+    end_campaign,
+    start_campaign,
 )
+from oracle.services.campaign_reporting import (
+    MandateSummary,
+    StrategyPnl,
+    mandate_for_reporting,
+    mandate_pnl,
+)
+from oracle.services.campaign_supervisor import build_campaign_supervisor
 from oracle.services.readiness import ReadinessService
 from oracle.services.universe import UniverseFunnel, collect_universe, render_funnel_report
-from oracle.trading.schemas import UniverseRules
+from oracle.trading.schemas import ResearchQualityFloor, UniverseRules
+from oracle.trading.types import microdollars_to_decimal_string
 from oracle.workspace import RuntimeLayout
 
 app = typer.Typer(no_args_is_help=True)
@@ -53,7 +64,7 @@ WorkspaceOption = Annotated[
 @app.command()
 def doctor(workspace: WorkspaceOption = None) -> None:
     layout = _load_cli_layout(workspace)
-    report = ReadinessService(layout.settings).inspect()
+    report = ReadinessService(layout.settings).inspect(deep=True)
     for check in report.checks:
         typer.echo(f"{check.status.upper():4} {check.name}: {check.detail}")
     if not report.ready:
@@ -146,18 +157,6 @@ def init_db(workspace: WorkspaceOption = None) -> None:
     typer.echo(f"database ready: {database} (schema {version})")
 
 
-@campaign_app.command("report-pilot")
-def report_pilot(workspace: WorkspaceOption = None) -> None:
-    """Print the exact 24-hour pilot mandate before approval."""
-    layout = _load_cli_layout(workspace)
-    _require_current_database(layout.settings)
-    try:
-        proposal = build_pilot_proposal(layout.settings)
-    except (OSError, ValueError) as exc:
-        raise typer.BadParameter(str(exc)) from exc
-    typer.echo(proposal.report)
-
-
 @campaign_app.command("scan")
 def scan_command(
     dry_run: Annotated[
@@ -218,22 +217,189 @@ def _seconds(hours: float | None, default: int) -> int:
     return default if hours is None else round(hours * 3_600)
 
 
-@campaign_app.command("start-pilot")
-def start_pilot_command(
-    approve: Annotated[
-        str,
-        typer.Option("--approve", help="Approval token from a fresh pilot report."),
-    ],
+ForecastsPerDayOption = Annotated[
+    int,
+    typer.Option("--forecasts-per-day", min=1, help="Forecast cap per UTC day."),
+]
+DaysOption = Annotated[int, typer.Option("--days", min=1, help="Campaign length in days.")]
+BankrollOption = Annotated[
+    str,
+    typer.Option("--bankroll-per-strategy", help="Simulated USD bankroll per strategy."),
+]
+QualityOption = Annotated[
+    ResearchQualityFloor,
+    typer.Option(
+        "--min-research-quality",
+        case_sensitive=False,
+        help="Lowest research quality allowed to trade.",
+    ),
+]
+MinCloseOption = Annotated[float | None, typer.Option("--min-close-hours", min=0)]
+MaxCloseOption = Annotated[float | None, typer.Option("--max-close-hours", min=0)]
+IncludeCategoryOption = Annotated[list[str] | None, typer.Option("--include-category")]
+ExcludeCategoryOption = Annotated[list[str] | None, typer.Option("--exclude-category")]
+IncludeSeriesOption = Annotated[list[str] | None, typer.Option("--include-series")]
+ExcludeSeriesOption = Annotated[list[str] | None, typer.Option("--exclude-series")]
+MaxEventsOption = Annotated[int | None, typer.Option("--max-events", min=1)]
+ApproveOption = Annotated[
+    str,
+    typer.Option("--approve", help="Approval token from `oracle campaign report`."),
+]
+
+
+@campaign_app.command("report")
+def report_campaign(
+    forecasts_per_day: ForecastsPerDayOption = 10,
+    days: DaysOption = 14,
+    bankroll_per_strategy: BankrollOption = "1000",
+    min_research_quality: QualityOption = ResearchQualityFloor.PASS,
+    min_close_hours: MinCloseOption = None,
+    max_close_hours: MaxCloseOption = None,
+    include_category: IncludeCategoryOption = None,
+    exclude_category: ExcludeCategoryOption = None,
+    include_series: IncludeSeriesOption = None,
+    exclude_series: ExcludeSeriesOption = None,
+    max_events: MaxEventsOption = None,
     workspace: WorkspaceOption = None,
 ) -> None:
-    """Start the approved 24-hour paper pilot."""
+    """Print a paper campaign mandate, its expected cost and ceiling, and an approval token."""
+    terms = _campaign_terms(
+        forecasts_per_day,
+        days,
+        bankroll_per_strategy,
+        min_research_quality,
+        _universe_rules(
+            min_close_hours,
+            max_close_hours,
+            include_category,
+            exclude_category,
+            include_series,
+            exclude_series,
+            max_events,
+        ),
+    )
+    _print_campaign_report(terms, workspace)
+
+
+@campaign_app.command("start")
+def start_campaign_command(
+    approve: ApproveOption,
+    forecasts_per_day: ForecastsPerDayOption = 10,
+    days: DaysOption = 14,
+    bankroll_per_strategy: BankrollOption = "1000",
+    min_research_quality: QualityOption = ResearchQualityFloor.PASS,
+    min_close_hours: MinCloseOption = None,
+    max_close_hours: MaxCloseOption = None,
+    include_category: IncludeCategoryOption = None,
+    exclude_category: ExcludeCategoryOption = None,
+    include_series: IncludeSeriesOption = None,
+    exclude_series: ExcludeSeriesOption = None,
+    max_events: MaxEventsOption = None,
+    workspace: WorkspaceOption = None,
+) -> None:
+    """Start the approved paper campaign; the flags must match the report exactly."""
+    terms = _campaign_terms(
+        forecasts_per_day,
+        days,
+        bankroll_per_strategy,
+        min_research_quality,
+        _universe_rules(
+            min_close_hours,
+            max_close_hours,
+            include_category,
+            exclude_category,
+            include_series,
+            exclude_series,
+            max_events,
+        ),
+    )
+    _start_campaign(terms, approve, workspace)
+
+
+@campaign_app.command("end")
+def end_campaign_command(workspace: WorkspaceOption = None) -> None:
+    """Stop new scans, forecasts and trades; open positions keep settling."""
     layout = _load_cli_layout(workspace)
     _require_current_database(layout.settings)
     engine = create_db_engine(layout.settings.database.url)
     try:
-        mandate = start_pilot(
+        ending = end_campaign(session_factory=create_session_factory(engine), now=utc_now())
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    finally:
+        engine.dispose()
+    if ending.mandate_id is None:
+        typer.echo("no active campaign mandate; trading is disabled")
+        return
+    typer.echo(
+        f"campaign ended: {ending.mandate_id} at {_iso(ending.ended_at)}; no new campaign "
+        "work will start. Keep `oracle supervisor` running until every position settles."
+    )
+
+
+@campaign_app.command("report-pnl")
+def report_pnl_command(
+    mandate: Annotated[
+        str | None,
+        typer.Option("--mandate", help="Mandate ID; defaults to the active or latest one."),
+    ] = None,
+    workspace: WorkspaceOption = None,
+) -> None:
+    """Print per-strategy paper PnL with fees and gross and net provider cost."""
+    layout = _load_cli_layout(workspace)
+    _require_current_database(layout.settings)
+    engine = create_db_engine(layout.settings.database.url)
+    now = utc_now()
+    try:
+        with create_session_factory(engine)() as session:
+            summary = mandate_for_reporting(session, now=now, mandate_id=mandate)
+            if summary is None:
+                raise typer.BadParameter("no campaign mandate exists")
+            strategies = mandate_pnl(session, summary)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    finally:
+        engine.dispose()
+    typer.echo(render_pnl_report(summary, strategies, now=now))
+
+
+@campaign_app.command("report-pilot", hidden=True)
+def report_pilot(workspace: WorkspaceOption = None) -> None:
+    """Compatibility alias: report a 2-forecast, 1-day campaign."""
+    _print_campaign_report(PILOT_TERMS, workspace)
+
+
+@campaign_app.command("start-pilot", hidden=True)
+def start_pilot_command(approve: ApproveOption, workspace: WorkspaceOption = None) -> None:
+    """Compatibility alias: start the 2-forecast, 1-day campaign."""
+    _start_campaign(PILOT_TERMS, approve, workspace)
+
+
+@campaign_app.command("end-pilot", hidden=True)
+def end_pilot_command(workspace: WorkspaceOption = None) -> None:
+    """Compatibility alias for `oracle campaign end`."""
+    end_campaign_command(workspace)
+
+
+def _print_campaign_report(terms: CampaignTerms, workspace: Path | None) -> None:
+    layout = _load_cli_layout(workspace)
+    _require_current_database(layout.settings)
+    try:
+        proposal = build_campaign_proposal(layout.settings, terms, now=utc_now())
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(proposal.report)
+
+
+def _start_campaign(terms: CampaignTerms, approve: str, workspace: Path | None) -> None:
+    layout = _load_cli_layout(workspace)
+    _require_current_database(layout.settings)
+    engine = create_db_engine(layout.settings.database.url)
+    try:
+        mandate = start_campaign(
             settings=layout.settings,
             session_factory=create_session_factory(engine),
+            terms=terms,
             approval_token=approve,
             now=utc_now(),
         )
@@ -242,24 +408,151 @@ def start_pilot_command(
     finally:
         engine.dispose()
     typer.echo(
-        f"pilot ready: {mandate.id} expires {mandate.expires_at.isoformat()}; "
+        f"campaign ready: {mandate.id} expires {mandate.expires_at.isoformat()}; "
         "run `oracle supervisor`"
     )
 
 
-@campaign_app.command("end-pilot")
-def end_pilot_command(workspace: WorkspaceOption = None) -> None:
-    """Stop new pilot scans and allocations durably."""
-    layout = _load_cli_layout(workspace)
-    _require_current_database(layout.settings)
-    engine = create_db_engine(layout.settings.database.url)
+def _campaign_terms(
+    forecasts_per_day: int,
+    days: int,
+    bankroll_per_strategy: str,
+    min_research_quality: ResearchQualityFloor,
+    rules: UniverseRules,
+) -> CampaignTerms:
     try:
-        end_pilot(session_factory=create_session_factory(engine))
+        return CampaignTerms(
+            forecasts_per_day=forecasts_per_day,
+            days=days,
+            bankroll_per_strategy_microdollars=_usd_microdollars(bankroll_per_strategy),
+            min_research_quality=min_research_quality,
+            universe_rules=rules,
+        )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
-    finally:
-        engine.dispose()
-    typer.echo("pilot stopped: no new campaign work will start")
+
+
+def _universe_rules(
+    min_close_hours: float | None,
+    max_close_hours: float | None,
+    include_category: list[str] | None,
+    exclude_category: list[str] | None,
+    include_series: list[str] | None,
+    exclude_series: list[str] | None,
+    max_events: int | None,
+) -> UniverseRules:
+    defaults = UniverseRules()
+    try:
+        return UniverseRules(
+            min_close_seconds=_seconds(min_close_hours, defaults.min_close_seconds),
+            max_close_seconds=_seconds(max_close_hours, defaults.max_close_seconds),
+            include_categories=tuple(include_category or ()),
+            exclude_categories=tuple(exclude_category or ()),
+            include_series=tuple(include_series or ()),
+            exclude_series=tuple(exclude_series or ()),
+            max_expanded_events=max_events or defaults.max_expanded_events,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+def _usd_microdollars(value: str) -> int:
+    try:
+        amount = Decimal(value.strip().removeprefix("$").replace(",", ""))
+    except InvalidOperation as exc:
+        raise typer.BadParameter(f"invalid USD amount {value!r}") from exc
+    scaled = amount * 1_000_000
+    if not amount.is_finite() or scaled != scaled.to_integral_value() or scaled <= 0:
+        raise typer.BadParameter("bankroll must be a positive USD amount with at most 6 decimals")
+    return int(scaled)
+
+
+def render_pnl_report(
+    mandate: MandateSummary,
+    strategies: tuple[StrategyPnl, ...],
+    *,
+    now: datetime,
+) -> str:
+    state = "active" if mandate.active_at(now) else (
+        f"ended {_iso(mandate.ended_at)}" if mandate.ended_at is not None else "expired"
+    )
+    lines = [
+        f"Campaign {mandate.id} ({state}; {_iso(mandate.starts_at)} to "
+        f"{_iso(mandate.expires_at)})",
+        f"As of {_iso(now)}. Money in USD; provider cost is shared by both strategies.",
+        "",
+    ]
+    rows: list[tuple[str, ...]] = [("", *(item.strategy for item in strategies))]
+    for label, getter in _PNL_ROWS:
+        rows.append((label, *(getter(item) for item in strategies)))
+    widths = [max(len(row[index]) for row in rows) for index in range(len(rows[0]))]
+    for row in rows:
+        lines.append(
+            "  ".join(
+                cell.ljust(widths[index]) if index == 0 else cell.rjust(widths[index])
+                for index, cell in enumerate(row)
+            ).rstrip()
+        )
+    for item in strategies:
+        if not item.by_quality:
+            continue
+        lines.append("")
+        lines.append(f"{item.strategy} by research quality:")
+        for quality in item.by_quality:
+            lines.append(
+                f"  {quality.research_quality:<8} open {quality.open_positions:>3}  settled "
+                f"{quality.settled_positions:>3}  realized "
+                f"{_money(quality.realized_microdollars):>12}  unrealized "
+                f"{_money(quality.unrealized_microdollars):>12}  fees "
+                f"{_money(quality.fees_microdollars):>10}"
+            )
+    return "\n".join(lines)
+
+
+def _money(value: int) -> str:
+    return microdollars_to_decimal_string(value)
+
+
+def _roi(value: int, bankroll: int) -> str:
+    return f"{value * 100 / bankroll:.4f}%"
+
+
+_PNL_ROWS: tuple[tuple[str, Callable[[StrategyPnl], str]], ...] = (
+    ("Starting bankroll", lambda item: _money(item.bankroll_microdollars)),
+    ("Cash", lambda item: _money(item.cash_microdollars)),
+    ("Reserved cash", lambda item: _money(item.reserved_microdollars)),
+    ("Open exposure", lambda item: _money(item.open_exposure_microdollars)),
+    ("Marked value", lambda item: _money(item.market_value_microdollars)),
+    ("Equity", lambda item: _money(item.equity_microdollars)),
+    ("Realized PnL (net of fees)", lambda item: _money(item.realized_microdollars)),
+    ("Unrealized PnL", lambda item: _money(item.unrealized_microdollars)),
+    ("Trading fees", lambda item: _money(item.fees_microdollars)),
+    ("Trading PnL", lambda item: _money(item.trading_pnl_microdollars)),
+    ("Provider cost gross", lambda item: _money(item.provider.gross_microdollars)),
+    ("Provider credit", lambda item: _money(item.provider.credit_microdollars)),
+    ("Provider cost net", lambda item: _money(item.provider.net_microdollars)),
+    ("Provider reserved, open", lambda item: _money(item.provider.outstanding_microdollars)),
+    ("All-in PnL (net cost)", lambda item: _money(item.all_in_pnl_microdollars)),
+    (
+        "Conservative all-in PnL",
+        lambda item: _money(item.conservative_all_in_pnl_microdollars),
+    ),
+    ("Trading ROI", lambda item: _roi(item.trading_pnl_microdollars, item.bankroll_microdollars)),
+    (
+        "Conservative all-in ROI",
+        lambda item: _roi(item.conservative_all_in_pnl_microdollars, item.bankroll_microdollars),
+    ),
+    ("Drawdown from bankroll", lambda item: f"{item.drawdown_bps / 100:.2f}%"),
+    ("Open positions", lambda item: str(item.open_positions)),
+    ("Settled positions", lambda item: str(item.settled_positions)),
+    ("Marks complete", lambda item: "yes" if item.valuation_complete else "no"),
+    ("Components reconcile", lambda item: "yes" if item.reconciles else "no"),
+    ("Provider cost", lambda item: "provisional" if item.provider.provisional else "final"),
+)
+
+
+def _iso(value: datetime | None) -> str:
+    return "never" if value is None else value.isoformat(timespec="seconds")
 
 
 def _require_current_database(settings: Settings) -> None:
