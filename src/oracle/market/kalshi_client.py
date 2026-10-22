@@ -37,6 +37,10 @@ class KalshiClientError(RuntimeError):
         self.status_code = status_code
 
 
+class KalshiPageLimitError(KalshiClientError):
+    """A listing still had pages left after its bounded page budget was spent."""
+
+
 class KalshiClient:
     def __init__(
         self,
@@ -218,7 +222,7 @@ class KalshiClient:
             cursor = _next_cursor(payload, seen_cursors, listing="event")
             if cursor is None:
                 return
-        raise KalshiClientError("Kalshi event listing exceeded its bounded page limit")
+        raise KalshiPageLimitError("Kalshi event listing exceeded its bounded page limit")
 
     async def get_orderbook_payload(
         self,
@@ -313,7 +317,7 @@ class KalshiClient:
             cursor = _next_cursor(payload, seen_cursors, listing="market")
             if cursor is None:
                 return
-        raise KalshiClientError("Kalshi market listing exceeded its bounded page limit")
+        raise KalshiPageLimitError("Kalshi market listing exceeded its bounded page limit")
 
     async def _get_json(
         self,

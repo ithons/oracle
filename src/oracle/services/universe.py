@@ -15,6 +15,7 @@ from oracle.core.types import JsonValue
 from oracle.market.kalshi_client import (
     MAX_EVENT_PAGE,
     KalshiClientError,
+    KalshiPageLimitError,
     enrich_market_payload,
     parse_kalshi_market,
 )
@@ -179,33 +180,50 @@ async def _indexed_events(
     is_cancelled: Callable[[], bool] | None,
 ) -> list[str]:
     prioritized: list[tuple[int, int, str]] = []
-    async for event in source.iter_events(
+    events = source.iter_events(
         status="open",
         min_close_ts=window[0],
         is_cancelled=is_cancelled,
         max_pages=_INDEX_MAX_PAGES,
-    ):
-        builder.index_events += 1
-        builder.events["listed"] += 1
-        ticker = event.get("event_ticker")
-        if not isinstance(ticker, str) or not ticker:
-            builder.events[UniverseReason.INVALID_PAYLOAD.value] += 1
-            continue
-        excluded = rule_exclusion(
-            category=_text(event.get("category")),
-            series_ticker=_text(event.get("series_ticker")),
-            rules=rules,
-        )
-        if excluded is not None:
-            builder.events[excluded.reason.value] += 1
-            continue
-        known, earliest = cache.lookup(ticker, now=now)
-        if known and (earliest is None or earliest > window[1]):
-            builder.events["known_out_of_window"] += 1
-            continue
-        priority = 0 if known else _date_hint_priority(ticker, window)
-        prioritized.append((priority, len(prioritized), ticker))
+    )
+    try:
+        async for event in events:
+            _index_event(event, rules, builder, window, cache, now, prioritized)
+    except KalshiPageLimitError:
+        # Everything indexed so far is still ranked; the funnel records the cut.
+        builder.events["index_truncated"] += 1
     return [ticker for _, _, ticker in sorted(prioritized)]
+
+
+def _index_event(
+    event: dict[str, JsonValue],
+    rules: UniverseRules,
+    builder: _FunnelBuilder,
+    window: tuple[datetime, datetime],
+    cache: EventHorizonCache,
+    now: datetime,
+    prioritized: list[tuple[int, int, str]],
+) -> None:
+    builder.index_events += 1
+    builder.events["listed"] += 1
+    ticker = event.get("event_ticker")
+    if not isinstance(ticker, str) or not ticker:
+        builder.events[UniverseReason.INVALID_PAYLOAD.value] += 1
+        return
+    excluded = rule_exclusion(
+        category=_text(event.get("category")),
+        series_ticker=_text(event.get("series_ticker")),
+        rules=rules,
+    )
+    if excluded is not None:
+        builder.events[excluded.reason.value] += 1
+        return
+    known, earliest = cache.lookup(ticker, now=now)
+    if known and (earliest is None or earliest > window[1]):
+        builder.events["known_out_of_window"] += 1
+        return
+    priority = 0 if known else _date_hint_priority(ticker, window)
+    prioritized.append((priority, len(prioritized), ticker))
 
 
 async def _expand_batch(

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -9,7 +11,7 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
+from oracle.market.kalshi_client import KalshiClient, KalshiPageLimitError, parse_kalshi_market
 from oracle.persistence.campaign_repositories import (
     CampaignBudgetExceededError,
     CampaignMandateRepository,
@@ -24,7 +26,7 @@ from oracle.persistence.models import (
     UniverseObservationRow,
     UniverseScanRow,
 )
-from oracle.persistence.session import create_schema, create_session_factory
+from oracle.persistence.session import create_db_engine, create_schema, create_session_factory
 from oracle.services.campaign_usage import CampaignUsageFinalizer
 from oracle.services.universe import (
     EventHorizonCache,
@@ -563,3 +565,54 @@ def _market(
         "yes_ask_size_fp": "12.00",
         "volume_fp": f"{volume}.00",
     }
+
+
+class _TruncatedIndexClient(FakeUniverseClient):
+    async def iter_events(
+        self,
+        *,
+        status: str | None = None,
+        series_ticker: str | None = None,
+        min_close_ts: datetime | None = None,
+        with_nested_markets: bool = False,
+        is_cancelled: Callable[[], bool] | None = None,
+        max_pages: int = 200,
+    ) -> AsyncIterator[dict[str, JsonValue]]:
+        async for event in super().iter_events(status=status):
+            yield event
+        raise KalshiPageLimitError("Kalshi event listing exceeded its bounded page limit")
+
+
+async def test_index_page_cap_truncates_instead_of_failing_the_scan() -> None:
+    client = _TruncatedIndexClient((_market("KX-ECON", category="Economics", volume=200),))
+
+    funnel = await collect_universe(client, UniverseRules(), now=_NOW)
+
+    assert funnel.event_counts["index_truncated"] == 1
+    assert [candidate.market.ticker for candidate in funnel.candidates] == ["KX-ECON"]
+
+
+async def test_file_backed_scan_persists_from_a_worker_thread(tmp_path: Path) -> None:
+    engine = create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'scan.sqlite3'}")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    mandate = _mandate(max_daily_forecasts=1, max_forecasts=1)
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    service = UniverseEngine(
+        session_factory=factory,
+        market_client=FakeUniverseClient((_market("KX-FILE", category="Economics", volume=9),)),
+        per_forecast_budget=_FORECAST_BUDGET,
+    )
+
+    result = await service.scan(mandate, now=_NOW)
+
+    assert service._run_blocking is asyncio.to_thread
+    assert len(result.scheduled_job_ids) == 1
+    with factory() as session:
+        scan = session.scalar(select(UniverseScanRow))
+        assert scan is not None
+        assert scan.status == "completed"
+        assert scan.funnel is not None
+        assert scan.funnel["selected"] == ["KX-FILE"]
+    engine.dispose()
