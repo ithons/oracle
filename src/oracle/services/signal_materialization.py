@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -7,14 +8,23 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.hashing import sha256_json
-from oracle.core.types import ForecastPhase
+from oracle.core.types import ForecastPhase, JsonValue
 from oracle.persistence.decision_repositories import TradingDecisionRepository
-from oracle.persistence.models import AggregationRow, ForecastJobRow, MarketRevealRow
-from oracle.persistence.repositories import OperationRepository
+from oracle.persistence.models import (
+    AggregationRow,
+    ForecastJobRow,
+    ForecastRunRow,
+    MarketRevealRow,
+    ResearchQualityReportRow,
+)
+from oracle.persistence.repositories import ConfigSnapshotRepository, OperationRepository
 from oracle.recommendation.schemas import MarketReveal
+from oracle.research.quality import ResearchQualityStatus
 from oracle.trading.fees import incremental_taker_fees_microdollars
 from oracle.trading.schemas import StrategyId
-from oracle.trading.signals import materialize_signal
+from oracle.trading.signals import SignalEdgePolicy, materialize_signal
+
+logger = logging.getLogger(__name__)
 
 
 class CampaignSignalMaterializer:
@@ -29,6 +39,9 @@ class CampaignSignalMaterializer:
             operation = OperationRepository(session).get_by_idempotency_key(idempotency_key)
             if operation is None or operation.run_id is None:
                 raise ValueError("completed campaign job has no linked forecast run")
+            if not _research_quality_passed(session, operation.run_id):
+                return ()
+            policy = _signal_edge_policy(session, operation.run_id)
             aggregations = {
                 row.phase: AggregationResult.model_validate(row.payload)
                 for row in session.execute(
@@ -86,6 +99,7 @@ class CampaignSignalMaterializer:
                     yes_fee_microdollars=yes_fee,
                     no_fee_microdollars=no_fee,
                     created_at=reveal.revealed_at,
+                    policy=policy,
                 )
                 if signal is not None:
                     repository.save_signal(signal)
@@ -97,3 +111,51 @@ def _executable_prices(reveal: MarketReveal) -> tuple[int, int] | None:
     if reveal.yes_ask is None or reveal.no_ask is None:
         return None
     return round(reveal.yes_ask * 10_000), round(reveal.no_ask * 10_000)
+
+
+def _research_quality_passed(session: Session, run_id: str) -> bool:
+    """Campaign signals honor the recommendation engine's data-quality gate.
+
+    A DEGRADED report forces NO_EDGE in recommend(); a campaign run must not
+    trade what that policy refuses.
+    """
+    report = session.get(ResearchQualityReportRow, run_id)
+    if report is None:
+        raise ValueError("completed campaign forecast has no research quality report")
+    if report.status == ResearchQualityStatus.PASS.value:
+        return True
+    logger.warning(
+        "Campaign signals withheld for run %s: research quality is %s",
+        run_id,
+        report.status,
+    )
+    return False
+
+
+def _signal_edge_policy(session: Session, run_id: str) -> SignalEdgePolicy:
+    run = session.get(ForecastRunRow, run_id)
+    if run is None:
+        raise ValueError(f"unknown forecast run {run_id!r}")
+    snapshot = ConfigSnapshotRepository(session).get(run.config_hash)
+    if snapshot is None:
+        raise ValueError("completed campaign forecast has no config snapshot")
+    policy = _recommendation_policy(snapshot)
+    return SignalEdgePolicy.from_probabilities(
+        min_edge=_policy_probability(policy, "min_recommendation_edge"),
+        uncertainty_buffer=_policy_probability(policy, "uncertainty_buffer"),
+    )
+
+
+def _recommendation_policy(snapshot: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    manifest = snapshot.get("run_manifest")
+    policy = manifest.get("recommendation_policy") if isinstance(manifest, dict) else None
+    if not isinstance(policy, dict):
+        raise ValueError("campaign forecast config snapshot has no recommendation policy")
+    return policy
+
+
+def _policy_probability(policy: dict[str, JsonValue], key: str) -> float:
+    value = policy.get(key)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"campaign forecast recommendation policy has no numeric {key}")
+    return float(value)

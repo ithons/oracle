@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import pytest
 from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.types import ForecastPhase
@@ -16,8 +18,9 @@ from oracle.persistence.models import (
     MarketRevealRow,
     MarketRow,
     OperationKind,
+    ResearchQualityReportRow,
 )
-from oracle.persistence.repositories import OperationRepository
+from oracle.persistence.repositories import ConfigSnapshotRepository, OperationRepository
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.recommendation.schemas import MarketReveal
 from oracle.services.signal_materialization import CampaignSignalMaterializer
@@ -26,6 +29,69 @@ from tests.test_campaign_universe import _NOW, FakeUniverseClient, _mandate, _ma
 
 
 async def test_completed_campaign_forecast_materializes_both_strategy_signals() -> None:
+    factory, job_id, idempotency_key = await _completed_campaign_run(quality_status="PASS")
+
+    signal_ids = CampaignSignalMaterializer(factory).materialize(
+        job_id=job_id,
+        idempotency_key=idempotency_key,
+    )
+
+    assert len(signal_ids) == 2
+    with factory() as session:
+        signals = tuple(session.scalars(select(AlphaSignalRow).order_by(AlphaSignalRow.strategy)))
+        assert {signal.strategy for signal in signals} == {
+            "blind_aggregate",
+            "price_aware_aggregate",
+        }
+        assert all(signal.side == "yes" for signal in signals)
+        assert session.get(ForecastJobRow, job_id) is not None
+
+
+@pytest.mark.parametrize("quality_status", ["DEGRADED", "FAIL"])
+async def test_campaign_signals_honor_research_quality_gate(quality_status: str) -> None:
+    factory, job_id, idempotency_key = await _completed_campaign_run(
+        quality_status=quality_status
+    )
+
+    signal_ids = CampaignSignalMaterializer(factory).materialize(
+        job_id=job_id,
+        idempotency_key=idempotency_key,
+    )
+
+    assert signal_ids == ()
+    with factory() as session:
+        assert tuple(session.scalars(select(AlphaSignalRow))) == ()
+
+
+async def test_campaign_signal_without_research_quality_report_fails_closed() -> None:
+    factory, job_id, idempotency_key = await _completed_campaign_run(quality_status=None)
+
+    with pytest.raises(ValueError, match="no research quality report"):
+        CampaignSignalMaterializer(factory).materialize(
+            job_id=job_id,
+            idempotency_key=idempotency_key,
+        )
+
+
+async def test_campaign_signal_thresholds_come_from_run_config() -> None:
+    factory, job_id, idempotency_key = await _completed_campaign_run(
+        quality_status="PASS",
+        min_recommendation_edge=0.30,
+    )
+
+    signal_ids = CampaignSignalMaterializer(factory).materialize(
+        job_id=job_id,
+        idempotency_key=idempotency_key,
+    )
+
+    assert signal_ids == ()
+
+
+async def _completed_campaign_run(
+    *,
+    quality_status: str | None,
+    min_recommendation_edge: float = 0.02,
+) -> tuple[sessionmaker[Session], str, str]:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(engine)
     factory = create_session_factory(engine)
@@ -53,6 +119,16 @@ async def test_completed_campaign_forecast_materializes_both_strategy_signals() 
         no_ask=0.60,
     )
     with factory.begin() as session:
+        config_hash = ConfigSnapshotRepository(session).save(
+            {
+                "run_manifest": {
+                    "recommendation_policy": {
+                        "min_recommendation_edge": min_recommendation_edge,
+                        "uncertainty_buffer": 0.01,
+                    }
+                }
+            }
+        )
         session.add(MarketRow(ticker="KX-SIGNAL", title="Signal test"))
         run = ForecastRunRow(
                 id=run_id,
@@ -60,7 +136,7 @@ async def test_completed_campaign_forecast_materializes_both_strategy_signals() 
                 market_ticker="KX-SIGNAL",
                 status="running",
                 execution_mode="live",
-                config_hash=mandate.forecast_config_hash,
+                config_hash=config_hash,
                 created_at=_NOW,
                 completed_at=None,
                 error_type=None,
@@ -108,26 +184,23 @@ async def test_completed_campaign_forecast_materializes_both_strategy_signals() 
                 payload=reveal.model_dump(mode="json"),
             )
         )
+        if quality_status is not None:
+            session.add(
+                ResearchQualityReportRow(
+                    run_id=run_id,
+                    version=1,
+                    status=quality_status,
+                    issues_json=[],
+                    metrics_json={},
+                    generated_at=_NOW,
+                )
+            )
         session.flush()
         run.status = "completed"
         run.completed_at = _NOW
         session.flush()
         repository.mark_succeeded(operation_id, result={"run_id": run_id})
-
-    signal_ids = CampaignSignalMaterializer(factory).materialize(
-        job_id=job_id,
-        idempotency_key=idempotency_key,
-    )
-
-    assert len(signal_ids) == 2
-    with factory() as session:
-        signals = tuple(session.scalars(select(AlphaSignalRow).order_by(AlphaSignalRow.strategy)))
-        assert {signal.strategy for signal in signals} == {
-            "blind_aggregate",
-            "price_aware_aggregate",
-        }
-        assert all(signal.side == "yes" for signal in signals)
-        assert session.get(ForecastJobRow, job_id) is not None
+    return factory, job_id, idempotency_key
 
 
 def _aggregation(phase: ForecastPhase, *, probability: float) -> AggregationResult:
