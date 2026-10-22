@@ -46,6 +46,13 @@ class StrategyId(StrEnum):
     PRICE_AWARE_AGGREGATE = "price_aware_aggregate"
 
 
+class ResearchQualityFloor(StrEnum):
+    """Lowest research quality whose forecasts may become campaign signals."""
+
+    PASS = "pass"
+    DEGRADED = "degraded"
+
+
 class OutcomeSide(StrEnum):
     YES = "yes"
     NO = "no"
@@ -211,6 +218,7 @@ class CampaignMandate(OracleModel):
     provider_limits: ProviderLimits
     risk_caps: RiskCaps = RiskCaps()
     universe_rules: UniverseRules = UniverseRules()
+    min_research_quality: ResearchQualityFloor = ResearchQualityFloor.PASS
     forecast_config_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     rate_card_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     mandate_hash: str = Field(pattern=r"^[0-9a-f]{64}$")

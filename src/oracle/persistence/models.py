@@ -746,6 +746,43 @@ class CampaignMandateRow(Base):
     payload: Mapped[dict[str, object]] = mapped_column(JSON)
 
 
+class CampaignMandateEndingRow(Base):
+    """Mandates are immutable, so an operator end is recorded beside them."""
+
+    __tablename__ = "campaign_mandate_endings"
+
+    mandate_id: Mapped[str] = mapped_column(
+        ForeignKey("campaign_mandates.id"), primary_key=True
+    )
+    ended_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    reason: Mapped[str] = mapped_column(Text)
+
+
+class CampaignSupervisorStateRow(Base):
+    """Latest supervisor health, overwritten each tick; history lives in trading alerts."""
+
+    __tablename__ = "campaign_supervisor_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_campaign_supervisor_state_singleton"),
+        CheckConstraint(
+            "pin_status IN ('unchecked', 'match', 'mismatch', 'error')",
+            name="ck_campaign_supervisor_pin_status",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    mandate_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    pin_status: Mapped[str] = mapped_column(String(16))
+    pin_checked_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    pin_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_tick_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_tick_errors: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_outcome_sync_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+
+
 class TradingRuntimeStateRow(Base):
     __tablename__ = "trading_runtime_state"
     __table_args__ = (
@@ -909,6 +946,8 @@ class ProviderBudgetFinalizationRow(Base):
     output_tokens: Mapped[int] = mapped_column(BigInteger)
     cost_microdollars: Mapped[int] = mapped_column(BigInteger)
     finalization_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    # Promotional credit against cost_microdollars (gross); NULL predates credit pricing.
+    credit_microdollars: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 class ForecastJobRow(Base):
@@ -940,6 +979,9 @@ class ForecastJobRow(Base):
     scheduled_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
     rank: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(16), index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    research_quality: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
 
 class AlphaSignalRow(Base):
@@ -1162,6 +1204,7 @@ class PositionRow(Base):
     fees_microdollars: Mapped[int] = mapped_column(BigInteger)
     as_of_ledger_sequence: Mapped[int] = mapped_column(BigInteger)
     version: Mapped[int] = mapped_column(Integer)
+    research_quality: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
 
 class ValuationRow(Base):

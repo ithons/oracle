@@ -1879,6 +1879,7 @@ def core_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition
         *(tuple(_sqlite_trigger_definition(statement) for statement in statements)),
         *trading_integrity_sqlite_trigger_definitions(),
         *campaign_integrity_sqlite_trigger_definitions(),
+        *campaign_lifecycle_sqlite_trigger_definitions(),
     )
 
 
@@ -1943,6 +1944,13 @@ def campaign_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefini
     return tuple(
         _sqlite_trigger_definition(_immutable_trigger_sql(table_name, operation))
         for table_name in _IMMUTABLE_CAMPAIGN_TABLES
+        for operation in ("UPDATE", "DELETE")
+    )
+
+
+def campaign_lifecycle_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
+    return tuple(
+        _sqlite_trigger_definition(_immutable_trigger_sql("campaign_mandate_endings", operation))
         for operation in ("UPDATE", "DELETE")
     )
 
@@ -2024,6 +2032,27 @@ def _add_live_kalshi_contract_layer(connection: Connection) -> None:
     if "funnel" not in columns:
         connection.exec_driver_sql("ALTER TABLE universe_scans ADD COLUMN funnel JSON")
     _admit_scalar_settlements(connection)
+
+
+_CAMPAIGN_LIFECYCLE_COLUMNS = (
+    ("forecast_jobs", "attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("forecast_jobs", "last_error", "TEXT"),
+    ("forecast_jobs", "research_quality", "VARCHAR(16)"),
+    ("positions", "research_quality", "VARCHAR(16)"),
+    ("provider_budget_finalizations", "credit_microdollars", "BIGINT"),
+)
+
+
+def _add_campaign_lifecycle(connection: Connection) -> None:
+    for table_name, column, ddl in _CAMPAIGN_LIFECYCLE_COLUMNS:
+        columns = {item["name"] for item in inspect(connection).get_columns(table_name)}
+        if column not in columns:
+            connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN {column} {ddl}")
+    for table_name in ("campaign_mandate_endings", "campaign_supervisor_state"):
+        Base.metadata.tables[table_name].create(connection, checkfirst=True)
+    if connection.dialect.name == "sqlite":
+        for definition in campaign_lifecycle_sqlite_trigger_definitions():
+            _install_validated_sqlite_trigger(connection, definition)
 
 
 def _admit_scalar_settlements(connection: Connection) -> None:
@@ -2396,6 +2425,7 @@ MIGRATIONS = (
         "authorized_gemini_model_allowlist",
         _relax_provider_attempt_constants,
     ),
+    Migration(24, "campaign_lifecycle", _add_campaign_lifecycle),
 )
 
 

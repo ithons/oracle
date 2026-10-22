@@ -198,7 +198,7 @@ def test_readiness_service_accepts_current_persistent_database(tmp_path: Path) -
 
     checks = {check.name: check for check in report.checks}
     assert checks["database"].status == "ok"
-    assert checks["database"].detail.endswith("is ready (schema 23)")
+    assert checks["database"].detail.endswith("is ready (schema 24)")
 
 
 def test_forecast_request_allows_only_explicit_live_or_experiment_modes() -> None:
