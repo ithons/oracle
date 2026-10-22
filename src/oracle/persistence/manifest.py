@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -64,6 +65,53 @@ def build_run_config_snapshot(
         "provider_routing": _provider_routing_manifest(inputs),
     }
     return snapshot
+
+
+# A Homebrew gcloud update rewrites the binary and its versioned path, and an ADC
+# re-login rewrites the file; neither changes who is billed or what is run.
+_VOLATILE_CREDENTIAL_FIELDS = ("gcloud_path", "gcloud_content_hash", "adc_source_fingerprint")
+
+
+def mandate_config_fingerprint(
+    snapshot: dict[str, JsonValue],
+    *,
+    include_credentials: bool = True,
+) -> str:
+    """Pin a campaign to code, config, prompts, roster and the Vertex principal.
+
+    Each forecast still pins the full snapshot, including the volatile credential
+    artifacts, for its own lifetime. Without credentials the fingerprint lets an
+    operator approve a mandate before ADC is bound on the machine.
+    """
+    stable = copy.deepcopy(snapshot)
+    manifest = stable.get("run_manifest")
+    routing = manifest.get("provider_routing") if isinstance(manifest, dict) else None
+    if not isinstance(routing, dict):
+        raise ValueError("run config snapshot has no provider routing manifest")
+    binding = routing.get("vertex_credential_binding")
+    if not include_credentials:
+        routing["vertex_credential_binding"] = None
+        routing["firecrawl_credential_fingerprint"] = None
+    elif isinstance(binding, dict):
+        for field in _VOLATILE_CREDENTIAL_FIELDS:
+            binding.pop(field, None)
+    return sha256_json(stable)
+
+
+def current_mandate_fingerprint(settings: Settings) -> str:
+    """Bind Vertex credentials now and return the live campaign pin (blocking)."""
+    inputs = capture_runtime_inputs(settings, bind_vertex_credentials=True)
+    routing = inputs.provider_routing
+    if routing.vertex_adc_binding is None:
+        raise ValueError(
+            f"Vertex credentials are unavailable: {routing.vertex_adc_error or 'not bound'}"
+        )
+    snapshot = build_run_config_snapshot(
+        settings,
+        execution_mode=RunExecutionMode.LIVE,
+        runtime_inputs=inputs,
+    )
+    return mandate_config_fingerprint(snapshot)
 
 
 def _prompt_manifest(prompt_source: RuntimePromptSource) -> dict[str, JsonValue]:

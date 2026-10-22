@@ -51,6 +51,11 @@ from oracle.persistence.repositories import (
     OperationStateError,
 )
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
+from oracle.services.campaign_errors import (
+    CampaignDispatchBlockedError,
+    CampaignJobRejectedError,
+    CampaignMandatePinError,
+)
 from oracle.services.execution import OperationBusyError
 from oracle.services.experiments import (
     ExperimentIncompleteUsageReceipt,
@@ -300,6 +305,68 @@ async def test_dead_worker_blocks_new_forecast_but_not_exact_idempotent_replay(
         )
 
     assert repeated.operation_id == submitted.operation_id
+
+
+async def test_campaign_dispatch_pins_the_mandate_and_preflights_once(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    factory = _sqlite_memory_factory()
+    preflight = _forecast_preflight()
+    service = _StaticForecastPreflightService(preflight)
+    manager = ForecastOperationManager(
+        settings=_settings(),
+        session_factory=factory,
+        forecast_preflight_service=service,
+    )
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
+    monkeypatch.setattr("oracle.api.jobs.current_mandate_fingerprint", lambda _s: "c" * 64)
+
+    with pytest.raises(CampaignMandatePinError):
+        await manager.submit_campaign_forecast(
+            job_id="job-1", market=_MARKET, expected_config_fingerprint="d" * 64
+        )
+    assert service.calls == []
+    record = await manager.submit_campaign_forecast(
+        job_id="job-1", market=_MARKET, expected_config_fingerprint="c" * 64
+    )
+    replay = await manager.submit_campaign_forecast(
+        job_id="job-1", market=_MARKET, expected_config_fingerprint="c" * 64
+    )
+
+    assert service.calls == [_MARKET]
+    assert replay.operation_id == record.operation_id
+    # The operation pins the full preflight, credentials included, for its lifetime.
+    assert record.request["config_fingerprint"] == preflight.config_fingerprint
+    assert record.request["preflight_hash"] == sha256_json(preflight.model_dump(mode="json"))
+    with pytest.raises(OperationBusyError):
+        await manager.submit_campaign_forecast(
+            job_id="job-2", market=_MARKET, expected_config_fingerprint="c" * 64
+        )
+
+
+async def test_campaign_dispatch_separates_global_blocks_from_job_rejections(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    blocked = _forecast_preflight().model_copy(
+        update={"ready": False, "authorization_fingerprint": None, "blockers": ("closed",)}
+    )
+    manager = ForecastOperationManager(
+        settings=_settings(),
+        session_factory=_sqlite_memory_factory(),
+        forecast_preflight_service=_StaticForecastPreflightService(blocked),
+    )
+    monkeypatch.setattr("oracle.api.jobs.current_mandate_fingerprint", lambda _s: "c" * 64)
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _blocked)
+    with pytest.raises(CampaignDispatchBlockedError, match="credentials disappeared"):
+        await manager.submit_campaign_forecast(
+            job_id="job-1", market=_MARKET, expected_config_fingerprint="c" * 64
+        )
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
+
+    with pytest.raises(CampaignJobRejectedError, match="closed"):
+        await manager.submit_campaign_forecast(
+            job_id="job-1", market=_MARKET, expected_config_fingerprint="c" * 64
+        )
 
 
 def test_telemetry_sink_persists_stage_events_for_browser_consumers() -> None:

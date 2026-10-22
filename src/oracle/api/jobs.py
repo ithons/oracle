@@ -31,11 +31,13 @@ from oracle.evaluation.outcome_sync import (
     OutcomeSyncService,
     OutcomeSyncSummary,
 )
+from oracle.market.kalshi_client import KalshiClientError
 from oracle.market.liveness import MarketLivenessError
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.observability.provider_receipts import build_crash_recovery_receipt
 from oracle.observability.telemetry import StageTelemetryEvent, TelemetrySink
 from oracle.persistence.blob_store import BlobStore
+from oracle.persistence.manifest import current_mandate_fingerprint
 from oracle.persistence.models import OperationKind, OperationStatus
 from oracle.persistence.provider_receipts import ProviderAttemptReceiptRepository
 from oracle.persistence.repositories import (
@@ -46,6 +48,11 @@ from oracle.persistence.repositories import (
 )
 from oracle.persistence.session import session_scope
 from oracle.runtime_assets import runtime_asset_root
+from oracle.services.campaign_errors import (
+    CampaignDispatchBlockedError,
+    CampaignJobRejectedError,
+    CampaignMandatePinError,
+)
 from oracle.services.execution import (
     FileExecutionLease,
     OperationBusyError,
@@ -339,29 +346,75 @@ class ForecastOperationManager:
         market: str,
         expected_config_fingerprint: str,
     ) -> OperationRecord:
+        """Dispatch one campaign job with a single preflight, off the event loop.
+
+        ``expected_config_fingerprint`` is the mandate pin, which excludes volatile
+        credential artifacts; the operation itself pins the full preflight.
+        """
         _require_bounded_string(job_id, label="campaign job ID", minimum=1, maximum=128)
         _require_sha256(
             expected_config_fingerprint,
-            label="campaign forecast config fingerprint",
+            label="campaign mandate config fingerprint",
         )
-        preflight = await self._forecast_preflight_service.inspect(market)
-        if not preflight.ready:
-            detail = "; ".join(preflight.blockers) or "validation failed"
-            raise OperationStateError(f"campaign forecast preflight is blocked: {detail}")
-        if preflight.config_fingerprint != expected_config_fingerprint:
-            raise OperationStateError("campaign forecast configuration differs from its mandate")
-        if preflight.authorization_fingerprint is None:
-            raise OperationStateError(
-                "campaign forecast preflight has no authorization fingerprint"
+        idempotency_key = f"campaign-forecast-{sha256_json(job_id)[:32]}"
+        with session_scope(self._session_factory) as session:
+            existing = OperationRepository(session).get_by_idempotency_key(idempotency_key)
+            busy = bool(OperationRepository(session).list_active_operations(limit=1))
+        if existing is not None:
+            return existing
+        if self._stopping:
+            raise CampaignDispatchBlockedError("Oracle is shutting down and cannot start work")
+        if busy:
+            raise OperationBusyError("Oracle is already running work.")
+        blockers = await asyncio.to_thread(self._live_readiness_blockers)
+        if blockers:
+            raise CampaignDispatchBlockedError(f"campaign dispatch blocked: {'; '.join(blockers)}")
+        try:
+            observed = await asyncio.to_thread(current_mandate_fingerprint, self._settings)
+        except (OSError, ValueError) as exc:
+            raise CampaignDispatchBlockedError(f"campaign mandate pin unavailable: {exc}") from exc
+        if observed != expected_config_fingerprint:
+            raise CampaignMandatePinError(
+                expected=expected_config_fingerprint, observed=observed
             )
-        return await self.submit_forecast(
-            market=market,
-            expected_config_fingerprint=expected_config_fingerprint,
-            expected_authorization_fingerprint=preflight.authorization_fingerprint,
+        preflight = await self._campaign_preflight(market)
+        request = _forecast_request_from_preflight(
+            preflight,
+            expected_config_fingerprint=cast(str, preflight.config_fingerprint),
+            expected_authorization_fingerprint=cast(str, preflight.authorization_fingerprint),
             expected_preflight_hash=sha256_json(preflight.model_dump(mode="json")),
-            idempotency_key=f"campaign-forecast-{sha256_json(job_id)[:32]}",
-            confirm_live_cost=True,
+            confirmation_generation=1,
         )
+        with session_scope(self._session_factory) as session:
+            repository = OperationRepository(session)
+            existing = repository.get_by_idempotency_key(idempotency_key)
+            if existing is not None:
+                return existing
+            if repository.list_active_operations(limit=1):
+                raise OperationBusyError("Oracle is already running work.")
+            operation = repository.submit(
+                operation_id=f"op_{uuid4().hex}",
+                kind=OperationKind.FORECAST,
+                idempotency_key=idempotency_key,
+                request=request,
+            )
+        self._wake.set()
+        return operation
+
+    async def _campaign_preflight(self, market: str) -> ForecastPreflight:
+        try:
+            preflight = await self._forecast_preflight_service.inspect(market)
+        except (KalshiClientError, MarketIdentifierError, ValidationError, ValueError) as exc:
+            raise CampaignJobRejectedError(f"campaign market preflight failed: {exc}") from exc
+        if preflight.config_fingerprint is None:
+            raise CampaignDispatchBlockedError(
+                "campaign forecast configuration is unavailable: "
+                + ("; ".join(preflight.blockers) or "no fingerprint")
+            )
+        if not preflight.ready or preflight.authorization_fingerprint is None:
+            detail = "; ".join(preflight.blockers) or "validation failed"
+            raise CampaignJobRejectedError(f"campaign forecast preflight is blocked: {detail}")
+        return preflight
 
     def submit_outcome_sync(
         self,
@@ -722,36 +775,13 @@ class ForecastOperationManager:
             expected_authorization_fingerprint=expected_authorization_fingerprint,
             expected_preflight_hash=expected_preflight_hash,
         )
-        authorized_preflight = cast(
-            dict[str, JsonValue],
-            preflight.model_dump(mode="json"),
+        return _forecast_request_from_preflight(
+            preflight,
+            expected_config_fingerprint=expected_config_fingerprint,
+            expected_authorization_fingerprint=expected_authorization_fingerprint,
+            expected_preflight_hash=expected_preflight_hash,
+            confirmation_generation=confirmation_generation,
         )
-        return {
-            "requested_market": preflight.requested_market,
-            "market": preflight.market_ticker,
-            "config_fingerprint": expected_config_fingerprint,
-            "authorization_fingerprint": expected_authorization_fingerprint,
-            "preflight_hash": expected_preflight_hash,
-            "authorized_preflight": authorized_preflight,
-            "execution_mode": preflight.execution_mode,
-            "provider": preflight.provider,
-            "model": preflight.model,
-            "thinking_level": preflight.thinking_level,
-            "agent_count": preflight.agent_count,
-            "agent_roster_fingerprint": preflight.agent_roster_fingerprint,
-            "max_retries": preflight.max_retries,
-            "gemini_call_ceiling": preflight.gemini_call_ceiling,
-            "gemini_provider_request_ceiling": (preflight.gemini_provider_request_ceiling),
-            "firecrawl_search_request_ceiling": (preflight.firecrawl_search_request_ceiling),
-            "firecrawl_scrape_request_ceiling": (preflight.firecrawl_scrape_request_ceiling),
-            "firecrawl_credit_ceiling": preflight.firecrawl_credit_ceiling,
-            "uses_live_gemini": preflight.uses_live_gemini,
-            "uses_firecrawl": preflight.uses_firecrawl,
-            "uses_network": preflight.uses_network,
-            "live_cost_confirmation": preflight.confirmation_text,
-            "live_cost_confirmed": True,
-            "confirmation_generation": confirmation_generation,
-        }
 
     async def _verified_forecast_preflight(
         self,
@@ -778,13 +808,15 @@ class ForecastOperationManager:
         return preflight
 
     def _require_live_readiness(self, label: str) -> None:
-        blockers = list(
-            ReadinessService(self._settings).paid_forecast_blockers()
-        )
-        if self._worker_started_once and (self._worker is None or self._worker.done()):
-            blockers.append("operation worker is not running")
+        blockers = self._live_readiness_blockers()
         if blockers:
             raise OperationStateError(f"{label} blocked: {'; '.join(blockers)}")
+
+    def _live_readiness_blockers(self) -> tuple[str, ...]:
+        blockers = ReadinessService(self._settings).paid_forecast_blockers()
+        if self._worker_started_once and (self._worker is None or self._worker.done()):
+            return (*blockers, "operation worker is not running")
+        return blockers
 
     async def _worker_loop(self) -> None:
         while not self._stopping:
@@ -1283,6 +1315,46 @@ class OperationReplaySink:
                 status=status,
                 payload=payload,
             )
+
+
+def _forecast_request_from_preflight(
+    preflight: ForecastPreflight,
+    *,
+    expected_config_fingerprint: str,
+    expected_authorization_fingerprint: str,
+    expected_preflight_hash: str,
+    confirmation_generation: int,
+) -> dict[str, JsonValue]:
+    authorized_preflight = cast(
+        dict[str, JsonValue],
+        preflight.model_dump(mode="json"),
+    )
+    return {
+        "requested_market": preflight.requested_market,
+        "market": preflight.market_ticker,
+        "config_fingerprint": expected_config_fingerprint,
+        "authorization_fingerprint": expected_authorization_fingerprint,
+        "preflight_hash": expected_preflight_hash,
+        "authorized_preflight": authorized_preflight,
+        "execution_mode": preflight.execution_mode,
+        "provider": preflight.provider,
+        "model": preflight.model,
+        "thinking_level": preflight.thinking_level,
+        "agent_count": preflight.agent_count,
+        "agent_roster_fingerprint": preflight.agent_roster_fingerprint,
+        "max_retries": preflight.max_retries,
+        "gemini_call_ceiling": preflight.gemini_call_ceiling,
+        "gemini_provider_request_ceiling": (preflight.gemini_provider_request_ceiling),
+        "firecrawl_search_request_ceiling": (preflight.firecrawl_search_request_ceiling),
+        "firecrawl_scrape_request_ceiling": (preflight.firecrawl_scrape_request_ceiling),
+        "firecrawl_credit_ceiling": preflight.firecrawl_credit_ceiling,
+        "uses_live_gemini": preflight.uses_live_gemini,
+        "uses_firecrawl": preflight.uses_firecrawl,
+        "uses_network": preflight.uses_network,
+        "live_cost_confirmation": preflight.confirmation_text,
+        "live_cost_confirmed": True,
+        "confirmation_generation": confirmation_generation,
+    }
 
 
 def _validate_forecast_cost_boundary(

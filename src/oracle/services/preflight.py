@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Protocol, cast
 
@@ -140,6 +142,29 @@ class ForecastPreflightService:
         )
         self._compiler = MarketCompiler()
 
+    def _runtime_assessment(self) -> _RuntimeAssessment:
+        blockers = list(ReadinessService(self._settings).paid_forecast_blockers())
+        try:
+            runtime_inputs = capture_runtime_inputs(
+                self._settings,
+                bind_vertex_credentials=True,
+            )
+            blockers.extend(paid_runtime_input_blockers(self._settings, runtime_inputs))
+            snapshot = build_run_config_snapshot(
+                self._settings,
+                execution_mode=RunExecutionMode.LIVE,
+                runtime_inputs=runtime_inputs,
+            )
+        except (OSError, ValueError) as exc:
+            blockers.append(f"forecast configuration: {exc}")
+            return _RuntimeAssessment(tuple(blockers), None, None, ())
+        return _RuntimeAssessment(
+            blockers=tuple(blockers),
+            config_fingerprint=sha256_json(snapshot),
+            roster_fingerprint=_agent_roster_fingerprint(runtime_inputs.agents),
+            agents=runtime_inputs.agents,
+        )
+
     async def inspect(self, market_input: str) -> ForecastPreflight:
         identifier = parse_market_identifier(market_input)
         payload = await self._market_client.get_live_market_payload(identifier.ticker)
@@ -157,30 +182,13 @@ class ForecastPreflightService:
             require_active_market(market)
         except MarketLivenessError as exc:
             blockers.append(str(exc))
-        blockers.extend(
-            ReadinessService(self._settings).paid_forecast_blockers()
-        )
-        config_fingerprint: str | None = None
-        roster_fingerprint: str | None = None
-        agents: tuple[AgentSpec, ...] = ()
-        try:
-            runtime_inputs = capture_runtime_inputs(
-                self._settings,
-                bind_vertex_credentials=True,
-            )
-            agents = runtime_inputs.agents
-            blockers.extend(
-                paid_runtime_input_blockers(self._settings, runtime_inputs)
-            )
-            roster_fingerprint = _agent_roster_fingerprint(agents)
-            snapshot = build_run_config_snapshot(
-                self._settings,
-                execution_mode=RunExecutionMode.LIVE,
-                runtime_inputs=runtime_inputs,
-            )
-            config_fingerprint = sha256_json(snapshot)
-        except (OSError, ValueError) as exc:
-            blockers.append(f"forecast configuration: {exc}")
+        # Readiness and credential binding hash files and run gcloud; keep them
+        # off the event loop the API and campaign supervisor share.
+        runtime = await asyncio.to_thread(self._runtime_assessment)
+        blockers.extend(runtime.blockers)
+        config_fingerprint = runtime.config_fingerprint
+        roster_fingerprint = runtime.roster_fingerprint
+        agents = runtime.agents
         blockers = list(dict.fromkeys(blockers))
         gemini_calls = (
             RESEARCH_GEMINI_CALLS_PER_FORECAST + GEMINI_CALLS_PER_AGENT_PER_FORECAST * len(agents)
@@ -291,6 +299,14 @@ def forecast_question_from_preflight(
         sibling_markets=preflight.sibling_markets,
         ambiguity_notes=preflight.ambiguity_notes,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _RuntimeAssessment:
+    blockers: tuple[str, ...]
+    config_fingerprint: str | None
+    roster_fingerprint: str | None
+    agents: tuple[AgentSpec, ...]
 
 
 def _agent_roster_fingerprint(agents: tuple[AgentSpec, ...]) -> str:
