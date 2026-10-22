@@ -246,6 +246,7 @@ async def test_metadata_tool_returns_enriched_blind_fields_from_live_payloads() 
     assert payload["occurrence_datetime"] == "2026-10-23T02:00:00Z"
     assert "early_close_condition" in payload
     assert "yes_bid_dollars" not in payload
+    assert "not affiliated" not in str(payload.get("rules_secondary", ""))
     assert_price_blind(result)
 
 

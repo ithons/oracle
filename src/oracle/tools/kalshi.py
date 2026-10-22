@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 
 from oracle.core.types import JsonValue
+from oracle.market.compiler import strip_rules_boilerplate
 from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
 from oracle.market.liveness import require_active_market
 from oracle.market.quarantine import assert_price_blind, redact_price_fields
@@ -26,7 +27,7 @@ class KalshiMarketMetadataTool:
         require_active_market(parse_kalshi_market(market_payload))
         redacted = redact_price_fields(
             {
-                key: value
+                key: _blind_metadata_value(key, value)
                 for key, value in market_payload.items()
                 if key in _BLIND_METADATA_FIELDS
             }
@@ -55,6 +56,15 @@ class KalshiMarketMetadataTool:
             },
         )
 
+
+def _blind_metadata_value(key: str, value: JsonValue) -> JsonValue:
+    # Same disclaimer handling as the compiled question, so both blind views agree.
+    if key in _RULES_FIELDS and isinstance(value, str):
+        return strip_rules_boilerplate(value)
+    return value
+
+
+_RULES_FIELDS = frozenset({"rules_primary", "rules_secondary"})
 
 _BLIND_METADATA_FIELDS = {
     "ticker",
