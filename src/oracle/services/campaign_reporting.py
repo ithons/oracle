@@ -22,8 +22,12 @@ from oracle.persistence.models import (
     SettlementVersionRow,
     ValuationRow,
 )
-from oracle.persistence.trading_repositories import TradingLedgerRepository
-from oracle.services.campaign_decisions import latest_equity_mark
+from oracle.persistence.trading_repositories import (
+    PortfolioRiskHalt,
+    PortfolioRiskHaltRepository,
+    TradingLedgerRepository,
+)
+from oracle.services.campaign_decisions import MarkSource, latest_equity_mark, position_mark
 from oracle.trading.portfolio import campaign_portfolio_id
 from oracle.trading.schemas import LedgerAccount
 from oracle.trading.types import PRICE_SCALE
@@ -41,6 +45,9 @@ class ProviderCost:
     finalized_jobs: int
     unfinalized_jobs: int
     credit_unknown_jobs: int
+    # Finalized gross above what the jobs had reserved; already inside gross.
+    overrun_microdollars: int = 0
+    overrun_jobs: int = 0
 
     @property
     def net_microdollars(self) -> int:
@@ -63,6 +70,13 @@ class PositionEconomics:
     payout_microdollars: int | None
     market_value_microdollars: int | None
     executable_exit_price_units: int | None
+    # How an open position is valued: its executable exit, else its last executable
+    # mark, else its cost. Settled positions carry None.
+    mark_source: MarkSource | None = None
+
+    @property
+    def fallback_marked(self) -> bool:
+        return not self.settled and self.mark_source not in (None, MarkSource.EXECUTABLE)
 
     @property
     def realized_microdollars(self) -> int:
@@ -132,6 +146,8 @@ class StrategyPnl:
     by_quality: tuple[QualityBreakdown, ...] = field(default=())
     equity_mark: EquityMark | None = None
     risk_violations: tuple[tuple[str, int], ...] = ()
+    fallback_marked_positions: int = 0
+    risk_halt: PortfolioRiskHalt | None = None
 
     @property
     def equity_microdollars(self) -> int:
@@ -161,19 +177,25 @@ class StrategyPnl:
         )
 
     @property
-    def drawdown_bps(self) -> int:
-        """Drawdown from the high-water mark (the bankroll before any equity mark).
-
-        With open positions the risk engine's latest mark is authoritative, since it
-        values thin books at their last executable mark. Once every lot has settled,
-        equity is pure ledger cash and is measured against the recorded peak directly.
-        """
-        if self.equity_mark is not None and self.open_positions:
-            return self.equity_mark.drawdown_bps
+    def peak_equity_microdollars(self) -> int:
+        """The high-water mark: the bankroll, every recorded mark, and equity now."""
         recorded = self.equity_mark.peak_equity_microdollars if self.equity_mark else 0
-        peak = max(self.bankroll_microdollars, recorded, self.equity_microdollars)
+        return max(self.bankroll_microdollars, recorded, self.equity_microdollars)
+
+    @property
+    def drawdown_bps(self) -> int:
+        """Drawdown of current equity from the high-water mark.
+
+        Equity values positions with the risk engine's rule, so this matches the
+        drawdown the halt is measured on and stays current after the last settlement.
+        """
+        peak = self.peak_equity_microdollars
         loss = max(0, peak - self.equity_microdollars)
         return min(10_000, loss * 10_000 // peak)
+
+    @property
+    def risk_halted(self) -> bool:
+        return self.risk_halt is not None
 
     @property
     def terminal(self) -> bool:
@@ -259,6 +281,7 @@ def provider_cost(session: Session, mandate_id: str) -> ProviderCost:
         .where(reservation.mandate_id == mandate_id)
     ).all()
     gross = credit = outstanding = finalized = unfinalized = unknown = 0
+    overrun = overrun_jobs = 0
     for reserved_cost, finalized_id, final_cost, final_credit in rows:
         if finalized_id is None:
             outstanding += int(reserved_cost)
@@ -266,6 +289,9 @@ def provider_cost(session: Session, mandate_id: str) -> ProviderCost:
             continue
         finalized += 1
         gross += int(final_cost)
+        if int(final_cost) > int(reserved_cost):
+            overrun += int(final_cost) - int(reserved_cost)
+            overrun_jobs += 1
         if final_credit is None:
             unknown += 1
         else:
@@ -277,6 +303,8 @@ def provider_cost(session: Session, mandate_id: str) -> ProviderCost:
         finalized_jobs=finalized,
         unfinalized_jobs=unfinalized,
         credit_unknown_jobs=unknown,
+        overrun_microdollars=overrun,
+        overrun_jobs=overrun_jobs,
     )
 
 
@@ -302,6 +330,7 @@ def position_economics(session: Session, mandate_id: str) -> tuple[PositionEcono
         payout_price = payouts.get(row.contract_version_id)
         settled = payout_price is not None
         valuation = valuations.get(row.id)
+        mark = position_mark(session, row) if not settled and row.quantity_units > 0 else None
         economics.append(
             PositionEconomics(
                 position_id=row.id,
@@ -320,12 +349,11 @@ def position_economics(session: Session, mandate_id: str) -> tuple[PositionEcono
                     if payout_price is None
                     else _side_price(row.side, payout_price) * quantity
                 ),
-                market_value_microdollars=(
-                    _usable_mark(valuation) if valuation is not None and not settled else None
-                ),
+                market_value_microdollars=mark.value_microdollars if mark is not None else None,
                 executable_exit_price_units=(
                     valuation.executable_exit_price_units if valuation is not None else None
                 ),
+                mark_source=mark.source if mark is not None else None,
             )
         )
     return tuple(economics)
@@ -383,11 +411,9 @@ def _strategy_pnl(
         unrealized_microdollars=sum(item.unrealized_microdollars for item in open_positions),
         open_positions=len(open_positions),
         settled_positions=len(settled_positions),
-        valuation_complete=all(
-            item.market_value_microdollars is not None
-            and item.executable_exit_price_units is not None
-            for item in open_positions
-        ),
+        valuation_complete=not any(item.fallback_marked for item in open_positions),
+        fallback_marked_positions=sum(item.fallback_marked for item in open_positions),
+        risk_halt=PortfolioRiskHaltRepository(session).get(portfolio_id),
         provider=provider,
         by_quality=_by_quality(positions),
         equity_mark=(
@@ -503,11 +529,6 @@ def _job_qualities(session: Session, mandate_id: str) -> dict[str, str]:
     ).all()
     return {str(contract): str(quality) for contract, quality in rows}
 
-
-def _usable_mark(valuation: ValuationRow) -> int | None:
-    if valuation.executable_exit_price_units is None:
-        return None
-    return int(valuation.market_value_microdollars)
 
 
 def _side_price(side: str, yes_payout_units: int) -> int:

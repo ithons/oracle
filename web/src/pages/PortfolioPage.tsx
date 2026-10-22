@@ -1,5 +1,5 @@
 import { getTradingOrders, getTradingPortfolio } from "../api/client";
-import type { OrderListResponse } from "../api/contracts";
+import type { OrderListResponse, PositionResponse } from "../api/contracts";
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
 import { useLiveApi } from "../hooks/useApi";
 import { isLivePortfolio } from "../utils/campaign";
@@ -44,11 +44,16 @@ function Positions({ positions }: { readonly positions: readonly import("../api/
       <div className="table-scroll"><table className="trading-record-table" aria-label="Positions">
         <thead><tr><th>Contract</th><th>Strategy</th><th>Side</th><th>Quantity</th><th>Cost</th><th>Fees</th><th>Exit mark</th><th>Unrealized</th></tr></thead>
         <tbody>{positions.map((position) => <tr key={position.id}>
-          <th scope="row">{position.ticker}</th><td>{position.strategy}</td><td>{position.side.toUpperCase()}</td><td>{position.quantity}</td><td>${position.cost}</td><td>${position.fees}</td><td>{position.executable_exit_price ?? "No depth"}</td><td>{position.unrealized_pnl === null ? "Unvalued" : `$${position.unrealized_pnl}`}</td>
+          <th scope="row">{position.ticker}</th><td>{position.strategy}</td><td>{position.side.toUpperCase()}</td><td>{position.quantity}</td><td>${position.cost}</td><td>${position.fees}</td><td>{position.executable_exit_price ?? fallbackMark(position.mark_source)}</td><td>{position.unrealized_pnl === null ? "Unvalued" : `$${position.unrealized_pnl}`}</td>
         </tr>)}</tbody>
       </table></div>
     </section>
   );
+}
+
+function fallbackMark(source: PositionResponse["mark_source"]): string {
+  // The risk engine values an empty book at its last executable mark, else at cost.
+  return source === "cost" ? "No depth (at cost)" : "No depth (last mark)";
 }
 
 function Orders({ orders }: { readonly orders: readonly import("../api/contracts").OrderResponse[] }) {

@@ -35,7 +35,10 @@ from oracle.persistence.models import (
 )
 from oracle.persistence.portfolio_repositories import PortfolioRepository, SettlementRepository
 from oracle.persistence.session import create_schema, create_session_factory
-from oracle.persistence.trading_repositories import TradingLedgerRepository
+from oracle.persistence.trading_repositories import (
+    PortfolioRiskHaltRepository,
+    TradingLedgerRepository,
+)
 from oracle.services.campaign_decisions import _portfolio_id
 from oracle.services.campaign_reporting import mandate_for_reporting, mandate_pnl
 from oracle.trading.accounting import (
@@ -274,12 +277,68 @@ def test_drawdown_follows_the_equity_high_water_mark() -> None:
         assert summary is not None
         settled_only = replace(mandate_pnl(session, summary)[0], open_positions=0)
 
-    assert blind["drawdown_bps"] == 500
+    # Drawdown is current equity, valued by the risk engine's rule, against the
+    # recorded high-water mark, so a stale mark's equity and fallback count never leak.
+    expected = 9_631_450 * 10_000 // 1_010_000_000
+    assert blind["drawdown_bps"] == expected
     assert blind["peak_equity"] == "1010.000000"
-    assert blind["fallback_marked_positions"] == 1
-    assert status["drawdown_bps"] == "500"
-    # With every lot settled, ledger equity is measured against the recorded peak.
-    assert settled_only.drawdown_bps == 9_631_450 * 10_000 // 1_010_000_000
+    assert blind["fallback_marked_positions"] == 0
+    assert status["drawdown_bps"] == str(expected)
+    assert settled_only.drawdown_bps == expected
+
+
+def test_a_failing_scanner_reads_as_a_stale_feed() -> None:
+    factory = _factory()
+    _seed_trading_reads(factory)
+    later = _NOW + timedelta(hours=2)
+    with factory.begin() as session:
+        session.add(
+            UniverseScanRow(
+                id="scan-failed",
+                mandate_id="mandate-1",
+                started_at=later - timedelta(minutes=1),
+                completed_at=later,
+                min_close_time=later + timedelta(hours=2),
+                max_close_time=later + timedelta(days=7),
+                page_count=0,
+                status="failed",
+                error_code="market_listing_failed",
+            )
+        )
+    with _client(factory, clock=lambda: later) as client:
+        status = client.get("/api/v1/trading/status").json()
+        system = client.get("/api/v1/trading/system").json()
+
+    assert status["feed_observed_at"] == "2026-07-31T12:00:00Z"
+    assert status["feed_stale"] is True
+    assert system["latest_scan_at"] == "2026-07-31T12:00:00Z"
+
+
+def test_an_unknown_mandate_is_not_found_and_halts_are_per_strategy() -> None:
+    factory = _factory()
+    _seed_trading_reads(factory)
+    with factory.begin() as session:
+        PortfolioRiskHaltRepository(session).halt(
+            portfolio_id=campaign_portfolio_id("mandate-1", _BLIND),
+            mandate_id="mandate-1",
+            strategy=_BLIND,
+            halted_at=_NOW,
+            risk_decision_id=None,
+            detail="test halt",
+        )
+    with _client(factory) as client:
+        missing_portfolio = client.get("/api/v1/trading/portfolio?mandate_id=nope")
+        missing_performance = client.get("/api/v1/trading/performance?mandate_id=nope")
+        performance = client.get("/api/v1/trading/performance?mandate_id=mandate-1").json()
+        status = client.get("/api/v1/trading/status").json()
+
+    assert missing_portfolio.status_code == 404
+    assert missing_performance.status_code == 404
+    halted = {item["strategy"]: item["risk_halted"] for item in performance["strategies"]}
+    assert halted == {_BLIND: True, _AWARE: False}
+    assert status["halted_strategies"] == [_BLIND]
+    assert status["risk_halted"] is True
+    assert status["emergency_stopped"] is False
 
 
 def test_campaign_portfolio_id_matches_the_decision_ledger() -> None:

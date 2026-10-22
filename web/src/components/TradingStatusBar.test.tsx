@@ -44,6 +44,13 @@ it("shows unavailable and latched states without relying on color", () => {
   expect(screen.getByRole("button", { name: "Emergency stop latched" })).toBeDisabled();
 });
 
+it("names the one strategy a drawdown halted while its sibling keeps trading", () => {
+  const halted = { ...status(false), risk_halted: true, halted_strategies: ["blind_aggregate"] };
+  render(<TradingStatusBar status={halted} csrfToken="csrf-token" onStopped={vi.fn()} />);
+  expect(screen.getByText("HALTED: blind_aggregate")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Emergency stop" })).toBeEnabled();
+});
+
 afterEach(() => vi.unstubAllGlobals());
 
 function status(stopped: boolean): TradingStatusResponse {
@@ -54,7 +61,7 @@ function status(stopped: boolean): TradingStatusResponse {
     feed_stale: false,
     cash: "900.000000", reserved_cash: "0.000000", open_exposure: "100.000000",
     equity: "1000.000000", drawdown_bps: null, risk_halted: stopped,
-    emergency_stopped: stopped, open_alerts: 0,
+    halted_strategies: [], emergency_stopped: stopped, open_alerts: 0,
     units: { money: "microdollar", money_scale: 1_000_000, price: "0.0001 USD", quantity: "0.01 contract" },
   };
 }

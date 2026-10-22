@@ -100,6 +100,7 @@ function StrategyPerformance({ strategy }: { readonly strategy: StrategyPerforma
         <Datum term="Equity" value={`$${strategy.equity}`} />
         <Datum term="Peak equity" value={strategy.peak_equity === null ? "Not marked" : `$${strategy.peak_equity}`} />
         <Datum term="Drawdown from peak" value={`${(strategy.drawdown_bps / 100).toFixed(2)}%`} />
+        <Datum term="Drawdown halt" value={strategy.risk_halted_at === null ? "Trading" : `Halted ${formatDate(strategy.risk_halted_at)}`} />
         <Datum term="Cash" value={`$${strategy.cash}`} />
         <Datum term="Reserved cash" value={`$${strategy.reserved_cash}`} />
         <Datum term="Open exposure" value={`$${strategy.open_exposure}`} />
@@ -110,6 +111,7 @@ function StrategyPerformance({ strategy }: { readonly strategy: StrategyPerforma
         <Datum term="Provider credit" value={`$${strategy.provider_cost_credit}`} />
         <Datum term="Provider cost, net" value={`$${strategy.provider_cost_net}`} />
         <Datum term="Outstanding provider reserve" value={`$${strategy.provider_cost_outstanding}`} />
+        {strategy.provider_overrun_jobs > 0 && <Datum term="Provider overrun, in gross" value={`$${strategy.provider_cost_overrun} over ${strategy.provider_overrun_jobs} forecasts`} />}
       </dl>
       {strategy.risk_violations.length > 0 && (
         <ul className="system-count-list risk-violations" aria-label={`${strategy.strategy} risk cuts`}>
@@ -128,7 +130,7 @@ function StrategyPerformance({ strategy }: { readonly strategy: StrategyPerforma
         <span>{strategy.open_positions} open / {strategy.settled_positions} settled</span>
         <span>{strategy.valuation_complete ? "Executable marks complete" : "Incomplete executable marks"}</span>
         <span>{strategy.reconciliation_status === "complete" ? "Components reconcile" : "Partial reconciliation"}</span>
-        {strategy.fallback_marked_positions > 0 && <span>{strategy.fallback_marked_positions} marked at last executable value</span>}
+        {strategy.fallback_marked_positions > 0 && <span>{strategy.fallback_marked_positions} valued at last executable mark or cost</span>}
       </footer>
     </article>
   );

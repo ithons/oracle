@@ -11,6 +11,7 @@ from oracle.core.time import utc_now
 from oracle.persistence.models import (
     LedgerPostingRow,
     LedgerTransactionRow,
+    PortfolioRiskHaltRow,
     TradingAlertRow,
     TradingRuntimeStateRow,
 )
@@ -240,6 +241,71 @@ class TradingRuntimeRepository:
             raise RuntimeError("trading runtime state disappeared after risk halt")
         self._session.refresh(row)
         return _runtime_state(row)
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioRiskHalt:
+    portfolio_id: str
+    mandate_id: str
+    strategy: str
+    halted_at: datetime
+    risk_decision_id: str | None
+    detail: str
+
+
+class PortfolioRiskHaltRepository:
+    """Durable per-portfolio drawdown halts; an emergency stop stays runtime-wide."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def halt(
+        self,
+        *,
+        portfolio_id: str,
+        mandate_id: str,
+        strategy: str,
+        halted_at: datetime,
+        risk_decision_id: str | None,
+        detail: str,
+    ) -> tuple[PortfolioRiskHalt, bool]:
+        """Latch a halt once; return it and whether this call created it."""
+        existing = self.get(portfolio_id)
+        if existing is not None:
+            return existing, False
+        row = PortfolioRiskHaltRow(
+            portfolio_id=portfolio_id,
+            mandate_id=mandate_id,
+            strategy=strategy,
+            halted_at=halted_at,
+            risk_decision_id=risk_decision_id,
+            detail=detail,
+        )
+        self._session.add(row)
+        self._session.flush()
+        return _halt(row), True
+
+    def get(self, portfolio_id: str) -> PortfolioRiskHalt | None:
+        row = self._session.get(PortfolioRiskHaltRow, portfolio_id)
+        return None if row is None else _halt(row)
+
+    def for_mandate(self, mandate_id: str) -> dict[str, PortfolioRiskHalt]:
+        """Halts of one mandate keyed by strategy."""
+        rows = self._session.scalars(
+            select(PortfolioRiskHaltRow).where(PortfolioRiskHaltRow.mandate_id == mandate_id)
+        )
+        return {row.strategy: _halt(row) for row in rows}
+
+
+def _halt(row: PortfolioRiskHaltRow) -> PortfolioRiskHalt:
+    return PortfolioRiskHalt(
+        portfolio_id=row.portfolio_id,
+        mandate_id=row.mandate_id,
+        strategy=row.strategy,
+        halted_at=row.halted_at,
+        risk_decision_id=row.risk_decision_id,
+        detail=row.detail,
+    )
 
 
 def record_trading_alert(

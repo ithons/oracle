@@ -11,10 +11,12 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from oracle.api.trading_routes import portfolio_payload
 from oracle.core.types import JsonValue
 from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
 from oracle.persistence.campaign_repositories import CampaignMandateRepository
 from oracle.persistence.decision_repositories import TradingDecisionRepository
+from oracle.persistence.migrations import _localize_legacy_drawdown_halts
 from oracle.persistence.models import (
     ContractVersionRow,
     FillRow,
@@ -22,9 +24,12 @@ from oracle.persistence.models import (
     MarketRow,
     OrderEventRow,
     PortfolioEquityMarkRow,
+    PositionRow,
+    TradingAlertRow,
 )
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.persistence.trading_repositories import (
+    PortfolioRiskHaltRepository,
     TradingLedgerRepository,
     TradingRuntimeRepository,
 )
@@ -35,10 +40,14 @@ from oracle.services.campaign_decisions import (
     record_equity_mark,
 )
 from oracle.services.campaign_paper import CampaignPaperExecutor
+from oracle.services.campaign_reporting import mandate_for_reporting, mandate_pnl
+from oracle.services.campaign_supervisor import CampaignSupervisor
 from oracle.services.campaign_valuation import CampaignValuationService
 from oracle.services.paper_execution import PaperExecutionService
+from oracle.services.universe import UniverseEngine
 from oracle.trading.fees import incremental_taker_fees_microdollars
 from oracle.trading.paper import PaperBroker, PaperClock, PaperOrderRejectedError
+from oracle.trading.portfolio import campaign_portfolio_id
 from oracle.trading.schemas import (
     AccountEnvironment,
     AlphaSignal,
@@ -105,12 +114,13 @@ class _Harness:
         lower: int,
         probability: int,
         side: OutcomeSide = OutcomeSide.YES,
+        strategy: StrategyId = StrategyId.BLIND_AGGREGATE,
     ) -> str:
         draft = AlphaSignal.model_construct(
             id=signal_id,
             mandate_id="campaign-1",
             run_id="run-nba",
-            strategy=StrategyId.BLIND_AGGREGATE,
+            strategy=strategy,
             contract_version_id=_CONTRACT_ID,
             quote_reference="q" * 64,
             probability_bps=probability,
@@ -447,3 +457,200 @@ def test_equity_marks_carry_a_running_peak() -> None:
     with factory() as session:
         assert session.query(PortfolioEquityMarkRow).count() == 5
         assert session.query(FillRow).count() == 0
+
+
+async def test_one_portfolio_drawdown_halts_only_that_portfolio() -> None:
+    harness = await _harness()
+    blind = campaign_portfolio_id("campaign-1", StrategyId.BLIND_AGGREGATE.value)
+    priced = campaign_portfolio_id("campaign-1", StrategyId.PRICE_AWARE_AGGREGATE.value)
+    with harness.factory.begin() as session:
+        # A 1,200 high-water mark puts the 1,000 bankroll at a 16.7% drawdown.
+        record_equity_mark(
+            session,
+            portfolio_id=blind,
+            bankroll_microdollars=1_000_000_000,
+            equity_microdollars=1_200_000_000,
+            fallback_marked_positions=0,
+            marked_at=RECORDED_AT,
+        )
+
+    halted = await _decide(
+        harness, harness.add_signal("signal-halt", limit=4_200, lower=5_500, probability=6_000)
+    )
+    again = await _decide(
+        harness, harness.add_signal("signal-again", limit=4_200, lower=5_500, probability=6_000)
+    )
+    sibling = await _decide(
+        harness,
+        harness.add_signal(
+            "signal-sibling",
+            limit=4_200,
+            lower=5_500,
+            probability=6_000,
+            strategy=StrategyId.PRICE_AWARE_AGGREGATE,
+        ),
+    )
+
+    assert halted.intent is None
+    assert "drawdown_halt" in {violation.code for violation in halted.risk.violations}
+    assert again.intent is None
+    assert sibling.intent is not None
+    assert not {"drawdown_halt", "risk_halted"} & {
+        violation.code for violation in sibling.risk.violations
+    }
+    with harness.factory() as session:
+        halts = PortfolioRiskHaltRepository(session)
+        assert halts.get(blind) is not None
+        assert halts.get(priced) is None
+        assert not TradingRuntimeRepository(session).get_or_create().risk_halted
+        assert [
+            alert.related_id
+            for alert in session.scalars(
+                select(TradingAlertRow).where(TradingAlertRow.code == "drawdown_halt")
+            )
+        ] == [blind]
+        summary = mandate_for_reporting(session, now=RECORDED_AT, mandate_id="campaign-1")
+        assert summary is not None
+        by_strategy = {item.strategy: item for item in mandate_pnl(session, summary)}
+        assert by_strategy[StrategyId.BLIND_AGGREGATE.value].risk_halted
+        assert not by_strategy[StrategyId.PRICE_AWARE_AGGREGATE.value].risk_halted
+
+
+async def test_reported_equity_uses_the_risk_engines_fallback_mark_on_a_closed_book() -> None:
+    harness = await _harness()
+    decision = await _decide(
+        harness, harness.add_signal("signal-closed", limit=4_200, lower=5_500, probability=6_000)
+    )
+    await harness.executor().execute(decision)
+    valuation = CampaignValuationService(
+        session_factory=harness.factory,
+        market_client=harness.client,
+        clock=harness.clock.now,
+    )
+    assert await valuation.poll() == 1
+    harness.recorded.orderbook = {"orderbook_fp": {"no_dollars": [], "yes_dollars": []}}
+    harness.clock.current += timedelta(minutes=15)
+    assert await valuation.poll() == 1
+
+    with harness.factory() as session:
+        mark = latest_equity_mark(session, decision.portfolio_id)
+        assert mark is not None
+        summary = mandate_for_reporting(session, now=harness.clock.now(), mandate_id="campaign-1")
+        assert summary is not None
+        blind = mandate_pnl(session, summary)[0]
+        positions = portfolio_payload(
+            session, now=harness.clock.now(), mandate_id="campaign-1"
+        ).positions
+
+    # One valuation for equity, PnL and drawdown: no full-principal loss on an empty book.
+    assert blind.equity_microdollars == mark.equity_microdollars
+    assert blind.drawdown_bps == mark.drawdown_bps
+    assert blind.fallback_marked_positions == 1
+    assert not blind.valuation_complete
+    assert blind.reconciles
+    assert -blind.open_exposure_microdollars < blind.unrealized_microdollars < 0
+    assert [position.mark_source for position in positions] == ["last_executable"]
+
+
+async def test_settled_portfolios_get_a_fresh_equity_mark() -> None:
+    harness = await _harness()
+    decision = await _decide(
+        harness, harness.add_signal("signal-settle", limit=4_200, lower=5_500, probability=6_000)
+    )
+    await harness.executor().execute(decision)
+    valuation = CampaignValuationService(
+        session_factory=harness.factory,
+        market_client=harness.client,
+        clock=harness.clock.now,
+    )
+    harness.recorded.orderbook = {"orderbook_fp": {"no_dollars": [], "yes_dollars": []}}
+    await valuation.poll()
+    with harness.factory.begin() as session:
+        stale = latest_equity_mark(session, decision.portfolio_id)
+        assert stale is not None and stale.fallback_marked_positions == 1
+        for position in session.scalars(select(PositionRow)):
+            position.quantity_units = 0
+    harness.clock.current += timedelta(minutes=15)
+
+    await valuation.poll()
+    await valuation.poll()
+
+    with harness.factory() as session:
+        fresh = latest_equity_mark(session, decision.portfolio_id)
+        assert fresh is not None
+        assert fresh.sequence == stale.sequence + 1
+        assert fresh.fallback_marked_positions == 0
+
+
+async def test_a_reservation_stranded_after_authority_ends_is_released() -> None:
+    harness = await _harness()
+    decision = await _decide(
+        harness, harness.add_signal("signal-strand", limit=4_200, lower=5_500, probability=6_000)
+    )
+    assert decision.intent is not None
+    PaperExecutionService(
+        session_factory=harness.factory,
+        broker=PaperBroker(
+            market_client=harness.client,
+            clock=harness.clock,
+            risk_is_approved=lambda: True,
+        ),
+        now=harness.clock.now,
+    )._persist_reservation(
+        decision.intent,
+        portfolio_id=decision.portfolio_id,
+        reservation_microdollars=decision.risk.approved_reservation_microdollars,
+    )
+    with harness.factory.begin() as session:
+        repository = TradingRuntimeRepository(session)
+        repository.emergency_stop(expected_version=repository.get_or_create().version)
+    supervisor = CampaignSupervisor(
+        session_factory=harness.factory,
+        universe_engine=cast(UniverseEngine, object()),
+        clock=harness.clock.now,
+    )
+
+    supervisor._release_interrupted_intents(harness.clock.now() + timedelta(minutes=1))
+    assert harness.latest_event_kind(decision.intent.id) == OrderEventKind.CREATED.value
+
+    supervisor._release_interrupted_intents(harness.clock.now() + timedelta(minutes=11))
+
+    assert harness.latest_event_kind(decision.intent.id) == OrderEventKind.REJECTED.value
+    assert harness.balance(decision.portfolio_id, LedgerAccount.RESERVED_CASH) == 0
+
+
+async def test_migration_moves_a_legacy_global_latch_onto_its_portfolio() -> None:
+    harness = await _harness()
+    decision = await _decide(
+        harness,
+        harness.add_signal(
+            "signal-legacy",
+            limit=4_200,
+            lower=5_500,
+            probability=6_000,
+            strategy=StrategyId.PRICE_AWARE_AGGREGATE,
+        ),
+    )
+    with harness.factory.begin() as session:
+        # Exactly what the old drawdown halt wrote: a runtime-wide flag and its alert.
+        repository = TradingRuntimeRepository(session)
+        repository.latch_risk_halt(
+            expected_version=repository.get_or_create().version,
+            alert_id="alert-legacy",
+            code="drawdown_halt",
+            detail="portfolio drawdown reached the immutable campaign limit",
+            related_type="risk_decision",
+            related_id=decision.risk.id,
+        )
+
+    with harness.factory.begin() as session:
+        _localize_legacy_drawdown_halts(session.connection())
+
+    with harness.factory() as session:
+        halts = PortfolioRiskHaltRepository(session)
+        halt = halts.get(decision.portfolio_id)
+        assert halt is not None and halt.risk_decision_id == decision.risk.id
+        assert halts.get(
+            campaign_portfolio_id("campaign-1", StrategyId.BLIND_AGGREGATE.value)
+        ) is None
+        assert not TradingRuntimeRepository(session).get_or_create().risk_halted

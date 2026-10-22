@@ -74,6 +74,7 @@ export interface TradingStatusResponse {
   readonly equity: string | null;
   readonly drawdown_bps: string | null;
   readonly risk_halted: boolean;
+  readonly halted_strategies: readonly string[];
   readonly emergency_stopped: boolean;
   readonly open_alerts: number;
   readonly units: {
@@ -155,6 +156,7 @@ export interface PositionResponse {
   readonly executable_exit_price: string | null;
   readonly valued_at: string | null;
   readonly version: number;
+  readonly mark_source: "executable" | "last_executable" | "cost";
 }
 
 export interface PortfolioResponse {
@@ -209,6 +211,8 @@ export interface StrategyPerformanceResponse {
   readonly provider_cost_net: string;
   readonly provider_cost_outstanding: string;
   readonly provider_cost_status: "finalized" | "provisional";
+  readonly provider_cost_overrun: string;
+  readonly provider_overrun_jobs: number;
   readonly trading_pnl: string;
   readonly all_in_pnl: string;
   readonly conservative_all_in_pnl: string;
@@ -224,6 +228,8 @@ export interface StrategyPerformanceResponse {
   readonly peak_equity: string | null;
   readonly equity_marked_at: string | null;
   readonly fallback_marked_positions: number;
+  readonly risk_halted: boolean;
+  readonly risk_halted_at: string | null;
   readonly by_research_quality: readonly ResearchQualityPerformanceResponse[];
   readonly risk_violations: readonly RiskViolationCountResponse[];
 }

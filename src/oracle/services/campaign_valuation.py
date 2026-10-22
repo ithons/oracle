@@ -14,15 +14,26 @@ from oracle.core.types import JsonValue
 from oracle.persistence.campaign_repositories import CampaignMandateRepository
 from oracle.persistence.models import ContractVersionRow, PositionRow, ValuationRow
 from oracle.persistence.portfolio_repositories import PortfolioRepository
-from oracle.persistence.trading_repositories import record_trading_alert
+from oracle.persistence.trading_repositories import (
+    TradingLedgerRepository,
+    record_trading_alert,
+)
 from oracle.services.campaign_decisions import (
     FeeMetadataClient,
     _risk_state,
+    latest_equity_mark,
     resolve_fee_policy,
 )
 from oracle.trading.fees import UnsupportedFeePolicyError
 from oracle.trading.portfolio import executable_exit_valuation
-from oracle.trading.schemas import AlertSeverity, OutcomeSide, Position, StrategyId, Valuation
+from oracle.trading.schemas import (
+    AlertSeverity,
+    LedgerAccount,
+    OutcomeSide,
+    Position,
+    StrategyId,
+    Valuation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,10 +95,43 @@ class CampaignValuationService:
                 logger.exception("valuation poll failed for %s", ticker)
                 detail = f"{ticker}: {type(exc).__name__}: {exc}"
                 self._alert("valuation_poll_failed", "position", row.id, detail)
-        self._mark_equity(
-            {(row.mandate_id, row.strategy, row.portfolio_id) for row, _, _ in positions}
-        )
+        open_portfolios = {
+            (row.mandate_id, row.strategy, row.portfolio_id) for row, _, _ in positions
+        }
+        self._mark_equity(open_portfolios | self._stale_settled_portfolios(open_portfolios))
         return recorded
+
+    def _stale_settled_portfolios(
+        self, open_portfolios: set[tuple[str, str, str]]
+    ) -> set[tuple[str, str, str]]:
+        """Fully settled portfolios whose latest equity mark no longer matches the ledger.
+
+        Without a fresh mark the high-water mark and fallback count shown beside a
+        settled portfolio would freeze at whatever the last open-position mark said.
+        """
+        stale: set[tuple[str, str, str]] = set()
+        with self._session_factory() as session:
+            portfolios = set(
+                session.execute(
+                    select(
+                        PositionRow.mandate_id, PositionRow.strategy, PositionRow.portfolio_id
+                    ).distinct()
+                ).all()
+            )
+            for mandate_id, strategy, portfolio_id in portfolios:
+                key = (str(mandate_id), str(strategy), str(portfolio_id))
+                if key in open_portfolios:
+                    continue
+                mark = latest_equity_mark(session, key[2])
+                balances = TradingLedgerRepository(session).rebuild(key[2]).balances_microdollars
+                equity = balances[LedgerAccount.CASH] + balances[LedgerAccount.RESERVED_CASH]
+                if (
+                    mark is None
+                    or mark.fallback_marked_positions
+                    or mark.equity_microdollars != equity
+                ):
+                    stale.add(key)
+        return stale
 
     def _save_if_changed(self, valuation: Valuation) -> bool:
         with self._session_factory.begin() as session:

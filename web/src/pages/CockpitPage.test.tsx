@@ -85,6 +85,7 @@ function tradingStatus() {
     equity: "1125.250000",
     drawdown_bps: "0",
     risk_halted: false,
+    halted_strategies: [],
     emergency_stopped: false,
     open_alerts: 0,
     units: {

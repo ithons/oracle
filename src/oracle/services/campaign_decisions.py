@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
+from enum import StrEnum
 from typing import Protocol
 
 from sqlalchemy import select
@@ -26,8 +27,10 @@ from oracle.persistence.models import (
     ValuationRow,
 )
 from oracle.persistence.trading_repositories import (
+    PortfolioRiskHaltRepository,
     TradingLedgerRepository,
     TradingRuntimeRepository,
+    record_trading_alert,
 )
 from oracle.services.paper_execution import reject_interrupted_intent
 from oracle.trading.accounting import opening_balance_transaction
@@ -45,6 +48,7 @@ from oracle.trading.risk import (
     evaluate_risk,
 )
 from oracle.trading.schemas import (
+    AlertSeverity,
     AllocationPlan,
     AlphaSignal,
     BrokerId,
@@ -180,17 +184,14 @@ class CampaignDecisionService:
             repository.save_allocation(plan)
             repository.save_risk_decision(risk)
             if any(violation.code == "drawdown_halt" for violation in risk.violations):
-                runtime_repository = TradingRuntimeRepository(session)
-                runtime = runtime_repository.get_or_create()
-                if not runtime.risk_halted:
-                    runtime_repository.latch_risk_halt(
-                        expected_version=runtime.version,
-                        alert_id=f"alert_{sha256_json({'risk': risk.id})[:32]}",
-                        code="drawdown_halt",
-                        detail="portfolio drawdown reached the immutable campaign limit",
-                        related_type="risk_decision",
-                        related_id=risk.id,
-                    )
+                _latch_portfolio_halt(
+                    session,
+                    mandate=mandate,
+                    strategy=signal.strategy,
+                    portfolio_id=portfolio_id,
+                    risk=risk,
+                    now=self._clock(),
+                )
         return CampaignDecision(plan, risk, intent, portfolio_id)
 
     async def _taker_fee_multiplier(self, event_ticker: str) -> Decimal | None:
@@ -200,6 +201,41 @@ class CampaignDecisionService:
         except UnsupportedFeePolicyError as exc:
             logger.warning("Campaign signal on %s is not tradeable: %s", event_ticker, exc)
             return None
+
+
+def _latch_portfolio_halt(
+    session: Session,
+    *,
+    mandate: CampaignMandate,
+    strategy: StrategyId,
+    portfolio_id: str,
+    risk: RiskDecision,
+    now: datetime,
+) -> None:
+    """Halt only this strategy's portfolio; its sibling and paid forecasting continue."""
+    detail = (
+        f"{strategy.value} portfolio drawdown reached the "
+        f"{mandate.risk_caps.max_drawdown_bps / 100:g}% campaign limit"
+    )
+    _, created = PortfolioRiskHaltRepository(session).halt(
+        portfolio_id=portfolio_id,
+        mandate_id=mandate.id,
+        strategy=strategy.value,
+        halted_at=now,
+        risk_decision_id=risk.id,
+        detail=detail,
+    )
+    if created:
+        record_trading_alert(
+            session,
+            code="drawdown_halt",
+            severity=AlertSeverity.CRITICAL,
+            detail=detail,
+            related_type="portfolio",
+            related_id=portfolio_id,
+            dedupe_key=risk.id,
+            now=now,
+        )
 
 
 def _load_signal(session: Session, signal_id: str) -> AlphaSignal:
@@ -260,9 +296,9 @@ def _risk_state(
         market[contract.ticker] = market.get(contract.ticker, 0) + exposure
         event[contract.event_ticker] = event.get(contract.event_ticker, 0) + exposure
         category[contract.category] = category.get(contract.category, 0) + exposure
-        value, executable = _position_mark(session, position)
-        marked_value += value
-        fallbacks += 0 if executable else 1
+        mark = position_mark(session, position)
+        marked_value += mark.value_microdollars
+        fallbacks += 0 if mark.executable else 1
     balances = projection.balances_microdollars
     equity = (
         balances.get(LedgerAccount.CASH, 0)
@@ -287,15 +323,31 @@ def _risk_state(
         market_exposure_microdollars=market,
         event_exposure_microdollars=event,
         category_exposure_microdollars=category,
-        risk_halted=runtime.risk_halted,
+        risk_halted=PortfolioRiskHaltRepository(session).get(portfolio_id) is not None,
         emergency_stopped=runtime.emergency_stopped
         or runtime.modes.trading_mode is not TradingMode.PAPER,
         fallback_marked_positions=fallbacks,
     )
 
 
-def _position_mark(session: Session, position: PositionRow) -> tuple[int, bool]:
-    """Value one open position for drawdown, returning (value, executable).
+class MarkSource(StrEnum):
+    EXECUTABLE = "executable"
+    LAST_EXECUTABLE = "last_executable"
+    COST = "cost"
+
+
+@dataclass(frozen=True, slots=True)
+class PositionMark:
+    value_microdollars: int
+    source: MarkSource
+
+    @property
+    def executable(self) -> bool:
+        return self.source is MarkSource.EXECUTABLE
+
+
+def position_mark(session: Session, position: PositionRow) -> PositionMark:
+    """Value one open position; the one rule equity, PnL and drawdown all use.
 
     The executable exit mark fails closed to 0 when the book is thin, empty, or the market has
     closed awaiting settlement. Counting that as a total loss latched the drawdown halt with no
@@ -309,7 +361,7 @@ def _position_mark(session: Session, position: PositionRow) -> tuple[int, bool]:
         .limit(1)
     ).scalar_one_or_none()
     if latest is not None and latest.executable_exit_price_units is not None:
-        return latest.market_value_microdollars, True
+        return PositionMark(latest.market_value_microdollars, MarkSource.EXECUTABLE)
     last_executable = session.execute(
         select(ValuationRow.market_value_microdollars)
         .where(
@@ -320,8 +372,8 @@ def _position_mark(session: Session, position: PositionRow) -> tuple[int, bool]:
         .limit(1)
     ).scalar_one_or_none()
     if last_executable is not None:
-        return int(last_executable), False
-    return position.cost_microdollars, False
+        return PositionMark(int(last_executable), MarkSource.LAST_EXECUTABLE)
+    return PositionMark(position.cost_microdollars, MarkSource.COST)
 
 
 def record_equity_mark(

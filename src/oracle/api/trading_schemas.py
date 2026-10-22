@@ -36,6 +36,8 @@ class TradingStatusPayload(OracleModel):
     equity: str | None
     drawdown_bps: str | None
     risk_halted: bool
+    # Strategies whose own portfolio drawdown halted them; siblings keep trading.
+    halted_strategies: tuple[str, ...] = ()
     emergency_stopped: bool
     open_alerts: int = Field(ge=0)
     units: TradingUnitsPayload = TradingUnitsPayload()
@@ -109,6 +111,8 @@ class PositionPayload(OracleModel):
     executable_exit_price: str | None
     valued_at: AwareDatetime | None
     version: int = Field(ge=1)
+    # executable, last_executable or cost: how market_value was derived.
+    mark_source: Literal["executable", "last_executable", "cost"] = "executable"
 
 
 class PortfolioPayload(OracleModel):
@@ -187,6 +191,8 @@ class StrategyPerformancePayload(OracleModel):
     provider_cost_net: str = "0.000000"
     provider_cost_outstanding: str
     provider_cost_status: Literal["finalized", "provisional"]
+    provider_cost_overrun: str = "0.000000"
+    provider_overrun_jobs: int = Field(default=0, ge=0)
     trading_pnl: str
     all_in_pnl: str
     conservative_all_in_pnl: str
@@ -202,6 +208,8 @@ class StrategyPerformancePayload(OracleModel):
     peak_equity: str | None = None
     equity_marked_at: AwareDatetime | None = None
     fallback_marked_positions: int = Field(default=0, ge=0)
+    risk_halted: bool = False
+    risk_halted_at: AwareDatetime | None = None
     by_research_quality: tuple[ResearchQualityPerformancePayload, ...] = ()
     risk_violations: tuple[RiskViolationCountPayload, ...] = ()
 

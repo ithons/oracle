@@ -61,7 +61,7 @@ export function TradingStatusBar({
       <StatusDatum label="Cash" value={money(status.cash)} />
       <StatusDatum label="Exposure" value={money(status.open_exposure)} />
       <StatusDatum label="Drawdown" value={status.drawdown_bps === null ? "None" : `${(Number(status.drawdown_bps) / 100).toFixed(2)}%`} />
-      <StatusDatum label="Risk" value={status.risk_halted ? "HALTED" : "Open"} />
+      <StatusDatum label="Risk" value={riskLabel(status)} />
       <button
         type="button"
         className="emergency-stop-button"
@@ -73,6 +73,17 @@ export function TradingStatusBar({
       {actionError !== null && <span className="trading-stop-error" role="alert">{actionError}</span>}
     </section>
   );
+}
+
+function riskLabel(status: TradingStatusResponse): string {
+  // A drawdown halt stops one strategy; only an emergency stop halts everything.
+  if (status.emergency_stopped || (status.risk_halted && status.halted_strategies.length === 0)) {
+    return "HALTED";
+  }
+  if (status.halted_strategies.length > 0) {
+    return `HALTED: ${status.halted_strategies.join(", ")}`;
+  }
+  return "Open";
 }
 
 function StatusDatum({ label, value }: { readonly label: string; readonly value: string }) {

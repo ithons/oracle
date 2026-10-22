@@ -28,6 +28,7 @@ function portfolio() {
     category: "Economy", side: "yes", quantity: "1.25", cost: "0.500000",
     fees: "0.001250", market_value: "0.562500", unrealized_pnl: "0.061250",
     executable_exit_price: "0.4500", valued_at: "2026-07-31T12:00:00Z", version: 1,
+    mark_source: "executable",
   }], units: units() };
 }
 

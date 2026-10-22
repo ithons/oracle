@@ -67,6 +67,7 @@ from oracle.persistence.models import (
     ValuationRow,
 )
 from oracle.persistence.trading_repositories import TradingRuntimeRepository
+from oracle.services.campaign_decisions import PositionMark, position_mark
 from oracle.services.campaign_reporting import (
     RISK_VIOLATION_LABELS,
     MandateSummary,
@@ -317,7 +318,7 @@ def portfolio_payload(
     mandate_id: str | None = None,
 ) -> PortfolioPayload:
     """Open, nonzero positions of the reported mandate; settled lots live in performance."""
-    mandate = mandate_for_reporting(session, now=now, mandate_id=mandate_id)
+    mandate = _reported_mandate(session, now=now, mandate_id=mandate_id)
     if mandate is None:
         return PortfolioPayload(positions=())
     rows = session.execute(
@@ -329,10 +330,21 @@ def portfolio_payload(
     latest = latest_valuations(session, [position.id for position, _contract in rows])
     return PortfolioPayload(
         positions=tuple(
-            _position_payload(position, contract, latest.get(position.id))
+            _position_payload(
+                position, contract, latest.get(position.id), position_mark(session, position)
+            )
             for position, contract in rows
         )
     )
+
+
+def _reported_mandate(
+    session: Session, *, now: datetime, mandate_id: str | None
+) -> MandateSummary | None:
+    mandate = mandate_for_reporting(session, now=now, mandate_id=mandate_id)
+    if mandate is None and mandate_id is not None:
+        raise HTTPException(status_code=404, detail=f"unknown campaign mandate {mandate_id!r}")
+    return mandate
 
 
 def order_list_payload(session: Session, *, limit: int) -> OrderListPayload:
@@ -384,7 +396,7 @@ def performance_payload(
     now: datetime,
     mandate_id: str | None = None,
 ) -> TradingPerformancePayload:
-    mandate = mandate_for_reporting(session, now=now, mandate_id=mandate_id)
+    mandate = _reported_mandate(session, now=now, mandate_id=mandate_id)
     if mandate is None:
         return TradingPerformancePayload(campaign_id=None, generated_at=now, strategies=())
     return TradingPerformancePayload(
@@ -503,7 +515,7 @@ def trading_system_payload(session: Session, *, now: datetime) -> TradingSystemP
             for item in strategies
             if (mark := item.equity_mark) is not None
         ),
-        latest_scan_at=session.scalar(select(func.max(UniverseScanRow.completed_at))),
+        latest_scan_at=_latest_completed_scan_at(session),
         latest_contract_at=session.scalar(select(func.max(ContractVersionRow.observed_at))),
         latest_valuation_at=session.scalar(select(func.max(ValuationRow.valued_at))),
         forecast_jobs=job_counts,
@@ -556,6 +568,8 @@ def _strategy_performance(pnl: StrategyPnl) -> StrategyPerformancePayload:
             provider.outstanding_microdollars
         ),
         provider_cost_status="provisional" if provider.provisional else "finalized",
+        provider_cost_overrun=microdollars_to_decimal_string(provider.overrun_microdollars),
+        provider_overrun_jobs=provider.overrun_jobs,
         trading_pnl=microdollars_to_decimal_string(pnl.trading_pnl_microdollars),
         all_in_pnl=microdollars_to_decimal_string(pnl.all_in_pnl_microdollars),
         conservative_all_in_pnl=microdollars_to_decimal_string(
@@ -572,13 +586,11 @@ def _strategy_performance(pnl: StrategyPnl) -> StrategyPerformancePayload:
         open_positions=pnl.open_positions,
         settled_positions=pnl.settled_positions,
         drawdown_bps=pnl.drawdown_bps,
-        peak_equity=(
-            microdollars_to_decimal_string(mark.peak_equity_microdollars)
-            if (mark := pnl.equity_mark) is not None
-            else None
-        ),
-        equity_marked_at=mark.marked_at if mark is not None else None,
-        fallback_marked_positions=mark.fallback_marked_positions if mark is not None else 0,
+        peak_equity=microdollars_to_decimal_string(pnl.peak_equity_microdollars),
+        equity_marked_at=mark.marked_at if (mark := pnl.equity_mark) is not None else None,
+        fallback_marked_positions=pnl.fallback_marked_positions,
+        risk_halted=pnl.risk_halted,
+        risk_halted_at=pnl.risk_halt.halted_at if pnl.risk_halt is not None else None,
         risk_violations=tuple(
             RiskViolationCountPayload(
                 code=code, label=RISK_VIOLATION_LABELS.get(code, code), count=count
@@ -612,7 +624,8 @@ def _mandate_pin_payload(
     status = cast(Literal["unchecked", "match", "mismatch", "error"], state.pin_status)
     return MandatePinPayload(
         status=status,
-        blocking=status == "mismatch" and mandate.active_at(now),
+        # Readiness reports any non-match as blocked; the banner must agree.
+        blocking=status in {"mismatch", "error"} and mandate.active_at(now),
         checked_at=state.pin_checked_at,
         detail=state.pin_detail,
     )
@@ -622,6 +635,7 @@ def _position_payload(
     position: PositionRow,
     contract: ContractVersionRow,
     valuation: ValuationRow | None,
+    mark: PositionMark,
 ) -> PositionPayload:
     return PositionPayload(
         id=position.id,
@@ -635,16 +649,12 @@ def _position_payload(
         quantity=quantity_to_decimal_string(position.quantity_units),
         cost=microdollars_to_decimal_string(position.cost_microdollars),
         fees=microdollars_to_decimal_string(position.fees_microdollars),
-        market_value=(
-            microdollars_to_decimal_string(valuation.market_value_microdollars)
-            if valuation is not None
-            else None
+        # The risk engine's mark, so the row, equity and drawdown agree.
+        market_value=microdollars_to_decimal_string(mark.value_microdollars),
+        unrealized_pnl=microdollars_to_decimal_string(
+            mark.value_microdollars - position.cost_microdollars - position.fees_microdollars
         ),
-        unrealized_pnl=(
-            microdollars_to_decimal_string(valuation.unrealized_pnl_microdollars)
-            if valuation is not None
-            else None
-        ),
+        mark_source=mark.source.value,
         executable_exit_price=(
             price_to_decimal_string(valuation.executable_exit_price_units)
             if valuation is not None and valuation.executable_exit_price_units is not None
@@ -713,12 +723,14 @@ def trading_status_payload(session: Session, *, now: datetime) -> TradingStatusP
     mandate = mandate_for_reporting(session, now=now)
     strategies = mandate_pnl(session, mandate) if mandate is not None else ()
     active = mandate is not None and mandate.active_at(now)
-    feed_at = session.scalar(select(func.max(UniverseScanRow.completed_at)))
+    # A failing scanner still stamps completed_at; only a completed scan is a fresh feed.
+    feed_at = _latest_completed_scan_at(session)
     feed_age = max(0, int((now - feed_at).total_seconds())) if feed_at is not None else None
     open_alerts = session.scalar(
         select(func.count()).select_from(TradingAlertRow).where(TradingAlertRow.status == "open")
     )
     equity = sum(item.equity_microdollars for item in strategies)
+    halted = tuple(item.strategy for item in strategies if item.risk_halted)
     return TradingStatusPayload(
         version=runtime.version,
         forecast_mode=runtime.modes.forecast_mode.value,
@@ -746,13 +758,23 @@ def trading_status_payload(session: Session, *, now: datetime) -> TradingStatusP
         drawdown_bps=(
             str(max(item.drawdown_bps for item in strategies)) if strategies else None
         ),
-        risk_halted=runtime.risk_halted,
+        risk_halted=runtime.risk_halted or bool(halted),
+        halted_strategies=halted,
         emergency_stopped=runtime.emergency_stopped,
         open_alerts=int(open_alerts or 0),
     )
 
 
+def _latest_completed_scan_at(session: Session) -> datetime | None:
+    return session.scalar(
+        select(func.max(UniverseScanRow.completed_at)).where(
+            UniverseScanRow.status == "completed"
+        )
+    )
+
+
 def _ratio_percent(numerator: int, denominator: int) -> str:
+
     if denominator <= 0:
         raise ValueError("ROI denominator must be positive")
     scaled_numerator = abs(numerator) * 100_000_000
