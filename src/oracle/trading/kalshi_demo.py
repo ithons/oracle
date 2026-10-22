@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import cast
 
 import httpx
@@ -32,6 +33,37 @@ class DemoSubmission:
     timestamp_ms: int
 
 
+class OrderLookupStatus(StrEnum):
+    FOUND = "found"
+    # Not in live or historical orders after a full scan. Kalshi data can lag writes, so this
+    # still never licenses a resubmission; the intent stays submission_unknown.
+    NOT_FOUND = "not_found"
+
+
+@dataclass(frozen=True, slots=True)
+class OrderLookup:
+    status: OrderLookupStatus
+    order: dict[str, JsonValue] | None = None
+    source: str | None = None
+
+
+_ORDER_PAGE_LIMIT = 1_000
+_MAX_ORDER_PAGES = 100
+
+
+def v2_book_order(side: OutcomeSide, limit_price_units: int) -> tuple[str, int]:
+    """Map a buy of `side` at its own-leg limit to V2 (book side, YES-leg price units).
+
+    POST /portfolio/events/orders quotes every event market from the YES leg: `bid` buys YES
+    and `ask` sells YES, which is buying NO at 1 - price.
+    """
+    if not 0 < limit_price_units < 10_000:
+        raise KalshiBrokerError("order limit must lie strictly between 0 and 1")
+    if side is OutcomeSide.YES:
+        return "bid", limit_price_units
+    return "ask", 10_000 - limit_price_units
+
+
 class KalshiDemoBroker:
     def __init__(
         self,
@@ -53,23 +85,35 @@ class KalshiDemoBroker:
         self._transport = transport
         self._timestamp_ms = timestamp_ms or (lambda: time.time_ns() // 1_000_000)
 
-    async def submit_ioc(self, intent: OrderIntent) -> DemoSubmission:
+    async def submit_ioc(
+        self,
+        intent: OrderIntent,
+        *,
+        exchange_index: int | None = None,
+    ) -> DemoSubmission:
+        """Submit an IOC buy. Pass the market's exchange_index to route to its shard directly;
+        omitting it lets Kalshi auto-route by ticker, which costs extra latency and write budget.
+        """
         if intent.broker is not BrokerId.KALSHI_DEMO:
             raise KalshiBrokerError("demo broker accepts only Kalshi demo order intents")
+        if exchange_index is not None and exchange_index < 0:
+            raise KalshiBrokerError("exchange_index must be a shard number or omitted")
+        book_side, yes_price_units = v2_book_order(intent.side, intent.limit_price_units)
         payload: dict[str, JsonValue] = {
             "ticker": intent.ticker,
             "client_order_id": intent.client_order_id,
-            "side": "bid" if intent.side is OutcomeSide.YES else "ask",
+            "side": book_side,
             "count": quantity_to_decimal_string(intent.quantity_units),
-            "price": price_to_decimal_string(intent.limit_price_units),
+            "price": price_to_decimal_string(yes_price_units),
             "time_in_force": "immediate_or_cancel",
             "self_trade_prevention_type": "taker_at_cross",
             "post_only": False,
             "cancel_order_on_pause": True,
             "reduce_only": False,
             "subaccount": 0,
-            "exchange_index": 0,
         }
+        if exchange_index is not None:
+            payload["exchange_index"] = exchange_index
         try:
             response = await self._request(
                 "POST",
@@ -87,23 +131,57 @@ class KalshiDemoBroker:
             timestamp_ms=_required_int(data, "ts_ms"),
         )
 
-    async def reconcile_client_order(self, client_order_id: str) -> dict[str, JsonValue] | None:
-        response = await self._request("GET", "/portfolio/orders")
-        payload = _object_payload(response)
-        orders = payload.get("orders")
-        if not isinstance(orders, list):
-            raise KalshiBrokerError("Kalshi orders response is malformed")
-        matches = [
-            order
-            for order in orders
-            if isinstance(order, dict) and order.get("client_order_id") == client_order_id
-        ]
+    async def reconcile_client_order(self, client_order_id: str, *, ticker: str) -> OrderLookup:
+        """Find an order by client id among the ticker's live, then historical, orders."""
+        for source in ("/portfolio/orders", "/historical/orders"):
+            order = await self._scan_orders(source, client_order_id=client_order_id, ticker=ticker)
+            if order is not None:
+                return OrderLookup(OrderLookupStatus.FOUND, order=order, source=source)
+        return OrderLookup(OrderLookupStatus.NOT_FOUND)
+
+    async def _scan_orders(
+        self,
+        path: str,
+        *,
+        client_order_id: str,
+        ticker: str,
+    ) -> dict[str, JsonValue] | None:
+        cursor: str | None = None
+        seen: set[str] = set()
+        matches: list[dict[str, JsonValue]] = []
+        for _ in range(_MAX_ORDER_PAGES):
+            params: dict[str, str | int] = {"ticker": ticker, "limit": _ORDER_PAGE_LIMIT}
+            if cursor:
+                params["cursor"] = cursor
+            payload = _object_payload(await self._request("GET", path, params=params))
+            orders = payload.get("orders")
+            if not isinstance(orders, list):
+                raise KalshiBrokerError("Kalshi orders response is malformed")
+            matches.extend(
+                order
+                for order in orders
+                if isinstance(order, dict) and order.get("client_order_id") == client_order_id
+            )
+            next_cursor = payload.get("cursor")
+            if not next_cursor:
+                break
+            if not isinstance(next_cursor, str) or next_cursor in seen:
+                raise KalshiBrokerError("Kalshi orders pagination cursor is malformed or repeats")
+            seen.add(next_cursor)
+            cursor = next_cursor
+        else:
+            raise KalshiBrokerError("Kalshi orders listing exceeded its page budget")
         if len(matches) > 1:
             raise KalshiBrokerError("Kalshi returned duplicate client order IDs")
         return matches[0] if matches else None
 
-    async def cancel(self, order_id: str) -> dict[str, JsonValue]:
-        response = await self._request("DELETE", f"/portfolio/events/orders/{order_id}")
+    async def cancel(self, order_id: str, *, market_ticker: str) -> dict[str, JsonValue]:
+        # An order id alone cannot identify the shard; the ticker lets Kalshi auto-route.
+        response = await self._request(
+            "DELETE",
+            f"/portfolio/events/orders/{order_id}",
+            params={"market_ticker": market_ticker},
+        )
         return _object_payload(response)
 
     async def balance(self) -> dict[str, JsonValue]:
@@ -115,6 +193,7 @@ class KalshiDemoBroker:
         path: str,
         *,
         json: dict[str, JsonValue] | None = None,
+        params: dict[str, str | int] | None = None,
     ) -> httpx.Response:
         url = f"{self._base_url}{path}"
         headers = self._signer.headers(
@@ -126,7 +205,9 @@ class KalshiDemoBroker:
             timeout=self._timeout,
             transport=self._transport,
         ) as client:
-            response = await client.request(method, url, headers=headers, json=json)
+            response = await client.request(
+                method, url, headers=headers, json=json, params=params
+            )
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
