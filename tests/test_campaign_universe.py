@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
+from oracle.api.trading_routes import universe_payload
 from oracle.core.types import JsonValue
 from oracle.market.kalshi_client import KalshiClient, KalshiPageLimitError, parse_kalshi_market
 from oracle.persistence.campaign_repositories import (
@@ -29,8 +30,11 @@ from oracle.persistence.models import (
 from oracle.persistence.session import create_db_engine, create_schema, create_session_factory
 from oracle.services.campaign_usage import CampaignUsageFinalizer
 from oracle.services.universe import (
+    FUNNEL_SAMPLE_LIMIT,
+    FUNNEL_SAMPLE_PER_REASON,
     EventHorizonCache,
     UniverseEngine,
+    _FunnelBuilder,
     collect_universe,
     next_scan_time,
 )
@@ -45,7 +49,16 @@ from oracle.trading.schemas import (
     UniverseRules,
     hash_model,
 )
-from oracle.trading.universe import UniverseReason, assess_market, build_contract_version
+from oracle.trading.universe import (
+    RankedCandidate,
+    UniverseAssessment,
+    UniverseReason,
+    assess_market,
+    build_contract_version,
+    select_diverse_candidates,
+    trade_cutoff,
+    trading_window_closed,
+)
 from tests.support.kalshi_fixtures import (
     BASE_URL,
     RECORDED_AT,
@@ -224,6 +237,58 @@ async def test_universe_engine_persists_funnel_and_schedules_diverse_candidates(
         assert session.scalar(select(func.count()).select_from(ForecastJobRow)) == 2
 
 
+async def test_markets_payload_shows_a_truthful_funnel_after_the_daily_cap() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    mandate = _mandate(max_daily_forecasts=1, max_forecasts=10)
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    client = FakeUniverseClient(
+        (
+            _market("KX-ECON", category="Economics", volume=200),
+            _market("KX-WEATHER", category="Weather", volume=100),
+            _market("KX-MVE", category="Economics", volume=500, mve=True),
+        )
+    )
+    service = UniverseEngine(
+        session_factory=factory, market_client=client, per_forecast_budget=_FORECAST_BUDGET
+    )
+
+    await service.scan(mandate, now=_NOW)
+    capped = await service.scan(mandate, now=_NOW + timedelta(minutes=15))
+
+    assert capped.scheduled_job_ids == ()
+    with factory() as session:
+        payload = universe_payload(session, limit=50)
+        assert session.scalar(select(func.count()).select_from(UniverseObservationRow)) == 1
+    funnel = payload.funnel
+    assert funnel is not None
+    assert payload.scan_id == capped.scan_id
+    assert (payload.included_count, payload.excluded_count) == (2, 1)
+    assert (funnel.observed, funnel.eligible, funnel.scheduled) == (3, 2, 0)
+    assert funnel.already_scheduled == 1
+    assert funnel.budget_exhausted
+    assert funnel.market_reasons == {"included": 2, "multivariate": 1}
+    by_ticker = {entry.ticker: entry for entry in funnel.sample}
+    assert by_ticker["KX-MVE"].reason_code == "multivariate"
+    assert not by_ticker["KX-MVE"].included
+    assert by_ticker["KX-WEATHER"].included
+    assert not by_ticker["KX-WEATHER"].scheduled
+
+
+def test_funnel_sample_is_bounded_per_reason_and_overall() -> None:
+    builder = _FunnelBuilder()
+    market = parse_kalshi_market(_enriched_recorded_market())
+    for reason in (UniverseReason.MULTIVARIATE, UniverseReason.PROVISIONAL):
+        assessment = UniverseAssessment(False, reason, "excluded", None)
+        for _ in range(FUNNEL_SAMPLE_LIMIT):
+            builder.markets[reason.value] += 1
+            builder.sample_exclusion(market, assessment)
+
+    assert len(builder.excluded_sample) == 2 * FUNNEL_SAMPLE_PER_REASON
+
+
 async def test_universe_engine_does_not_schedule_after_cancellation() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(engine)
@@ -328,8 +393,40 @@ def test_live_binary_market_is_eligible_and_horizon_uses_the_game_time() -> None
     assert assess_market(market, now=RECORDED_AT, rules=rules).included
     in_play = cast(datetime, market.occurrence_datetime) - timedelta(hours=1)
     late = assess_market(market, now=in_play, rules=rules)
-    assert late.reason is UniverseReason.CLOSE_HORIZON
+    assert late.reason is UniverseReason.IN_PLAY
     assert cast(datetime, market.close_time) - in_play > timedelta(days=1)
+
+
+def test_game_admission_needs_the_mandate_lead_before_tip_off() -> None:
+    # The recorded CLE at PHI game tips off at 23:00Z; occurrence is the expected end, 02:00Z.
+    market = parse_kalshi_market(_enriched_recorded_market())
+    tip_off = datetime(2026, 10, 22, 23, tzinfo=UTC)
+    rules = UniverseRules()
+
+    assert trade_cutoff(market) == tip_off
+    assert assess_market(market, now=tip_off - timedelta(hours=2), rules=rules).included
+    near = assess_market(market, now=tip_off - timedelta(hours=1), rules=rules)
+    assert near.reason is UniverseReason.CLOSE_HORIZON
+    assert assess_market(market, now=tip_off, rules=rules).reason is UniverseReason.IN_PLAY
+
+
+def test_backstop_free_market_keeps_its_close_as_the_cutoff() -> None:
+    # KXHIGHNY shape: trading closes before the observation the market settles on.
+    payload = {
+        **_enriched_recorded_market(),
+        "close_time": "2026-10-23T05:00:00Z",
+        "occurrence_datetime": "2026-10-23T14:00:00Z",
+        "expected_expiration_time": "2026-10-23T19:00:00Z",
+    }
+    market = parse_kalshi_market(payload)
+
+    assert trade_cutoff(market) == datetime(2026, 10, 23, 5, tzinfo=UTC)
+    assert not trading_window_closed(
+        cutoff=trade_cutoff(market),
+        close_time=market.close_time,
+        now=datetime(2026, 10, 23, 3, tzinfo=UTC),
+        lead=timedelta(hours=1),
+    )
 
 
 @pytest.mark.parametrize(
@@ -367,6 +464,23 @@ def test_universe_rules_filter_categories_and_series_case_insensitively() -> Non
         UniverseRules(include_categories=("Sports",), exclude_categories=("sports",))
 
 
+def test_event_horizon_cache_stays_bounded_across_a_long_campaign() -> None:
+    cache = EventHorizonCache(ttl=timedelta(hours=6), max_entries=2)
+    cache.record("KXA", None, now=_NOW)
+    cache.record("KXB", None, now=_NOW)
+    later = _NOW + timedelta(hours=7)
+    cache.record("KXC", None, now=later)
+    assert cache.size == 1
+    cache.record("KXD", None, now=later)
+    cache.record("KXE", None, now=later)
+
+    assert cache.size == 2
+    assert cache.lookup("KXC", now=later) == (False, None)
+    assert cache.lookup("KXE", now=later) == (True, None)
+    assert cache.lookup("KXE", now=later + timedelta(hours=7)) == (False, None)
+    assert cache.size == 1
+
+
 async def test_recorded_events_yield_live_candidates_and_skip_known_far_events() -> None:
     recorded = RecordedKalshi()
     client = KalshiClient(BASE_URL, transport=recorded.transport)
@@ -393,6 +507,52 @@ async def test_recorded_events_yield_live_candidates_and_skip_known_far_events()
     assert first.candidates == ()
     assert again.event_counts["known_out_of_window"] == 2
     assert again.expansion_requests == 0
+
+
+async def test_selection_takes_one_side_of_each_recorded_game() -> None:
+    client = KalshiClient(BASE_URL, transport=RecordedKalshi().transport)
+    funnel = await collect_universe(client, UniverseRules(), now=RECORDED_AT)
+
+    def events(selected: tuple[RankedCandidate, ...]) -> list[str]:
+        return sorted(str(candidate.market.event_ticker) for candidate in selected)
+
+    games = ["KXNBAGAME-26OCT22CLEPHI", "KXNBAGAME-26OCT22DENOKC"]
+    assert events(select_diverse_candidates(funnel.candidates, limit=2)) == games
+    assert events(select_diverse_candidates(funnel.candidates, limit=4)) == games
+    assert events(
+        select_diverse_candidates(
+            funnel.candidates, limit=4, taken_events=frozenset({games[0]})
+        )
+    ) == games[1:]
+    legs = select_diverse_candidates(funnel.candidates, limit=4, one_per_event=False)
+    assert len(legs) == 4
+    assert events(legs[:2]) == games
+
+
+async def test_a_later_scan_never_schedules_the_other_side_of_a_scheduled_game() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    mandate = _mandate(max_daily_forecasts=2, max_forecasts=4)
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    game = "EVENT-GAME"
+    service = UniverseEngine(
+        session_factory=factory,
+        market_client=FakeUniverseClient(
+            (
+                _market("KX-GAME-HOME", category="Sports", volume=300, event=game),
+                _market("KX-GAME-AWAY", category="Sports", volume=299, event=game),
+            )
+        ),
+        per_forecast_budget=ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100, 20, 500),
+    )
+
+    first = await service.scan(mandate, now=_NOW)
+    second = await service.scan(mandate, now=_NOW + timedelta(minutes=15))
+
+    assert len(first.scheduled_job_ids) == 1
+    assert second.scheduled_job_ids == ()
 
 
 async def test_expansion_budget_prefers_events_dated_inside_the_window() -> None:

@@ -55,6 +55,31 @@ class UniverseDecisionPayload(OracleModel):
     contract_hash: str
 
 
+class UniverseSamplePayload(OracleModel):
+    ticker: str
+    event_ticker: str | None
+    category: str | None
+    included: bool
+    scheduled: bool
+    reason_code: str
+    reason_detail: str | None
+    score: str | None
+    horizon_time: AwareDatetime | None
+
+
+class UniverseFunnelPayload(OracleModel):
+    """Aggregate counts of one scan plus a bounded sample; per-market rows are not kept."""
+
+    observed: int = Field(ge=0)
+    eligible: int = Field(ge=0)
+    scheduled: int = Field(ge=0)
+    already_scheduled: int = Field(ge=0)
+    budget_exhausted: bool
+    market_reasons: dict[str, int]
+    event_counts: dict[str, int]
+    sample: tuple[UniverseSamplePayload, ...]
+
+
 class UniversePayload(OracleModel):
     scan_id: str | None
     status: str | None
@@ -64,6 +89,7 @@ class UniversePayload(OracleModel):
     included_count: int = Field(ge=0)
     excluded_count: int = Field(ge=0)
     decisions: tuple[UniverseDecisionPayload, ...]
+    funnel: UniverseFunnelPayload | None = None
 
 
 class PositionPayload(OracleModel):

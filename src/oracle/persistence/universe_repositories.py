@@ -171,6 +171,7 @@ class UniverseRepository:
         provider_reservation_id: str,
         scheduled_at: datetime,
         rank: int,
+        trade_cutoff_at: datetime | None = None,
     ) -> None:
         self._session.add(
             ForecastJobRow(
@@ -183,6 +184,7 @@ class UniverseRepository:
                 scheduled_at=scheduled_at,
                 rank=rank,
                 status="scheduled",
+                trade_cutoff_at=trade_cutoff_at,
             )
         )
         self._session.flush()
@@ -198,16 +200,23 @@ class UniverseRepository:
             is not None
         )
 
-    def scheduled_keys(self, mandate_id: str) -> tuple[frozenset[str], frozenset[str]]:
-        """Contract versions and tickers that already have a job under this mandate."""
+    def scheduled_keys(
+        self, mandate_id: str
+    ) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+        """Contract versions, tickers and events that already have a job under this mandate."""
         rows = self._session.execute(
-            select(ForecastJobRow.contract_version_id, ContractVersionRow.ticker)
+            select(
+                ForecastJobRow.contract_version_id,
+                ContractVersionRow.ticker,
+                ContractVersionRow.event_ticker,
+            )
             .join(ContractVersionRow, ContractVersionRow.id == ForecastJobRow.contract_version_id)
             .where(ForecastJobRow.mandate_id == mandate_id)
         ).all()
         return (
             frozenset(str(row.contract_version_id) for row in rows),
             frozenset(str(row.ticker) for row in rows),
+            frozenset(str(row.event_ticker) for row in rows),
         )
 
     def finish_scan(

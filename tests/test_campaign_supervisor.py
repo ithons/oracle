@@ -538,6 +538,39 @@ async def test_scheduled_jobs_expire_before_their_market_closes() -> None:
     assert _released(factory, job_ids[0])
 
 
+async def test_a_game_job_expires_before_tip_off_though_its_market_stays_open() -> None:
+    factory = _factory()
+    mandate = _mandate(max_daily_forecasts=1, max_forecasts=1)
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    _paper(factory)
+    game = {
+        **_market("KX-GAME", category="Sports", volume=500),
+        "close_time": (_NOW + timedelta(days=2)).isoformat(),
+        "occurrence_datetime": (_NOW + timedelta(hours=6)).isoformat(),
+        "expected_expiration_time": (_NOW + timedelta(hours=6)).isoformat(),
+    }
+    scan = await UniverseEngine(
+        session_factory=factory,
+        market_client=FakeUniverseClient((game,)),
+        per_forecast_budget=_ENVELOPE,
+    ).scan(mandate, now=_NOW)
+    (job_id,) = scan.scheduled_job_ids
+    assert _jobs(factory)[job_id].trade_cutoff_at == _NOW + timedelta(hours=3)
+    # Thirty minutes before tip-off: inside the dispatch lead, days before close.
+    supervisor, _universe = _supervisor(
+        factory, clock=lambda: _NOW + timedelta(hours=2, minutes=30)
+    )
+    dispatcher = _FakeDispatcher(factory)
+    supervisor.set_dispatcher(dispatcher)
+
+    await supervisor.run_once()
+
+    assert dispatcher.submitted == []
+    assert _jobs(factory)[job_id].status == "cancelled"
+    assert _released(factory, job_id)
+
+
 async def test_ending_a_campaign_cancels_scheduled_work_and_releases_it() -> None:
     factory = _factory()
     mandate, job_ids = await _campaign(factory, ("KX-A",))

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import cast
 
@@ -15,6 +15,7 @@ class UniverseReason(StrEnum):
     INCLUDED = "included"
     INACTIVE = "inactive"
     CLOSE_HORIZON = "close_horizon"
+    IN_PLAY = "in_play"
     MULTIVARIATE = "multivariate"
     PROVISIONAL = "provisional"
     UNSUPPORTED_PAYOUT = "unsupported_payout"
@@ -61,6 +62,39 @@ def horizon_time(market: KalshiMarket) -> datetime | None:
     return min(times) if times else None
 
 
+# Kalshi game series set occurrence and expected expiration to the scheduled start plus three
+# hours (NBA, NFL, MLB, NHL, NCAAF, EPL, ATP in the October 2026 listings), so the event itself
+# begins about this long before its horizon.
+EVENT_DURATION_ALLOWANCE = timedelta(hours=3)
+
+
+def trade_cutoff(market: KalshiMarket) -> datetime | None:
+    """Latest moment a pre-event forecast may still be dispatched or traded.
+
+    When the event horizon precedes close_time, close is a post-event backstop and the
+    horizon marks the expected end of a live event, so the cutoff backs off to its start.
+    """
+    horizon = horizon_time(market)
+    if horizon is None:
+        return None
+    if market.close_time is not None and horizon < market.close_time:
+        return horizon - EVENT_DURATION_ALLOWANCE
+    return horizon
+
+
+def trading_window_closed(
+    *,
+    cutoff: datetime | None,
+    close_time: datetime | None,
+    now: datetime,
+    lead: timedelta = timedelta(0),
+) -> bool:
+    """Whether a stored job or order is past its trade cutoff (or close) less a lead."""
+    _require_aware(now)
+    bounds = tuple(value for value in (cutoff, close_time) if value is not None)
+    return not bounds or min(bounds) <= now + lead
+
+
 def rule_exclusion(
     *,
     category: str | None,
@@ -93,10 +127,13 @@ def assess_market(
     if market.status is not MarketStatus.ACTIVE:
         return _excluded(UniverseReason.INACTIVE, "market is not active")
     horizon = horizon_time(market)
-    if horizon is None:
+    cutoff = trade_cutoff(market)
+    if horizon is None or cutoff is None:
         return _excluded(UniverseReason.CLOSE_HORIZON, "market has no close time")
+    if cutoff <= now:
+        return _excluded(UniverseReason.IN_PLAY, "event has started or its result is due")
     seconds = (horizon - now).total_seconds()
-    if seconds < rules.min_close_seconds:
+    if (cutoff - now).total_seconds() < rules.min_close_seconds:
         return _excluded(UniverseReason.CLOSE_HORIZON, "market resolves before mandate window")
     if seconds > rules.max_close_seconds:
         return _excluded(UniverseReason.CLOSE_HORIZON, "market resolves after mandate window")
@@ -183,30 +220,53 @@ def select_diverse_candidates(
     candidates: tuple[RankedCandidate, ...],
     *,
     limit: int,
+    taken_events: frozenset[str] = frozenset(),
+    one_per_event: bool = True,
 ) -> tuple[RankedCandidate, ...]:
+    """Pick the top candidates, spreading slots across events first and categories second.
+
+    Markets of one event (the two sides of a game, a bracket ladder) are near-duplicate bets,
+    so by default an event yields at most one market and events in taken_events none.
+    """
     if limit < 0:
         raise ValueError("candidate limit must be nonnegative")
     eligible = sorted(
-        (candidate for candidate in candidates if candidate.assessment.included),
+        (
+            candidate
+            for candidate in candidates
+            if candidate.assessment.included
+            and not (one_per_event and candidate.market.event_ticker in taken_events)
+        ),
         key=lambda candidate: (
             -(candidate.assessment.score_bps or 0),
             candidate.market.ticker,
         ),
     )
     selected: list[RankedCandidate] = []
+    seen_events: set[str] = set(taken_events)
     seen_categories: set[str] = set()
-    for prefer_new_category in (True, False):
+    tiers = ((True, True), (True, False)) if one_per_event else (
+        (True, True),
+        (True, False),
+        (False, True),
+        (False, False),
+    )
+    for prefer_new_event, prefer_new_category in tiers:
         for candidate in eligible:
-            if candidate in selected:
-                continue
-            is_new = candidate.market.category not in seen_categories
-            if is_new is not prefer_new_category:
-                continue
-            selected.append(candidate)
-            if candidate.market.category is not None:
-                seen_categories.add(candidate.market.category)
             if len(selected) == limit:
                 return tuple(selected)
+            if candidate in selected:
+                continue
+            event = candidate.market.event_ticker
+            new_event = event is None or event not in seen_events
+            new_category = candidate.market.category not in seen_categories
+            if new_event is not prefer_new_event or new_category is not prefer_new_category:
+                continue
+            selected.append(candidate)
+            if event is not None:
+                seen_events.add(event)
+            if candidate.market.category is not None:
+                seen_categories.add(candidate.market.category)
     return tuple(selected)
 
 

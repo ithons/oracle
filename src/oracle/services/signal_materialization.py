@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.hashing import sha256_json
 from oracle.core.types import ForecastPhase, JsonValue
+from oracle.market.live_client import UNSUPPORTED_FEE_TYPE
 from oracle.persistence.decision_repositories import TradingDecisionRepository
 from oracle.persistence.models import (
     AggregationRow,
@@ -20,7 +21,7 @@ from oracle.persistence.models import (
 from oracle.persistence.repositories import ConfigSnapshotRepository, OperationRepository
 from oracle.recommendation.schemas import MarketReveal
 from oracle.research.quality import ResearchQualityStatus
-from oracle.trading.fees import taker_trade_fee_microdollars
+from oracle.trading.fees import FeeType, taker_trade_fee_microdollars
 from oracle.trading.schemas import ResearchQualityFloor, StrategyId
 from oracle.trading.signals import SignalEdgePolicy, materialize_signal
 
@@ -75,6 +76,13 @@ class CampaignSignalMaterializer:
             if prices is None:
                 return ()
             yes_price, no_price = prices
+            if not _fee_policy_modeled(reveal):
+                logger.warning(
+                    "Campaign signals withheld for run %s: fee policy %s is not modeled",
+                    operation.run_id,
+                    reveal.diagnostics.get("fee_multiplier_source"),
+                )
+                return ()
             fee_multiplier = Decimal(str(reveal.fee_multiplier))
             # The gate uses the per-contract model fee. A one-contract fill's cent rounding is
             # an order-level cost that allocation and risk price exactly on the real quantity.
@@ -109,6 +117,12 @@ class CampaignSignalMaterializer:
                     repository.save_signal(signal)
                     signal_ids.append(signal.id)
             return tuple(signal_ids)
+
+
+def _fee_policy_modeled(reveal: MarketReveal) -> bool:
+    """Decisions price fees with the same event-aware policy; flat or unknown never trades."""
+    fee_type = reveal.diagnostics.get("fee_type")
+    return fee_type not in (FeeType.FLAT.value, UNSUPPORTED_FEE_TYPE)
 
 
 def _executable_prices(reveal: MarketReveal) -> tuple[int, int] | None:

@@ -982,6 +982,8 @@ class ForecastJobRow(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     research_quality: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # Null on jobs scheduled before migration 26; those fall back to the contract close.
+    trade_cutoff_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
 class AlphaSignalRow(Base):

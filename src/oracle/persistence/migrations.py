@@ -2070,6 +2070,12 @@ def _add_campaign_lifecycle(connection: Connection) -> None:
             _install_validated_sqlite_trigger(connection, definition)
 
 
+def _add_forecast_job_trade_cutoff(connection: Connection) -> None:
+    columns = {item["name"] for item in inspect(connection).get_columns("forecast_jobs")}
+    if "trade_cutoff_at" not in columns:
+        connection.exec_driver_sql("ALTER TABLE forecast_jobs ADD COLUMN trade_cutoff_at DATETIME")
+
+
 def _admit_scalar_settlements(connection: Connection) -> None:
     table = "settlement_versions"
     if connection.dialect.name != "sqlite":
@@ -2443,6 +2449,7 @@ MIGRATIONS = (
     Migration(24, "campaign_lifecycle", _add_campaign_lifecycle),
     # 24 is reserved for a concurrent change.
     Migration(25, "portfolio_equity_high_water_marks", _add_portfolio_equity_marks),
+    Migration(26, "forecast_job_trade_cutoff", _add_forecast_job_trade_cutoff),
 )
 
 

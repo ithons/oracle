@@ -26,7 +26,7 @@ from oracle.trading.schemas import (
     hash_model,
 )
 from oracle.trading.types import parse_price_units, parse_quantity_units, principal_microdollars
-from oracle.trading.universe import build_contract_version
+from oracle.trading.universe import build_contract_version, trade_cutoff
 
 
 class PaperClock(Protocol):
@@ -303,6 +303,11 @@ def _revalidate_market(
         raise PaperOrderRejectedError("market is no longer active")
     if market.close_time is None or market.close_time <= now:
         raise PaperOrderRejectedError("market is closed or lacks a close time")
+    cutoff = trade_cutoff(market)
+    if cutoff is not None and cutoff <= now:
+        raise PaperOrderRejectedError(
+            f"event has started or its result is due (trade cutoff {cutoff.isoformat()})"
+        )
     try:
         current = build_contract_version(market, observed_at=now)
     except ValueError as exc:
