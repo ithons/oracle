@@ -364,7 +364,7 @@ async def test_gatherer_reserves_character_share_for_later_tasks() -> None:
     assert len(fetch_results[-1].payload.documents[0].content) == 35_000
     assert all(
         coverage.errors
-        == ("web_fetch page content truncated at the task document character share",)
+        == ("web_fetch page content truncated at the run document character limit",)
         for coverage in gatherer.coverage.tasks
     )
 
@@ -397,15 +397,120 @@ async def test_last_task_gets_evidence_when_every_page_fills_the_page_cap() -> N
         allow_bootstrap_fallback=False,
     )
 
-    await gatherer.gather_documents(_plan(*tasks))
+    documents = await gatherer.gather_documents(_plan(*tasks))
 
     coverage = {entry.task_id: entry for entry in gatherer.coverage.tasks}
     assert all(entry.document_count == 1 for entry in coverage.values())
+    assert [len(document.content) for document in documents] == [20_000] * 4
     assert coverage["counterevidence"].status is ResearchTaskStatus.COMPLETED
-    assert len(fetch_tool.requests) == 4
+    assert coverage["base_rates"].status is ResearchTaskStatus.COMPLETED
+    assert coverage["resolution"].errors == (
+        "web_fetch page content omitted because the run document character limit was reached",
+    )
+    assert len(fetch_tool.requests) == 6
     assert [entry.task_id for entry in gatherer.coverage.tasks] == [
         task.task_id for task in tasks
     ]
+
+
+def _default_plan_tasks() -> tuple[ResearchTask, ...]:
+    return (
+        _task("resolution", SourcePriority.PRIMARY),
+        _task("base_rates", SourcePriority.SECONDARY),
+        _task("current_state", SourcePriority.PRIMARY),
+        _task("counterevidence", SourcePriority.SECONDARY),
+    )
+
+
+async def _gather_sized_pages(
+    sizes: dict[str, int],
+) -> tuple[tuple[SourceDocument, ...], ResearchDocumentGatherer]:
+    search_spec = _search_spec()
+    fetch_spec = _fetch_spec()
+    tasks = _default_plan_tasks()
+    discovery_tool = _DiscoveryTool(
+        search_spec,
+        {
+            task.task_id: tuple(
+                _search_excerpt(f"https://{task.task_id}-{rank}.example/page", rank=rank)
+                for rank in (1, 2)
+            )
+            for task in tasks
+        },
+    )
+    gatherer = ResearchDocumentGatherer(
+        ToolExecutor(
+            registry=ToolRegistry((search_spec, fetch_spec)),
+            tools=(
+                discovery_tool,
+                _FetchTool(
+                    fetch_spec,
+                    content=lambda url: (url * 2_000)[: sizes[url.split("//")[1].split(".")[0]]],
+                ),
+            ),
+        ),
+        allow_bootstrap_fallback=False,
+    )
+    return await gatherer.gather_documents(_plan(*tasks)), gatherer
+
+
+@pytest.mark.parametrize(
+    "sizes",
+    (
+        dict.fromkeys(
+            ("resolution-1", "resolution-2", "current_state-1", "current_state-2",
+             "base_rates-1", "counterevidence-1"),
+            12_000,
+        ),
+        {
+            "resolution-1": 15_000,
+            "resolution-2": 10_000,
+            "current_state-1": 10_000,
+            "current_state-2": 10_000,
+            "base_rates-1": 10_000,
+            "counterevidence-1": 10_000,
+        },
+        {
+            "resolution-1": 20_000,
+            "resolution-2": 20_000,
+            "current_state-1": 20_000,
+            "current_state-2": 12_000,
+            "base_rates-1": 4_000,
+            "counterevidence-1": 4_000,
+        },
+    ),
+)
+async def test_pages_that_fit_the_run_budget_are_admitted_whole(sizes: dict[str, int]) -> None:
+    documents, gatherer = await _gather_sized_pages(sizes)
+
+    assert sorted(len(document.content) for document in documents) == sorted(sizes.values())
+    assert not any(document.metadata.get("gathering_truncated") for document in documents)
+    assert all(
+        entry.status is ResearchTaskStatus.COMPLETED for entry in gatherer.coverage.tasks
+    )
+
+
+async def test_overflowing_run_secures_every_task_first_page() -> None:
+    sizes = dict.fromkeys(
+        ("resolution-1", "resolution-2", "current_state-1", "current_state-2",
+         "base_rates-1", "counterevidence-1"),
+        18_000,
+    )
+
+    documents, gatherer = await _gather_sized_pages(sizes)
+
+    assert sum(len(document.content) for document in documents) == 80_000
+    coverage = {entry.task_id: entry for entry in gatherer.coverage.tasks}
+    assert coverage["counterevidence"].status is ResearchTaskStatus.COMPLETED
+    assert coverage["base_rates"].status is ResearchTaskStatus.COMPLETED
+    assert coverage["resolution"].document_count == 2
+    assert coverage["resolution"].errors == (
+        "web_fetch page content truncated at the run document character limit",
+    )
+    assert coverage["current_state"].document_count == 1
+    assert coverage["current_state"].errors == (
+        "web_fetch page content omitted because the run document character limit was reached",
+    )
 
 
 async def test_search_is_skipped_when_no_fetch_capacity_remains(

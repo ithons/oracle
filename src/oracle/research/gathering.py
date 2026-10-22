@@ -38,39 +38,74 @@ class InsufficientCleanEvidenceError(ResearchGatheringError):
 
 @dataclass
 class _RetrievalBudget:
-    """Run-wide retrieval budget with a fair share reserved for later tasks.
+    """Run-wide scrape budget with one scrape reserved for each later task.
 
-    Each task may spend only what leaves every later task that can still search
-    an equal share of the remaining characters and at least one scrape, so plan
-    order (counterevidence usually comes last) cannot starve a task.
+    Characters are not budgeted here: page sizes are unknown until a page is
+    scraped, so _allocate_scraped_characters applies the character budget once
+    every scrape has finished.
     """
 
     seen_hosts: set[str] = field(default_factory=set)
     search_count: int = 0
     scrape_count: int = 0
-    scraped_characters: int = 0
     task_scrape_ceiling: int = MAX_SCRAPE_REQUESTS_PER_RUN
-    task_character_ceiling: int = MAX_SCRAPED_CHARACTERS_PER_RUN
 
     def begin_task(self, *, later_task_count: int) -> None:
         searches_left_after = max(MAX_SEARCH_REQUESTS_PER_RUN - self.search_count - 1, 0)
         scrapes_left_after = max(MAX_SCRAPE_REQUESTS_PER_RUN - self.scrape_count - 1, 0)
         reserved_tasks = min(later_task_count, searches_left_after, scrapes_left_after)
-        remaining_characters = max(MAX_SCRAPED_CHARACTERS_PER_RUN - self.scraped_characters, 0)
-        share = remaining_characters // (reserved_tasks + 1)
-        self.task_character_ceiling = MAX_SCRAPED_CHARACTERS_PER_RUN - reserved_tasks * share
         self.task_scrape_ceiling = MAX_SCRAPE_REQUESTS_PER_RUN - reserved_tasks
 
     def fetch_capacity_error(self) -> str | None:
         if self.scrape_count >= MAX_SCRAPE_REQUESTS_PER_RUN:
             return f"run scrape limit of {MAX_SCRAPE_REQUESTS_PER_RUN} reached"
-        if self.scraped_characters >= MAX_SCRAPED_CHARACTERS_PER_RUN:
-            return f"run document character limit of {MAX_SCRAPED_CHARACTERS_PER_RUN} reached"
         if self.scrape_count >= self.task_scrape_ceiling:
             return "remaining scrapes are reserved for later research tasks"
-        if self.scraped_characters >= self.task_character_ceiling:
-            return "remaining document characters are reserved for later research tasks"
         return None
+
+
+@dataclass
+class _GatheredDocument:
+    document: SourceDocument
+    scraped: bool
+    admitted: bool = True
+
+
+@dataclass
+class _GatheredTask:
+    task_id: str
+    entries: list[_GatheredDocument]
+    attempted_tool_ids: tuple[str, ...]
+    successful_tool_ids: list[str]
+    errors: list[str]
+    bootstrap_used: bool
+
+    def documents(self) -> list[SourceDocument]:
+        return [entry.document for entry in self.entries if entry.admitted]
+
+    def coverage(self) -> ResearchTaskCoverage:
+        documents = self.documents()
+        successful_tool_ids = tuple(
+            tool_id
+            for tool_id in self.successful_tool_ids
+            if tool_id != _WEB_FETCH_TOOL_ID
+            or any(entry.scraped and entry.admitted for entry in self.entries)
+        )
+        return ResearchTaskCoverage(
+            task_id=self.task_id,
+            status=(
+                ResearchTaskStatus.DEGRADED
+                if documents and (self.bootstrap_used or self.errors)
+                else ResearchTaskStatus.COMPLETED
+                if documents
+                else ResearchTaskStatus.FAILED
+            ),
+            attempted_tool_ids=self.attempted_tool_ids,
+            successful_tool_ids=successful_tool_ids,
+            document_count=len(documents),
+            errors=tuple(self.errors),
+            bootstrap_used=self.bootstrap_used,
+        )
 
 
 class ResearchDocumentGatherer:
@@ -101,21 +136,23 @@ class ResearchDocumentGatherer:
         if self._tool_executor is None:
             return self._bootstrap_or_raise(plan)
 
-        documents: list[SourceDocument] = []
-        task_coverage: list[ResearchTaskCoverage] = []
+        gathered: list[_GatheredTask] = []
         retrieval_budget = _RetrievalBudget()
         fetch_spec = _available_web_fetch_spec(self._tool_executor)
         ordered_tasks = _execution_order(plan.tasks)
         for index, task in enumerate(ordered_tasks):
             retrieval_budget.begin_task(later_task_count=len(ordered_tasks) - index - 1)
-            task_documents, coverage = await self._gather_task(
-                plan=plan,
-                task=task,
-                fetch_spec=fetch_spec,
-                retrieval_budget=retrieval_budget,
+            gathered.append(
+                await self._gather_task(
+                    plan=plan,
+                    task=task,
+                    fetch_spec=fetch_spec,
+                    retrieval_budget=retrieval_budget,
+                )
             )
-            documents.extend(task_documents)
-            task_coverage.append(coverage)
+        _allocate_scraped_characters(gathered)
+        documents = [document for task in gathered for document in task.documents()]
+        task_coverage = [task.coverage() for task in gathered]
         self._coverage = _coverage(_in_plan_order(plan.tasks, task_coverage))
         if documents:
             deduplicated = _deduplicate_documents(tuple(documents))
@@ -130,7 +167,7 @@ class ResearchDocumentGatherer:
         task: ResearchTask,
         fetch_spec: ToolSpec | None,
         retrieval_budget: _RetrievalBudget,
-    ) -> tuple[list[SourceDocument], ResearchTaskCoverage]:
+    ) -> _GatheredTask:
         if self._tool_executor is None:
             raise ResearchGatheringError("research tool executor is unavailable")
         matched_specs = self._tool_executor.available_for_domains(
@@ -140,7 +177,7 @@ class ResearchDocumentGatherer:
         specs = tuple(spec for spec in matched_specs if spec.tool_id != _WEB_FETCH_TOOL_ID)
         attempted_tool_ids: list[str] = []
         successful_tool_ids: list[str] = []
-        task_documents: list[SourceDocument] = []
+        task_documents: list[_GatheredDocument] = []
         errors: list[str] = []
         bootstrap_used = False
         retrieval_slots = _retrieval_limit(task.priority)
@@ -182,7 +219,10 @@ class ResearchDocumentGatherer:
                 result.payload.documents
             )
             task_documents.extend(
-                _with_execution_metadata(document, task=task, spec=spec, result=result)
+                _GatheredDocument(
+                    _with_execution_metadata(document, task=task, spec=spec, result=result),
+                    scraped=False,
+                )
                 for document in direct_documents
             )
             if not discovery_documents or retrieval_slots == 0:
@@ -202,7 +242,9 @@ class ResearchDocumentGatherer:
                 retrieval_budget=retrieval_budget,
                 retrieval_slots=retrieval_slots,
             )
-            task_documents.extend(fetched_documents)
+            task_documents.extend(
+                _GatheredDocument(document, scraped=True) for document in fetched_documents
+            )
             errors.extend(fetch_errors)
             if attempted_fetches:
                 _append_unique(attempted_tool_ids, _WEB_FETCH_TOOL_ID)
@@ -210,22 +252,14 @@ class ResearchDocumentGatherer:
             if successful_fetches:
                 _append_unique(successful_tool_ids, _WEB_FETCH_TOOL_ID)
 
-        coverage = ResearchTaskCoverage(
+        return _GatheredTask(
             task_id=task.task_id,
-            status=(
-                ResearchTaskStatus.DEGRADED
-                if task_documents and (bootstrap_used or errors)
-                else ResearchTaskStatus.COMPLETED
-                if task_documents
-                else ResearchTaskStatus.FAILED
-            ),
+            entries=task_documents,
             attempted_tool_ids=tuple(attempted_tool_ids),
-            successful_tool_ids=tuple(successful_tool_ids),
-            document_count=len(task_documents),
-            errors=tuple(errors),
+            successful_tool_ids=successful_tool_ids,
+            errors=errors,
             bootstrap_used=bootstrap_used,
         )
-        return task_documents, coverage
 
     async def _retrieve_discovery_documents(
         self,
@@ -296,10 +330,9 @@ class ResearchDocumentGatherer:
             if not fetched_evidence:
                 errors.append("web_fetch returned discovery excerpts instead of page content")
                 continue
-            admitted, admission_errors = _admit_scraped_documents(
-                fetched_evidence,
-                retrieval_budget,
-            )
+            admitted = tuple(document for document in fetched_evidence if document.content)
+            if len(admitted) < len(fetched_evidence):
+                errors.append("web_fetch returned an empty page document")
             if admitted:
                 successful_fetches += 1
             documents.extend(
@@ -311,7 +344,6 @@ class ResearchDocumentGatherer:
                 )
                 for document in admitted
             )
-            errors.extend(admission_errors)
 
         if invalid_hosts:
             errors.append(
@@ -656,45 +688,63 @@ def _retrieval_limit(priority: SourcePriority) -> int:
     return 2 if priority is SourcePriority.PRIMARY else 1
 
 
-def _admit_scraped_documents(
-    documents: tuple[SourceDocument, ...],
-    budget: _RetrievalBudget,
-) -> tuple[tuple[SourceDocument, ...], tuple[str, ...]]:
-    admitted: list[SourceDocument] = []
-    errors: list[str] = []
-    for document in documents:
-        remaining = budget.task_character_ceiling - budget.scraped_characters
-        if remaining <= 0:
-            errors.append(
-                "web_fetch page content omitted because the task document character share "
-                "was reached"
-            )
-            break
-        if not document.content:
-            errors.append("web_fetch returned an empty page document")
-            continue
-        if len(document.content) <= remaining:
-            admitted.append(document)
-            budget.scraped_characters += len(document.content)
-            continue
-        admitted.append(
-            document.model_copy(
-                update={
-                    "content": document.content[:remaining],
-                    "metadata": {
-                        **document.metadata,
-                        "gathering_truncated": True,
-                        "gathering_original_characters": len(document.content),
-                        "gathering_character_limit": MAX_SCRAPED_CHARACTERS_PER_RUN,
-                        "gathering_task_character_share": remaining,
-                    },
-                }
-            )
+def _allocate_scraped_characters(tasks: list[_GatheredTask]) -> None:
+    """Apply the run character budget once every page size is known.
+
+    A run whose pages fit keeps every page whole. An overflowing run first gives
+    each task's first page up to an equal share, so plan order cannot starve a
+    later task, then spends what remains on pages in execution order.
+    """
+    scraped = [entry for task in tasks for entry in task.entries if entry.scraped]
+    if sum(len(entry.document.content) for entry in scraped) <= MAX_SCRAPED_CHARACTERS_PER_RUN:
+        return
+    leading = [
+        first
+        for task in tasks
+        if (first := next((entry for entry in task.entries if entry.scraped), None))
+        is not None
+    ]
+    share = MAX_SCRAPED_CHARACTERS_PER_RUN // len(leading)
+    grants = {id(entry): min(len(entry.document.content), share) for entry in leading}
+    remaining = MAX_SCRAPED_CHARACTERS_PER_RUN - sum(grants.values())
+    for entry in scraped:
+        granted = grants.get(id(entry), 0)
+        extra = min(len(entry.document.content) - granted, remaining)
+        grants[id(entry)] = granted + extra
+        remaining -= extra
+    for task in tasks:
+        for entry in task.entries:
+            if entry.scraped:
+                _apply_character_grant(task, entry, grants[id(entry)])
+
+
+def _apply_character_grant(task: _GatheredTask, entry: _GatheredDocument, grant: int) -> None:
+    document = entry.document
+    if grant >= len(document.content):
+        return
+    if grant == 0:
+        entry.admitted = False
+        _append_unique(
+            task.errors,
+            "web_fetch page content omitted because the run document character limit "
+            "was reached",
         )
-        budget.scraped_characters = budget.task_character_ceiling
-        errors.append("web_fetch page content truncated at the task document character share")
-        break
-    return tuple(admitted), tuple(errors)
+        return
+    entry.document = document.model_copy(
+        update={
+            "content": document.content[:grant],
+            "metadata": {
+                **document.metadata,
+                "gathering_truncated": True,
+                "gathering_original_characters": len(document.content),
+                "gathering_character_limit": MAX_SCRAPED_CHARACTERS_PER_RUN,
+            },
+        }
+    )
+    _append_unique(
+        task.errors,
+        "web_fetch page content truncated at the run document character limit",
+    )
 
 
 def _tool_request_id(
