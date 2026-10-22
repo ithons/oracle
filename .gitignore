@@ -19,3 +19,6 @@ data/
 AGENTS.md
 .agents/
 .codex/
+
+# Local Claude Code worktrees
+.claude/worktrees/
