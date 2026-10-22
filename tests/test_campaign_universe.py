@@ -46,9 +46,11 @@ from oracle.trading.schemas import (
     hash_model,
 )
 from oracle.trading.universe import (
+    RankedCandidate,
     UniverseReason,
     assess_market,
     build_contract_version,
+    select_diverse_candidates,
     trade_cutoff,
     trading_window_closed,
 )
@@ -431,6 +433,52 @@ async def test_recorded_events_yield_live_candidates_and_skip_known_far_events()
     assert first.candidates == ()
     assert again.event_counts["known_out_of_window"] == 2
     assert again.expansion_requests == 0
+
+
+async def test_selection_takes_one_side_of_each_recorded_game() -> None:
+    client = KalshiClient(BASE_URL, transport=RecordedKalshi().transport)
+    funnel = await collect_universe(client, UniverseRules(), now=RECORDED_AT)
+
+    def events(selected: tuple[RankedCandidate, ...]) -> list[str]:
+        return sorted(str(candidate.market.event_ticker) for candidate in selected)
+
+    games = ["KXNBAGAME-26OCT22CLEPHI", "KXNBAGAME-26OCT22DENOKC"]
+    assert events(select_diverse_candidates(funnel.candidates, limit=2)) == games
+    assert events(select_diverse_candidates(funnel.candidates, limit=4)) == games
+    assert events(
+        select_diverse_candidates(
+            funnel.candidates, limit=4, taken_events=frozenset({games[0]})
+        )
+    ) == games[1:]
+    legs = select_diverse_candidates(funnel.candidates, limit=4, one_per_event=False)
+    assert len(legs) == 4
+    assert events(legs[:2]) == games
+
+
+async def test_a_later_scan_never_schedules_the_other_side_of_a_scheduled_game() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    mandate = _mandate(max_daily_forecasts=2, max_forecasts=4)
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    game = "EVENT-GAME"
+    service = UniverseEngine(
+        session_factory=factory,
+        market_client=FakeUniverseClient(
+            (
+                _market("KX-GAME-HOME", category="Sports", volume=300, event=game),
+                _market("KX-GAME-AWAY", category="Sports", volume=299, event=game),
+            )
+        ),
+        per_forecast_budget=ProviderBudgetEnvelope(1, 26, 78, 4, 6, 14, 100, 20, 500),
+    )
+
+    first = await service.scan(mandate, now=_NOW)
+    second = await service.scan(mandate, now=_NOW + timedelta(minutes=15))
+
+    assert len(first.scheduled_job_ids) == 1
+    assert second.scheduled_job_ids == ()
 
 
 async def test_expansion_budget_prefers_events_dated_inside_the_window() -> None:

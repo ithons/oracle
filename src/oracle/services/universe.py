@@ -455,7 +455,7 @@ class UniverseEngine:
         rules = mandate.universe_rules
         with self._session_factory.begin() as session:
             repository = UniverseRepository(session)
-            taken_contracts, taken_tickers = repository.scheduled_keys(mandate.id)
+            taken_contracts, taken_tickers, taken_events = repository.scheduled_keys(mandate.id)
             fresh = tuple(
                 candidate
                 for candidate in funnel.candidates
@@ -463,7 +463,11 @@ class UniverseEngine:
                 and candidate.market.ticker not in taken_tickers
             )
             limit = min(rules.max_daily_forecasts, mandate.provider_limits.max_daily_forecasts)
-            selected = () if cancelled else select_diverse_candidates(fresh, limit=limit)
+            selected = (
+                ()
+                if cancelled
+                else select_diverse_candidates(fresh, limit=limit, taken_events=taken_events)
+            )
             scheduled = self._schedule(
                 session,
                 mandate,

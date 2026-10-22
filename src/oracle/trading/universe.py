@@ -220,30 +220,53 @@ def select_diverse_candidates(
     candidates: tuple[RankedCandidate, ...],
     *,
     limit: int,
+    taken_events: frozenset[str] = frozenset(),
+    one_per_event: bool = True,
 ) -> tuple[RankedCandidate, ...]:
+    """Pick the top candidates, spreading slots across events first and categories second.
+
+    Markets of one event (the two sides of a game, a bracket ladder) are near-duplicate bets,
+    so by default an event yields at most one market and events in taken_events none.
+    """
     if limit < 0:
         raise ValueError("candidate limit must be nonnegative")
     eligible = sorted(
-        (candidate for candidate in candidates if candidate.assessment.included),
+        (
+            candidate
+            for candidate in candidates
+            if candidate.assessment.included
+            and not (one_per_event and candidate.market.event_ticker in taken_events)
+        ),
         key=lambda candidate: (
             -(candidate.assessment.score_bps or 0),
             candidate.market.ticker,
         ),
     )
     selected: list[RankedCandidate] = []
+    seen_events: set[str] = set(taken_events)
     seen_categories: set[str] = set()
-    for prefer_new_category in (True, False):
+    tiers = ((True, True), (True, False)) if one_per_event else (
+        (True, True),
+        (True, False),
+        (False, True),
+        (False, False),
+    )
+    for prefer_new_event, prefer_new_category in tiers:
         for candidate in eligible:
-            if candidate in selected:
-                continue
-            is_new = candidate.market.category not in seen_categories
-            if is_new is not prefer_new_category:
-                continue
-            selected.append(candidate)
-            if candidate.market.category is not None:
-                seen_categories.add(candidate.market.category)
             if len(selected) == limit:
                 return tuple(selected)
+            if candidate in selected:
+                continue
+            event = candidate.market.event_ticker
+            new_event = event is None or event not in seen_events
+            new_category = candidate.market.category not in seen_categories
+            if new_event is not prefer_new_event or new_category is not prefer_new_category:
+                continue
+            selected.append(candidate)
+            if event is not None:
+                seen_events.add(event)
+            if candidate.market.category is not None:
+                seen_categories.add(candidate.market.category)
     return tuple(selected)
 
 
