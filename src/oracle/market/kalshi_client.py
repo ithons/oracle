@@ -41,6 +41,9 @@ class KalshiPageLimitError(KalshiClientError):
     """A listing still had pages left after its bounded page budget was spent."""
 
 
+METADATA_CACHE_MAX_ENTRIES = 4_096
+
+
 class KalshiClient:
     def __init__(
         self,
@@ -50,6 +53,7 @@ class KalshiClient:
         retry_delay_seconds: float = 0.25,
         metadata_ttl_seconds: float = 3_600.0,
         clock: Callable[[], float] = time.monotonic,
+        metadata_cache_max_entries: int = METADATA_CACHE_MAX_ENTRIES,
     ) -> None:
         if retry_delay_seconds < 0:
             raise ValueError("Kalshi retry delay must be nonnegative")
@@ -61,8 +65,8 @@ class KalshiClient:
         self._retry_delay_seconds = retry_delay_seconds
         self._http: httpx.AsyncClient | None = None
         self._http_loop: asyncio.AbstractEventLoop | None = None
-        self._events = _MetadataCache(metadata_ttl_seconds, clock)
-        self._series = _MetadataCache(metadata_ttl_seconds, clock)
+        self._events = _MetadataCache(metadata_ttl_seconds, clock, metadata_cache_max_entries)
+        self._series = _MetadataCache(metadata_ttl_seconds, clock, metadata_cache_max_entries)
 
     async def __aenter__(self) -> KalshiClient:
         return self
@@ -415,19 +419,46 @@ class KalshiClient:
 
 
 class _MetadataCache:
-    def __init__(self, ttl_seconds: float, clock: Callable[[], float]) -> None:
+    """TTL cache bounded in size: a long-lived supervisor sees thousands of new events a day."""
+
+    def __init__(
+        self,
+        ttl_seconds: float,
+        clock: Callable[[], float],
+        max_entries: int = METADATA_CACHE_MAX_ENTRIES,
+    ) -> None:
+        if max_entries < 1:
+            raise ValueError("Kalshi metadata cache must hold at least one entry")
         self._ttl = ttl_seconds
         self._clock = clock
+        self._max_entries = max_entries
         self._entries: dict[str, tuple[float, dict[str, JsonValue]]] = {}
+
+    @property
+    def size(self) -> int:
+        # Not __len__: an empty cache would be falsy and `cache or default()` would drop it.
+        return len(self._entries)
 
     def get(self, key: str) -> dict[str, JsonValue] | None:
         entry = self._entries.get(key)
-        if entry is None or entry[0] <= self._clock():
+        if entry is None:
+            return None
+        if entry[0] <= self._clock():
+            del self._entries[key]
             return None
         return entry[1]
 
     def put(self, key: str, value: dict[str, JsonValue]) -> None:
-        self._entries[key] = (self._clock() + self._ttl, value)
+        now = self._clock()
+        self._entries.pop(key, None)
+        if len(self._entries) >= self._max_entries:
+            self._entries = {
+                cached: entry for cached, entry in self._entries.items() if entry[0] > now
+            }
+        while len(self._entries) >= self._max_entries:
+            # Insertion order is expiry order because every entry shares one TTL.
+            del self._entries[next(iter(self._entries))]
+        self._entries[key] = (now + self._ttl, value)
 
 
 def enrich_market_payload(

@@ -88,19 +88,42 @@ class EventHorizonCache:
     """Remembers when each expanded event next has a market inside a window.
 
     Lets repeated scans skip events whose markets all resolve after the
-    mandate window without refetching their nested markets every time.
+    mandate window without refetching their nested markets every time. Bounded,
+    because the supervisor lives for the whole campaign and events keep listing.
     """
 
-    def __init__(self, ttl: timedelta = timedelta(hours=6)) -> None:
+    def __init__(
+        self,
+        ttl: timedelta = timedelta(hours=6),
+        max_entries: int = 20_000,
+    ) -> None:
+        if max_entries < 1:
+            raise ValueError("event horizon cache must hold at least one entry")
         self._ttl = ttl
+        self._max_entries = max_entries
         self._entries: dict[str, tuple[datetime, datetime | None]] = {}
 
+    @property
+    def size(self) -> int:
+        # Not __len__: an empty cache would be falsy and `cache or default()` would drop it.
+        return len(self._entries)
+
     def record(self, event_ticker: str, earliest: datetime | None, *, now: datetime) -> None:
+        self._entries.pop(event_ticker, None)
+        if len(self._entries) >= self._max_entries:
+            self._entries = {
+                ticker: entry for ticker, entry in self._entries.items() if entry[0] > now
+            }
+        while len(self._entries) >= self._max_entries:
+            del self._entries[next(iter(self._entries))]
         self._entries[event_ticker] = (now + self._ttl, earliest)
 
     def lookup(self, event_ticker: str, *, now: datetime) -> tuple[bool, datetime | None]:
         entry = self._entries.get(event_ticker)
-        if entry is None or entry[0] <= now:
+        if entry is None:
+            return False, None
+        if entry[0] <= now:
+            del self._entries[event_ticker]
             return False, None
         return True, entry[1]
 

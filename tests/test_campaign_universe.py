@@ -464,6 +464,23 @@ def test_universe_rules_filter_categories_and_series_case_insensitively() -> Non
         UniverseRules(include_categories=("Sports",), exclude_categories=("sports",))
 
 
+def test_event_horizon_cache_stays_bounded_across_a_long_campaign() -> None:
+    cache = EventHorizonCache(ttl=timedelta(hours=6), max_entries=2)
+    cache.record("KXA", None, now=_NOW)
+    cache.record("KXB", None, now=_NOW)
+    later = _NOW + timedelta(hours=7)
+    cache.record("KXC", None, now=later)
+    assert cache.size == 1
+    cache.record("KXD", None, now=later)
+    cache.record("KXE", None, now=later)
+
+    assert cache.size == 2
+    assert cache.lookup("KXC", now=later) == (False, None)
+    assert cache.lookup("KXE", now=later) == (True, None)
+    assert cache.lookup("KXE", now=later + timedelta(hours=7)) == (False, None)
+    assert cache.size == 1
+
+
 async def test_recorded_events_yield_live_candidates_and_skip_known_far_events() -> None:
     recorded = RecordedKalshi()
     client = KalshiClient(BASE_URL, transport=recorded.transport)

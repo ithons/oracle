@@ -449,3 +449,29 @@ async def test_reveal_fee_matches_the_policy_decisions_and_fills_resolve(
     assert reveal.fee_multiplier == multiplier == float(policy.multiplier)
     assert reveal.diagnostics["fee_multiplier_source"] == source == policy.source
     assert reveal.diagnostics["fee_type"] == fee_type == policy.fee_type.value
+
+
+async def test_event_metadata_cache_evicts_expired_then_oldest_entries() -> None:
+    now = [0.0]
+    recorded = RecordedKalshi()
+    client = KalshiClient(
+        BASE_URL,
+        transport=recorded.transport,
+        metadata_ttl_seconds=60,
+        clock=lambda: now[0],
+        metadata_cache_max_entries=3,
+    )
+    for index in range(3):
+        client.remember_event({"event_ticker": f"KXOLD-{index}"})
+    now[0] = 61
+    client.remember_event({"event_ticker": "KXNEW-0"})
+    assert client._events.size == 1
+    for index in range(1, 4):
+        client.remember_event({"event_ticker": f"KXNEW-{index}"})
+
+    assert client._events.size == 3
+    assert client._events.get("KXNEW-0") is None
+    assert client._events.get("KXNEW-3") == {"event_ticker": "KXNEW-3"}
+    now[0] = 200
+    assert client._events.get("KXNEW-3") is None
+    assert client._events.size == 2
