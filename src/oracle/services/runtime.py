@@ -204,6 +204,8 @@ def build_llm_client(
                 timeout_seconds=llm_settings.timeout_seconds,
                 max_retries=llm_settings.max_retries,
                 retry_base_delay_seconds=llm_settings.retry_base_delay_seconds,
+                max_input_bytes=llm_settings.max_input_bytes,
+                max_output_tokens=llm_settings.max_output_tokens,
                 token_provider=GCloudADCAccessTokenProvider(
                     binding=routing.vertex_adc_binding,
                     timeout_seconds=llm_settings.timeout_seconds,

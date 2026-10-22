@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import shutil
 import subprocess
 from asyncio import sleep, to_thread
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from time import monotonic
 from typing import Any, Literal, TypeVar, cast
@@ -65,6 +68,19 @@ _CREDENTIAL_ROUTING_ENV_KEYS = (
     "https_proxy",
     "http_proxy",
     "no_proxy",
+)
+
+_MAX_RETRY_DELAY_SECONDS = 60.0
+_RATE_LIMIT_MIN_DELAY_SECONDS = 2.0
+_KNOWN_USAGE_COUNT_KEYS = frozenset(
+    {
+        "promptTokenCount",
+        "candidatesTokenCount",
+        "totalTokenCount",
+        "thoughtsTokenCount",
+        "cachedContentTokenCount",
+        "toolUsePromptTokenCount",
+    }
 )
 
 _STRIPPED_SCHEMA_KEYS = frozenset(
@@ -485,10 +501,11 @@ class VertexGeminiStructuredClient:
         max_retries: int = 2,
         retry_base_delay_seconds: float = 0.5,
         max_input_bytes: int = 200_000,
-        max_output_tokens: int = 8_192,
+        max_output_tokens: int = 32_768,
         token_provider: AccessTokenProvider | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         provider_journal: ProviderAttemptJournal | None = None,
+        jitter: Callable[[], float] = random.random,
     ) -> None:
         if not project.strip():
             raise GeminiClientError(
@@ -504,6 +521,7 @@ class VertexGeminiStructuredClient:
         self._timeout = httpx.Timeout(timeout_seconds)
         self._max_retries = max(0, max_retries)
         self._retry_base_delay_seconds = max(0.0, retry_base_delay_seconds)
+        self._jitter = jitter
         if not 1 <= max_input_bytes <= 200_000:
             raise GeminiClientError("Gemini input byte limit must be between 1 and 200000")
         if not 1 <= max_output_tokens <= 65_536:
@@ -867,7 +885,7 @@ class VertexGeminiStructuredClient:
                             ),
                             http_status=exc.response.status_code,
                         ) from exc
-                    await self._retry_delay(attempt_index)
+                    await self._retry_delay(attempt_index, exc.response)
                 except httpx.HTTPError as exc:
                     if not _retryable_http_error(exc) or attempt_index >= attempts - 1:
                         raise GeminiClientError(
@@ -877,7 +895,7 @@ class VertexGeminiStructuredClient:
                             provider_request_count=attempt_index + 1,
                             provider_error_code=ProviderErrorCode.TRANSPORT,
                         ) from exc
-                    await self._retry_delay(attempt_index)
+                    await self._retry_delay(attempt_index, None)
         raise GeminiClientError(
             f"Vertex Gemini request failed for {prompt_name}@{prompt_version}: "
             "retry loop exited unexpectedly",
@@ -885,10 +903,21 @@ class VertexGeminiStructuredClient:
             provider_request_count=self._max_retries + 1,
         )
 
-    async def _retry_delay(self, attempt_index: int) -> None:
+    async def _retry_delay(self, attempt_index: int, response: httpx.Response | None) -> None:
+        # A zero base delay disables waiting entirely; retries never add attempts,
+        # so dispatch counts stay within the journaled request limit.
         if self._retry_base_delay_seconds <= 0:
             return
-        await sleep(self._retry_base_delay_seconds * (2**attempt_index))
+        await sleep(self._retry_delay_seconds(attempt_index, response))
+
+    def _retry_delay_seconds(self, attempt_index: int, response: httpx.Response | None) -> float:
+        base = self._retry_base_delay_seconds
+        if response is not None and response.status_code == 429:
+            base = max(base, _RATE_LIMIT_MIN_DELAY_SECONDS)
+        backoff = base * float(2**attempt_index)
+        jittered = backoff * (0.5 + 0.5 * min(1.0, max(0.0, self._jitter())))
+        hinted = _server_retry_delay_seconds(response) if response is not None else None
+        return min(_MAX_RETRY_DELAY_SECONDS, max(jittered, hinted or 0.0))
 
 
 def vertex_project_from_settings(settings: LLMSettings) -> str | None:
@@ -1029,10 +1058,14 @@ def _gemini_response_facts(payload: JsonValue) -> _GeminiResponseFacts:
     thought = _optional_usage_count(usage_payload, "thoughtsTokenCount")
     cache = _optional_usage_count(usage_payload, "cachedContentTokenCount")
     tool = _optional_usage_count(usage_payload, "toolUsePromptTokenCount")
-    if total != prompt + thought + output + tool:
+    unclassified = _unclassified_usage_count(usage_payload)
+    if total != prompt + thought + output + tool + unclassified:
         raise _invalid_response(
             "Vertex Gemini totalTokenCount did not match its billable components"
         )
+    # A newly reported top-level component is billed somewhere; charging it at the
+    # output rate through the thought bucket keeps cost conservative and totals exact.
+    thought += unclassified
     return _GeminiResponseFacts(
         finish_reason=_provider_finish_reason(raw_finish_reason),
         response_id_hash=sha256_json({"provider_response_id": response_id}),
@@ -1059,10 +1092,11 @@ def _vertex_terminal_receipt(
 ) -> ProviderAttemptReceipt:
     if terminal_status is ProviderTerminalStatus.SUCCEEDED and response_facts is None:
         raise ValueError("successful Gemini receipt requires response facts")
+    # Vertex bills only HTTP 200 responses, and only the final dispatch can be a 200
+    # once every earlier dispatch returned an error status. A dispatch without a
+    # response (transport failure) may have been billed, so usage stays incomplete.
     exact_usage = (
-        response_facts is not None
-        and observation.dispatched == 1
-        and observation.responses == 1
+        response_facts is not None and observation.responses == observation.dispatched
     )
     prompt_tokens: int | None = None
     thought_tokens: int | None = None
@@ -1070,7 +1104,7 @@ def _vertex_terminal_receipt(
     total_tokens: int | None = None
     cache_tokens: int | None = None
     tool_tokens: int | None = None
-    if exact_usage and response_facts is not None:
+    if response_facts is not None:
         prompt_tokens = response_facts.usage.prompt
         thought_tokens = response_facts.usage.thought
         output_tokens = response_facts.usage.output
@@ -1144,6 +1178,18 @@ def _optional_usage_count(payload: dict[str, JsonValue], key: str) -> int:
     return value
 
 
+def _unclassified_usage_count(payload: dict[str, JsonValue]) -> int:
+    extra = 0
+    for key, value in payload.items():
+        if key in _KNOWN_USAGE_COUNT_KEYS or not key.endswith("TokenCount"):
+            continue
+        count = _non_negative_int(value)
+        if count is None:
+            raise _invalid_response(f"Vertex Gemini {key} was invalid")
+        extra += count
+    return extra
+
+
 def _provider_finish_reason(value: str) -> ProviderFinishReason:
     mapping = {
         "STOP": ProviderFinishReason.STOP,
@@ -1197,6 +1243,49 @@ def _non_negative_int(value: JsonValue) -> int | None:
 
 def _elapsed_ms(started_monotonic: float) -> int:
     return max(0, round((monotonic() - started_monotonic) * 1000))
+
+
+def _server_retry_delay_seconds(response: httpx.Response) -> float | None:
+    header = _retry_after_header_seconds(response.headers.get("Retry-After"))
+    return header if header is not None else _retry_info_seconds(response)
+
+
+def _retry_after_header_seconds(value: str | None) -> float | None:
+    if value is None or not value.strip():
+        return None
+    text = value.strip()
+    if text.isdigit():
+        return float(text)
+    try:
+        moment = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if moment.tzinfo is None:
+        return None
+    return max(0.0, (moment - datetime.now(UTC)).total_seconds())
+
+
+def _retry_info_seconds(response: httpx.Response) -> float | None:
+    try:
+        payload = response.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    if not isinstance(details, list):
+        return None
+    for detail in details:
+        if not isinstance(detail, dict):
+            continue
+        if not str(detail.get("@type", "")).endswith("google.rpc.RetryInfo"):
+            continue
+        delay = detail.get("retryDelay")
+        if isinstance(delay, str) and delay.endswith("s"):
+            try:
+                return max(0.0, float(delay[:-1]))
+            except ValueError:
+                return None
+    return None
 
 
 def _retryable_status(status_code: int) -> bool:

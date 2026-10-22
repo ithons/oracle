@@ -114,7 +114,7 @@ async def test_vertex_gemini_client_posts_generate_content_request() -> None:
     assert payload["contents"][0]["parts"][0]["text"] == "Return JSON."
     assert payload["generationConfig"]["responseMimeType"] == "application/json"
     assert payload["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "HIGH"}
-    assert payload["generationConfig"]["maxOutputTokens"] == 8_192
+    assert payload["generationConfig"]["maxOutputTokens"] == 32_768
     assert "temperature" not in payload["generationConfig"]
     assert "topP" not in payload["generationConfig"]
     assert "topK" not in payload["generationConfig"]
@@ -557,7 +557,7 @@ async def test_journaled_vertex_rejects_a_mismatched_served_model() -> None:
     assert client.llm_call_records[0].status == "failed"
 
 
-async def test_journaled_vertex_retry_preserves_incomplete_total_usage() -> None:
+async def test_journaled_vertex_retry_keeps_the_billed_final_response_usage() -> None:
     calls = 0
     journal = _RecordingProviderJournal(request_limit=2)
 
@@ -587,11 +587,182 @@ async def test_journaled_vertex_retry_preserves_incomplete_total_usage() -> None
 
     receipt = journal.receipts[0]
     assert receipt.terminal_status is ProviderTerminalStatus.SUCCEEDED
-    assert receipt.usage_status is ProviderUsageStatus.INCOMPLETE
+    assert receipt.usage_status is ProviderUsageStatus.EXACT
     assert receipt.observed_usage.request_count_min == 2
     assert receipt.observed_usage.request_count_max == 2
-    assert all(value is None for value in receipt.observed_usage.gemini_values())
+    assert receipt.observed_usage.gemini_prompt_tokens == 10
+    assert receipt.observed_usage.gemini_thought_tokens == 4
+    assert receipt.observed_usage.gemini_output_tokens == 6
     assert receipt.metadata.retry_count == 1
+
+
+async def test_journaled_vertex_unanswered_dispatch_keeps_usage_incomplete() -> None:
+    calls = 0
+    journal = _RecordingProviderJournal(request_limit=2)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ReadTimeout("response lost", request=request)
+        return httpx.Response(200, json=_journaled_gemini_response())
+
+    client = VertexGeminiStructuredClient(
+        project="test-project",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(handler),
+        provider_journal=journal,
+        max_retries=1,
+        retry_base_delay_seconds=0,
+    )
+
+    await client.complete_schema(
+        prompt_name="blind_forecast",
+        prompt_version="1",
+        messages=("Return JSON.",),
+        response_model=ForecastDraft,
+        metadata={},
+    )
+
+    receipt = journal.receipts[0]
+    assert receipt.usage_status is ProviderUsageStatus.INCOMPLETE
+    assert receipt.observed_usage.request_count_min == 1
+    assert receipt.observed_usage.request_count_max == 2
+    assert receipt.observed_usage.gemini_total_tokens == 22
+
+
+async def test_unclassified_usage_components_are_billed_conservatively() -> None:
+    journal = _RecordingProviderJournal(request_limit=1)
+    payload = _journaled_gemini_response()
+    usage = payload["usageMetadata"]
+    assert isinstance(usage, dict)
+    usage["reasoningSummaryTokenCount"] = 5
+    usage["totalTokenCount"] = 27
+    client = VertexGeminiStructuredClient(
+        project="test-project",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)),
+        provider_journal=journal,
+        max_retries=0,
+    )
+
+    await client.complete_schema(
+        prompt_name="blind_forecast",
+        prompt_version="1",
+        messages=("Return JSON.",),
+        response_model=ForecastDraft,
+        metadata={},
+    )
+
+    observed = journal.receipts[0].observed_usage
+    assert journal.receipts[0].usage_status is ProviderUsageStatus.EXACT
+    assert observed.gemini_thought_tokens == 9
+    assert observed.gemini_total_tokens == 27
+
+
+async def test_inconsistent_usage_totals_are_still_rejected() -> None:
+    journal = _RecordingProviderJournal(request_limit=1)
+    payload = _journaled_gemini_response()
+    usage = payload["usageMetadata"]
+    assert isinstance(usage, dict)
+    usage["reasoningSummaryTokenCount"] = 5
+    client = VertexGeminiStructuredClient(
+        project="test-project",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)),
+        provider_journal=journal,
+        max_retries=0,
+    )
+
+    with pytest.raises(GeminiClientError, match="totalTokenCount did not match"):
+        await client.complete_schema(
+            prompt_name="blind_forecast",
+            prompt_version="1",
+            messages=("Return JSON.",),
+            response_model=ForecastDraft,
+            metadata={},
+        )
+    assert journal.receipts[0].terminal_error_code is ProviderErrorCode.INVALID_RESPONSE
+
+
+@pytest.mark.parametrize(
+    ("response", "jitter", "expected"),
+    [
+        (httpx.Response(503), 0.0, 0.5),
+        (httpx.Response(503), 1.0, 1.0),
+        (httpx.Response(429), 0.0, 1.0),
+        (httpx.Response(429, headers={"Retry-After": "7"}), 1.0, 7.0),
+        (httpx.Response(429, headers={"Retry-After": "600"}), 1.0, 60.0),
+        (
+            httpx.Response(
+                429,
+                json={
+                    "error": {
+                        "details": [
+                            {
+                                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                                "retryDelay": "12s",
+                            }
+                        ]
+                    }
+                },
+            ),
+            0.0,
+            12.0,
+        ),
+    ],
+)
+def test_retry_delay_honors_server_hints_with_bounded_jitter(
+    response: httpx.Response,
+    jitter: float,
+    expected: float,
+) -> None:
+    client = VertexGeminiStructuredClient(
+        project="test-project",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(lambda request: httpx.Response(200)),
+        retry_base_delay_seconds=1.0,
+        jitter=lambda: jitter,
+    )
+
+    assert client._retry_delay_seconds(0, response) == expected
+
+
+async def test_rate_limit_retries_never_exceed_the_journaled_request_limit(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    delays: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    monkeypatch.setattr("oracle.llm.gemini.sleep", record_sleep)
+    journal = _RecordingProviderJournal(request_limit=3)
+    client = VertexGeminiStructuredClient(
+        project="test-project",
+        token_provider=StaticAccessTokenProvider("adc-token"),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(429, headers={"Retry-After": "3"})
+        ),
+        provider_journal=journal,
+        max_retries=2,
+        retry_base_delay_seconds=0.5,
+        jitter=lambda: 0.5,
+    )
+
+    with pytest.raises(GeminiClientError, match="HTTP 429"):
+        await client.complete_schema(
+            prompt_name="blind_forecast",
+            prompt_version="1",
+            messages=("Return JSON.",),
+            response_model=ForecastDraft,
+            metadata={},
+        )
+
+    assert delays == [3.0, 3.0]
+    observed = journal.receipts[0].observed_usage
+    assert observed.request_count_min == 3
+    assert observed.request_count_max == 3
 
 
 async def test_journaled_vertex_maps_rate_limit_receipt() -> None:

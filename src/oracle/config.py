@@ -73,7 +73,8 @@ class LLMSettings(OracleModel):
     max_retries: int = Field(default=2, ge=0)
     retry_base_delay_seconds: NonNegativeFloat = 0.5
     max_input_bytes: int = Field(default=200_000, ge=1, le=200_000)
-    max_output_tokens: int = Field(default=8_192, ge=1, le=65_536)
+    # HIGH thinking left 3.6 calls at up to 6,624 of 8,192 output tokens; 3.8 may think longer.
+    max_output_tokens: int = Field(default=32_768, ge=1, le=65_536)
 
 
 class ForecastingSettings(OracleModel):
