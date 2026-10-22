@@ -33,7 +33,10 @@ from oracle.persistence.models import (
 )
 from oracle.persistence.repositories import ConfigSnapshotRepository, OperationRepository
 from oracle.persistence.session import create_schema, create_session_factory
-from oracle.persistence.trading_repositories import TradingRuntimeRepository
+from oracle.persistence.trading_repositories import (
+    PortfolioRiskHaltRepository,
+    TradingRuntimeRepository,
+)
 from oracle.services.campaign_decisions import CampaignDecisionService
 from oracle.services.campaign_errors import (
     CampaignDispatchBlockedError,
@@ -43,6 +46,7 @@ from oracle.services.campaign_errors import (
 from oracle.services.campaign_settlement import CampaignSettlementService
 from oracle.services.campaign_supervisor import (
     MAX_JOB_ATTEMPTS,
+    MAX_TRADE_ATTEMPTS,
     CampaignSupervisor,
     job_idempotency_key,
     maximum_forecast_envelope,
@@ -53,6 +57,7 @@ from oracle.services.execution import OperationBusyError
 from oracle.services.preflight import forecast_gemini_call_ceiling
 from oracle.services.signal_materialization import CampaignSignalMaterializer
 from oracle.services.universe import UniverseEngine
+from oracle.trading.portfolio import campaign_portfolio_id
 from oracle.trading.schemas import (
     AccountEnvironment,
     CampaignMandate,
@@ -108,8 +113,9 @@ class _FakeDispatcher:
         job_id: str,
         market: str,
         expected_config_fingerprint: str,
+        idempotency_key: str,
     ) -> object:
-        del expected_config_fingerprint
+        del expected_config_fingerprint, job_id
         pending = self.errors.get(market)
         if pending:
             raise pending.pop(0)
@@ -117,7 +123,7 @@ class _FakeDispatcher:
             record = OperationRepository(session).submit(
                 operation_id=f"op-{len(self.submitted)}-{market}",
                 kind=OperationKind.FORECAST,
-                idempotency_key=job_idempotency_key(job_id),
+                idempotency_key=idempotency_key,
                 request={"market": market},
                 created_at=_NOW,
             )
@@ -252,8 +258,9 @@ def _finish(
     *,
     succeeded: bool,
     quality: str = "PASS",
+    generation: int = 0,
 ) -> None:
-    key = job_idempotency_key(job_id)
+    key = job_idempotency_key(job_id, generation)
     with factory.begin() as session:
         repository = OperationRepository(session)
         operation = repository.get_by_idempotency_key(key)
@@ -331,7 +338,7 @@ async def test_campaign_supervisor_polls_positions_without_an_active_mandate() -
     assert (settlement.polls, valuation.polls) == (1, 1)
 
 
-@pytest.mark.parametrize("state", ["disabled", "halted", "stopped", "expired"])
+@pytest.mark.parametrize("state", ["disabled", "stopped", "expired"])
 async def test_settlement_and_valuation_outlive_trading_authority(state: str) -> None:
     factory = _factory()
     await _campaign(factory, ("KX-A",))
@@ -346,13 +353,6 @@ async def test_settlement_and_valuation_outlive_trading_authority(state: str) ->
                     account_environment=AccountEnvironment.NONE,
                 ),
                 expected_version=runtime.version,
-            )
-        elif state == "halted":
-            repository.latch_risk_halt(
-                expected_version=runtime.version,
-                alert_id="alert-halt",
-                code="drawdown_halt",
-                detail="test halt",
             )
         elif state == "stopped":
             repository.emergency_stop(expected_version=runtime.version)
@@ -369,6 +369,36 @@ async def test_settlement_and_valuation_outlive_trading_authority(state: str) ->
     assert (settlement.polls, valuation.polls) == (1, 1)
     assert universe.mandates == []
     assert dispatcher.submitted == []
+
+
+async def test_a_portfolio_halt_never_stops_scans_dispatch_or_its_sibling() -> None:
+    factory = _factory()
+    mandate, _job_ids = await _campaign(factory, ("KX-A",))
+    with factory.begin() as session:
+        PortfolioRiskHaltRepository(session).halt(
+            portfolio_id=campaign_portfolio_id(mandate.id, "blind_aggregate"),
+            mandate_id=mandate.id,
+            strategy="blind_aggregate",
+            halted_at=_NOW,
+            risk_decision_id=None,
+            detail="test halt",
+        )
+        # A latch left by an older build must not wedge the campaign either.
+        repository = TradingRuntimeRepository(session)
+        repository.latch_risk_halt(
+            expected_version=repository.get_or_create().version,
+            alert_id="alert-legacy-halt",
+            code="drawdown_halt",
+            detail="legacy global latch",
+        )
+    supervisor, universe = _supervisor(factory)
+    dispatcher = _FakeDispatcher(factory)
+    supervisor.set_dispatcher(dispatcher)
+
+    await supervisor.run_once()
+
+    assert universe.mandates == [mandate.id]
+    assert dispatcher.submitted == ["KX-A"]
 
 
 async def test_a_failing_step_never_blocks_the_rest_of_the_tick() -> None:
@@ -460,6 +490,11 @@ async def test_a_blocked_dispatch_keeps_every_job_scheduled() -> None:
     assert dispatcher.submitted == []
     assert {job.status for job in _jobs(factory).values()} == {"scheduled"}
     assert _alert_codes(factory) == ["campaign_dispatch_blocked"]
+    with factory() as session:
+        system = trading_system_payload(session, now=_NOW)
+    # Readiness calls any non-match BLOCKED; the banner flag must agree.
+    assert system.mandate_pin is not None
+    assert (system.mandate_pin.status, system.mandate_pin.blocking) == ("error", True)
 
 
 async def test_reconcile_retries_a_failed_trade_without_refinalizing_usage() -> None:
@@ -468,8 +503,13 @@ async def test_reconcile_retries_a_failed_trade_without_refinalizing_usage() -> 
     decisions = _FakeDecisions(failures=1)
     finalizer = _CountingFinalizer(CampaignUsageFinalizer(factory))
     materializer = _FakeMaterializer()
+    clock_value = [_NOW]
     supervisor, _universe = _supervisor(
-        factory, decisions=decisions, finalizer=finalizer, materializer=materializer
+        factory,
+        decisions=decisions,
+        finalizer=finalizer,
+        materializer=materializer,
+        clock=lambda: clock_value[0],
     )
     supervisor.set_dispatcher(_FakeDispatcher(factory))
     await supervisor.run_once()
@@ -478,7 +518,12 @@ async def test_reconcile_retries_a_failed_trade_without_refinalizing_usage() -> 
     await supervisor.run_once()
     job = _jobs(factory)[job_ids[0]]
     assert (job.status, job.attempts) == ("running", 1)
+    assert job.retry_after == _NOW + timedelta(minutes=15)
 
+    # The retry waits out its backoff instead of hammering a degraded exchange.
+    await supervisor.run_once()
+    assert len(decisions.decided) == 1
+    clock_value[0] = _NOW + timedelta(minutes=16)
     await supervisor.run_once()
     job = _jobs(factory)[job_ids[0]]
 
@@ -704,6 +749,169 @@ async def test_campaign_supervisor_stops_while_waiting() -> None:
     await supervisor.start()
     await asyncio.sleep(0)
     await supervisor.stop()
+
+
+async def test_a_restart_before_paid_work_redispatches_under_a_new_generation() -> None:
+    factory = _factory()
+    _mandate_row, job_ids = await _campaign(factory, ("KX-A",))
+    supervisor, _universe = _supervisor(factory)
+    dispatcher = _FakeDispatcher(factory)
+    supervisor.set_dispatcher(dispatcher)
+    await supervisor.run_once()
+    with factory.begin() as session:
+        # A worker restart marks the still-queued operation interrupted.
+        OperationRepository(session).reconcile_interrupted(interrupted_at=_NOW)
+
+    await supervisor.run_once()
+
+    job = _jobs(factory)[job_ids[0]]
+    assert dispatcher.submitted == ["KX-A", "KX-A"]
+    assert (job.status, job.dispatch_generation, job.attempts) == ("running", 1, 1)
+    assert "interrupted before paid work" in (job.last_error or "")
+    assert "campaign_job_interrupted" in _alert_codes(factory)
+    with factory() as session:
+        operations = OperationRepository(session)
+        first = operations.get_by_idempotency_key(job_idempotency_key(job.id))
+        second = operations.get_by_idempotency_key(job_idempotency_key(job.id, 1))
+        assert first is not None and first.status.value == "interrupted"
+        assert second is not None and second.status.value == "queued"
+        # The reservation carries over unspent instead of burning the forecast slot.
+        assert CampaignProviderBudgetRepository(session).finalization(
+            job.provider_reservation_id
+        ) is None
+
+    _finish(factory, job.id, succeeded=True, generation=1)
+    await supervisor.run_once()
+    assert _jobs(factory)[job.id].status == "completed"
+
+
+async def test_a_restart_after_paid_work_fails_the_job_with_an_alert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = _factory()
+    _mandate_row, job_ids = await _campaign(factory, ("KX-A",))
+    supervisor, _universe = _supervisor(factory)
+    dispatcher = _FakeDispatcher(factory)
+    supervisor.set_dispatcher(dispatcher)
+    await supervisor.run_once()
+    with factory.begin() as session:
+        OperationRepository(session).reconcile_interrupted(interrupted_at=_NOW)
+    monkeypatch.setattr(CampaignSupervisor, "_paid_work_started", lambda _self, _job: True)
+
+    await supervisor.run_once()
+
+    job = _jobs(factory)[job_ids[0]]
+    assert dispatcher.submitted == ["KX-A"]
+    assert (job.status, job.attempts) == ("failed", 1)
+    assert "after paid work started" in (job.last_error or "")
+    assert "campaign_job_interrupted" in _alert_codes(factory)
+    with factory() as session:
+        assert CampaignProviderBudgetRepository(session).finalization(
+            job.provider_reservation_id
+        ) is not None
+
+
+async def test_a_backlog_from_yesterday_never_doubles_todays_dispatches() -> None:
+    factory = _factory()
+    mandate = _mandate(max_daily_forecasts=2, max_forecasts=4)
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    _paper(factory)
+    tickers = ("KX-A", "KX-B", "KX-C", "KX-D")
+    engine = UniverseEngine(
+        session_factory=factory,
+        market_client=FakeUniverseClient(
+            tuple(
+                _market(ticker, category=f"Category{index}", volume=500 - index)
+                for index, ticker in enumerate(tickers)
+            )
+        ),
+        per_forecast_budget=_ENVELOPE,
+    )
+    midnight = datetime(_NOW.year, _NOW.month, _NOW.day, tzinfo=_NOW.tzinfo) + timedelta(days=1)
+    late = await engine.scan(mandate, now=midnight - timedelta(minutes=10))
+    early = await engine.scan(mandate, now=midnight + timedelta(minutes=5))
+    assert len(late.scheduled_job_ids) == len(early.scheduled_job_ids) == 2
+    clock_value = [midnight + timedelta(minutes=10)]
+    supervisor, _universe = _supervisor(factory, clock=lambda: clock_value[0])
+    dispatcher = _FakeDispatcher(factory)
+    supervisor.set_dispatcher(dispatcher)
+
+    for _ in range(4):
+        await supervisor.run_once()
+        for job in _jobs(factory).values():
+            if job.status == "running":
+                _finish(factory, job.id, succeeded=False)
+
+    assert len(dispatcher.submitted) == 2
+    assert sorted(job.status for job in _jobs(factory).values()) == [
+        "failed",
+        "failed",
+        "scheduled",
+        "scheduled",
+    ]
+    clock_value[0] = midnight + timedelta(days=1, minutes=1)
+    await supervisor.run_once()
+    assert len(dispatcher.submitted) == 3
+
+
+@dataclass
+class _BrokenFinalizer:
+    inner: CampaignUsageFinalizer
+
+    def finalize(self, *, job_id: str, run_id: str | None, now: datetime) -> CampaignRunCost:
+        del job_id, run_id, now
+        raise ValueError("rate cards unavailable")
+
+    def release(self, *, job_id: str, now: datetime) -> None:
+        self.inner.release(job_id=job_id, now=now)
+
+
+async def test_a_pricing_failure_never_blocks_trading_a_finished_forecast() -> None:
+    factory = _factory()
+    _mandate_row, job_ids = await _campaign(factory, ("KX-A",))
+    decisions = _FakeDecisions()
+    supervisor = CampaignSupervisor(
+        session_factory=factory,
+        universe_engine=cast(UniverseEngine, _RecordingUniverseEngine()),
+        clock=lambda: _NOW,
+        decision_service=cast(CampaignDecisionService, decisions),
+        signal_materializer=cast(CampaignSignalMaterializer, _FakeMaterializer()),
+        usage_finalizer=cast(
+            CampaignUsageFinalizer, _BrokenFinalizer(CampaignUsageFinalizer(factory))
+        ),
+    )
+    supervisor.set_dispatcher(_FakeDispatcher(factory))
+    await supervisor.run_once()
+    _finish(factory, job_ids[0], succeeded=True)
+
+    await supervisor.run_once()
+
+    job = _jobs(factory)[job_ids[0]]
+    assert job.status == "completed"
+    assert (job.attempts, len(decisions.decided)) == (0, 2)
+    assert "campaign_finalize_failed" in _alert_codes(factory)
+
+
+async def test_trading_a_paid_forecast_gives_up_as_completed_after_backoff() -> None:
+    factory = _factory()
+    _mandate_row, job_ids = await _campaign(factory, ("KX-A",))
+    decisions = _FakeDecisions(failures=MAX_TRADE_ATTEMPTS)
+    clock_value = [_NOW]
+    supervisor, _universe = _supervisor(
+        factory, decisions=decisions, clock=lambda: clock_value[0]
+    )
+    supervisor.set_dispatcher(_FakeDispatcher(factory))
+    await supervisor.run_once()
+    _finish(factory, job_ids[0], succeeded=True)
+
+    for _ in range(MAX_TRADE_ATTEMPTS):
+        await supervisor.run_once()
+        clock_value[0] += timedelta(hours=7)
+
+    job = _jobs(factory)[job_ids[0]]
+    assert (job.status, job.attempts) == ("completed", MAX_TRADE_ATTEMPTS)
+    assert "campaign_trade_abandoned" in _alert_codes(factory)
 
 
 def test_maximum_forecast_envelope_follows_the_roster_and_re_asks(tmp_path: Path) -> None:

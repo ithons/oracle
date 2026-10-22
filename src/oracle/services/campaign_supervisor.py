@@ -5,10 +5,10 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.config import Settings
@@ -20,11 +20,16 @@ from oracle.persistence.campaign_repositories import (
     CampaignMandateRepository,
     CampaignProviderBudgetRepository,
     ProviderBudgetEnvelope,
+    campaign_job_idempotency_key,
 )
 from oracle.persistence.models import (
     CampaignSupervisorStateRow,
     ContractVersionRow,
     ForecastJobRow,
+    OperationStatus,
+    OrderEventRow,
+    OrderIntentRow,
+    ProviderAttemptRow,
     ResearchQualityReportRow,
 )
 from oracle.persistence.repositories import OperationRepository
@@ -47,16 +52,19 @@ from oracle.services.campaign_settlement import CampaignSettlementService
 from oracle.services.campaign_usage import CampaignUsageFinalizer
 from oracle.services.campaign_valuation import CampaignValuationService
 from oracle.services.execution import OperationBusyError
+from oracle.services.paper_execution import reject_interrupted_intent
 from oracle.services.preflight import (
     FIRECRAWL_CREDIT_CEILING,
     forecast_gemini_call_ceiling,
 )
 from oracle.services.signal_materialization import CampaignSignalMaterializer
 from oracle.services.universe import UniverseEngine
+from oracle.trading.portfolio import campaign_portfolio_id
 from oracle.trading.schemas import (
     AlertSeverity,
     CampaignMandate,
     ForecastMode,
+    OrderEventKind,
     TradingMode,
 )
 from oracle.trading.universe import trading_window_closed
@@ -64,6 +72,13 @@ from oracle.trading.universe import trading_window_closed
 logger = logging.getLogger(__name__)
 
 MAX_JOB_ATTEMPTS = 3
+# A paid forecast is worth more than a dispatch slot: trading it survives an
+# exchange outage of about a day before the run is left untraded.
+MAX_TRADE_ATTEMPTS = 8
+TRADE_RETRY_BASE = timedelta(minutes=15)
+TRADE_RETRY_CAP = timedelta(hours=6)
+# Paper dispatch waits seconds; an intent still unresolved after this died mid-dispatch.
+INTERRUPTED_INTENT_AGE = timedelta(minutes=10)
 # A forecast takes minutes; a market this close to closing is no longer worth one.
 MIN_DISPATCH_LEAD = timedelta(hours=1)
 STALE_SCHEDULED_JOB_AGE = timedelta(hours=24)
@@ -78,6 +93,7 @@ class CampaignForecastDispatcher(Protocol):
         job_id: str,
         market: str,
         expected_config_fingerprint: str,
+        idempotency_key: str,
     ) -> object:
         raise NotImplementedError
 
@@ -90,7 +106,16 @@ class _TerminalJob:
     job_id: str
     mandate_id: str
     run_id: str | None
-    succeeded: bool
+    status: OperationStatus
+    generation: int
+
+    @property
+    def succeeded(self) -> bool:
+        return self.status is OperationStatus.SUCCEEDED
+
+    @property
+    def idempotency_key(self) -> str:
+        return job_idempotency_key(self.job_id, self.generation)
 
 
 class CampaignSupervisor:
@@ -215,10 +240,61 @@ class CampaignSupervisor:
             return CampaignMandateRepository(session).active(at=now)
 
     async def _reconcile_all(self, now: datetime) -> None:
-        for job in self._terminal_jobs():
+        self._release_interrupted_intents(now)
+        for job in self._terminal_jobs(now):
             await self._reconcile_job(job, now)
         self._settle_orphaned_jobs(now)
         self._finalize_unpriced_jobs(now)
+
+    def _release_interrupted_intents(self, now: datetime) -> None:
+        """Release cash reserved by a paper dispatch that died, whatever the mandate's state.
+
+        Re-deciding the signal also recovers such an intent, but only while the
+        mandate may trade; after expiry, an end or an emergency stop nothing else would.
+        """
+        latest = (
+            select(
+                OrderEventRow.order_intent_id,
+                func.max(OrderEventRow.sequence).label("sequence"),
+            )
+            .group_by(OrderEventRow.order_intent_id)
+            .subquery()
+        )
+        with self._session_factory() as session:
+            stranded = tuple(
+                session.execute(
+                    select(OrderIntentRow.id, OrderIntentRow.mandate_id, OrderIntentRow.strategy)
+                    .join(latest, latest.c.order_intent_id == OrderIntentRow.id)
+                    .join(
+                        OrderEventRow,
+                        (OrderEventRow.order_intent_id == latest.c.order_intent_id)
+                        & (OrderEventRow.sequence == latest.c.sequence),
+                    )
+                    .where(
+                        OrderEventRow.kind == OrderEventKind.CREATED.value,
+                        OrderEventRow.occurred_at <= now - INTERRUPTED_INTENT_AGE,
+                    )
+                ).all()
+            )
+        for intent_id, mandate_id, strategy in stranded:
+            try:
+                with self._session_factory.begin() as session:
+                    reject_interrupted_intent(
+                        session,
+                        order_intent_id=intent_id,
+                        portfolio_id=campaign_portfolio_id(mandate_id, strategy),
+                        now=now,
+                    )
+            except Exception as exc:
+                logger.exception("could not release interrupted paper intent %s", intent_id)
+                self._alert(
+                    code="paper_intent_release_failed",
+                    severity=AlertSeverity.CRITICAL,
+                    detail=f"intent {intent_id}: {type(exc).__name__}: {exc}",
+                    related_type="order_intent",
+                    related_id=intent_id,
+                    dedupe_key=now.date().isoformat(),
+                )
 
     def _finalize_unpriced_jobs(self, now: datetime) -> None:
         """Price or release every ended job whose reservation is still open.
@@ -238,7 +314,9 @@ class CampaignSupervisor:
                 )
                 if budgets.finalization(job.provider_reservation_id) is None
                 for operation in (
-                    operations.get_by_idempotency_key(job_idempotency_key(job.id)),
+                    operations.get_by_idempotency_key(
+                        job_idempotency_key(job.id, job.dispatch_generation)
+                    ),
                 )
             )
         for job_id, operation in pending:
@@ -260,7 +338,7 @@ class CampaignSupervisor:
                     dedupe_key=now.date().isoformat(),
                 )
 
-    def _terminal_jobs(self) -> tuple[_TerminalJob, ...]:
+    def _terminal_jobs(self, now: datetime) -> tuple[_TerminalJob, ...]:
         with self._session_factory() as session:
             operations = OperationRepository(session)
             jobs: list[_TerminalJob] = []
@@ -269,7 +347,11 @@ class CampaignSupervisor:
                 .where(ForecastJobRow.status == "running")
                 .order_by(ForecastJobRow.scheduled_at, ForecastJobRow.id)
             ):
-                operation = operations.get_by_idempotency_key(job_idempotency_key(job.id))
+                if job.retry_after is not None and job.retry_after > now:
+                    continue
+                operation = operations.get_by_idempotency_key(
+                    job_idempotency_key(job.id, job.dispatch_generation)
+                )
                 if operation is None or not operation.status.is_terminal:
                     continue
                 jobs.append(
@@ -277,21 +359,133 @@ class CampaignSupervisor:
                         job_id=job.id,
                         mandate_id=job.mandate_id,
                         run_id=operation.run_id,
-                        succeeded=operation.status.value == "succeeded",
+                        status=operation.status,
+                        generation=job.dispatch_generation,
                     )
                 )
         return tuple(jobs)
 
     async def _reconcile_job(self, job: _TerminalJob, now: datetime) -> None:
-        try:
-            # Finalization is idempotent, so a retry after a later failure is safe.
-            self._usage_finalizer.finalize(job_id=job.job_id, run_id=job.run_id, now=now)
-            if job.succeeded:
+        if job.status is OperationStatus.INTERRUPTED and not self._paid_work_started(job):
+            self._requeue_interrupted(job, now)
+            return
+        self._finalize_for_reconcile(job, now)
+        if job.status is OperationStatus.INTERRUPTED:
+            self._fail_interrupted(job)
+            return
+        if job.succeeded:
+            try:
                 await self._trade_completed_job(job, now)
-            self._set_job_status(job.job_id, "completed" if job.succeeded else "failed")
+            except Exception as exc:
+                logger.exception("campaign job %s trading failed", job.job_id)
+                self._record_trade_failure(job.job_id, exc, now)
+                return
+        self._set_job_status(job.job_id, "completed" if job.succeeded else "failed")
+
+    def _finalize_for_reconcile(self, job: _TerminalJob, now: datetime) -> None:
+        """Price the run, but never let pricing block trading a finished forecast.
+
+        A failure here leaves the reservation open; the unpriced-job sweep retries it.
+        """
+        try:
+            self._usage_finalizer.finalize(job_id=job.job_id, run_id=job.run_id, now=now)
         except Exception as exc:
-            logger.exception("campaign job %s reconciliation failed", job.job_id)
-            self._record_job_failure(job.job_id, exc, abandon_status="failed")
+            logger.exception("campaign job %s could not be priced yet", job.job_id)
+            self._alert(
+                code="campaign_finalize_failed",
+                severity=AlertSeverity.WARNING,
+                detail=f"job {job.job_id}: {type(exc).__name__}: {exc}",
+                related_type="forecast_job",
+                related_id=job.job_id,
+                dedupe_key=now.date().isoformat(),
+            )
+
+    def _paid_work_started(self, job: _TerminalJob) -> bool:
+        if job.run_id is None:
+            return False
+        with self._session_factory() as session:
+            attempt = session.scalar(
+                select(ProviderAttemptRow.attempt_id)
+                .where(ProviderAttemptRow.run_id == job.run_id)
+                .limit(1)
+            )
+        return attempt is not None
+
+    def _requeue_interrupted(self, job: _TerminalJob, now: datetime) -> None:
+        """Re-dispatch a job a restart interrupted before any provider was called.
+
+        The next generation has its own operation key, so the interrupted operation
+        is never resubmitted, and the open reservation carries over unspent.
+        """
+        detail = "forecast operation was interrupted before paid work started"
+        with self._session_factory.begin() as session:
+            row = session.get(ForecastJobRow, job.job_id)
+            if row is None or row.status != "running":
+                return
+            if row.dispatch_generation != job.generation:
+                return
+            row.attempts += 1
+            row.last_error = detail
+            abandoned = row.attempts >= MAX_JOB_ATTEMPTS
+            row.status = "cancelled" if abandoned else "scheduled"
+            row.dispatch_generation += 1
+            row.dispatched_at = None
+            attempts = row.attempts
+        if abandoned:
+            self._usage_finalizer.release(job_id=job.job_id, now=now)
+        self._alert(
+            code="campaign_job_abandoned" if abandoned else "campaign_job_interrupted",
+            severity=AlertSeverity.CRITICAL if abandoned else AlertSeverity.WARNING,
+            detail=f"job {job.job_id} (mandate {job.mandate_id}) attempt {attempts}: {detail}",
+            related_type="forecast_job",
+            related_id=job.job_id,
+            dedupe_key=f"interrupted:{job.generation}",
+        )
+
+    def _fail_interrupted(self, job: _TerminalJob) -> None:
+        # Its provider calls were spent and the run cannot resume, so the forecast is lost.
+        detail = "forecast operation was interrupted after paid work started"
+        with self._session_factory.begin() as session:
+            row = session.get(ForecastJobRow, job.job_id)
+            if row is None or row.status != "running":
+                return
+            row.attempts += 1
+            row.last_error = detail
+            row.status = "failed"
+        self._alert(
+            code="campaign_job_interrupted",
+            severity=AlertSeverity.CRITICAL,
+            detail=f"job {job.job_id} (mandate {job.mandate_id}): {detail}",
+            related_type="forecast_job",
+            related_id=job.job_id,
+            dedupe_key=f"interrupted:{job.generation}",
+        )
+
+    def _record_trade_failure(self, job_id: str, exc: Exception, now: datetime) -> None:
+        """Back off and retry trading a paid forecast; give up as completed, not failed."""
+        detail = f"{type(exc).__name__}: {exc}"
+        with self._session_factory.begin() as session:
+            job = session.get(ForecastJobRow, job_id)
+            if job is None:
+                return
+            job.attempts += 1
+            job.last_error = detail[:2_000]
+            abandoned = job.attempts >= MAX_TRADE_ATTEMPTS
+            if abandoned:
+                job.status = "completed"
+                job.retry_after = None
+            else:
+                job.retry_after = now + _trade_backoff(job.attempts)
+            attempts = job.attempts
+            mandate_id = job.mandate_id
+        self._alert(
+            code="campaign_trade_abandoned" if abandoned else "campaign_trade_attempt_failed",
+            severity=AlertSeverity.CRITICAL if abandoned else AlertSeverity.WARNING,
+            detail=f"job {job_id} (mandate {mandate_id}) trade attempt {attempts}: {detail}",
+            related_type="forecast_job",
+            related_id=job_id,
+            dedupe_key=f"trade:{attempts}",
+        )
 
     async def _trade_completed_job(self, job: _TerminalJob, now: datetime) -> None:
         if job.run_id is None:
@@ -313,7 +507,7 @@ class CampaignSupervisor:
             return
         signal_ids = self._signal_materializer.materialize(
             job_id=job.job_id,
-            idempotency_key=job_idempotency_key(job.job_id),
+            idempotency_key=job.idempotency_key,
             min_research_quality=mandate.min_research_quality,
         )
         if self._decision_service is None:
@@ -344,12 +538,16 @@ class CampaignSupervisor:
             ):
                 mandate = mandates.get(job.mandate_id)
                 active = mandate is not None and mandates.is_active(mandate, at=now)
-                operation = operations.get_by_idempotency_key(job_idempotency_key(job.id))
+                operation = operations.get_by_idempotency_key(
+                    job_idempotency_key(job.id, job.dispatch_generation)
+                )
                 if job.status == "running" and operation is None:
                     job.status = "scheduled" if active else "cancelled"
+                    job.dispatched_at = None
                 elif job.status == "scheduled" and operation is not None:
                     # A dispatch that crashed before marking the job keeps its operation.
                     job.status = "running"
+                    job.dispatched_at = operation.created_at
                 elif job.status == "scheduled" and not active:
                     job.status = "cancelled"
                 if job.status == "cancelled":
@@ -391,12 +589,15 @@ class CampaignSupervisor:
         dispatcher = self._dispatcher
         if dispatcher is None or self._stop.is_set() or self._operation_active():
             return
-        for job_id, ticker in self._scheduled_jobs(mandate.id):
+        if self._daily_dispatches_spent(mandate):
+            return
+        for job_id, ticker, generation in self._scheduled_jobs(mandate.id):
             try:
                 await dispatcher.submit_campaign_forecast(
                     job_id=job_id,
                     market=ticker,
                     expected_config_fingerprint=mandate.forecast_config_hash,
+                    idempotency_key=job_idempotency_key(job_id, generation),
                 )
             except OperationBusyError:
                 return
@@ -428,10 +629,43 @@ class CampaignSupervisor:
                     self._usage_finalizer.release(job_id=job_id, now=self._clock())
                 continue
             self._record_pin(mandate.id, "match", None)
-            self._set_job_status(job_id, "running", expected="scheduled")
+            self._mark_dispatched(job_id)
             return
 
-    def _scheduled_jobs(self, mandate_id: str) -> tuple[tuple[str, str], ...]:
+    def _daily_dispatches_spent(self, mandate: CampaignMandate) -> bool:
+        """Whether today's UTC dispatches already reached the daily forecast cap.
+
+        Reservations carry the UTC day they were scheduled on, so a backlog queued
+        late one day would otherwise run beside the next day's full quota.
+        """
+        now = self._clock().astimezone(UTC)
+        day_start = datetime(now.year, now.month, now.day, tzinfo=UTC)
+        limit = min(
+            mandate.universe_rules.max_daily_forecasts,
+            mandate.provider_limits.max_daily_forecasts,
+        )
+        with self._session_factory() as session:
+            dispatched = session.scalar(
+                select(func.count())
+                .select_from(ForecastJobRow)
+                .where(
+                    ForecastJobRow.mandate_id == mandate.id,
+                    ForecastJobRow.dispatched_at >= day_start,
+                )
+            )
+        spent = int(dispatched or 0) >= limit
+        if spent:
+            logger.info("campaign %s reached %d dispatches for this UTC day", mandate.id, limit)
+        return spent
+
+    def _mark_dispatched(self, job_id: str) -> None:
+        with self._session_factory.begin() as session:
+            job = session.get(ForecastJobRow, job_id)
+            if job is not None and job.status == "scheduled":
+                job.status = "running"
+                job.dispatched_at = self._clock()
+
+    def _scheduled_jobs(self, mandate_id: str) -> tuple[tuple[str, str, int], ...]:
         # Expiry ran earlier in the tick; a slow forecast can carry a job past its cutoff since.
         now = self._clock()
         with self._session_factory() as session:
@@ -441,6 +675,7 @@ class CampaignSupervisor:
                     ContractVersionRow.ticker,
                     ForecastJobRow.trade_cutoff_at,
                     ContractVersionRow.close_time,
+                    ForecastJobRow.dispatch_generation,
                 )
                 .join(
                     ContractVersionRow,
@@ -453,11 +688,12 @@ class CampaignSupervisor:
                 .order_by(ForecastJobRow.scheduled_at, ForecastJobRow.rank, ForecastJobRow.id)
             ).all()
         return tuple(
-            (str(job_id), str(ticker))
-            for job_id, ticker, cutoff, close_time in rows
+            (str(job_id), str(ticker), int(generation))
+            for job_id, ticker, cutoff, close_time, generation in rows
             if not trading_window_closed(
                 cutoff=cutoff, close_time=close_time, now=now, lead=MIN_DISPATCH_LEAD
             )
+
         )
 
     def _operation_active(self) -> bool:
@@ -586,12 +822,17 @@ class CampaignSupervisor:
 
 
 def _trading_enabled(runtime: TradingRuntimeState) -> bool:
+    # A drawdown halt is per portfolio and enforced by risk; only an emergency stop is global.
     return (
         runtime.modes.forecast_mode is ForecastMode.PROVIDER_BACKED
         and runtime.modes.trading_mode is TradingMode.PAPER
-        and not runtime.risk_halted
         and not runtime.emergency_stopped
     )
+
+
+def _trade_backoff(attempts: int) -> timedelta:
+    exponent: int = max(0, attempts - 1)
+    return min(TRADE_RETRY_CAP, TRADE_RETRY_BASE * (1 << exponent))
 
 
 def build_campaign_supervisor(
@@ -658,5 +899,6 @@ def maximum_forecast_envelope(settings: Settings) -> ProviderBudgetEnvelope:
     )
 
 
-def job_idempotency_key(job_id: str) -> str:
-    return f"campaign-forecast-{sha256_json(job_id)[:32]}"
+def job_idempotency_key(job_id: str, generation: int = 0) -> str:
+    return campaign_job_idempotency_key(job_id, generation)
+

@@ -4,6 +4,7 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
@@ -27,6 +28,7 @@ from oracle.config import (
 )
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue, StageStatus
+from oracle.market.kalshi_client import KalshiClientError
 from oracle.observability.provider_receipts import (
     ProviderAttemptIdentity,
     ProviderAttemptReceipt,
@@ -76,6 +78,7 @@ from oracle.tools.schemas import ToolCostCeilingError
 
 _CSRF_TOKEN = "jobs-test-csrf-token"
 _MARKET = "KXABC-26DEC31-T1"
+_CAMPAIGN_KEY = "campaign-forecast-job-1"
 
 
 @pytest.mark.asyncio
@@ -323,14 +326,21 @@ async def test_campaign_dispatch_pins_the_mandate_and_preflights_once(
 
     with pytest.raises(CampaignMandatePinError):
         await manager.submit_campaign_forecast(
-            job_id="job-1", market=_MARKET, expected_config_fingerprint="d" * 64
+            job_id="job-1", market=_MARKET, expected_config_fingerprint="d" * 64,
+            idempotency_key=_CAMPAIGN_KEY,
         )
     assert service.calls == []
     record = await manager.submit_campaign_forecast(
-        job_id="job-1", market=_MARKET, expected_config_fingerprint="c" * 64
+        job_id="job-1",
+        market=_MARKET,
+        expected_config_fingerprint="c" * 64,
+        idempotency_key=_CAMPAIGN_KEY,
     )
     replay = await manager.submit_campaign_forecast(
-        job_id="job-1", market=_MARKET, expected_config_fingerprint="c" * 64
+        job_id="job-1",
+        market=_MARKET,
+        expected_config_fingerprint="c" * 64,
+        idempotency_key=_CAMPAIGN_KEY,
     )
 
     assert service.calls == [_MARKET]
@@ -340,7 +350,10 @@ async def test_campaign_dispatch_pins_the_mandate_and_preflights_once(
     assert record.request["preflight_hash"] == sha256_json(preflight.model_dump(mode="json"))
     with pytest.raises(OperationBusyError):
         await manager.submit_campaign_forecast(
-            job_id="job-2", market=_MARKET, expected_config_fingerprint="c" * 64
+            job_id="job-2",
+            market=_MARKET,
+            expected_config_fingerprint="c" * 64,
+            idempotency_key="campaign-forecast-job-2",
         )
 
 
@@ -359,13 +372,68 @@ async def test_campaign_dispatch_separates_global_blocks_from_job_rejections(
     monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _blocked)
     with pytest.raises(CampaignDispatchBlockedError, match="credentials disappeared"):
         await manager.submit_campaign_forecast(
-            job_id="job-1", market=_MARKET, expected_config_fingerprint="c" * 64
+            job_id="job-1",
+            market=_MARKET,
+            expected_config_fingerprint="c" * 64,
+            idempotency_key=_CAMPAIGN_KEY,
         )
     monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
 
     with pytest.raises(CampaignJobRejectedError, match="closed"):
         await manager.submit_campaign_forecast(
-            job_id="job-1", market=_MARKET, expected_config_fingerprint="c" * 64
+            job_id="job-1",
+            market=_MARKET,
+            expected_config_fingerprint="c" * 64,
+            idempotency_key=_CAMPAIGN_KEY,
+        )
+
+
+class _FailingForecastPreflightService:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    async def inspect(self, market_input: str) -> ForecastPreflight:
+        del market_input
+        raise self.error
+
+
+def _transport_failure() -> KalshiClientError:
+    try:
+        raise KalshiClientError("Kalshi request failed: timeout") from httpx.ConnectTimeout(
+            "timeout"
+        )
+    except KalshiClientError as exc:
+        return exc
+
+
+@pytest.mark.parametrize(
+    ("error", "blocked"),
+    [
+        (KalshiClientError("rate limited", status_code=429), True),
+        (KalshiClientError("upstream down", status_code=503), True),
+        (_transport_failure(), True),
+        (KalshiClientError("no such market", status_code=404), False),
+        (KalshiClientError("Kalshi market response does not contain a market object"), False),
+    ],
+)
+async def test_campaign_preflight_keeps_jobs_queued_through_an_exchange_outage(
+    monkeypatch: MonkeyPatch, error: KalshiClientError, blocked: bool
+) -> None:
+    manager = ForecastOperationManager(
+        settings=_settings(),
+        session_factory=_sqlite_memory_factory(),
+        forecast_preflight_service=_FailingForecastPreflightService(error),
+    )
+    monkeypatch.setattr("oracle.api.jobs.current_mandate_fingerprint", lambda _s: "c" * 64)
+    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
+    expected = CampaignDispatchBlockedError if blocked else CampaignJobRejectedError
+
+    with pytest.raises(expected):
+        await manager.submit_campaign_forecast(
+            job_id="job-1",
+            market=_MARKET,
+            expected_config_fingerprint="c" * 64,
+            idempotency_key=_CAMPAIGN_KEY,
         )
 
 

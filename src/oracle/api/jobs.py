@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Protocol, cast
 from uuid import uuid4
 
+import httpx
 from pydantic import ValidationError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -345,18 +346,25 @@ class ForecastOperationManager:
         job_id: str,
         market: str,
         expected_config_fingerprint: str,
+        idempotency_key: str,
     ) -> OperationRecord:
         """Dispatch one campaign job with a single preflight, off the event loop.
 
         ``expected_config_fingerprint`` is the mandate pin, which excludes volatile
         credential artifacts; the operation itself pins the full preflight.
+        ``idempotency_key`` names this dispatch generation of the job, so a job a
+        restart interrupted before paid work can be dispatched again.
         """
         _require_bounded_string(job_id, label="campaign job ID", minimum=1, maximum=128)
         _require_sha256(
             expected_config_fingerprint,
             label="campaign mandate config fingerprint",
         )
-        idempotency_key = f"campaign-forecast-{sha256_json(job_id)[:32]}"
+        _require_bounded_string(
+            idempotency_key, label="campaign idempotency key", minimum=8, maximum=128
+        )
+        if not idempotency_key.startswith("campaign-forecast-"):
+            raise OperationStateError("campaign idempotency key must use its campaign prefix")
         with session_scope(self._session_factory) as session:
             existing = OperationRepository(session).get_by_idempotency_key(idempotency_key)
             busy = bool(OperationRepository(session).list_active_operations(limit=1))
@@ -404,8 +412,16 @@ class ForecastOperationManager:
     async def _campaign_preflight(self, market: str) -> ForecastPreflight:
         try:
             preflight = await self._forecast_preflight_service.inspect(market)
-        except (KalshiClientError, MarketIdentifierError, ValidationError, ValueError) as exc:
+        except KalshiClientError as exc:
+            if _transient_kalshi_error(exc):
+                # An exchange outage would fail every job alike; keep them all queued.
+                raise CampaignDispatchBlockedError(
+                    f"Kalshi is unavailable for campaign preflight: {exc}"
+                ) from exc
             raise CampaignJobRejectedError(f"campaign market preflight failed: {exc}") from exc
+        except (MarketIdentifierError, ValidationError, ValueError) as exc:
+            raise CampaignJobRejectedError(f"campaign market preflight failed: {exc}") from exc
+
         if preflight.config_fingerprint is None:
             raise CampaignDispatchBlockedError(
                 "campaign forecast configuration is unavailable: "
@@ -1665,6 +1681,14 @@ def _required_int(
 def _require_sha256(value: str, *, label: str) -> None:
     if len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
         raise OperationStateError(f"{label} must be a lowercase SHA-256 digest")
+
+
+def _transient_kalshi_error(exc: KalshiClientError) -> bool:
+    """Rate limits, server errors and transport failures, as opposed to a bad market."""
+    status = exc.status_code
+    if status is not None:
+        return status == 429 or status >= 500
+    return isinstance(exc.__cause__, httpx.TransportError)
 
 
 def _require_bounded_string(

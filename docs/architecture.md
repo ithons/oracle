@@ -52,7 +52,12 @@ binds its size, bankroll, research-quality floor, universe rules, provider envel
 and a configuration pin (code, config, prompts, roster, project, principal; volatile credential
 artifacts excluded). The supervisor ticks on a fixed cadence. Each step, job, signal, position,
 and contract is isolated: a failure raises an alert and counts an attempt instead of wedging the
-queue. Scanning, dispatch, and trading require an active, unhalted mandate; reconciliation,
+queue. Scanning, dispatch, and trading require an active mandate and no emergency stop. A
+drawdown halt is per strategy portfolio: it rejects that portfolio's allocations while its sibling
+keeps trading and forecasts keep dispatching. Dispatch stops for the UTC day once the daily
+forecast cap has been dispatched; a job a restart interrupts before any provider call is
+re-dispatched under a new operation key. Usage above a reservation finalizes at its observed
+amount with an alert and counts against later capacity. Reconciliation,
 valuation, settlement, usage finalization, and outcome sync run every tick regardless, so open
 positions settle after a campaign ends.
 
