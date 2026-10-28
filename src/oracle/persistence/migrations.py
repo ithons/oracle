@@ -1900,7 +1900,7 @@ def portfolio_risk_halt_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefin
 
 
 _DISPATCH_GENERATION_COLUMNS = (
-    ("forecast_jobs", "dispatch_generation", "INTEGER NOT NULL DEFAULT 0"),
+    ("forecast_jobs", "dispatch_generation", "INTEGER NOT NULL DEFAULT '0'"),
     ("forecast_jobs", "dispatched_at", "DATETIME"),
     ("forecast_jobs", "retry_after", "DATETIME"),
 )
@@ -2105,7 +2105,7 @@ def _add_live_kalshi_contract_layer(connection: Connection) -> None:
 
 
 _CAMPAIGN_LIFECYCLE_COLUMNS = (
-    ("forecast_jobs", "attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("forecast_jobs", "attempts", "INTEGER NOT NULL DEFAULT '0'"),
     ("forecast_jobs", "last_error", "TEXT"),
     ("forecast_jobs", "research_quality", "VARCHAR(16)"),
     ("positions", "research_quality", "VARCHAR(16)"),
@@ -2451,6 +2451,55 @@ def _relax_provider_attempt_constants(connection: Connection) -> None:
     _require_provider_attempt_children_resolve(connection)
 
 
+def _realign_forecast_job_defaults(connection: Connection) -> None:
+    """Rebuild forecast_jobs where v24 and v27 wrote integer defaults unlike a fresh build.
+
+    Custody compares every table with a fresh schema, so the mismatch refused backups.
+    """
+    if connection.dialect.name != "sqlite":
+        return
+    table = Base.metadata.tables["forecast_jobs"]
+    if _sqlite_table_shape_issue(connection, table) is None:
+        return
+    if connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() != 0:
+        raise SchemaMigrationError(
+            "forecast_jobs rebuild must run through create_schema with foreign keys off"
+        )
+    _require_migration_columns(
+        connection,
+        table_name=table.name,
+        required_columns={column.name for column in table.columns},
+    )
+    triggers = tuple(
+        (str(name), str(sql))
+        for name, sql in connection.exec_driver_sql(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type = 'trigger' AND tbl_name = 'forecast_jobs' ORDER BY name"
+        )
+    )
+    for name, _ in triggers:
+        connection.exec_driver_sql(f'DROP TRIGGER "{name}"')
+    for name in _named_sqlite_indexes(connection, table.name):
+        connection.exec_driver_sql(f'DROP INDEX "{name}"')
+    legacy_name = "_forecast_jobs_before_v28"
+    connection.exec_driver_sql("PRAGMA legacy_alter_table=ON")
+    try:
+        connection.exec_driver_sql(f"ALTER TABLE forecast_jobs RENAME TO {legacy_name}")
+    finally:
+        connection.exec_driver_sql("PRAGMA legacy_alter_table=OFF")
+    table.create(connection)
+    columns = ", ".join(column.name for column in table.columns)
+    connection.exec_driver_sql(
+        f"INSERT INTO forecast_jobs ({columns}) SELECT {columns} FROM {legacy_name}"
+    )
+    connection.exec_driver_sql(f"DROP TABLE {legacy_name}")
+    for _, sql in triggers:
+        connection.exec_driver_sql(sql)
+    _require_exact_sqlite_table(connection, table)
+    if connection.exec_driver_sql("PRAGMA foreign_key_check(forecast_jobs)").first():
+        raise SchemaMigrationError("forecast_jobs rebuild orphaned rows")
+
+
 def _require_provider_attempt_children_resolve(connection: Connection) -> None:
     for child in ("provider_attempts", *_PROVIDER_ATTEMPT_CHILD_TABLES):
         if connection.exec_driver_sql(f"PRAGMA foreign_key_check({child})").first():
@@ -2506,10 +2555,10 @@ MIGRATIONS = (
         _relax_provider_attempt_constants,
     ),
     Migration(24, "campaign_lifecycle", _add_campaign_lifecycle),
-    # 24 is reserved for a concurrent change.
     Migration(25, "portfolio_equity_high_water_marks", _add_portfolio_equity_marks),
     Migration(26, "forecast_job_trade_cutoff", _add_forecast_job_trade_cutoff),
     Migration(27, "per_portfolio_halts_and_dispatch_generations", _add_portfolio_halts),
+    Migration(28, "forecast_job_default_alignment", _realign_forecast_job_defaults),
 )
 
 

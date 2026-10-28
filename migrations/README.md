@@ -32,7 +32,9 @@ cutoff, the moment its event starts or its result is due, so dispatch and expiry
 rather than at a post-event close.
 Version 27 adds append-only per-portfolio drawdown halts, moving any legacy
 runtime-wide drawdown latch onto the portfolio its alert names, and adds a dispatch
-generation, dispatch time and trade retry time to forecast jobs.
+generation, dispatch time and trade retry time to forecast jobs. Version 28 rebuilds
+forecast_jobs where 24 and 27 wrote integer defaults that differ from a fresh build, which made
+custody refuse backups of every upgraded store.
 Migrations run inside one explicit transaction with foreign-key checks compared before and after,
 so a failing migration leaves the schema unchanged.
 

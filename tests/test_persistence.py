@@ -142,7 +142,7 @@ def test_per_portfolio_halt_migration_upgrades_a_version_26_database() -> None:
         connection.exec_driver_sql("DROP TABLE portfolio_risk_halts")
         for column in ("dispatch_generation", "dispatched_at", "retry_after"):
             connection.exec_driver_sql(f"ALTER TABLE forecast_jobs DROP COLUMN {column}")
-        connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version = 27")
+        connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version >= 27")
 
     create_schema(engine)
 
@@ -202,6 +202,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (25, "portfolio_equity_high_water_marks"),
         (26, "forecast_job_trade_cutoff"),
         (27, "per_portfolio_halts_and_dispatch_generations"),
+        (28, "forecast_job_default_alignment"),
     ]
     assert [row.version for row in first] == [migration.version for migration in MIGRATIONS]
 
@@ -2053,3 +2054,37 @@ class RefreshingMarketClient(StaticMarketClient):
             no_ask_quantity=100.0,
             fee_per_contract=0.99,
         )
+
+
+def test_migration_28_aligns_forecast_job_defaults_with_a_fresh_build(tmp_path: Path) -> None:
+    # Versions 24 and 27 wrote DEFAULT 0 where a fresh build writes DEFAULT '0', so
+    # custody saw a definition mismatch on every upgraded store and refused backups.
+    engine = create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'upgraded.sqlite3'}")
+    create_schema(engine)
+    with engine.connect() as connection:
+        fresh = connection.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='forecast_jobs'"
+        ).scalar_one()
+    legacy = fresh.replace("DEFAULT '0'", "DEFAULT 0")
+    assert legacy != fresh
+    raw = engine.raw_connection()
+    try:
+        raw.execute("PRAGMA foreign_keys=OFF")
+        raw.execute("PRAGMA legacy_alter_table=ON")
+        raw.execute("ALTER TABLE forecast_jobs RENAME TO forecast_jobs_fresh")
+        raw.execute(legacy)
+        raw.execute("DROP TABLE forecast_jobs_fresh")
+        raw.execute("DELETE FROM schema_migrations WHERE version = 28")
+        raw.commit()
+    finally:
+        raw.close()
+
+    create_schema(engine)
+
+    with engine.connect() as connection:
+        repaired = connection.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='forecast_jobs'"
+        ).scalar_one()
+        version = connection.exec_driver_sql("SELECT MAX(version) FROM schema_migrations")
+        assert version.scalar_one() == 28
+    assert repaired == fresh
