@@ -138,6 +138,14 @@ def test_the_report_prints_the_start_command_that_accepts_its_token(
     assert start_command(custom_terms, custom.approval_token) in custom.report
 
 
+def test_start_command_keeps_whole_dollar_bankrolls(tmp_path: Path) -> None:
+    # rstrip("0") once printed a $500 bankroll as "5", so the command was unusable.
+    terms = CampaignTerms(bankroll_per_strategy_microdollars=500_000_000)
+    proposal = build_campaign_proposal(_campaign_settings(tmp_path), terms, now=_NOW)
+
+    assert "--bankroll-per-strategy 500" in start_command(terms, proposal.approval_token)
+
+
 def test_campaign_terms_reject_out_of_range_values() -> None:
     with pytest.raises(ValueError, match="forecasts per day"):
         CampaignTerms(forecasts_per_day=0)

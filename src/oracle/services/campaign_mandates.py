@@ -498,7 +498,7 @@ def start_command(terms: CampaignTerms, approval_token: str) -> str:
 
 def _flag_value(flag: str, value: object) -> str:
     if flag == "--bankroll-per-strategy" and isinstance(value, int):
-        return format(Decimal(value) / 1_000_000, "f").rstrip("0").rstrip(".")
+        return format((Decimal(value) / 1_000_000).normalize(), "f")
     if flag.endswith("-close-hours") and isinstance(value, int):
         return format(value / 3_600, ".12g")
     if isinstance(value, ResearchQualityFloor):
