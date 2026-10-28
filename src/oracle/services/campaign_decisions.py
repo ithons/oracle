@@ -357,9 +357,9 @@ def position_mark(session: Session, position: PositionRow) -> PositionMark:
         .limit(1)
     ).scalar_one_or_none()
     if latest is not None and latest.executable_exit_price_units is not None:
-        return PositionMark(latest.market_value_microdollars, MarkSource.EXECUTABLE)
+        return PositionMark(_current_basis_mark(position, latest), MarkSource.EXECUTABLE)
     last_executable = session.execute(
-        select(ValuationRow.market_value_microdollars)
+        select(ValuationRow)
         .where(
             ValuationRow.position_id == position.id,
             ValuationRow.executable_exit_price_units.is_not(None),
@@ -368,8 +368,18 @@ def position_mark(session: Session, position: PositionRow) -> PositionMark:
         .limit(1)
     ).scalar_one_or_none()
     if last_executable is not None:
-        return PositionMark(int(last_executable), MarkSource.LAST_EXECUTABLE)
+        return PositionMark(
+            _current_basis_mark(position, last_executable), MarkSource.LAST_EXECUTABLE
+        )
     return PositionMark(position.cost_microdollars, MarkSource.COST)
+
+
+def _current_basis_mark(position: PositionRow, valuation: ValuationRow) -> int:
+    # A mark taken before an add-on values the old quantity only; reading it as the
+    # whole position once faked a drawdown. Units added since then count at cost.
+    basis_then = valuation.market_value_microdollars - valuation.unrealized_pnl_microdollars
+    basis_now = position.cost_microdollars + position.fees_microdollars
+    return valuation.market_value_microdollars + (basis_now - basis_then)
 
 
 def record_equity_mark(

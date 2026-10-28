@@ -36,6 +36,7 @@ from oracle.persistence.trading_repositories import (
 from oracle.services.campaign_decisions import (
     CampaignDecision,
     CampaignDecisionService,
+    _risk_state,
     latest_equity_mark,
     record_equity_mark,
 )
@@ -654,3 +655,43 @@ async def test_migration_moves_a_legacy_global_latch_onto_its_portfolio() -> Non
             halts.get(campaign_portfolio_id("campaign-1", StrategyId.BLIND_AGGREGATE.value)) is None
         )
         assert not TradingRuntimeRepository(session).get_or_create().risk_halted
+
+
+async def test_a_mark_taken_before_an_add_on_counts_the_added_units_at_cost() -> None:
+    # A pre-add valuation read as the whole position once faked a 460 bps drawdown.
+    h = await _harness()
+    deep = copy.deepcopy(h.recorded.orderbook)
+    h.recorded.orderbook = {
+        "orderbook_fp": {
+            "yes_dollars": [["0.4100", "100000.00"]],
+            "no_dollars": [["0.5800", "10.00"]],
+        }
+    }
+    first = await _decide(h, h.add_signal("s1", limit=4_200, lower=5_500, probability=6_000))
+    await h.executor().execute(first)
+    valuation = CampaignValuationService(
+        session_factory=h.factory, market_client=h.client, clock=h.clock.now
+    )
+    assert await valuation.poll() == 1
+    with h.factory.begin() as session:
+        mandate = CampaignMandateRepository(session).get("campaign-1")
+        assert mandate is not None
+        before = _risk_state(
+            session, mandate, StrategyId.BLIND_AGGREGATE, first.portfolio_id, now=h.clock.now()
+        ).equity_microdollars
+    h.recorded.orderbook = deep
+    h.clock.current += timedelta(minutes=1)
+    second = await _decide(h, h.add_signal("s2", limit=4_200, lower=5_500, probability=6_000))
+    assert second.intent is not None
+    await h.executor().execute(second)
+
+    with h.factory.begin() as session:
+        mandate = CampaignMandateRepository(session).get("campaign-1")
+        assert mandate is not None
+        after = _risk_state(
+            session, mandate, StrategyId.BLIND_AGGREGATE, first.portfolio_id, now=h.clock.now()
+        )
+    # Buying at cost moves cash into the position one for one; only the add-on's
+    # fees may lower equity, never the add-on's principal.
+    assert before - after.equity_microdollars < 5_000_000
+    assert after.drawdown_bps < 100
