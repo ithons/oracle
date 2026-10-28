@@ -15,7 +15,7 @@ cd web && npm test && npm run typecheck && npm run build        # build: supervi
 cd web && npx playwright test --project=chromium --project=webkit
 ORACLE_LIVE_KALSHI=1 uv run pytest tests/test_kalshi_live_contract.py   # opt-in live API contract
 
-uv run oracle init-db            # only command that creates or migrates the DB
+uv run oracle init-db            # creates or migrates the DB; the supervisor refuses a stale one
 uv run oracle doctor             # FAILs without ADC; never spends money
 uv run oracle campaign scan --dry-run          # live universe funnel, no DB, no providers
 uv run oracle campaign report [flags]          # prints mandate, cost, ceiling, approval token
@@ -70,7 +70,7 @@ uv run oracle campaign report-pnl | end
   safe) but misses valuations and trading windows. Long campaigns belong on an always-on host.
 - `data/` is gitignored and holds the DB, blobs and caches. `data/archive/` keeps retired DBs.
 - `AGENTS.md` is gitignored local Codex metadata; this file is the tracked guidance.
-- SQLAlchemy 2.1 and mypy 2.4 are held back (Row typing and `.tuples()` breakage);
+- SQLAlchemy 2.1 and mypy 2.4 are held back in uv.lock only, not pyproject (Row typing and `.tuples()` breakage);
   `@axe-core/playwright` is held at 4.12 (nav link names fail WCAG 2.5.3 on 4.14).
 - Firefox Playwright cannot start inside the Claude sandbox; run e2e on chromium and webkit there.
 - No em dashes in code or text.
