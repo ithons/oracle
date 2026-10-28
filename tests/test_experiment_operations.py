@@ -79,6 +79,8 @@ def _application_default_credentials(tmp_path: Path, monkeypatch: MonkeyPatch) -
     credentials = tmp_path / "application_default_credentials.json"
     credentials.write_text("{}", encoding="utf-8")
     monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(credentials))
+    monkeypatch.setenv("GOOGLE_VERTEX_PROJECT", "test-project")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "test-firecrawl-key")
 
 
 _CATALOG_ID = "experiment_test_catalog"

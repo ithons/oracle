@@ -117,6 +117,8 @@ def test_app_threads_installed_and_workspace_roots_through_both_catalogs(
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     monkeypatch.setattr(runtime_assets, "_PACKAGE_ROOT", package_root)
+    monkeypatch.setenv("GOOGLE_VERTEX_PROJECT", "test-project")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "test-firecrawl-key")
     assets = runtime_assets.runtime_asset_root()
     shutil.copytree(
         assets / "examples/backtests/synthetic",
