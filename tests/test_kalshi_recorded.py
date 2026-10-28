@@ -230,6 +230,8 @@ async def test_metadata_tool_returns_enriched_blind_fields_from_live_payloads() 
             cache_ttl_seconds=0,
         ),
         client=KalshiClient(BASE_URL, transport=recorded.transport),
+        # The recorded game closes 2026-10-24; a wall clock made this test expire.
+        clock=lambda: datetime(2026, 10, 22, 12, tzinfo=UTC),
     )
 
     result = await tool.run(

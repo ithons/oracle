@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from datetime import datetime
 
+from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
 from oracle.market.compiler import strip_rules_boilerplate
 from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
@@ -14,9 +17,16 @@ from oracle.tools.schemas import ToolRequest, ToolResultPayload
 
 
 class KalshiMarketMetadataTool:
-    def __init__(self, spec: ToolSpec, *, client: KalshiClient) -> None:
+    def __init__(
+        self,
+        spec: ToolSpec,
+        *,
+        client: KalshiClient,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> None:
         self.spec = spec
         self._client = client
+        self._clock = clock
 
     async def run(self, request: ToolRequest) -> ToolResultPayload:
         ticker = _request_ticker(request)
@@ -24,7 +34,7 @@ class KalshiMarketMetadataTool:
         market_payload = payload.get("market", payload)
         if not isinstance(market_payload, dict):
             raise ValueError("Kalshi market response does not contain a market object")
-        require_active_market(parse_kalshi_market(market_payload))
+        require_active_market(parse_kalshi_market(market_payload), now=self._clock())
         redacted = redact_price_fields(
             {
                 key: _blind_metadata_value(key, value)
