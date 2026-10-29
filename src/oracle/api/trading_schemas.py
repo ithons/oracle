@@ -199,6 +199,12 @@ class StrategyPerformancePayload(OracleModel):
     trading_roi: str
     all_in_roi: str
     conservative_all_in_roi: str
+    # Provider cost is one bill shared by every strategy of the mandate; the all-in fields
+    # charge all of it to each. Own-cost fields charge only what the strategy causes.
+    provider_cost_shared: Literal[True] = True
+    uses_llm: bool
+    own_cost_all_in_pnl: str
+    own_cost_all_in_roi: str
     valuation_complete: bool
     reconciliation_status: Literal["complete", "partial"]
     terminal: bool

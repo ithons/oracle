@@ -86,9 +86,15 @@ function StrategyPerformance({ strategy }: { readonly strategy: StrategyPerforma
       </header>
       <div className="strategy-return-pair">
         <Return label="Trading ROI" value={strategy.trading_roi} />
-        <Return label="Conservative all-in ROI" value={strategy.conservative_all_in_roi} />
-        <Return label="All-in ROI (net cost)" value={strategy.all_in_roi} />
+        <Return label="Conservative all-in ROI, shared cost" value={strategy.conservative_all_in_roi} />
+        <Return label="All-in ROI, net shared cost" value={strategy.all_in_roi} />
+        {!strategy.uses_llm && <Return label="All-in ROI, own cost" value={strategy.own_cost_all_in_roi} />}
       </div>
+      <p className="shared-cost-note">
+        {strategy.uses_llm
+          ? "Provider cost is shared: every strategy is charged the whole forecasting bill."
+          : "No LLM input: this baseline adds no provider cost, so it is shown with the shared bill and without it."}
+      </p>
       {provisional && (
         <p className="provisional-cost" role="note">
           Provider cost is provisional: ${strategy.provider_cost_outstanding} is still reserved
@@ -107,10 +113,12 @@ function StrategyPerformance({ strategy }: { readonly strategy: StrategyPerforma
         <Datum term="Realized P&L" value={`$${strategy.realized_pnl}`} />
         <Datum term="Unrealized P&L" value={`$${strategy.unrealized_pnl}`} />
         <Datum term="Fees paid" value={`$${strategy.fees}`} />
-        <Datum term="Provider cost, gross" value={`$${strategy.provider_cost_finalized}`} />
-        <Datum term="Provider credit" value={`$${strategy.provider_cost_credit}`} />
-        <Datum term="Provider cost, net" value={`$${strategy.provider_cost_net}`} />
-        <Datum term="Outstanding provider reserve" value={`$${strategy.provider_cost_outstanding}`} />
+        <Datum term="Shared provider cost, gross" value={`$${strategy.provider_cost_finalized}`} />
+        <Datum term="Shared provider credit" value={`$${strategy.provider_cost_credit}`} />
+        <Datum term="Shared provider cost, net" value={`$${strategy.provider_cost_net}`} />
+        <Datum term="Shared outstanding provider reserve" value={`$${strategy.provider_cost_outstanding}`} />
+        <Datum term="All-in P&L, net shared cost" value={`$${strategy.all_in_pnl}`} />
+        {!strategy.uses_llm && <Datum term="All-in P&L, own cost" value={`$${strategy.own_cost_all_in_pnl}`} />}
         {strategy.provider_overrun_jobs > 0 && <Datum term="Provider overrun, in gross" value={`$${strategy.provider_cost_overrun} over ${strategy.provider_overrun_jobs} forecasts`} />}
       </dl>
       {strategy.risk_violations.length > 0 && (

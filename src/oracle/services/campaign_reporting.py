@@ -29,7 +29,7 @@ from oracle.persistence.trading_repositories import (
 )
 from oracle.services.campaign_decisions import MarkSource, latest_equity_mark, position_mark
 from oracle.trading.portfolio import campaign_portfolio_id
-from oracle.trading.schemas import LedgerAccount
+from oracle.trading.schemas import LedgerAccount, StrategyId
 from oracle.trading.types import PRICE_SCALE
 
 UNKNOWN_RESEARCH_QUALITY = "unknown"
@@ -107,11 +107,20 @@ RISK_VIOLATION_LABELS = {
     "drawdown_halt": "Drawdown halt",
     "emergency_stop": "Emergency stop",
     "empty_allocation": "No executable depth within the limit",
+    "entry_price_band": "Price outside the entry band",
     "exposure_reduced": "Reduced to exposure caps",
     "fees_exceed_edge": "Fees exceed edge",
     "missing_risk_context": "Missing risk context",
     "risk_halted": "Portfolio halted",
 }
+
+
+def strategy_uses_llm(strategy: str) -> bool:
+    try:
+        return StrategyId(strategy).uses_llm
+    except ValueError:
+        # An unknown stored name is charged the shared cost rather than silently excused.
+        return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,8 +168,20 @@ class StrategyPnl:
         return self.equity_microdollars - self.bankroll_microdollars
 
     @property
+    def uses_llm(self) -> bool:
+        """Whether this strategy reads the forecast; the mandate's provider cost is shared."""
+        return strategy_uses_llm(self.strategy)
+
+    @property
     def all_in_pnl_microdollars(self) -> int:
+        """Trading PnL less the whole shared provider cost, charged to every strategy alike."""
         return self.trading_pnl_microdollars - self.provider.net_microdollars
+
+    @property
+    def own_cost_all_in_pnl_microdollars(self) -> int:
+        """Trading PnL less only the provider cost this strategy causes: none for the baseline."""
+        marginal = self.provider.net_microdollars if self.uses_llm else 0
+        return self.trading_pnl_microdollars - marginal
 
     @property
     def conservative_all_in_pnl_microdollars(self) -> int:

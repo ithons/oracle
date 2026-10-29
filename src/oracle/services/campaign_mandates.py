@@ -48,6 +48,7 @@ from oracle.services.readiness import ReadinessService
 from oracle.trading.accounting import opening_balance_transaction
 from oracle.trading.portfolio import campaign_portfolio_id
 from oracle.trading.schemas import (
+    ALL_STRATEGIES,
     AccountEnvironment,
     CampaignMandate,
     ForecastMode,
@@ -56,6 +57,7 @@ from oracle.trading.schemas import (
     ResearchQualityFloor,
     RiskCaps,
     StrategyId,
+    StrategyRules,
     TradingMode,
     UniverseRules,
     hash_model,
@@ -67,7 +69,12 @@ FIRECRAWL_PROMOTIONAL_SOURCE = "https://www.firecrawl.dev/pricing"
 MEASURED_GROSS_COST_PER_FORECAST_MICRODOLLARS = 720_000
 MAX_FORECASTS_PER_DAY = 96
 MAX_CAMPAIGN_DAYS = 90
-STRATEGIES = (StrategyId.BLIND_AGGREGATE, StrategyId.PRICE_AWARE_AGGREGATE)
+STRATEGY_LABELS = {
+    StrategyId.BLIND_AGGREGATE: "blind aggregate",
+    StrategyId.PRICE_AWARE_AGGREGATE: "price-aware aggregate",
+    StrategyId.MARKET_BLEND: "market blend",
+    StrategyId.FAVORITE_BASELINE: "favorite baseline",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,8 +85,12 @@ class CampaignTerms:
     min_research_quality: ResearchQualityFloor = ResearchQualityFloor.PASS
     universe_rules: UniverseRules = field(default_factory=UniverseRules)
     risk_caps: RiskCaps = field(default_factory=RiskCaps)
+    strategies: tuple[StrategyId, ...] = ALL_STRATEGIES
+    strategy_rules: StrategyRules = field(default_factory=StrategyRules)
 
     def __post_init__(self) -> None:
+        if not self.strategies or len(set(self.strategies)) != len(self.strategies):
+            raise ValueError("campaign strategies must be nonempty and unique")
         if not 1 <= self.forecasts_per_day <= MAX_FORECASTS_PER_DAY:
             # One dispatch per 15-minute tick bounds a day at 96 forecasts.
             raise ValueError(f"forecasts per day must be 1 through {MAX_FORECASTS_PER_DAY}")
@@ -106,7 +117,8 @@ class CampaignTerms:
             "forecasts_per_day": self.forecasts_per_day,
             "days": self.days,
             "bankroll_microdollars_per_strategy": self.bankroll_per_strategy_microdollars,
-            "strategies": [strategy.value for strategy in STRATEGIES],
+            "strategies": [strategy.value for strategy in self.strategies],
+            "strategy_rules": self.strategy_rules.model_dump(mode="json"),
             "min_research_quality": self.min_research_quality.value,
             "universe_rules": self.mandate_universe_rules().model_dump(mode="json"),
             "risk_caps": self.risk_caps.model_dump(mode="json"),
@@ -308,7 +320,8 @@ def _mandate(
         starts_at=now,
         expires_at=now + terms.duration,
         bankroll_microdollars=terms.bankroll_per_strategy_microdollars,
-        strategies=STRATEGIES,
+        strategies=terms.strategies,
+        strategy_rules=terms.strategy_rules,
         provider_limits=provider_limits(
             envelope,
             total_forecasts=terms.total_forecasts,
@@ -423,9 +436,11 @@ def _report(
     lines = (
         f"Oracle paper campaign: {terms.forecasts_per_day} forecasts/day for {terms.days} days",
         "",
-        "Funds: two isolated simulated portfolios of "
-        f"${_dollars(bankroll)} each, blind aggregate and price-aware aggregate. "
-        "No demo or production account orders.",
+        f"Funds: {len(terms.strategies)} isolated simulated portfolios of "
+        f"${_dollars(bankroll)} each, "
+        f"{', '.join(STRATEGY_LABELS[strategy] for strategy in terms.strategies)}, all "
+        "trading the same forecasts. No demo or production account orders.",
+        *_strategy_lines(terms),
         f"Universe: binary, non-combo Kalshi markets closing in "
         f"{_hours(rules.min_close_seconds)} to {_hours(rules.max_close_seconds)}"
         f"{_filters(rules)}. Scanned at startup and every 15 minutes.",
@@ -457,6 +472,32 @@ def _report(
         "The token starts this campaign once; report again for any later campaign.",
     )
     return "\n".join(lines) + "\n"
+
+
+def _strategy_lines(terms: CampaignTerms) -> tuple[str, ...]:
+    rules = terms.strategy_rules
+    lines = [
+        f"Entry band: no strategy buys a contract priced below "
+        f"${_price(rules.min_entry_price_units)} or above ${_price(rules.max_entry_price_units)}.",
+    ]
+    if StrategyId.MARKET_BLEND in terms.strategies:
+        weight = rules.blend_llm_weight
+        lines.append(
+            f"Market blend: {weight.numerator}/{weight.denominator} blind aggregate and "
+            f"{1 - weight} market midpoint in log-odds, then the same edge gate."
+        )
+    if StrategyId.FAVORITE_BASELINE in terms.strategies:
+        lines.append(
+            "Favorite baseline: no LLM input; buys the one side asking "
+            f"${_price(rules.favorite_min_price_units)} to "
+            f"${_price(rules.favorite_max_price_units)} on every forecast market, sized by the "
+            "same risk caps. Provider cost is shared, not caused by it."
+        )
+    return tuple(lines)
+
+
+def _price(units: int) -> str:
+    return format((Decimal(units) / 10_000).normalize(), "f")
 
 
 def start_command(terms: CampaignTerms, approval_token: str) -> str:
@@ -493,7 +534,36 @@ def start_command(terms: CampaignTerms, approval_token: str) -> str:
         ("--exclude-series", rules.exclude_series),
     ):
         flags.extend(f"{flag} {shlex.quote(value)}" for value in values)
+    flags.extend(_strategy_flags(terms, defaults))
     return " ".join(("oracle campaign start", f"--approve {approval_token}", *flags))
+
+
+def _strategy_flags(terms: CampaignTerms, defaults: CampaignTerms) -> list[str]:
+    flags: list[str] = []
+    if terms.strategies != defaults.strategies:
+        flags.extend(f"--strategy {strategy.value}" for strategy in terms.strategies)
+    rules = terms.strategy_rules
+    default_rules = defaults.strategy_rules
+    if rules.blend_llm_weight != default_rules.blend_llm_weight:
+        weight = rules.blend_llm_weight
+        flags.append(f"--blend-llm-weight {weight.numerator}/{weight.denominator}")
+    for flag, value, default in (
+        (
+            "--favorite-min-price",
+            rules.favorite_min_price_units,
+            default_rules.favorite_min_price_units,
+        ),
+        (
+            "--favorite-max-price",
+            rules.favorite_max_price_units,
+            default_rules.favorite_max_price_units,
+        ),
+        ("--min-entry-price", rules.min_entry_price_units, default_rules.min_entry_price_units),
+        ("--max-entry-price", rules.max_entry_price_units, default_rules.max_entry_price_units),
+    ):
+        if value != default:
+            flags.append(f"{flag} {_price(value)}")
+    return flags
 
 
 def _flag_value(flag: str, value: object) -> str:

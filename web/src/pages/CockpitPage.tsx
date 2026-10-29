@@ -112,7 +112,7 @@ function CampaignReturns({ performance }: { readonly performance: TradingPerform
   return (
     <table className="trading-record-table cockpit-returns" aria-label="Campaign returns">
       <thead>
-        <tr><th>Strategy</th><th>Trading ROI</th><th>Conservative all-in ROI</th><th>Provider cost</th></tr>
+        <tr><th>Strategy</th><th>Trading ROI</th><th>Conservative all-in ROI, shared cost</th><th>Provider cost</th></tr>
       </thead>
       <tbody>
         {performance.strategies.map((item) => (

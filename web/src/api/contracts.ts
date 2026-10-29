@@ -219,6 +219,12 @@ export interface StrategyPerformanceResponse {
   readonly trading_roi: string;
   readonly all_in_roi: string;
   readonly conservative_all_in_roi: string;
+  /** Provider cost is one bill for the mandate; all-in fields charge all of it to each strategy. */
+  readonly provider_cost_shared: true;
+  /** False for the favorite baseline, which reads only the book and adds no provider cost. */
+  readonly uses_llm: boolean;
+  readonly own_cost_all_in_pnl: string;
+  readonly own_cost_all_in_roi: string;
   readonly valuation_complete: boolean;
   readonly reconciliation_status: "complete" | "partial";
   readonly terminal: boolean;

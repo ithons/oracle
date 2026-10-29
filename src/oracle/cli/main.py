@@ -7,6 +7,7 @@ import webbrowser
 from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Annotated
 
@@ -45,8 +46,14 @@ from oracle.services.campaign_reporting import (
 from oracle.services.campaign_supervisor import build_campaign_supervisor
 from oracle.services.readiness import ReadinessService
 from oracle.services.universe import UniverseFunnel, collect_universe, render_funnel_report
-from oracle.trading.schemas import ResearchQualityFloor, UniverseRules
-from oracle.trading.types import microdollars_to_decimal_string
+from oracle.trading.schemas import (
+    ALL_STRATEGIES,
+    ResearchQualityFloor,
+    StrategyId,
+    StrategyRules,
+    UniverseRules,
+)
+from oracle.trading.types import microdollars_to_decimal_string, parse_price_units
 from oracle.workspace import RuntimeLayout
 
 app = typer.Typer(no_args_is_help=True)
@@ -212,7 +219,7 @@ async def _dry_run_funnel(
         settings.kalshi.base_url,
         timeout_seconds=settings.kalshi.timeout_seconds,
     ) as client:
-        return await collect_universe(client, rules, now=now)
+        return await collect_universe(client, rules, now=now, entry_rules=StrategyRules())
 
 
 def _seconds(hours: float | None, default: int) -> int:
@@ -247,6 +254,30 @@ ApproveOption = Annotated[
     str,
     typer.Option("--approve", help="Approval token from `oracle campaign report`."),
 ]
+StrategyOption = Annotated[
+    list[StrategyId] | None,
+    typer.Option(
+        "--strategy",
+        case_sensitive=False,
+        help="Strategy portfolio to fund; repeat for several. Defaults to all four.",
+    ),
+]
+BlendWeightOption = Annotated[
+    str | None,
+    typer.Option("--blend-llm-weight", help="LLM share of the market blend, e.g. 1/3 or 0.25."),
+]
+FavoriteMinOption = Annotated[
+    str | None, typer.Option("--favorite-min-price", help="Favorite baseline minimum ask, USD.")
+]
+FavoriteMaxOption = Annotated[
+    str | None, typer.Option("--favorite-max-price", help="Favorite baseline maximum ask, USD.")
+]
+MinEntryOption = Annotated[
+    str | None, typer.Option("--min-entry-price", help="Lowest price any strategy buys, USD.")
+]
+MaxEntryOption = Annotated[
+    str | None, typer.Option("--max-entry-price", help="Highest price any strategy buys, USD.")
+]
 
 
 @campaign_app.command("report")
@@ -262,6 +293,12 @@ def report_campaign(
     include_series: IncludeSeriesOption = None,
     exclude_series: ExcludeSeriesOption = None,
     max_events: MaxEventsOption = None,
+    strategy: StrategyOption = None,
+    blend_llm_weight: BlendWeightOption = None,
+    favorite_min_price: FavoriteMinOption = None,
+    favorite_max_price: FavoriteMaxOption = None,
+    min_entry_price: MinEntryOption = None,
+    max_entry_price: MaxEntryOption = None,
     workspace: WorkspaceOption = None,
 ) -> None:
     """Print a paper campaign mandate, its expected cost and ceiling, and an approval token."""
@@ -278,6 +315,14 @@ def report_campaign(
             include_series,
             exclude_series,
             max_events,
+        ),
+        tuple(strategy) if strategy else ALL_STRATEGIES,
+        _strategy_rules(
+            blend_llm_weight,
+            favorite_min_price,
+            favorite_max_price,
+            min_entry_price,
+            max_entry_price,
         ),
     )
     _print_campaign_report(terms, workspace)
@@ -297,6 +342,12 @@ def start_campaign_command(
     include_series: IncludeSeriesOption = None,
     exclude_series: ExcludeSeriesOption = None,
     max_events: MaxEventsOption = None,
+    strategy: StrategyOption = None,
+    blend_llm_weight: BlendWeightOption = None,
+    favorite_min_price: FavoriteMinOption = None,
+    favorite_max_price: FavoriteMaxOption = None,
+    min_entry_price: MinEntryOption = None,
+    max_entry_price: MaxEntryOption = None,
     workspace: WorkspaceOption = None,
 ) -> None:
     """Start the approved paper campaign; the flags must match the report exactly."""
@@ -313,6 +364,14 @@ def start_campaign_command(
             include_series,
             exclude_series,
             max_events,
+        ),
+        tuple(strategy) if strategy else ALL_STRATEGIES,
+        _strategy_rules(
+            blend_llm_weight,
+            favorite_min_price,
+            favorite_max_price,
+            min_entry_price,
+            max_entry_price,
         ),
     )
     _start_campaign(terms, approve, workspace)
@@ -428,6 +487,8 @@ def _campaign_terms(
     bankroll_per_strategy: str,
     min_research_quality: ResearchQualityFloor,
     rules: UniverseRules,
+    strategies: tuple[StrategyId, ...] = ALL_STRATEGIES,
+    strategy_rules: StrategyRules | None = None,
 ) -> CampaignTerms:
     try:
         return CampaignTerms(
@@ -436,9 +497,60 @@ def _campaign_terms(
             bankroll_per_strategy_microdollars=_usd_microdollars(bankroll_per_strategy),
             min_research_quality=min_research_quality,
             universe_rules=rules,
+            strategies=strategies,
+            strategy_rules=strategy_rules or StrategyRules(),
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+def _strategy_rules(
+    blend_llm_weight: str | None,
+    favorite_min_price: str | None,
+    favorite_max_price: str | None,
+    min_entry_price: str | None,
+    max_entry_price: str | None,
+) -> StrategyRules:
+    defaults = StrategyRules()
+    weight = _blend_weight(blend_llm_weight) if blend_llm_weight is not None else None
+    try:
+        return StrategyRules(
+            blend_llm_weight_numerator=(
+                weight.numerator if weight is not None else defaults.blend_llm_weight_numerator
+            ),
+            blend_llm_weight_denominator=(
+                weight.denominator if weight is not None else defaults.blend_llm_weight_denominator
+            ),
+            favorite_min_price_units=_price_units(
+                favorite_min_price, defaults.favorite_min_price_units
+            ),
+            favorite_max_price_units=_price_units(
+                favorite_max_price, defaults.favorite_max_price_units
+            ),
+            min_entry_price_units=_price_units(min_entry_price, defaults.min_entry_price_units),
+            max_entry_price_units=_price_units(max_entry_price, defaults.max_entry_price_units),
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+def _blend_weight(value: str) -> Fraction:
+    try:
+        weight = Fraction(value.strip())
+    except (ValueError, ZeroDivisionError) as exc:
+        raise typer.BadParameter(f"invalid blend weight {value!r}; use 1/3 or 0.25") from exc
+    if not 0 <= weight <= 1 or weight.denominator > 10_000:
+        raise typer.BadParameter("blend weight must be within [0, 1] with denominator <= 10000")
+    return weight
+
+
+def _price_units(value: str | None, default: int) -> int:
+    if value is None:
+        return default
+    try:
+        return parse_price_units(value.strip().removeprefix("$"))
+    except ValueError as exc:
+        raise typer.BadParameter(f"invalid price {value!r}: {exc}") from exc
 
 
 def _universe_rules(
@@ -489,7 +601,8 @@ def render_pnl_report(
     )
     lines = [
         f"Campaign {mandate.id} ({state}; {_iso(mandate.starts_at)} to {_iso(mandate.expires_at)})",
-        f"As of {_iso(now)}. Money in USD; provider cost is shared by both strategies.",
+        f"As of {_iso(now)}. Money in USD.",
+        _provider_note(strategies),
         "",
     ]
     rows: list[tuple[str, ...]] = [("", *(item.strategy for item in strategies))]
@@ -524,6 +637,20 @@ def render_pnl_report(
     return "\n".join(lines)
 
 
+def _provider_note(strategies: tuple[StrategyPnl, ...]) -> str:
+    note = (
+        f"Provider cost is one shared bill for the forecasts all {len(strategies)} strategies "
+        "trade; the (shared) rows charge all of it to every column."
+    )
+    free = [item.strategy for item in strategies if not item.uses_llm]
+    if free:
+        note += (
+            f" {', '.join(free)} has no LLM input and zero marginal provider cost; "
+            "the (own cost) rows charge it nothing."
+        )
+    return note
+
+
 def _money(value: int) -> str:
     return microdollars_to_decimal_string(value)
 
@@ -543,25 +670,34 @@ _PNL_ROWS: tuple[tuple[str, Callable[[StrategyPnl], str]], ...] = (
     ("Unrealized PnL", lambda item: _money(item.unrealized_microdollars)),
     ("Trading fees", lambda item: _money(item.fees_microdollars)),
     ("Trading PnL", lambda item: _money(item.trading_pnl_microdollars)),
-    ("Provider cost gross", lambda item: _money(item.provider.gross_microdollars)),
-    ("Provider credit", lambda item: _money(item.provider.credit_microdollars)),
-    ("Provider cost net", lambda item: _money(item.provider.net_microdollars)),
-    ("Provider reserved, open", lambda item: _money(item.provider.outstanding_microdollars)),
+    ("Provider cost gross (shared)", lambda item: _money(item.provider.gross_microdollars)),
+    ("Provider credit (shared)", lambda item: _money(item.provider.credit_microdollars)),
+    ("Provider cost net (shared)", lambda item: _money(item.provider.net_microdollars)),
+    (
+        "Provider reserved, open (shared)",
+        lambda item: _money(item.provider.outstanding_microdollars),
+    ),
     (
         "Provider overrun (in gross)",
         lambda item: (
             f"{_money(item.provider.overrun_microdollars)} ({item.provider.overrun_jobs} jobs)"
         ),
     ),
-    ("All-in PnL (net cost)", lambda item: _money(item.all_in_pnl_microdollars)),
+    ("Uses LLM forecast", lambda item: "yes" if item.uses_llm else "no"),
+    ("All-in PnL (net, shared)", lambda item: _money(item.all_in_pnl_microdollars)),
+    ("All-in PnL (net, own cost)", lambda item: _money(item.own_cost_all_in_pnl_microdollars)),
     (
-        "Conservative all-in PnL",
+        "Conservative all-in PnL (shared)",
         lambda item: _money(item.conservative_all_in_pnl_microdollars),
     ),
     ("Trading ROI", lambda item: _roi(item.trading_pnl_microdollars, item.bankroll_microdollars)),
     (
-        "Conservative all-in ROI",
+        "Conservative all-in ROI (shared)",
         lambda item: _roi(item.conservative_all_in_pnl_microdollars, item.bankroll_microdollars),
+    ),
+    (
+        "All-in ROI (net, own cost)",
+        lambda item: _roi(item.own_cost_all_in_pnl_microdollars, item.bankroll_microdollars),
     ),
     ("Drawdown from peak", lambda item: f"{item.drawdown_bps / 100:.2f}%"),
     ("Peak equity", lambda item: _money(item.peak_equity_microdollars)),

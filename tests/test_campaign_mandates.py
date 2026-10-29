@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shlex
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -8,7 +9,9 @@ import pytest
 from pytest import MonkeyPatch
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
+from typer.testing import CliRunner
 
+from oracle.cli import main as cli_main
 from oracle.cli.main import render_pnl_report
 from oracle.config import Settings
 from oracle.persistence.campaign_repositories import CampaignMandateRepository
@@ -31,7 +34,16 @@ from oracle.services.campaign_reporting import mandate_for_reporting, mandate_pn
 from oracle.services.campaign_supervisor import maximum_forecast_envelope
 from oracle.services.campaign_usage import _mandate_rate_cards
 from oracle.trading.portfolio import campaign_portfolio_id
-from oracle.trading.schemas import LedgerAccount, ResearchQualityFloor, TradingMode, UniverseRules
+from oracle.trading.schemas import (
+    ALL_STRATEGIES,
+    CampaignMandate,
+    LedgerAccount,
+    ResearchQualityFloor,
+    StrategyId,
+    StrategyRules,
+    TradingMode,
+    UniverseRules,
+)
 from tests.test_cli_builders import _settings
 from tests.test_trading_api import _NOW as _TRADING_NOW
 from tests.test_trading_api import _factory as _trading_factory
@@ -285,8 +297,154 @@ def test_pnl_report_prints_every_strategy_with_costs_and_quality() -> None:
 
     assert "blind_aggregate" in report
     assert "price_aware_aggregate" in report
-    assert "Provider cost net" in report
+    assert "Provider cost net (shared)" in report
+    assert "All-in PnL (net, own cost)" in report
     assert "0.200000" in report
     assert "Settled positions" in report
     assert "blind_aggregate by research quality:" in report
     assert "pass" in report
+
+
+def test_default_terms_fund_all_four_strategies_under_bound_rules(tmp_path: Path) -> None:
+    proposal = build_campaign_proposal(_campaign_settings(tmp_path), CampaignTerms(), now=_NOW)
+
+    assert proposal.terms.strategies == ALL_STRATEGIES
+    assert proposal.terms.strategy_rules == StrategyRules()
+    assert "Funds: 4 isolated simulated portfolios" in proposal.report
+    assert "below $0.1 or above $0.99" in proposal.report
+    assert "Market blend: 1/3 blind aggregate and 2/3 market midpoint" in proposal.report
+    assert "buys the one side asking $0.8 to $0.97" in proposal.report
+
+
+def test_approval_token_binds_strategies_and_strategy_rules(tmp_path: Path) -> None:
+    settings = _campaign_settings(tmp_path)
+    base = CampaignTerms()
+    variants = (
+        replace(base, strategies=(StrategyId.BLIND_AGGREGATE, StrategyId.FAVORITE_BASELINE)),
+        replace(
+            base,
+            strategy_rules=StrategyRules(
+                blend_llm_weight_numerator=1, blend_llm_weight_denominator=4
+            ),
+        ),
+        replace(base, strategy_rules=StrategyRules(favorite_min_price_units=8_500)),
+        replace(base, strategy_rules=StrategyRules(favorite_max_price_units=9_500)),
+        replace(base, strategy_rules=StrategyRules(min_entry_price_units=1_500)),
+        replace(base, strategy_rules=StrategyRules(max_entry_price_units=9_800)),
+    )
+
+    token = build_campaign_proposal(settings, base, now=_NOW).approval_token
+    others = {
+        build_campaign_proposal(settings, terms, now=_NOW).approval_token for terms in variants
+    }
+
+    assert token not in others
+    assert len(others) == len(variants)
+
+
+def test_start_binds_the_strategy_rules_into_the_mandate_hash(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    settings = _campaign_settings(tmp_path)
+    factory = _memory_factory()
+    _ready(monkeypatch)
+    terms = CampaignTerms(strategy_rules=StrategyRules(min_entry_price_units=1_500))
+    proposal = build_campaign_proposal(settings, terms, now=_NOW)
+
+    mandate = start_campaign(
+        settings=settings,
+        session_factory=factory,
+        terms=terms,
+        approval_token=proposal.approval_token,
+        now=_NOW,
+    )
+
+    assert mandate.strategies == ALL_STRATEGIES
+    assert mandate.strategy_rules == terms.strategy_rules
+    tampered = mandate.model_dump()
+    tampered["strategy_rules"]["min_entry_price_units"] = 1_000
+    with pytest.raises(ValueError, match="mandate_hash"):
+        CampaignMandate.model_validate(tampered)
+    with factory() as session:
+        stored = CampaignMandateRepository(session).get(mandate.id)
+        assert stored == mandate
+        for strategy in ALL_STRATEGIES:
+            balances = (
+                TradingLedgerRepository(session)
+                .rebuild(campaign_portfolio_id(mandate.id, strategy.value))
+                .balances_microdollars
+            )
+            assert balances[LedgerAccount.CASH] == mandate.bankroll_microdollars
+
+
+def test_cli_strategy_flags_round_trip_through_the_start_command(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    reported: list[CampaignTerms] = []
+    started: list[CampaignTerms] = []
+    monkeypatch.setattr(
+        cli_main, "_print_campaign_report", lambda terms, _workspace: reported.append(terms)
+    )
+    monkeypatch.setattr(
+        cli_main, "_start_campaign", lambda terms, _token, _workspace: started.append(terms)
+    )
+    flags = [
+        "--strategy",
+        "market_blend",
+        "--strategy",
+        "favorite_baseline",
+        "--blend-llm-weight",
+        "0.25",
+        "--favorite-min-price",
+        "0.85",
+        "--favorite-max-price",
+        "0.95",
+        "--min-entry-price",
+        "0.12",
+        "--max-entry-price",
+        "0.98",
+    ]
+
+    result = CliRunner().invoke(cli_main.app, ["campaign", "report", *flags])
+
+    assert result.exit_code == 0, result.output
+    terms = reported[0]
+    assert terms.strategies == (StrategyId.MARKET_BLEND, StrategyId.FAVORITE_BASELINE)
+    assert terms.strategy_rules == StrategyRules(
+        blend_llm_weight_numerator=1,
+        blend_llm_weight_denominator=4,
+        favorite_min_price_units=8_500,
+        favorite_max_price_units=9_500,
+        min_entry_price_units=1_200,
+        max_entry_price_units=9_800,
+    )
+    command = start_command(terms, "token")
+    assert command.endswith(
+        "--strategy market_blend --strategy favorite_baseline --blend-llm-weight 1/4 "
+        "--favorite-min-price 0.85 --favorite-max-price 0.95 --min-entry-price 0.12 "
+        "--max-entry-price 0.98"
+    )
+    replay = CliRunner().invoke(cli_main.app, shlex.split(command)[1:])
+    assert replay.exit_code == 0, replay.output
+    assert started == [terms]
+    assert start_command(CampaignTerms(), "token") == "oracle campaign start --approve token"
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--blend-llm-weight", "1.5"),
+        ("--blend-llm-weight", "third"),
+        ("--min-entry-price", "0.123456"),
+        ("--favorite-min-price", "0.05"),
+        ("--strategy", "momentum"),
+    ],
+)
+def test_cli_rejects_invalid_strategy_flags(
+    monkeypatch: MonkeyPatch, flag: str, value: str
+) -> None:
+    monkeypatch.setattr(cli_main, "_print_campaign_report", lambda _terms, _workspace: None)
+
+    result = CliRunner().invoke(cli_main.app, ["campaign", "report", flag, value])
+
+    assert result.exit_code != 0

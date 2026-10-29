@@ -574,6 +574,9 @@ def _strategy_performance(pnl: StrategyPnl) -> StrategyPerformancePayload:
         trading_roi=_ratio_percent(pnl.trading_pnl_microdollars, bankroll),
         all_in_roi=_ratio_percent(pnl.all_in_pnl_microdollars, bankroll),
         conservative_all_in_roi=_ratio_percent(pnl.conservative_all_in_pnl_microdollars, bankroll),
+        uses_llm=pnl.uses_llm,
+        own_cost_all_in_pnl=microdollars_to_decimal_string(pnl.own_cost_all_in_pnl_microdollars),
+        own_cost_all_in_roi=_ratio_percent(pnl.own_cost_all_in_pnl_microdollars, bankroll),
         valuation_complete=pnl.valuation_complete,
         reconciliation_status=(
             "complete" if pnl.valuation_complete and pnl.reconciles else "partial"
