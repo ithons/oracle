@@ -28,6 +28,10 @@ class RiskLineContext:
     ladder: tuple[tuple[int, int], ...] = ()
     """Executable (offer price_units, quantity_units) levels, best first, for exact pricing."""
     fee_multiplier: Decimal = Decimal(1)
+    rule_based: bool = False
+    """A rule strategy claims no edge: its fees are a known cost, not an edge breach."""
+    entry_band_blocked: bool = False
+    """Every executable level, or the signal's own limit, lay outside the entry price band."""
 
     def order_cost(self, quantity_units: int) -> int | None:
         """Principal plus net fees of crossing the ladder for `quantity_units` as one order."""
@@ -86,9 +90,7 @@ def evaluate_risk(
 ) -> RiskDecision:
     violations: list[RiskViolation] = []
     if not plan.lines:
-        violations.append(
-            RiskViolation(code="empty_allocation", detail="allocation plan contains no capital")
-        )
+        violations.append(_empty_plan_violation(contexts))
         return _decision(plan, state, decided_at, 0, 0, violations)
     hard_code = _hard_stop_code(state, caps)
     if hard_code is not None:
@@ -151,7 +153,11 @@ def evaluate_risk(
         cost = _line_cost(line, context)
         quantity = _largest_affordable_quantity(line.quantity_units, budget, cost)
         capital = cost(quantity) if quantity else 0
-        if quantity and capital >= quantity * _conservative_payout_per_unit(line):
+        if (
+            quantity
+            and not context.rule_based
+            and capital >= quantity * _conservative_payout_per_unit(line)
+        ):
             violations.append(
                 RiskViolation(
                     code="fees_exceed_edge",
@@ -193,6 +199,16 @@ def evaluate_risk(
         approved_reservation,
         violations,
     )
+
+
+def _empty_plan_violation(contexts: dict[str, RiskLineContext]) -> RiskViolation:
+    blocked = sorted(context.ticker for context in contexts.values() if context.entry_band_blocked)
+    if blocked:
+        return RiskViolation(
+            code="entry_price_band",
+            detail=f"{', '.join(blocked)} has no executable price inside the entry band",
+        )
+    return RiskViolation(code="empty_allocation", detail="allocation plan contains no capital")
 
 
 def _line_cost(line: AllocationLine, context: RiskLineContext) -> Callable[[int], int]:

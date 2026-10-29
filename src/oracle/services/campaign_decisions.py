@@ -60,6 +60,7 @@ from oracle.trading.schemas import (
     RiskDecision,
     RiskDisposition,
     StrategyId,
+    StrategyRules,
     TradingMode,
     hash_model,
 )
@@ -154,11 +155,14 @@ class CampaignDecisionService:
             )
         orderbook = await self._market_client.get_orderbook_payload(contract.ticker, depth=None)
         fee_multiplier = await self._taker_fee_multiplier(contract.event_ticker)
-        ladder = _ladder(signal, orderbook) if fee_multiplier is not None else ()
+        raw_ladder = _ladder(signal, orderbook) if fee_multiplier is not None else ()
+        ladder, band_blocked = _banded_ladder(signal, raw_ladder, mandate.strategy_rules)
         context = replace(
             context,
             ladder=ladder,
             fee_multiplier=Decimal(1) if fee_multiplier is None else fee_multiplier,
+            rule_based=signal.reason is not None,
+            entry_band_blocked=band_blocked,
         )
         blocks = _blocks(signal, context)
         capacity = _capacity(mandate, state, context)
@@ -471,6 +475,33 @@ def _ladder(
     )
 
 
+def _banded_ladder(
+    signal: AlphaSignal,
+    ladder: tuple[tuple[int, int], ...],
+    rules: StrategyRules | None,
+) -> tuple[tuple[tuple[int, int], ...], bool]:
+    """Drop levels no strategy may buy, and say whether the entry band alone left nothing.
+
+    Mandates approved before strategy rules existed keep their unbanded ladder.
+    """
+    if rules is None:
+        return ladder, False
+    entry = tuple(level for level in ladder if rules.entry_price_allowed(level[0]))
+    blocked = not entry and (
+        bool(ladder) or not rules.entry_price_allowed(signal.limit_price_units)
+    )
+    if signal.strategy is StrategyId.FAVORITE_BASELINE:
+        entry = tuple(level for level in entry if rules.favorite_price_allowed(level[0]))
+    return entry, blocked
+
+
+def _intent_limit(signal: AlphaSignal, rules: StrategyRules | None) -> int:
+    # A book that moves between decision and fill must not walk the order out of the band.
+    if rules is None:
+        return signal.limit_price_units
+    return min(signal.limit_price_units, rules.max_entry_price_units)
+
+
 def _blocks(
     signal: AlphaSignal,
     context: RiskLineContext,
@@ -490,7 +521,7 @@ def _blocks(
         # The marginal fee excludes order-level cent rounding, which risk prices exactly on the
         # whole ladder; amortizing it per level made dust levels raise and mis-sized partial takes.
         fee_per_unit = taker_trade_fee_per_unit_microdollars(offer, context.fee_multiplier)
-        if conservative - offer - fee_per_unit <= 0:
+        if not context.rule_based and conservative - offer - fee_per_unit <= 0:
             continue
         blocks.append(
             MarginalBlock(
@@ -503,6 +534,7 @@ def _blocks(
                 point_probability_bps=point,
                 conservative_probability_bps=conservative,
                 fee_microdollars_per_unit=fee_per_unit,
+                rule_based=context.rule_based,
             )
         )
     return tuple(blocks)
@@ -529,7 +561,7 @@ def _intent(
         ticker=ticker,
         side=signal.side,
         quantity_units=risk.approved_quantity_units,
-        limit_price_units=signal.limit_price_units,
+        limit_price_units=_intent_limit(signal, mandate.strategy_rules),
         broker=BrokerId.PAPER,
         created_at=risk.decided_at,
         mandate_hash=mandate.mandate_hash,

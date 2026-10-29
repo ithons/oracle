@@ -512,6 +512,8 @@ class CampaignSupervisor:
             job_id=job.job_id,
             idempotency_key=job.idempotency_key,
             min_research_quality=mandate.min_research_quality,
+            strategies=mandate.strategies,
+            rules=mandate.strategy_rules,
         )
         if self._decision_service is None:
             return

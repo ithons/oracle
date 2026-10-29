@@ -25,7 +25,7 @@ from oracle.persistence.session import create_schema, create_session_factory
 from oracle.recommendation.schemas import MarketReveal
 from oracle.services.signal_materialization import CampaignSignalMaterializer
 from oracle.services.universe import UniverseEngine
-from oracle.trading.schemas import ResearchQualityFloor
+from oracle.trading.schemas import ALL_STRATEGIES, ResearchQualityFloor, StrategyRules
 from tests.test_campaign_universe import _NOW, FakeUniverseClient, _mandate, _market
 
 
@@ -119,11 +119,85 @@ async def test_campaign_signals_skip_fee_policies_execution_cannot_price(
     assert len(signal_ids) == expected
 
 
+_BAND_RULES = StrategyRules(favorite_min_price_units=5_500, favorite_max_price_units=6_500)
+
+
+async def test_one_forecast_materializes_all_four_strategy_signals() -> None:
+    factory, job_id, idempotency_key = await _completed_campaign_run(quality_status="PASS")
+
+    signal_ids = CampaignSignalMaterializer(factory).materialize(
+        job_id=job_id,
+        idempotency_key=idempotency_key,
+        strategies=ALL_STRATEGIES,
+        rules=_BAND_RULES,
+    )
+
+    assert len(signal_ids) == 4
+    with factory() as session:
+        signals = {row.strategy: row for row in session.scalars(select(AlphaSignalRow))}
+    assert {name: row.side for name, row in signals.items()} == {
+        "blind_aggregate": "yes",
+        "price_aware_aggregate": "yes",
+        "market_blend": "yes",
+        "favorite_baseline": "no",
+    }
+    assert len({row.payload["quote_reference"] for row in signals.values()}) == 1
+    # sigmoid(0.8472979 / 3 - 2 * 0.4263427 / 3) = 0.49955: logit(0.70) pulled to the 0.395 mid.
+    assert signals["market_blend"].probability_bps == 4_996
+    assert signals["favorite_baseline"].probability_bps == 4_000
+    assert signals["favorite_baseline"].payload["reason"] == "favorite_band"
+
+
+@pytest.mark.parametrize("quality_status", ["DEGRADED", "FAIL"])
+async def test_research_quality_never_gates_the_book_only_baseline(quality_status: str) -> None:
+    factory, job_id, idempotency_key = await _completed_campaign_run(quality_status=quality_status)
+
+    signal_ids = CampaignSignalMaterializer(factory).materialize(
+        job_id=job_id,
+        idempotency_key=idempotency_key,
+        strategies=ALL_STRATEGIES,
+        rules=_BAND_RULES,
+    )
+
+    with factory() as session:
+        strategies = {row.strategy for row in session.scalars(select(AlphaSignalRow))}
+    assert len(signal_ids) == 1
+    assert strategies == {"favorite_baseline"}
+
+
+async def test_blend_is_withheld_without_a_two_sided_quote() -> None:
+    factory, job_id, idempotency_key = await _completed_campaign_run(
+        quality_status="PASS", yes_bid=None
+    )
+
+    CampaignSignalMaterializer(factory).materialize(
+        job_id=job_id,
+        idempotency_key=idempotency_key,
+        strategies=ALL_STRATEGIES,
+        rules=_BAND_RULES,
+    )
+
+    with factory() as session:
+        strategies = {row.strategy for row in session.scalars(select(AlphaSignalRow))}
+    assert "market_blend" not in strategies
+    assert "blind_aggregate" in strategies
+
+
+async def test_new_strategies_refuse_to_materialize_without_rules() -> None:
+    factory, job_id, idempotency_key = await _completed_campaign_run(quality_status="PASS")
+
+    with pytest.raises(ValueError, match="require mandate strategy rules"):
+        CampaignSignalMaterializer(factory).materialize(
+            job_id=job_id, idempotency_key=idempotency_key, strategies=ALL_STRATEGIES
+        )
+
+
 async def _completed_campaign_run(
     *,
     quality_status: str | None,
     min_recommendation_edge: float = 0.02,
     fee_type: str | None = None,
+    yes_bid: float | None = 0.39,
 ) -> tuple[sessionmaker[Session], str, str]:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     create_schema(engine)
@@ -144,7 +218,7 @@ async def _completed_campaign_run(
     reveal = MarketReveal(
         market_ticker="KX-SIGNAL",
         revealed_at=_NOW,
-        yes_bid=0.39,
+        yes_bid=yes_bid,
         yes_ask=0.40,
         no_bid=0.59,
         no_ask=0.60,

@@ -64,6 +64,8 @@ from oracle.trading.schemas import (
     ForecastMode,
     OperatingModes,
     ResearchQualityFloor,
+    StrategyId,
+    StrategyRules,
     TradingMode,
 )
 from tests.test_campaign_universe import _NOW, FakeUniverseClient, _mandate, _market
@@ -146,8 +148,10 @@ class _FakeMaterializer:
         job_id: str,
         idempotency_key: str,
         min_research_quality: ResearchQualityFloor = ResearchQualityFloor.PASS,
+        strategies: tuple[StrategyId, ...] = (),
+        rules: StrategyRules | None = None,
     ) -> tuple[str, ...]:
-        del idempotency_key
+        del idempotency_key, strategies, rules
         self.floors.append(min_research_quality)
         return (f"signal-a-{job_id}", f"signal-b-{job_id}")
 

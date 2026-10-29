@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated
+from fractions import Fraction
+from typing import Annotated, ClassVar
 
 from pydantic import Field, model_validator
 
@@ -44,6 +45,22 @@ class AccountEnvironment(StrEnum):
 class StrategyId(StrEnum):
     BLIND_AGGREGATE = "blind_aggregate"
     PRICE_AWARE_AGGREGATE = "price_aware_aggregate"
+    MARKET_BLEND = "market_blend"
+    FAVORITE_BASELINE = "favorite_baseline"
+
+    @property
+    def uses_llm(self) -> bool:
+        """Whether the strategy consumes the paid forecast; the baseline reads only the book."""
+        return self is not StrategyId.FAVORITE_BASELINE
+
+
+ALL_STRATEGIES = tuple(StrategyId)
+
+
+class SignalReason(StrEnum):
+    """Why a rule-based signal exists when it claims no probability edge."""
+
+    FAVORITE_BAND = "favorite_band"
 
 
 class ResearchQualityFloor(StrEnum):
@@ -186,6 +203,53 @@ class UniverseRules(OracleModel):
         return self
 
 
+class StrategyRules(OracleModel):
+    """Strategy parameters a mandate binds; prices are 1e-4 USD units."""
+
+    # Published LLM forecasters do best at about 1/3 LLM, 2/3 market in log-odds.
+    blend_llm_weight_numerator: int = Field(default=1, ge=0, le=10_000)
+    blend_llm_weight_denominator: int = Field(default=3, ge=1, le=10_000)
+    favorite_min_price_units: PriceUnits = 8_000
+    favorite_max_price_units: PriceUnits = 9_700
+    # Taker buys under 10 cents lose most of their stake to the favorite-longshot bias.
+    min_entry_price_units: PriceUnits = 1_000
+    max_entry_price_units: PriceUnits = 9_900
+
+    @model_validator(mode="after")
+    def ordered(self) -> StrategyRules:
+        if self.blend_llm_weight_numerator > self.blend_llm_weight_denominator:
+            raise ValueError("blend LLM weight must be within [0, 1]")
+        weight = self.blend_llm_weight
+        # One weight, one encoding: 2/6 and 1/3 must not mint different approval tokens.
+        if (weight.numerator, weight.denominator) != (
+            self.blend_llm_weight_numerator,
+            self.blend_llm_weight_denominator,
+        ):
+            raise ValueError("blend LLM weight must be a reduced fraction")
+        if not 0 < self.min_entry_price_units <= self.max_entry_price_units < 10_000:
+            raise ValueError("entry price band must satisfy 0 < min <= max < 1")
+        if not self.favorite_min_price_units <= self.favorite_max_price_units:
+            raise ValueError("favorite price band minimum exceeds its maximum")
+        if not (
+            self.min_entry_price_units
+            <= self.favorite_min_price_units
+            <= self.favorite_max_price_units
+            <= self.max_entry_price_units
+        ):
+            raise ValueError("favorite price band must lie inside the entry price band")
+        return self
+
+    @property
+    def blend_llm_weight(self) -> Fraction:
+        return Fraction(self.blend_llm_weight_numerator, self.blend_llm_weight_denominator)
+
+    def entry_price_allowed(self, price_units: int) -> bool:
+        return self.min_entry_price_units <= price_units <= self.max_entry_price_units
+
+    def favorite_price_allowed(self, price_units: int) -> bool:
+        return self.favorite_min_price_units <= price_units <= self.favorite_max_price_units
+
+
 class ProviderLimits(OracleModel):
     max_forecasts: int = Field(ge=0)
     max_gemini_calls: int = Field(ge=0)
@@ -208,6 +272,9 @@ class ProviderLimits(OracleModel):
 
 
 class CampaignMandate(OracleModel):
+    # Mandates approved before strategy rules existed hash without the key.
+    HASH_OMITTED_WHEN_NONE: ClassVar[frozenset[str]] = frozenset({"strategy_rules"})
+
     id: str = Field(min_length=1, max_length=64)
     version: PositiveVersion
     created_at: datetime
@@ -219,6 +286,7 @@ class CampaignMandate(OracleModel):
     risk_caps: RiskCaps = RiskCaps()
     universe_rules: UniverseRules = UniverseRules()
     min_research_quality: ResearchQualityFloor = ResearchQualityFloor.PASS
+    strategy_rules: StrategyRules | None = None
     forecast_config_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     rate_card_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     mandate_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -230,6 +298,9 @@ class CampaignMandate(OracleModel):
             raise ValueError("mandate timestamps are not ordered")
         if not self.strategies or len(set(self.strategies)) != len(self.strategies):
             raise ValueError("mandate strategies must be nonempty and unique")
+        legacy = {StrategyId.BLIND_AGGREGATE, StrategyId.PRICE_AWARE_AGGREGATE}
+        if self.strategy_rules is None and not set(self.strategies) <= legacy:
+            raise ValueError("blend and baseline strategies require mandate strategy rules")
         _require_hash(self, "mandate_hash")
         return self
 
@@ -274,6 +345,9 @@ class UniverseDecision(OracleModel):
 
 
 class AlphaSignal(OracleModel):
+    # Signals stored before rule-based strategies existed hash without the key.
+    HASH_OMITTED_WHEN_NONE: ClassVar[frozenset[str]] = frozenset({"reason"})
+
     id: str = Field(min_length=1, max_length=128)
     mandate_id: str
     run_id: str
@@ -288,6 +362,7 @@ class AlphaSignal(OracleModel):
     fee_microdollars: NonNegativeMicrodollars
     point_edge_bps: int = Field(ge=-10_000, le=10_000)
     conservative_edge_bps: int = Field(ge=-10_000, le=10_000)
+    reason: SignalReason | None = None
     created_at: datetime
     signal_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
@@ -296,6 +371,8 @@ class AlphaSignal(OracleModel):
         _require_aware(self.created_at)
         if not self.interval_lower_bps <= self.probability_bps <= self.interval_upper_bps:
             raise ValueError("signal probability must lie within its interval")
+        if (self.reason is not None) is not (self.strategy is StrategyId.FAVORITE_BASELINE):
+            raise ValueError("exactly the rule-based strategy carries a signal reason")
         _require_hash(self, "signal_hash")
         return self
 
@@ -590,6 +667,9 @@ class TradingAlert(OracleModel):
 def hash_model(model: OracleModel, hash_field: str) -> str:
     payload = model.model_dump(mode="json")
     payload.pop(hash_field)
+    for name in getattr(type(model), "HASH_OMITTED_WHEN_NONE", frozenset()):
+        if payload.get(name, False) is None:
+            del payload[name]
     return sha256_json(payload)
 
 

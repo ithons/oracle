@@ -20,6 +20,8 @@ class MarginalBlock:
     point_probability_bps: int
     conservative_probability_bps: int
     fee_microdollars_per_unit: int
+    rule_based: bool = False
+    """A rule strategy's block claims no edge, so it is sized by capital caps alone."""
 
     def __post_init__(self) -> None:
         if self.quantity_units <= 0:
@@ -28,7 +30,7 @@ class MarginalBlock:
             raise ValueError("marginal block probabilities are invalid")
         if self.fee_microdollars_per_unit < 0:
             raise ValueError("marginal block fee must be non-negative")
-        if self.conservative_profit_per_unit <= 0:
+        if not self.rule_based and self.conservative_profit_per_unit <= 0:
             raise ValueError("marginal blocks must have positive conservative profit")
 
     @property
