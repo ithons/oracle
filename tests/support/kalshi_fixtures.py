@@ -58,6 +58,28 @@ class RecordedKalshi:
             return httpx.Response(200, json=routes[path])
         return httpx.Response(404, json={"error": {"code": "not_found", "message": "not found"}})
 
+    def finalize_recorded_market(self, *, result: str, settled_at: datetime) -> None:
+        """Serve the recorded market as Kalshi does once its result is final."""
+        self._market["status"] = "finalized"
+        self._market["result"] = result
+        self._market["settlement_value_dollars"] = "1.0000" if result == "yes" else "0.0000"
+        self._market["settlement_ts"] = settled_at.isoformat()
+
+    def restrict_to_recorded_market(self) -> None:
+        """List only the market whose book and event are recorded, so scans can trade it."""
+        ticker = self._market["ticker"]
+        kept: list[dict[str, JsonValue]] = []
+        for event in self._events:
+            markets = event.get("markets")
+            nested = [
+                market
+                for market in (markets if isinstance(markets, list) else [])
+                if isinstance(market, dict) and market.get("ticker") == ticker
+            ]
+            if nested:
+                kept.append({**event, "markets": cast(JsonValue, nested)})
+        self._events = kept
+
     def _events_response(self, request: httpx.Request) -> dict[str, JsonValue]:
         tickers = request.url.params.get("tickers")
         if tickers is None:

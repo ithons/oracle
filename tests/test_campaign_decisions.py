@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.core.types import JsonValue
 from oracle.market.kalshi_client import parse_kalshi_market
@@ -23,17 +24,20 @@ from oracle.persistence.trading_repositories import (
 )
 from oracle.services.campaign_decisions import CampaignDecisionService
 from oracle.services.campaign_paper import CampaignPaperExecutor
+from oracle.services.campaign_reporting import RISK_VIOLATION_LABELS, risk_violation_counts
 from oracle.services.campaign_settlement import CampaignSettlementService
 from oracle.services.campaign_valuation import CampaignValuationService
 from oracle.trading.paper import PaperClock
 from oracle.trading.schemas import (
     AccountEnvironment,
     AlphaSignal,
+    CampaignMandate,
     ForecastMode,
     LedgerAccount,
     OperatingModes,
     OutcomeSide,
     StrategyId,
+    StrategyRules,
     TradingMode,
     hash_model,
 )
@@ -91,6 +95,61 @@ async def test_campaign_decision_allocates_with_isolated_balanced_bankroll() -> 
     mandate = _mandate(max_daily_forecasts=1, max_forecasts=1)
     signal = _signal(mandate.id)
     market_client = _BookClient()
+    _seed(factory, mandate, signal, market_client)
+
+    decision = await CampaignDecisionService(
+        session_factory=factory,
+        market_client=market_client,
+    ).decide(mandate=mandate, signal_id=signal.id)
+
+    assert decision is not None
+    assert decision.intent is not None
+    assert decision.intent.quantity_units == 200
+    assert decision.intent.limit_price_units == 4_000
+    assert decision.risk.approved_reservation_microdollars <= 50_000_000
+    execution = await CampaignPaperExecutor(
+        session_factory=factory,
+        market_client=market_client,
+        clock=_ImmediateClock(),
+    ).execute(decision)
+    assert execution is not None
+    assert sum(fill.quantity_units for fill in execution.fills) == 200
+    valued = await CampaignValuationService(
+        session_factory=factory,
+        market_client=market_client,
+        clock=lambda: _NOW,
+    ).poll()
+    assert valued == 1
+    with factory() as session:
+        valuation = session.query(ValuationRow).one()
+        assert valuation.market_value_microdollars == 0
+        assert valuation.executable_exit_price_units is None
+    market_client.market["status"] = "finalized"
+    market_client.market["result"] = "yes"
+    market_client.market["settlement_value_dollars"] = "1.0000"
+    market_client.market["settlement_ts"] = _NOW.isoformat()
+    settled = await CampaignSettlementService(
+        session_factory=factory,
+        market_client=market_client,
+        clock=lambda: _NOW,
+    ).poll()
+    assert settled == 1
+    with factory() as session:
+        projection = TradingLedgerRepository(session).rebuild(decision.portfolio_id)
+        assert projection.conserved
+        assert projection.balances_microdollars[LedgerAccount.CASH] > 1_000_000_000
+        assert projection.balances_microdollars[LedgerAccount.POSITION_COST] == 0
+        assert projection.balances_microdollars[LedgerAccount.CAPITAL] == -1_000_000_000
+        assert session.query(SettlementVersionRow).count() == 1
+        assert session.query(PositionRow).one().quantity_units == 0
+
+
+def _seed(
+    factory: sessionmaker[Session],
+    mandate: CampaignMandate,
+    signal: AlphaSignal,
+    market_client: _BookClient,
+) -> None:
     contract = build_contract_version(
         parse_kalshi_market(market_client.market),
         observed_at=_NOW,
@@ -138,51 +197,33 @@ async def test_campaign_decision_allocates_with_isolated_balanced_bankroll() -> 
             expected_version=runtime.version,
         )
 
+
+async def test_a_signal_priced_outside_the_entry_band_is_rejected_with_its_own_code() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    legacy = _mandate(max_daily_forecasts=1, max_forecasts=1)
+    draft = legacy.model_copy(update={"strategy_rules": StrategyRules(min_entry_price_units=4_500)})
+    mandate = CampaignMandate.model_validate(
+        {**draft.model_dump(), "mandate_hash": hash_model(draft, "mandate_hash")}
+    )
+    signal = _signal(mandate.id)
+    market_client = _BookClient()
+    _seed(factory, mandate, signal, market_client)
+
     decision = await CampaignDecisionService(
         session_factory=factory,
         market_client=market_client,
     ).decide(mandate=mandate, signal_id=signal.id)
 
     assert decision is not None
-    assert decision.intent is not None
-    assert decision.intent.quantity_units == 200
-    assert decision.intent.limit_price_units == 4_000
-    assert decision.risk.approved_reservation_microdollars <= 50_000_000
-    execution = await CampaignPaperExecutor(
-        session_factory=factory,
-        market_client=market_client,
-        clock=_ImmediateClock(),
-    ).execute(decision)
-    assert execution is not None
-    assert sum(fill.quantity_units for fill in execution.fills) == 200
-    valued = await CampaignValuationService(
-        session_factory=factory,
-        market_client=market_client,
-        clock=lambda: _NOW,
-    ).poll()
-    assert valued == 1
+    assert decision.intent is None
+    assert [violation.code for violation in decision.risk.violations] == ["entry_price_band"]
     with factory() as session:
-        valuation = session.query(ValuationRow).one()
-        assert valuation.market_value_microdollars == 0
-        assert valuation.executable_exit_price_units is None
-    market_client.market["status"] = "finalized"
-    market_client.market["result"] = "yes"
-    market_client.market["settlement_value_dollars"] = "1.0000"
-    market_client.market["settlement_ts"] = _NOW.isoformat()
-    settled = await CampaignSettlementService(
-        session_factory=factory,
-        market_client=market_client,
-        clock=lambda: _NOW,
-    ).poll()
-    assert settled == 1
-    with factory() as session:
-        projection = TradingLedgerRepository(session).rebuild(decision.portfolio_id)
-        assert projection.conserved
-        assert projection.balances_microdollars[LedgerAccount.CASH] > 1_000_000_000
-        assert projection.balances_microdollars[LedgerAccount.POSITION_COST] == 0
-        assert projection.balances_microdollars[LedgerAccount.CAPITAL] == -1_000_000_000
-        assert session.query(SettlementVersionRow).count() == 1
-        assert session.query(PositionRow).one().quantity_units == 0
+        assert risk_violation_counts(session, mandate.id, "blind_aggregate") == (
+            ("entry_price_band", 1),
+        )
+    assert RISK_VIOLATION_LABELS["entry_price_band"] == "Price outside the entry band"
 
 
 def _signal(mandate_id: str) -> AlphaSignal:
