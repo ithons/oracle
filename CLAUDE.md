@@ -67,7 +67,8 @@ uv run oracle campaign report-pnl | end
   a stored hashed model must be listed in `HASH_OMITTED_WHEN_NONE` or legacy rows stop loading.
 - The entry band is enforced twice: at decision (`_banded_ladder`, `_intent_limit`) and again at
   paper fill (`PaperBroker.execute(entry_band=...)`). The intent limit only caps the top; without the
-  fill-time check a book that fell between decision and dispatch fills under the floor.
+  fill-time check a book that fell between decision and dispatch fills under the floor. The
+  favorite baseline's fills use its narrower favorite band in place of the entry band.
 - Migrations: append a new numbered `Migration` in `persistence/migrations.py` and never edit an
   applied one. History validation rejects gaps. Migrations run in one explicit transaction.
 - The authorized model is `gemini-3.8-flash`; `gemini-3.6-flash` stays only as historical rows.

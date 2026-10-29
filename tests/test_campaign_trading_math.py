@@ -57,6 +57,7 @@ from oracle.trading.schemas import (
     OrderEventKind,
     OutcomeSide,
     RiskDisposition,
+    SignalReason,
     StrategyId,
     StrategyRules,
     TradingMode,
@@ -118,6 +119,7 @@ class _Harness:
         probability: int,
         side: OutcomeSide = OutcomeSide.YES,
         strategy: StrategyId = StrategyId.BLIND_AGGREGATE,
+        reason: SignalReason | None = None,
     ) -> str:
         draft = AlphaSignal.model_construct(
             id=signal_id,
@@ -134,6 +136,7 @@ class _Harness:
             fee_microdollars=0,
             point_edge_bps=probability - limit,
             conservative_edge_bps=lower - limit,
+            reason=reason,
             created_at=RECORDED_AT,
             signal_hash="0" * 64,
         )
@@ -319,6 +322,39 @@ async def test_a_book_that_falls_after_the_decision_never_fills_under_the_entry_
     assert execution is not None
     assert [(fill.price_units, fill.quantity_units) for fill in execution.fills] == [(8_600, 100)]
     assert execution.cancelled_quantity_units == 125
+
+
+async def test_a_favorite_book_that_falls_after_the_decision_never_fills_under_its_band() -> None:
+    mandate = _banded_mandate()
+    recorded = RecordedKalshi()
+    recorded.orderbook = _fractional_book()
+    harness = await _harness(recorded, mandate=mandate)
+    signal_id = harness.add_signal(
+        "signal-favorite-floor",
+        limit=8_600,
+        lower=8_600,
+        probability=8_600,
+        strategy=StrategyId.FAVORITE_BASELINE,
+        reason=SignalReason.FAVORITE_BAND,
+    )
+    decision = await _decide(harness, signal_id, mandate=mandate)
+    assert decision.intent is not None
+    assert decision.intent.quantity_units > 100
+
+    # The ask drops to 75 cents: inside the entry band, under the 80-cent favorite floor.
+    recorded.orderbook = cast(
+        dict[str, JsonValue],
+        {
+            "orderbook_fp": {
+                "yes_dollars": [],
+                "no_dollars": [["0.1400", "1.00"], ["0.2500", "5.00"]],
+            }
+        },
+    )
+    execution = await harness.executor().execute(decision)
+
+    assert execution is not None
+    assert [(fill.price_units, fill.quantity_units) for fill in execution.fills] == [(8_600, 100)]
 
 
 def _banded_mandate() -> CampaignMandate:

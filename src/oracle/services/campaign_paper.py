@@ -24,7 +24,7 @@ from oracle.trading.paper import (
     PaperExecutionResult,
     PaperMarketClient,
 )
-from oracle.trading.schemas import RiskDisposition, TradingMode
+from oracle.trading.schemas import RiskDisposition, StrategyId, TradingMode
 
 
 class CampaignPaperMarketClient(
@@ -107,4 +107,8 @@ def _entry_band(decision: CampaignDecision) -> EntryBand | None:
     rules = decision.rules
     if rules is None:
         return None
+    # The favorite band lies inside the entry band, so it alone bounds the baseline's fills.
+    intent = decision.intent
+    if intent is not None and intent.strategy is StrategyId.FAVORITE_BASELINE:
+        return EntryBand(rules.favorite_min_price_units, rules.favorite_max_price_units)
     return EntryBand(rules.min_entry_price_units, rules.max_entry_price_units)
