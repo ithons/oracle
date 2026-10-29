@@ -19,31 +19,8 @@ interface RouterValue extends LocationValue {
 
 const RouterContext = createContext<RouterValue | null>(null);
 
-const LEGACY_PATHS: Readonly<Record<string, string>> = {
-  "/ledger": "/forecasts/runs",
-  "/evaluation": "/outcomes/evaluation",
-  "/experiments": "/lab/campaigns",
-};
-
-export function canonicalPathname(pathname: string): string {
-  return LEGACY_PATHS[pathname] ?? pathname;
-}
-
 function browserLocation(): LocationValue {
-  const pathname = canonicalPathname(window.location.pathname);
-  if (pathname !== window.location.pathname) {
-    window.history.replaceState(
-      window.history.state,
-      "",
-      `${pathname}${window.location.search}${window.location.hash}`,
-    );
-  }
-  return { pathname, search: window.location.search };
-}
-
-function canonicalDestination(to: string): string {
-  const destination = new URL(to, window.location.origin);
-  return `${canonicalPathname(destination.pathname)}${destination.search}${destination.hash}`;
+  return { pathname: window.location.pathname, search: window.location.search };
 }
 
 export function RouterProvider({ children }: { readonly children: ReactNode }) {
@@ -59,11 +36,10 @@ export function RouterProvider({ children }: { readonly children: ReactNode }) {
     () => ({
       ...location,
       navigate(to, options) {
-        const destination = canonicalDestination(to);
         if (options?.replace === true) {
-          window.history.replaceState(null, "", destination);
+          window.history.replaceState(null, "", to);
         } else {
-          window.history.pushState(null, "", destination);
+          window.history.pushState(null, "", to);
         }
         setLocation(browserLocation());
         window.scrollTo({ top: 0, behavior: "instant" });
@@ -126,20 +102,11 @@ export function AppLink({
 
 export type RouteMatch =
   | { readonly page: "cockpit" }
-  | { readonly page: "control" }
   | { readonly page: "markets" }
   | { readonly page: "portfolio" }
   | { readonly page: "performance" }
-  | { readonly page: "ledger" }
-  | { readonly page: "operations" }
-  | { readonly page: "outcomes" }
-  | { readonly page: "lab" }
-  | { readonly page: "evaluation" }
-  | { readonly page: "evaluation-debt" }
-  | { readonly page: "experiments" }
   | { readonly page: "market"; readonly ticker: string }
   | { readonly page: "run"; readonly runId: string }
-  | { readonly page: "operation"; readonly operationId: string }
   | { readonly page: "system" }
   | { readonly page: "trading-system" }
   | { readonly page: "providers" }
@@ -150,9 +117,6 @@ export function matchRoute(pathname: string): RouteMatch {
   if (pathname === "/") {
     return { page: "cockpit" };
   }
-  if (pathname === "/forecast-evidence/new") {
-    return { page: "control" };
-  }
   if (pathname === "/markets") {
     return { page: "markets" };
   }
@@ -161,27 +125,6 @@ export function matchRoute(pathname: string): RouteMatch {
   }
   if (pathname === "/performance") {
     return { page: "performance" };
-  }
-  if (pathname === "/forecasts/runs") {
-    return { page: "ledger" };
-  }
-  if (pathname === "/operations") {
-    return { page: "operations" };
-  }
-  if (pathname === "/outcomes") {
-    return { page: "outcomes" };
-  }
-  if (pathname === "/lab") {
-    return { page: "lab" };
-  }
-  if (pathname === "/outcomes/evaluation") {
-    return { page: "evaluation" };
-  }
-  if (pathname === "/outcomes/debt") {
-    return { page: "evaluation-debt" };
-  }
-  if (pathname === "/lab/campaigns") {
-    return { page: "experiments" };
   }
   if (pathname === "/system") {
     return { page: "system" };
@@ -205,13 +148,6 @@ export function matchRoute(pathname: string): RouteMatch {
     const runId = decodeRouteSegment(run[1]);
     return runId === null ? { page: "not-found" } : { page: "run", runId };
   }
-  const operation = pathname.match(/^\/operations\/([^/]+)$/);
-  if (operation?.[1] !== undefined) {
-    const operationId = decodeRouteSegment(operation[1]);
-    return operationId === null
-      ? { page: "not-found" }
-      : { page: "operation", operationId };
-  }
   return { page: "not-found" };
 }
 
@@ -219,34 +155,16 @@ export function routeLabel(route: RouteMatch): string {
   switch (route.page) {
     case "cockpit":
       return "Cockpit";
-    case "control":
-      return "New forecast evidence";
     case "markets":
       return "Markets";
     case "portfolio":
       return "Portfolio";
     case "performance":
       return "Performance";
-    case "ledger":
-      return "Forecast history";
-    case "operations":
-      return "Activity";
-    case "outcomes":
-      return "Outcomes";
-    case "lab":
-      return "Replay lab";
-    case "evaluation":
-      return "Evaluation";
-    case "evaluation-debt":
-      return "Evaluation debt";
-    case "experiments":
-      return "Campaigns";
     case "market":
       return `Market ${route.ticker}`;
     case "run":
       return `Run ${route.runId}`;
-    case "operation":
-      return `Operation ${route.operationId}`;
     case "system":
       return "System readiness";
     case "trading-system":

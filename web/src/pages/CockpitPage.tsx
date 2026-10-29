@@ -3,7 +3,6 @@ import type { TradingPerformanceResponse, TradingStatusResponse } from "../api/c
 import { ErrorState, LoadingState } from "../components/AsyncState";
 import { useLiveApi } from "../hooks/useApi";
 import { isLivePerformance, isLiveStatus } from "../utils/campaign";
-import { AppLink } from "../utils/router";
 
 export function CockpitPage() {
   const status = useLiveApi(getTradingStatus, "cockpit-trading-status", isLiveStatus);
@@ -17,9 +16,6 @@ export function CockpitPage() {
           <h1>Capital under control</h1>
           <p>One view of authority, bankroll, exposure, and safety state.</p>
         </div>
-        <AppLink to="/forecast-evidence/new" className="button button-secondary">
-          Open forecast evidence
-        </AppLink>
       </header>
       {status.status === "loading" && <LoadingState label="Reading trading state" />}
       {status.status === "error" && (

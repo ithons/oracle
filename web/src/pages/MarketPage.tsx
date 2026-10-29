@@ -42,7 +42,7 @@ export function MarketPage({ ticker }: { readonly ticker: string }) {
       <header className="page-header record-header market-header">
         <div>
           <div className="record-context">
-            <AppLink to="/forecasts/runs" className="back-link">Forecast history</AppLink>
+            <AppLink to="/markets" className="back-link">Markets</AppLink>
             <span>{ticker}</span>
             <span>{cohort.data.total} {cohort.data.total === 1 ? "run" : "runs"}</span>
             {hashes.size > 1 && <span>{hashes.size} configurations on this page</span>}

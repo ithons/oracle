@@ -33,16 +33,16 @@ describe("AppShell", () => {
     await waitFor(() => expect(main).toHaveFocus());
     expect(document.title).toBe("Portfolio | Oracle");
     expect(screen.getByRole("status")).toHaveTextContent("Portfolio loaded.");
-    expect(screen.getByRole("heading", { name: "Forecast route" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Portfolio route" })).toBeVisible();
   });
 
-  it("presents the cockpit and forecast lifecycle destinations", async () => {
+  it("presents only the trading destinations", async () => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(readinessResponse())));
-    window.history.replaceState(null, "", "/outcomes/evaluation");
+    window.history.replaceState(null, "", "/performance");
     render(
       <RouterProvider>
         <AppShell>
-          <h1>Evaluation route</h1>
+          <h1>Performance route</h1>
         </AppShell>
       </RouterProvider>,
     );
@@ -54,10 +54,10 @@ describe("AppShell", () => {
     expect(within(navigation).getByRole("link", { name: "Portfolio" })).toBeVisible();
     expect(within(navigation).getByRole("link", { name: "Performance" })).toHaveAttribute(
       "aria-current",
-      "location",
+      "page",
     );
-    expect(within(navigation).getByRole("link", { name: "Evaluation debt" })).toBeVisible();
-    expect(within(navigation).getByRole("link", { name: "Forecast evidence" })).toBeVisible();
+    expect(within(navigation).queryByRole("link", { name: "Forecast evidence" })).toBeNull();
+    expect(within(navigation).queryByRole("link", { name: "Evaluation debt" })).toBeNull();
     expect(await within(navigation).findByRole("link", { name: /System ready/i })).toBeVisible();
   });
 
@@ -82,10 +82,10 @@ describe("AppShell", () => {
     expect(within(navigation).getByRole("link", { name: "Data custody" })).toBeVisible();
   });
 
-  it("keeps Forecast evidence sections available outside the desktop rail", async () => {
+  it("keeps System sections available outside the desktop rail", async () => {
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(readinessResponse())));
     vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
-    window.history.replaceState(null, "", "/forecasts/runs");
+    window.history.replaceState(null, "", "/system/custody");
     render(
       <RouterProvider>
         <AppShell>
@@ -94,39 +94,21 @@ describe("AppShell", () => {
       </RouterProvider>,
     );
 
-    const forecastSections = screen.getByRole("navigation", {
-      name: "Forecast evidence sections",
-    });
-    expect(within(forecastSections).getByRole("link", { name: "New forecast" })).toBeVisible();
-    expect(within(forecastSections).getByRole("link", { name: "Run history" })).toHaveAttribute(
+    const systemSections = screen.getByRole("navigation", { name: "System sections" });
+    expect(within(systemSections).getByRole("link", { name: "Data custody" })).toHaveAttribute(
       "aria-current",
       "page",
     );
 
-    await userEvent.setup().click(within(forecastSections).getByRole("link", { name: "Replay" }));
+    await userEvent
+      .setup()
+      .click(within(systemSections).getByRole("link", { name: "Provider truth" }));
 
-    const replaySections = screen.getByRole("navigation", { name: "Forecast evidence sections" });
-    expect(within(replaySections).getByRole("link", { name: "Replay" })).toHaveAttribute(
+    const providerSections = screen.getByRole("navigation", { name: "System sections" });
+    expect(within(providerSections).getByRole("link", { name: "Provider truth" })).toHaveAttribute(
       "aria-current",
       "page",
     );
-    expect(within(replaySections).getByRole("link", { name: "Campaigns" })).toBeVisible();
-  });
-
-  it("replaces legacy locations while preserving query and fragment", () => {
-    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(readinessResponse())));
-    window.history.replaceState(null, "", "/ledger?offset=25#history");
-    render(
-      <RouterProvider>
-        <AppShell>
-          <h1>Forecast history</h1>
-        </AppShell>
-      </RouterProvider>,
-    );
-
-    expect(window.location.pathname).toBe("/forecasts/runs");
-    expect(window.location.search).toBe("?offset=25");
-    expect(window.location.hash).toBe("#history");
   });
 
   it("announces and restores focus when only the query changes", async () => {
@@ -140,7 +122,7 @@ describe("AppShell", () => {
       ),
     );
     vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
-    window.history.replaceState(null, "", "/operations");
+    window.history.replaceState(null, "", "/portfolio");
     render(
       <RouterProvider>
         <AppShell>
@@ -149,11 +131,11 @@ describe("AppShell", () => {
       </RouterProvider>,
     );
 
-    await userEvent.setup().click(screen.getByRole("link", { name: "Next operation page" }));
+    await userEvent.setup().click(screen.getByRole("link", { name: "Next portfolio page" }));
 
     await waitFor(() => expect(screen.getByRole("main")).toHaveFocus());
     expect(window.location.search).toBe("?offset=25");
-    expect(screen.getByRole("status")).toHaveTextContent("Activity page 2 loaded.");
+    expect(screen.getByRole("status")).toHaveTextContent("Portfolio loaded.");
   });
 
   it("rechecks the global readiness signal when the browser regains focus", async () => {
@@ -181,7 +163,7 @@ describe("AppShell", () => {
     render(
       <RouterProvider>
         <AppShell>
-          <h1>Forecast route</h1>
+          <h1>Cockpit route</h1>
         </AppShell>
       </RouterProvider>,
     );
@@ -204,11 +186,11 @@ afterEach(() => {
 
 function RouteHeading() {
   const { pathname } = useRouter();
-  return <h1>{pathname === "/operations" ? "Operations route" : "Forecast route"}</h1>;
+  return <h1>{pathname === "/portfolio" ? "Portfolio route" : "Cockpit route"}</h1>;
 }
 
 function QueryNavigation() {
-  return <AppLink to="/operations?offset=25">Next operation page</AppLink>;
+  return <AppLink to="/portfolio?offset=25">Next portfolio page</AppLink>;
 }
 
 function readinessResponse() {

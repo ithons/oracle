@@ -5,8 +5,8 @@ import { PerformancePage } from "./PerformancePage";
 
 it("keeps strategy economics isolated and labels open snapshots", async () => {
   vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async (input) => {
-    const url = String(input);
-    const payload = url.endsWith("/trading/promotion") ? { cohorts: [] } : {
+    expect(String(input)).toMatch(/\/trading\/performance$/);
+    const payload = {
       campaign_id: "mandate-1",
       campaign_active: true,
       mandate_expires_at: "2026-08-14T12:00:00Z",
@@ -31,7 +31,6 @@ it("keeps strategy economics isolated and labels open snapshots", async () => {
   expect(within(cards[1]!).getByRole("heading", { name: "Price aware" })).toBeVisible();
   expect(screen.getAllByText("Open snapshot")).toHaveLength(3);
   expect(screen.getAllByText("Partial reconciliation")).toHaveLength(3);
-  expect(await screen.findByRole("heading", { name: "No registered cohorts" })).toBeVisible();
   expect(within(cards[0]!).getByText("0.750000%")).toBeVisible();
   expect(within(cards[0]!).getByRole("note")).toHaveTextContent("Provider cost is provisional");
   expect(within(cards[0]!).getByText("Fees exceed edge")).toBeVisible();

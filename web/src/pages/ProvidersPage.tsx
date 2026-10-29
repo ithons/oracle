@@ -483,9 +483,6 @@ function ProviderAttemptRecord({ attempt }: { readonly attempt: ProviderAttemptS
           </div>
         </dl>
         <nav className="provider-attempt-links" aria-label={`Records for ${attempt.id}`}>
-          <AppLink to={`/operations/${encodeURIComponent(attempt.operation_id)}`}>
-            Operation {shortId(attempt.operation_id)}
-          </AppLink>
           <AppLink to={`/runs/${encodeURIComponent(attempt.run_id)}`}>
             Run {shortId(attempt.run_id)}
           </AppLink>

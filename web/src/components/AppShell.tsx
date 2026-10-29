@@ -38,10 +38,7 @@ const DESTINATIONS = [
     label: "Portfolio",
     href: "/portfolio",
     description: "Inspect positions, orders, and fills.",
-    routes: [
-      { href: "/portfolio", label: "Positions and orders" },
-      { href: "/operations", label: "Operation log" },
-    ],
+    routes: [{ href: "/portfolio", label: "Positions and orders" }],
   },
   {
     id: "performance",
@@ -49,31 +46,12 @@ const DESTINATIONS = [
     verb: "Measure",
     label: "Performance",
     href: "/performance",
-    description: "Review outcomes, calibration, and debt.",
-    routes: [
-      { href: "/performance", label: "Strategy economics" },
-      { href: "/outcomes/evaluation", label: "Evaluation" },
-      { href: "/outcomes", label: "Outcome register" },
-      { href: "/outcomes/debt", label: "Evaluation debt" },
-    ],
-  },
-  {
-    id: "forecasts",
-    stage: "05",
-    verb: "Inspect",
-    label: "Forecast evidence",
-    href: "/forecast-evidence/new",
-    description: "Trace questions, evidence, and forecasts.",
-    routes: [
-      { href: "/forecast-evidence/new", label: "New forecast" },
-      { href: "/forecasts/runs", label: "Run history" },
-      { href: "/lab", label: "Replay" },
-      { href: "/lab/campaigns", label: "Campaigns" },
-    ],
+    description: "Review strategy profit, fees, and provider cost.",
+    routes: [{ href: "/performance", label: "Strategy economics" }],
   },
   {
     id: "system",
-    stage: "06",
+    stage: "05",
     verb: "Maintain",
     label: "System",
     href: "/system",
@@ -126,7 +104,7 @@ export function AppShell({ children }: { readonly children: ReactNode }) {
     previousLocation.current = locationKey;
     setRouteAnnouncement({
       locationKey,
-      text: navigationAnnouncement(currentRouteLabel, pathname, search),
+      text: `${currentRouteLabel} loaded.`,
     });
     main.current?.focus({ preventScroll: true });
   }, [currentRouteLabel, locationKey]);
@@ -267,23 +245,13 @@ function destinationForRoute(route: RouteMatch): DestinationId | null {
   switch (route.page) {
     case "cockpit":
       return "cockpit";
-    case "control":
-    case "ledger":
-    case "run":
-    case "lab":
-    case "experiments":
-      return "forecasts";
     case "markets":
     case "market":
+    case "run":
       return "markets";
     case "portfolio":
-    case "operations":
-    case "operation":
       return "portfolio";
-    case "outcomes":
     case "performance":
-    case "evaluation":
-    case "evaluation-debt":
       return "performance";
     case "system":
     case "trading-system":
@@ -293,13 +261,4 @@ function destinationForRoute(route: RouteMatch): DestinationId | null {
     case "not-found":
       return null;
   }
-}
-
-function navigationAnnouncement(label: string, pathname: string, search: string): string {
-  if (pathname === "/operations") {
-    const offset = Number(new URLSearchParams(search).get("offset") ?? "0");
-    const page = Number.isInteger(offset) && offset >= 0 ? Math.floor(offset / 25) + 1 : 1;
-    return `${label} page ${page} loaded.`;
-  }
-  return `${label} loaded.`;
 }

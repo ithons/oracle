@@ -40,10 +40,7 @@ describe("ProvidersPage", () => {
     expect(screen.getByText(/2 estimated/)).toBeVisible();
     expect(screen.getByText("Possible usage ceiling overrun")).toBeVisible();
     expect(screen.getByText("Unresolved")).toBeVisible();
-    expect(screen.getByRole("link", { name: "Operation op_firecrawl" })).toHaveAttribute(
-      "href",
-      "/operations/op_firecrawl",
-    );
+    expect(screen.queryByRole("link", { name: "Operation op_firecrawl" })).toBeNull();
     expect(screen.getByRole("link", { name: "Run run_firecraw" })).toHaveAttribute(
       "href",
       "/runs/run_firecrawl",

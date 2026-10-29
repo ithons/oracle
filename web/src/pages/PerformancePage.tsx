@@ -1,17 +1,12 @@
-import { getTradingPerformance, getTradingPromotion } from "../api/client";
-import type {
-  PromotionGateResponse,
-  StrategyPerformanceResponse,
-  TradingPerformanceResponse,
-} from "../api/contracts";
+import { getTradingPerformance } from "../api/client";
+import type { StrategyPerformanceResponse, TradingPerformanceResponse } from "../api/contracts";
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
-import { useApi, useLiveApi } from "../hooks/useApi";
+import { useLiveApi } from "../hooks/useApi";
 import { isLivePerformance } from "../utils/campaign";
 import { formatDate, sentenceCase } from "../utils/format";
 
 export function PerformancePage() {
   const performance = useLiveApi(getTradingPerformance, "trading-performance", isLivePerformance);
-  const promotion = useApi(getTradingPromotion, "trading-promotion");
   return (
     <>
       <header className="route-header">
@@ -41,25 +36,6 @@ export function PerformancePage() {
           </div>
         </>
       )}
-      <section className="promotion-evidence" aria-labelledby="promotion-heading">
-        <div className="section-heading">
-          <div><span className="eyebrow">Immutable eligibility evidence</span><h2 id="promotion-heading">Promotion gates</h2></div>
-        </div>
-        {promotion.status === "loading" && <LoadingState label="Loading promotion evidence" />}
-        {promotion.status === "error" && <ErrorState title="Promotion evidence unavailable" error={promotion.error} />}
-        {promotion.status === "ready" && promotion.data.cohorts.length === 0 && (
-          <EmptyState title="No registered cohorts" detail="A strategy cohort must accumulate preregistered paper evidence before any gate can pass." />
-        )}
-        {promotion.status === "ready" && promotion.data.cohorts.map((cohort) => (
-          <article className="promotion-cohort" key={cohort.cohort_hash}>
-            <header><h3>{sentenceCase(cohort.strategy)}</h3><span>{cohort.latest_report?.eligible ? "Eligible evidence" : "Not eligible"}</span></header>
-            {cohort.latest_report === null ? <p>No immutable gate report has been produced.</p> : (
-              <ul>{cohort.latest_report.gates.map((gate) => <PromotionGate gate={gate} key={gate.code} />)}</ul>
-            )}
-            {cohort.certificate !== null && <p>Evidence certificate {cohort.certificate.certificate_hash.slice(0, 12)}. It does not change trading authority.</p>}
-          </article>
-        ))}
-      </section>
     </>
   );
 }
@@ -68,10 +44,6 @@ function campaignState(performance: TradingPerformanceResponse): string {
   if (performance.campaign_active) return `${performance.campaign_id} is active and refreshing.`;
   const ended = performance.mandate_ended_at ?? performance.mandate_expires_at;
   return `${performance.campaign_id} stopped new work ${formatDate(ended)}; open positions keep settling.`;
-}
-
-function PromotionGate({ gate }: { readonly gate: PromotionGateResponse }) {
-  return <li><span>{gate.passed ? "Pass" : "Fail"}</span><strong>{sentenceCase(gate.code)}</strong><small>{gate.observed}; requires {gate.required}</small></li>;
 }
 
 function StrategyPerformance({ strategy }: { readonly strategy: StrategyPerformanceResponse }) {
