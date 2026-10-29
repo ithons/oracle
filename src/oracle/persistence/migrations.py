@@ -1883,7 +1883,27 @@ def core_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition
         *portfolio_equity_mark_sqlite_trigger_definitions(),
         *portfolio_risk_halt_sqlite_trigger_definitions(),
         *forecast_validation_sqlite_trigger_definitions(),
+        *maker_sqlite_trigger_definitions(),
     )
+
+
+_MAKER_TABLES = ("market_trade_prints", "maker_quotes", "maker_fill_sources")
+
+
+def maker_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
+    return tuple(
+        _sqlite_trigger_definition(_immutable_trigger_sql(table_name, operation))
+        for table_name in _MAKER_TABLES
+        for operation in ("UPDATE", "DELETE")
+    )
+
+
+def _add_paper_maker_tables(connection: Connection) -> None:
+    for table_name in _MAKER_TABLES:
+        Base.metadata.tables[table_name].create(connection, checkfirst=True)
+    if connection.dialect.name == "sqlite":
+        for definition in maker_sqlite_trigger_definitions():
+            _install_validated_sqlite_trigger(connection, definition)
 
 
 _FORECAST_VALIDATION_TABLES = (
@@ -2587,6 +2607,7 @@ MIGRATIONS = (
     Migration(27, "per_portfolio_halts_and_dispatch_generations", _add_portfolio_halts),
     Migration(28, "forecast_job_default_alignment", _realign_forecast_job_defaults),
     Migration(29, "forecast_validation_records", _add_forecast_validation_records),
+    Migration(30, "paper_maker_trade_prints_and_quotes", _add_paper_maker_tables),
 )
 
 

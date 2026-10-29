@@ -201,6 +201,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (27, "per_portfolio_halts_and_dispatch_generations"),
         (28, "forecast_job_default_alignment"),
         (29, "forecast_validation_records"),
+        (30, "paper_maker_trade_prints_and_quotes"),
     ]
     assert [row.version for row in first] == [migration.version for migration in MIGRATIONS]
 

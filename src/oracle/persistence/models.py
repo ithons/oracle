@@ -1363,6 +1363,75 @@ class DecisionRecentMoveRow(Base):
     blocked: Mapped[bool] = mapped_column(Boolean)
 
 
+class MarketTradePrintRow(Base):
+    """One public Kalshi trade print, recorded once by its venue trade id."""
+
+    __tablename__ = "market_trade_prints"
+    __table_args__ = (
+        CheckConstraint("yes_price_units BETWEEN 0 AND 10000", name="ck_trade_print_yes_price"),
+        CheckConstraint("no_price_units BETWEEN 0 AND 10000", name="ck_trade_print_no_price"),
+        CheckConstraint(
+            "count_units > 0 AND count_units <= 922337203685477", name="ck_trade_print_count"
+        ),
+        CheckConstraint(
+            "taker_outcome_side IN ('yes', 'no')", name="ck_trade_print_taker_outcome_side"
+        ),
+        CheckConstraint("length(payload_hash) = 64", name="ck_trade_print_payload_hash"),
+        Index("ix_market_trade_prints_ticker_created", "ticker", "created_time"),
+    )
+
+    trade_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    ticker: Mapped[str] = mapped_column(String(128))
+    yes_price_units: Mapped[int] = mapped_column(Integer)
+    no_price_units: Mapped[int] = mapped_column(Integer)
+    count_units: Mapped[int] = mapped_column(BigInteger)
+    taker_outcome_side: Mapped[str] = mapped_column(String(8))
+    is_block_trade: Mapped[bool] = mapped_column(Boolean)
+    created_time: Mapped[datetime] = mapped_column(UTCDateTime())
+    observed_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    payload_hash: Mapped[str] = mapped_column(String(64))
+
+
+class MakerQuoteRow(Base):
+    """The book and schedule a resting maker order was posted against."""
+
+    __tablename__ = "maker_quotes"
+    __table_args__ = (
+        CheckConstraint("fillable_after > posted_at", name="ck_maker_quote_latency"),
+        CheckConstraint("queue_ahead_units >= 0", name="ck_maker_quote_queue"),
+        CheckConstraint("reserved_microdollars > 0", name="ck_maker_quote_reserved"),
+        CheckConstraint("length(orderbook_hash) = 64", name="ck_maker_quote_book_hash"),
+    )
+
+    order_intent_id: Mapped[str] = mapped_column(ForeignKey("order_intents.id"), primary_key=True)
+    mandate_id: Mapped[str] = mapped_column(ForeignKey("campaign_mandates.id"), index=True)
+    event_ticker: Mapped[str] = mapped_column(String(128), index=True)
+    event_starts_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    milestone_id: Mapped[str] = mapped_column(String(128))
+    posted_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    fillable_after: Mapped[datetime] = mapped_column(UTCDateTime())
+    yes_mid_units: Mapped[int] = mapped_column(Integer)
+    fair_yes_units: Mapped[int] = mapped_column(Integer)
+    best_yes_bid_units: Mapped[int] = mapped_column(Integer)
+    best_yes_ask_units: Mapped[int] = mapped_column(Integer)
+    queue_ahead_units: Mapped[int] = mapped_column(BigInteger)
+    reserved_microdollars: Mapped[int] = mapped_column(BigInteger)
+    orderbook_hash: Mapped[str] = mapped_column(String(64))
+
+
+class MakerFillSourceRow(Base):
+    """The public trade print that filled one paper maker fill; a print fills an order once."""
+
+    __tablename__ = "maker_fill_sources"
+    __table_args__ = (
+        UniqueConstraint("order_intent_id", "trade_id", name="uq_maker_fill_source_trade"),
+    )
+
+    fill_id: Mapped[str] = mapped_column(ForeignKey("fills.id"), primary_key=True)
+    order_intent_id: Mapped[str] = mapped_column(ForeignKey("order_intents.id"), index=True)
+    trade_id: Mapped[str] = mapped_column(ForeignKey("market_trade_prints.trade_id"))
+
+
 class SettlementVersionRow(Base):
     __tablename__ = "settlement_versions"
     __table_args__ = (
