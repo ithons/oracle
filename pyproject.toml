@@ -43,7 +43,6 @@ path = "hatch_build.py"
 "config/tools.toml" = "oracle/_assets/config/tools.toml"
 "config/agents.toml" = "oracle/_assets/config/agents.toml"
 "prompts" = "oracle/_assets/prompts"
-"examples/backtests" = "oracle/_assets/examples/backtests"
 
 [tool.hatch.build.targets.sdist]
 exclude = [

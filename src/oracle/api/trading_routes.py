@@ -25,8 +25,6 @@ from oracle.api.trading_schemas import (
     TradingEventListPayload,
     TradingEventPayload,
     TradingPerformancePayload,
-    TradingPromotionCohortPayload,
-    TradingPromotionPayload,
     TradingStatusPayload,
     TradingSystemPayload,
     UniverseDecisionPayload,
@@ -37,18 +35,12 @@ from oracle.api.trading_schemas import (
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
-from oracle.evaluation.trading_schemas import (
-    PromotionCertificate,
-    PromotionReport,
-    TradingEvaluationSnapshot,
-)
 from oracle.persistence.browser_events import (
     BrowserActionRepository,
     TradingEventRecord,
     TradingEventRepository,
 )
 from oracle.persistence.models import (
-    CampaignEvaluationSnapshotRow,
     CampaignSupervisorStateRow,
     ContractVersionRow,
     FillRow,
@@ -56,11 +48,8 @@ from oracle.persistence.models import (
     OrderEventRow,
     OrderIntentRow,
     PositionRow,
-    PromotionCertificateRow,
-    PromotionReportRow,
     ReconciliationRunRow,
     TradingAlertRow,
-    TradingCohortRow,
     TradingRuntimeStateRow,
     UniverseDecisionRow,
     UniverseScanRow,
@@ -121,11 +110,6 @@ def create_trading_router(
     ) -> TradingPerformancePayload:
         with session_factory_provider().begin() as session:
             return performance_payload(session, now=clock(), mandate_id=mandate_id)
-
-    @router.get("/promotion")
-    async def promotion() -> TradingPromotionPayload:
-        with session_factory_provider().begin() as session:
-            return promotion_payload(session)
 
     @router.get("/events")
     async def events(
@@ -407,58 +391,6 @@ def performance_payload(
         generated_at=now,
         strategies=tuple(_strategy_performance(pnl) for pnl in mandate_pnl(session, mandate)),
     )
-
-
-def promotion_payload(session: Session) -> TradingPromotionPayload:
-    cohorts = session.scalars(
-        select(TradingCohortRow).order_by(
-            TradingCohortRow.campaign_started_at,
-            TradingCohortRow.strategy,
-        )
-    ).all()
-    payloads: list[TradingPromotionCohortPayload] = []
-    for cohort in cohorts:
-        snapshot = session.scalars(
-            select(CampaignEvaluationSnapshotRow)
-            .where(CampaignEvaluationSnapshotRow.cohort_id == cohort.id)
-            .order_by(CampaignEvaluationSnapshotRow.data_through.desc())
-            .limit(1)
-        ).first()
-        report = session.scalars(
-            select(PromotionReportRow)
-            .where(PromotionReportRow.cohort_id == cohort.id)
-            .order_by(PromotionReportRow.evaluated_at.desc())
-            .limit(1)
-        ).first()
-        certificate = session.scalars(
-            select(PromotionCertificateRow)
-            .where(PromotionCertificateRow.cohort_id == cohort.id)
-            .order_by(PromotionCertificateRow.issued_at.desc())
-            .limit(1)
-        ).first()
-        if cohort.strategy not in {"blind", "price_aware"}:
-            raise ValueError("stored trading cohort has an invalid strategy")
-        payloads.append(
-            TradingPromotionCohortPayload(
-                cohort_hash=cohort.cohort_hash,
-                strategy=cast(Literal["blind", "price_aware"], cohort.strategy),
-                campaign_started_at=cohort.campaign_started_at,
-                latest_snapshot=(
-                    TradingEvaluationSnapshot.model_validate(snapshot.payload)
-                    if snapshot is not None
-                    else None
-                ),
-                latest_report=(
-                    PromotionReport.model_validate(report.payload) if report is not None else None
-                ),
-                certificate=(
-                    PromotionCertificate.model_validate(certificate.payload)
-                    if certificate is not None
-                    else None
-                ),
-            )
-        )
-    return TradingPromotionPayload(cohorts=tuple(payloads))
 
 
 def trading_system_payload(session: Session, *, now: datetime) -> TradingSystemPayload:

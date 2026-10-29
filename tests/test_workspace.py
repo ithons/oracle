@@ -52,8 +52,6 @@ def test_workspaces_resolve_to_isolated_state(tmp_path: Path) -> None:
     assert first_layout.workspace.database != second_layout.workspace.database
     assert first_layout.workspace.blob_store != second_layout.workspace.blob_store
     assert first_layout.workspace.tool_cache != second_layout.workspace.tool_cache
-    assert first_layout.workspace.experiments.path == first / "config/experiments"
-    assert second_layout.workspace.replays.path == second / "data/replays"
 
 
 def test_workspace_configuration_precedence_and_origins(tmp_path: Path) -> None:

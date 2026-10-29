@@ -5,11 +5,6 @@ from typing import Literal
 from pydantic import AwareDatetime, Field
 
 from oracle.core.types import JsonValue, OracleModel
-from oracle.evaluation.trading_schemas import (
-    PromotionCertificate,
-    PromotionReport,
-    TradingEvaluationSnapshot,
-)
 
 
 class TradingUnitsPayload(OracleModel):
@@ -228,19 +223,6 @@ class TradingPerformancePayload(OracleModel):
     generated_at: AwareDatetime
     strategies: tuple[StrategyPerformancePayload, ...]
     units: TradingUnitsPayload = TradingUnitsPayload()
-
-
-class TradingPromotionCohortPayload(OracleModel):
-    cohort_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    strategy: Literal["blind", "price_aware"]
-    campaign_started_at: AwareDatetime
-    latest_snapshot: TradingEvaluationSnapshot | None
-    latest_report: PromotionReport | None
-    certificate: PromotionCertificate | None
-
-
-class TradingPromotionPayload(OracleModel):
-    cohorts: tuple[TradingPromotionCohortPayload, ...]
 
 
 class TradingEventPayload(OracleModel):

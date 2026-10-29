@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi import Path as ApiPath
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime
@@ -17,9 +16,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle import __version__
-from oracle.api.evaluation_cohorts import create_evaluation_cohort_router
-from oracle.api.evaluation_debt import create_evaluation_debt_router
-from oracle.api.experiment_routes import create_experiment_router
 from oracle.api.jobs import (
     ForecastOperationManager,
     OperationManagerClosedError,
@@ -35,20 +31,8 @@ from oracle.api.schemas import (
     OperationPayload,
     OperationRetryPayload,
     OperationRetryRequest,
-    OutcomeHistoryPayload,
-    OutcomeMarketStatusPayload,
-    OutcomeObservationPayload,
-    OutcomeStatusListPayload,
-    OutcomeSyncPayload,
-    OutcomeSyncRequest,
     ReadinessCheckPayload,
     ReadinessPayload,
-    ReplayCatalogPayload,
-    ReplayPreflightPayload,
-    ReplayPreflightRequest,
-    ReplayStartPayload,
-    ReplayStartRequest,
-    ReplaySummaryPayload,
     RunListPayload,
     SystemContextPayload,
     SystemPathPayload,
@@ -62,34 +46,22 @@ from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
 from oracle.market.kalshi_client import KalshiClientError
 from oracle.market.urls import MarketIdentifierError
-from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
-from oracle.persistence.models import ArtifactRow, OperationKind, OperationStatus
+from oracle.persistence.models import OperationKind, OperationStatus
 from oracle.persistence.repositories import (
     InspectionRepository,
     OperationRepository,
     OperationStateError,
-    OutcomeRepository,
 )
 from oracle.persistence.session import create_db_engine, create_session_factory, session_scope
-from oracle.runtime_assets import frontend_dist_dir, runtime_asset_root
+from oracle.runtime_assets import frontend_dist_dir
 from oracle.services.campaign_supervisor import CampaignSupervisor
 from oracle.services.execution import OperationBusyError
-from oracle.services.experiments import (
-    ExperimentCatalogError,
-    ExperimentProviderContractError,
-)
 from oracle.services.preflight import (
     LIVE_COST_CONFIRMATION_TEXT,
     ForecastPreflightService,
 )
 from oracle.services.readiness import ReadinessCheck, ReadinessService
-from oracle.services.replay import (
-    ReplayCatalog,
-    ReplayCatalogError,
-    ReplayDatasetChangedError,
-    ReplayService,
-)
 from oracle.workspace import ConfigSource, RuntimeLayout
 
 
@@ -104,26 +76,17 @@ def create_app(
     security: BrowserSecurity | None = None,
     operation_manager: ForecastOperationManager | None = None,
     preflight_service: ForecastPreflightService | None = None,
-    replay_service: ReplayService | None = None,
     runtime_layout: RuntimeLayout | None = None,
-    repository_root: Path | None = None,
-    workspace_root: Path | None = None,
     frontend_dir: Path | None = None,
     campaign_supervisor: CampaignSupervisor | None = None,
     clock: Callable[[], datetime] = utc_now,
 ) -> FastAPI:
     if runtime_layout is not None and settings is not None and settings != runtime_layout.settings:
         raise ValueError("runtime_layout and settings must describe the same configuration")
-    if runtime_layout is not None and (repository_root is not None or workspace_root is not None):
-        raise ValueError("runtime_layout cannot be combined with independent runtime roots")
-    if runtime_layout is not None:
-        repository_root = runtime_layout.assets.root
-        workspace_root = runtime_layout.workspace.root
     factory = session_factory
     runtime_settings = settings or (runtime_layout.settings if runtime_layout is not None else None)
     manager = operation_manager
     preflight = preflight_service
-    replay = replay_service
     startup_error: str | None = None
 
     def get_settings() -> Settings:
@@ -144,18 +107,6 @@ def create_app(
             preflight = ForecastPreflightService(get_settings())
         return preflight
 
-    def get_replay_service() -> ReplayService:
-        nonlocal replay
-        if replay is None:
-            replay = ReplayService(
-                catalog=ReplayCatalog(
-                    repository_root or runtime_asset_root(),
-                    workspace_root=workspace_root,
-                ),
-                blob_store=BlobStore(get_settings().storage.blob_dir),
-            )
-        return replay
-
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         nonlocal manager, startup_error
@@ -164,10 +115,7 @@ def create_app(
                 manager = ForecastOperationManager(
                     settings=get_settings(),
                     session_factory=get_session_factory(),
-                    replay_service=get_replay_service(),
                     forecast_preflight_service=get_preflight_service(),
-                    repository_root=repository_root,
-                    workspace_root=workspace_root,
                 )
             await manager.start()
             if campaign_supervisor is not None:
@@ -214,16 +162,6 @@ def create_app(
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     app.include_router(
-        create_evaluation_cohort_router(
-            lambda: _ready_factory(get_session_factory),
-        )
-    )
-    app.include_router(
-        create_evaluation_debt_router(
-            lambda: _ready_factory(get_session_factory),
-        )
-    )
-    app.include_router(
         create_system_router(
             session_factory_provider=lambda: _ready_factory(get_session_factory),
             settings_provider=get_settings,
@@ -242,21 +180,6 @@ def create_app(
                 detail=startup_error or "Oracle operation services are not ready.",
             )
         return active_manager
-
-    def replay_error_detail(exc: ReplayCatalogError) -> str:
-        root = (repository_root or runtime_asset_root()).resolve()
-        detail = str(exc).replace(str(root), ".")
-        if workspace_root is not None:
-            detail = detail.replace(str(workspace_root.resolve()), ".")
-        return detail
-
-    app.include_router(
-        create_experiment_router(
-            manager_provider=require_manager,
-            repository_root=(repository_root or runtime_asset_root()).resolve(),
-            workspace_root=workspace_root,
-        )
-    )
 
     @app.get("/api/v1/health", response_model=None)
     async def health() -> dict[str, str] | JSONResponse:
@@ -441,186 +364,6 @@ def create_app(
                 detail=f"Market cannot be compiled for a price-blind forecast: {exc}",
             ) from exc
 
-    @app.post("/api/v1/outcomes/sync", status_code=202)
-    async def start_outcome_sync(request: OutcomeSyncRequest) -> OutcomeSyncPayload:
-        try:
-            operation = require_manager().submit_outcome_sync(
-                idempotency_key=request.idempotency_key,
-                limit=request.limit,
-            )
-        except OperationBusyError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except OperationManagerClosedError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except OperationStateError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return OutcomeSyncPayload(operation=OperationPayload.from_record(operation))
-
-    @app.get("/api/v1/outcomes/status")
-    async def list_outcome_statuses(
-        limit: Annotated[int, Query(ge=1, le=100)] = 100,
-        offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
-    ) -> OutcomeStatusListPayload:
-        with session_scope(_ready_factory(get_session_factory)) as session:
-            statuses = OutcomeRepository(session).list_statuses(
-                limit=limit,
-                offset=offset,
-            )
-        return OutcomeStatusListPayload(
-            markets=tuple(OutcomeMarketStatusPayload.from_record(status) for status in statuses),
-            limit=limit,
-            offset=offset,
-        )
-
-    @app.get("/api/v1/outcomes/history")
-    async def list_outcome_history(
-        market_ticker: Annotated[str | None, Query(max_length=128)] = None,
-        operation_id: Annotated[str | None, Query(max_length=64)] = None,
-        limit: Annotated[int, Query(ge=1, le=100)] = 100,
-        offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
-    ) -> OutcomeHistoryPayload:
-        with session_scope(_ready_factory(get_session_factory)) as session:
-            observations = OutcomeRepository(session).list_observations(
-                market_ticker=market_ticker,
-                operation_id=operation_id,
-                limit=limit,
-                offset=offset,
-            )
-        return OutcomeHistoryPayload(
-            observations=tuple(
-                OutcomeObservationPayload.from_record(observation) for observation in observations
-            ),
-            market_ticker=market_ticker,
-            operation_id=operation_id,
-            limit=limit,
-            offset=offset,
-        )
-
-    @app.get("/api/v1/replays/catalog")
-    async def list_replay_catalog() -> ReplayCatalogPayload:
-        try:
-            datasets = get_replay_service().list_datasets()
-        except ReplayCatalogError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=replay_error_detail(exc),
-            ) from exc
-        return ReplayCatalogPayload(datasets=datasets)
-
-    @app.post("/api/v1/replays/preflight")
-    async def replay_preflight(
-        request: ReplayPreflightRequest,
-    ) -> ReplayPreflightPayload:
-        try:
-            result = get_replay_service().preflight(request.catalog_id)
-        except ReplayCatalogError as exc:
-            raise HTTPException(
-                status_code=_replay_catalog_error_status(exc),
-                detail=replay_error_detail(exc),
-            ) from exc
-        return ReplayPreflightPayload(preflight=result)
-
-    @app.post("/api/v1/replays", status_code=202)
-    async def start_replay(request: ReplayStartRequest) -> ReplayStartPayload:
-        try:
-            operation = require_manager().submit_replay(
-                catalog_id=request.catalog_id,
-                expected_content_hash=request.content_hash,
-                idempotency_key=request.idempotency_key,
-            )
-        except ReplayDatasetChangedError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except ReplayCatalogError as exc:
-            raise HTTPException(
-                status_code=_replay_catalog_error_status(exc),
-                detail=replay_error_detail(exc),
-            ) from exc
-        except OperationBusyError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except OperationManagerClosedError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except OperationStateError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return ReplayStartPayload(operation=OperationPayload.from_record(operation))
-
-    @app.get("/api/v1/replays/{operation_id}/summary")
-    async def get_replay_summary(
-        operation_id: Annotated[str, ApiPath(min_length=1, max_length=64)],
-    ) -> ReplaySummaryPayload:
-        with session_scope(_ready_factory(get_session_factory)) as session:
-            operation = OperationRepository(session).get(operation_id)
-        if operation is None or operation.kind is not OperationKind.REPLAY:
-            raise HTTPException(
-                status_code=404,
-                detail=f"unknown replay operation: {operation_id}",
-            )
-        if operation.status is not OperationStatus.SUCCEEDED or operation.result is None:
-            raise HTTPException(
-                status_code=409,
-                detail=f"replay operation {operation_id!r} has no completed summary",
-            )
-        artifact_hash = operation.result.get("summary_artifact_hash")
-        if not isinstance(artifact_hash, str):
-            raise HTTPException(
-                status_code=409,
-                detail=f"replay operation {operation_id!r} has no summary artifact",
-            )
-        try:
-            blob_store = BlobStore(get_settings().storage.blob_dir)
-            payload = blob_store.get_json(artifact_hash)
-            artifact_byte_count = blob_store.byte_count(artifact_hash)
-            if sha256_json(payload) != artifact_hash:
-                raise ValueError("summary artifact content does not match its hash")
-            summary = ReplaySummaryPayload.model_validate(
-                {
-                    "operation_id": operation_id,
-                    "summary_artifact_hash": artifact_hash,
-                    "summary": payload,
-                }
-            )
-        except (OSError, ValueError) as exc:
-            raise HTTPException(
-                status_code=409,
-                detail=f"replay operation {operation_id!r} has an invalid summary artifact",
-            ) from exc
-        with session_scope(_ready_factory(get_session_factory)) as session:
-            artifact_record = session.get(ArtifactRow, artifact_hash)
-        if (
-            artifact_record is None
-            or artifact_record.content_type != "application/json"
-            or artifact_record.byte_count != artifact_byte_count
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail=f"replay operation {operation_id!r} has an invalid summary artifact",
-            )
-        result = operation.result
-        request_payload = operation.request
-        summary_dataset = summary.summary.dataset
-        if (
-            summary_dataset is None
-            or result.get("catalog_id") != request_payload.get("catalog_id")
-            or result.get("dataset_id") != request_payload.get("dataset_id")
-            or result.get("content_hash") != request_payload.get("content_hash")
-            or result.get("mode") != request_payload.get("mode")
-            or summary_dataset.dataset_id != result.get("dataset_id")
-            or summary_dataset.content_hash != result.get("content_hash")
-            or summary.summary.mode != result.get("mode")
-            or summary.summary.total_cases != request_payload.get("total_records")
-            or summary.summary.scored_cases != request_payload.get("scored_records")
-            or summary.summary.total_cases != result.get("total_cases")
-            or summary.summary.scored_cases != result.get("scored_cases")
-            or len(summary.summary.cases) != summary.summary.total_cases
-            or sum(case.final_evaluation is not None for case in summary.summary.cases)
-            != summary.summary.scored_cases
-            or artifact_byte_count != result.get("summary_artifact_byte_count")
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail=f"replay operation {operation_id!r} summary disagrees with its result",
-            )
-        return summary
-
     @app.get("/api/v1/operations")
     async def list_operations(
         statuses: Annotated[
@@ -711,47 +454,6 @@ def create_app(
                 status_code=409,
                 detail="a retry requires a fresh idempotency key",
             )
-        if source.kind is OperationKind.EXPERIMENT:
-            if not request.confirm_live_cost:
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        "Confirm the exact Gemini call and HTTP-attempt ceilings and "
-                        "Firecrawl request and credit ceilings again before retrying."
-                    ),
-                )
-            if (
-                request.config_fingerprint is None
-                or request.authorization_fingerprint is None
-                or request.preflight_hash is None
-            ):
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        "Experiment retries require fresh config and authorization "
-                        "fingerprints and preflight hash from a new preflight."
-                    ),
-                )
-            try:
-                operation = await require_manager().retry_experiment(
-                    operation_id,
-                    expected_config_fingerprint=request.config_fingerprint,
-                    expected_authorization_fingerprint=(request.authorization_fingerprint),
-                    expected_preflight_hash=request.preflight_hash,
-                    idempotency_key=request.idempotency_key,
-                    confirm_live_cost=request.confirm_live_cost,
-                )
-            except ExperimentCatalogError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            except ExperimentProviderContractError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            except OperationBusyError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            except OperationManagerClosedError as exc:
-                raise HTTPException(status_code=503, detail=str(exc)) from exc
-            except OperationStateError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            return OperationRetryPayload(operation=OperationPayload.from_record(operation))
         if source.kind is OperationKind.FORECAST:
             if not request.confirm_live_cost:
                 raise HTTPException(
@@ -917,8 +619,6 @@ def _system_context_payload(layout: RuntimeLayout) -> SystemContextPayload:
         ("database", "SQLite database", layout.workspace.database),
         ("blob_store", "Blob store", layout.workspace.blob_store),
         ("tool_cache", "Research cache", layout.workspace.tool_cache),
-        ("experiments", "Experiment catalog", layout.workspace.experiments),
-        ("replays", "Replay catalog", layout.workspace.replays),
         ("execution_lease", "Execution lease", layout.workspace.execution_lease),
     )
     config_sources = (
@@ -1037,10 +737,6 @@ def _last_event_sequence(request: Request) -> int:
     except ValueError:
         return 0
     return max(0, sequence)
-
-
-def _replay_catalog_error_status(exc: ReplayCatalogError) -> int:
-    return 404 if str(exc).startswith("unknown replay catalog ID:") else 422
 
 
 async def _event_stream(

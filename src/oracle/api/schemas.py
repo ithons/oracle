@@ -6,24 +6,12 @@ from pydantic import AwareDatetime, Field
 
 from oracle.api.trading_schemas import TradingStatusPayload
 from oracle.core.types import JsonValue, OracleModel
-from oracle.evaluation.backtest import BacktestSummary
-from oracle.evaluation.outcome_observations import (
-    OutcomeDisposition,
-    OutcomeEndpointTier,
-    OutcomeFetchStatus,
-    OutcomeObservationIssue,
-    OutcomeProvider,
-)
 from oracle.persistence.repositories import (
-    AcceptedOutcomeRecord,
     OperationDetailRecord,
     OperationEventRecord,
     OperationRecord,
-    OutcomeObservationRecord,
-    OutcomeStatusRecord,
 )
 from oracle.services.preflight import ForecastPreflight
-from oracle.services.replay import ReplayCatalogEntry, ReplayPreflight
 
 
 class ReadinessCheckPayload(OracleModel):
@@ -89,21 +77,6 @@ class OperationRetryRequest(OracleModel):
         default=None,
         pattern=r"^[0-9a-f]{64}$",
     )
-
-
-class OutcomeSyncRequest(OracleModel):
-    idempotency_key: str = Field(min_length=8, max_length=128)
-    limit: int = Field(default=100, ge=1, le=100, strict=True)
-
-
-class ReplayPreflightRequest(OracleModel):
-    catalog_id: str = Field(min_length=1, max_length=256)
-
-
-class ReplayStartRequest(OracleModel):
-    catalog_id: str = Field(min_length=1, max_length=256)
-    content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    idempotency_key: str = Field(min_length=8, max_length=128)
 
 
 class OperationPayload(OracleModel):
@@ -234,124 +207,6 @@ class ForecastStartPayload(OracleModel):
 
 class OperationRetryPayload(OracleModel):
     operation: OperationPayload
-
-
-class OutcomeSyncPayload(OracleModel):
-    operation: OperationPayload
-
-
-class ReplayCatalogPayload(OracleModel):
-    datasets: tuple[ReplayCatalogEntry, ...]
-
-
-class ReplayPreflightPayload(OracleModel):
-    preflight: ReplayPreflight
-
-
-class ReplayStartPayload(OracleModel):
-    operation: OperationPayload
-
-
-class ReplaySummaryPayload(OracleModel):
-    operation_id: str = Field(min_length=1, max_length=64)
-    summary_artifact_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    summary: BacktestSummary
-
-
-class AcceptedOutcomePayload(OracleModel):
-    market_ticker: str
-    outcome: bool
-    resolved_at: AwareDatetime
-    accepted_at: AwareDatetime
-    accepted_observation_id: str
-
-    @classmethod
-    def from_record(cls, record: AcceptedOutcomeRecord) -> AcceptedOutcomePayload:
-        return cls(
-            market_ticker=record.market_ticker,
-            outcome=record.outcome,
-            resolved_at=record.resolved_at,
-            accepted_at=record.accepted_at,
-            accepted_observation_id=record.accepted_observation_id,
-        )
-
-
-class OutcomeObservationPayload(OracleModel):
-    id: str
-    operation_id: str | None
-    market_ticker: str
-    payload_ticker: str | None
-    provider: OutcomeProvider | None
-    endpoint_tier: OutcomeEndpointTier | None
-    attempted_at: AwareDatetime
-    fetched_at: AwareDatetime | None
-    http_status: int | None
-    fetch_status: OutcomeFetchStatus | None
-    provider_status: str | None
-    observed_outcome: bool | None
-    provider_resolved_at: AwareDatetime | None
-    payload_artifact_hash: str | None
-    disposition: OutcomeDisposition
-    issue: OutcomeObservationIssue | None
-
-    @classmethod
-    def from_record(cls, record: OutcomeObservationRecord) -> OutcomeObservationPayload:
-        return cls(
-            id=record.observation_id,
-            operation_id=record.operation_id,
-            market_ticker=record.market_ticker,
-            payload_ticker=record.payload_ticker,
-            provider=record.provider,
-            endpoint_tier=record.endpoint_tier,
-            attempted_at=record.attempted_at,
-            fetched_at=record.fetched_at,
-            http_status=record.http_status,
-            fetch_status=record.fetch_status,
-            provider_status=record.provider_status,
-            observed_outcome=record.observed_outcome,
-            provider_resolved_at=record.provider_resolved_at,
-            payload_artifact_hash=record.payload_artifact_hash,
-            disposition=record.disposition,
-            issue=record.issue,
-        )
-
-
-class OutcomeMarketStatusPayload(OracleModel):
-    market_ticker: str
-    accepted: AcceptedOutcomePayload | None
-    latest_observation: OutcomeObservationPayload | None
-    observation_count: int = Field(ge=0)
-
-    @classmethod
-    def from_record(cls, record: OutcomeStatusRecord) -> OutcomeMarketStatusPayload:
-        return cls(
-            market_ticker=record.market_ticker,
-            accepted=(
-                AcceptedOutcomePayload.from_record(record.accepted)
-                if record.accepted is not None
-                else None
-            ),
-            latest_observation=(
-                OutcomeObservationPayload.from_record(record.latest_observation)
-                if record.latest_observation is not None
-                else None
-            ),
-            observation_count=record.observation_count,
-        )
-
-
-class OutcomeStatusListPayload(OracleModel):
-    markets: tuple[OutcomeMarketStatusPayload, ...]
-    limit: int = Field(ge=1, le=100)
-    offset: int = Field(ge=0)
-
-
-class OutcomeHistoryPayload(OracleModel):
-    observations: tuple[OutcomeObservationPayload, ...]
-    market_ticker: str | None
-    operation_id: str | None
-    limit: int = Field(ge=1, le=100)
-    offset: int = Field(ge=0)
 
 
 class RunListPayload(OracleModel):

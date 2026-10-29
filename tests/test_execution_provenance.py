@@ -23,7 +23,6 @@ from oracle.config import (
 )
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
-from oracle.evaluation.backtest import BacktestInputRecord, DeterministicPipelineReplayRunner
 from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.drafts import CritiqueDraft, ForecastDraft
 from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
@@ -44,7 +43,6 @@ from oracle.orchestration.local import (
     StaticMarketClient,
 )
 from oracle.orchestration.workflow import OracleWorkflow, RunExecutionMode
-from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.manifest import (
     build_run_config_snapshot,
     check_implementation_identity,
@@ -235,21 +233,6 @@ async def test_deterministic_checkpoint_survives_later_stage_failure() -> None:
     assert claims
     assert blind_stage is not None
     assert blind_stage.output_hash is not None
-
-
-async def test_deterministic_replay_is_explicitly_labeled(tmp_path: Path) -> None:
-    raw_market = json.loads(Path("tests/fixtures/kalshi_market.json").read_text(encoding="utf-8"))
-    assert isinstance(raw_market, dict)
-    result = await DeterministicPipelineReplayRunner().run(
-        BacktestInputRecord(raw_market=raw_market),
-        blob_store=BlobStore(tmp_path / "blobs"),
-    )
-
-    assert result.execution_mode is RunExecutionMode.REPLAY
-    assert all(
-        forecast.generation_mode is GenerationMode.DETERMINISTIC
-        for forecast in result.blind_forecasts
-    )
 
 
 def test_default_implementation_identity_is_frozen_and_reports_drift(

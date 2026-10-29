@@ -232,8 +232,7 @@ def test_trading_reads_expose_exact_universe_portfolio_and_order_records() -> No
     assert system.json()["latest_valuation_at"] == "2026-07-31T12:00:00Z"
     assert system.json()["reconciliations"] == []
     assert system.json()["alerts"] == []
-    assert promotion.status_code == 200
-    assert promotion.json() == {"cohorts": []}
+    assert promotion.status_code == 404
 
 
 def test_settled_lots_are_realized_and_leave_the_open_portfolio() -> None:

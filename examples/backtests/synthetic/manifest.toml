@@ -1,7 +1,0 @@
-dataset_id = "example_synthetic_v1"
-name = "Synthetic replay example"
-description = "One synthetic scored record for exercising replay dataset loading and validation."
-source = "local synthetic fixture"
-temporal_policy = "Synthetic timestamps are ordered to demonstrate temporal leakage checks."
-tags = ["example", "synthetic"]
-record_files = ["records.jsonl"]

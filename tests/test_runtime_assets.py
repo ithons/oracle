@@ -17,8 +17,6 @@ import oracle.cli.main as cli_main
 import oracle.runtime_assets as runtime_assets
 from oracle.config import load_settings
 from oracle.runtime_inputs import capture_runtime_inputs
-from oracle.services.experiments import ExperimentCatalog
-from oracle.services.replay import ReplayCatalog
 
 
 def test_source_checkout_uses_repository_assets() -> None:
@@ -40,8 +38,6 @@ def test_installed_resources_supply_all_default_runtime_inputs(
 
     settings = load_settings()
     inputs = capture_runtime_inputs(settings)
-    experiments = ExperimentCatalog().list_experiments()
-    replays = ReplayCatalog().list_datasets()
 
     assets = package_root / "_assets"
     assert runtime_assets.runtime_asset_root() == assets
@@ -61,8 +57,6 @@ def test_installed_resources_supply_all_default_runtime_inputs(
         "market_aware_revision",
         "research_plan",
     }
-    assert experiments == ()
-    assert {entry.catalog_id for entry in replays} == {"examples:synthetic"}
 
 
 def test_explicit_config_and_resource_paths_override_bundled_defaults(
@@ -277,7 +271,7 @@ def test_packaging_config_builds_only_compiled_frontend_into_wheel() -> None:
     assert force_include["config/default.toml"] == ("oracle/_assets/config/default.toml")
     assert "config/experiments" not in force_include
     assert force_include["prompts"] == "oracle/_assets/prompts"
-    assert force_include["examples/backtests"] == ("oracle/_assets/examples/backtests")
+    assert not any(source.startswith("examples/") for source in force_include)
     assert not any(source.startswith("web/") for source in force_include)
     assert targets["sdist"]["force-include"]["hatch_build.py"] == "hatch_build.py"
     assert {
@@ -304,7 +298,6 @@ def _installed_package_fixture(tmp_path: Path) -> Path:
     package_root.mkdir(parents=True)
     shutil.copytree(repository / "config", assets / "config")
     shutil.copytree(repository / "prompts", assets / "prompts")
-    shutil.copytree(repository / "examples/backtests", assets / "examples/backtests")
     _write_compiled_frontend(assets / "web/dist")
     return package_root
 

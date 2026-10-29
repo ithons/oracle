@@ -5,7 +5,6 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from datetime import datetime
-from pathlib import Path
 from typing import Protocol, cast
 from uuid import uuid4
 
@@ -13,42 +12,24 @@ import httpx
 from pydantic import ValidationError
 from sqlalchemy.orm import Session, sessionmaker
 
-from oracle.api.experiment_operations import (
-    ExperimentOperationCoordinator,
-    ExperimentServiceFactory,
-    LiveExperimentServiceFactory,
-    OperationExperimentSink,
-    VerifiedExperimentSummary,
-)
 from oracle.config import Settings
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, StageStatus
-from oracle.evaluation.backtest import MAX_REPLAY_DATASET_RECORDS, BacktestProgress
-from oracle.evaluation.outcome_observations import KalshiOutcomeObservationProvider
-from oracle.evaluation.outcome_sync import (
-    OutcomeSyncPartialError,
-    OutcomeSyncProgressSink,
-    OutcomeSyncService,
-    OutcomeSyncSummary,
-)
 from oracle.market.kalshi_client import KalshiClientError
 from oracle.market.liveness import MarketLivenessError
 from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.observability.provider_receipts import build_crash_recovery_receipt
 from oracle.observability.telemetry import StageTelemetryEvent, TelemetrySink
-from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.manifest import current_mandate_fingerprint
 from oracle.persistence.models import OperationKind, OperationStatus
 from oracle.persistence.provider_receipts import ProviderAttemptReceiptRepository
 from oracle.persistence.repositories import (
-    ArtifactRepository,
     OperationRecord,
     OperationRepository,
     OperationStateError,
 )
 from oracle.persistence.session import session_scope
-from oracle.runtime_assets import runtime_asset_root
 from oracle.services.campaign_errors import (
     CampaignDispatchBlockedError,
     CampaignJobRejectedError,
@@ -58,14 +39,6 @@ from oracle.services.execution import (
     FileExecutionLease,
     OperationBusyError,
     execution_lease_path,
-)
-from oracle.services.experiments import (
-    ExperimentCatalogEntry,
-    ExperimentCatalogError,
-    ExperimentIncompleteUsageReceipt,
-    ExperimentPreflight,
-    ExperimentProviderContractError,
-    experiment_incomplete_usage_receipt,
 )
 from oracle.services.forecasting import (
     ForecastRequest,
@@ -78,15 +51,6 @@ from oracle.services.preflight import (
     ForecastPreflightService,
 )
 from oracle.services.readiness import ForecastModeError, ReadinessService
-from oracle.services.replay import (
-    ReplayCatalog,
-    ReplayCatalogEntry,
-    ReplayCatalogError,
-    ReplayDatasetChangedError,
-    ReplayExecutionResult,
-    ReplayPreflight,
-    ReplayService,
-)
 from oracle.tools.schemas import ToolCostCeilingError
 
 logger = logging.getLogger(__name__)
@@ -94,35 +58,6 @@ logger = logging.getLogger(__name__)
 
 class OperationManagerClosedError(RuntimeError):
     pass
-
-
-class OutcomeSyncRunner(Protocol):
-    async def synchronize(
-        self,
-        *,
-        operation_id: str,
-        limit: int,
-        progress: OutcomeSyncProgressSink | None = None,
-    ) -> OutcomeSyncSummary:
-        raise NotImplementedError
-
-
-class ReplayOperationRunner(Protocol):
-    def list_datasets(self) -> tuple[ReplayCatalogEntry, ...]:
-        raise NotImplementedError
-
-    def preflight(self, catalog_id: str) -> ReplayPreflight:
-        raise NotImplementedError
-
-    async def execute(
-        self,
-        catalog_id: str,
-        *,
-        expected_content_hash: str,
-        on_progress: Callable[[BacktestProgress], None] | None = None,
-        is_cancelled: Callable[[], bool] | None = None,
-    ) -> ReplayExecutionResult:
-        raise NotImplementedError
 
 
 class ForecastPreflightInspector(Protocol):
@@ -153,16 +88,9 @@ class ForecastOperationManager:
         *,
         settings: Settings,
         session_factory: sessionmaker[Session],
-        outcome_sync_service: OutcomeSyncRunner | None = None,
-        replay_service: ReplayOperationRunner | None = None,
-        experiment_service_factory: ExperimentServiceFactory | None = None,
         forecast_preflight_service: ForecastPreflightInspector | None = None,
-        repository_root: Path | None = None,
-        workspace_root: Path | None = None,
     ) -> None:
         self._settings = settings
-        self._repository_root = (repository_root or runtime_asset_root()).resolve()
-        self._workspace_root = workspace_root.resolve() if workspace_root is not None else None
         self._service = ForecastService(
             settings,
             session_factory=session_factory,
@@ -171,34 +99,6 @@ class ForecastOperationManager:
             settings
         )
         self._session_factory = session_factory
-        self._blob_store = BlobStore(settings.storage.blob_dir)
-        self._outcome_sync_service = outcome_sync_service or OutcomeSyncService(
-            session_factory=session_factory,
-            provider=KalshiOutcomeObservationProvider(
-                settings.kalshi.base_url,
-                timeout_seconds=settings.kalshi.timeout_seconds,
-            ),
-            blob_store=self._blob_store,
-        )
-        self._replay_service = replay_service or ReplayService(
-            catalog=ReplayCatalog(
-                self._repository_root,
-                workspace_root=self._workspace_root,
-            ),
-            blob_store=self._blob_store,
-        )
-        experiment_factory = experiment_service_factory or LiveExperimentServiceFactory(
-            settings=settings,
-            repository_root=self._repository_root,
-            workspace_root=self._workspace_root,
-            blob_store=self._blob_store,
-            session_factory=session_factory,
-        )
-        self._experiment_operations = ExperimentOperationCoordinator(
-            session_factory=session_factory,
-            blob_store=self._blob_store,
-            service_factory=experiment_factory,
-        )
         self._lease = FileExecutionLease(execution_lease_path(settings))
         self._wake = asyncio.Event()
         self._worker: asyncio.Task[None] | None = None
@@ -430,188 +330,6 @@ class ForecastOperationManager:
             raise CampaignJobRejectedError(f"campaign forecast preflight is blocked: {detail}")
         return preflight
 
-    def submit_outcome_sync(
-        self,
-        *,
-        idempotency_key: str,
-        limit: int = 100,
-    ) -> OperationRecord:
-        if self._stopping:
-            raise OperationManagerClosedError("Oracle is shutting down and cannot start work.")
-        _require_bounded_string(
-            idempotency_key,
-            label="idempotency key",
-            minimum=8,
-            maximum=128,
-        )
-        if type(limit) is not int or not 1 <= limit <= 100:
-            raise OperationStateError("outcome sync limit must be from 1 through 100")
-        request: dict[str, JsonValue] = {"limit": limit}
-        with session_scope(self._session_factory) as session:
-            repository = OperationRepository(session)
-            existing = repository.get_by_idempotency_key(idempotency_key)
-            if existing is not None:
-                return repository.submit(
-                    operation_id=existing.operation_id,
-                    kind=OperationKind.OUTCOME_SYNC,
-                    idempotency_key=idempotency_key,
-                    request=request,
-                )
-            if repository.list_active_operations(limit=1):
-                raise OperationBusyError(
-                    "Oracle is already running work. Wait for it to finish or cancel it."
-                )
-            operation = repository.submit(
-                operation_id=f"op_{uuid4().hex}",
-                kind=OperationKind.OUTCOME_SYNC,
-                idempotency_key=idempotency_key,
-                request=request,
-            )
-        self._wake.set()
-        return operation
-
-    def submit_replay(
-        self,
-        *,
-        catalog_id: str,
-        expected_content_hash: str,
-        idempotency_key: str,
-    ) -> OperationRecord:
-        if self._stopping:
-            raise OperationManagerClosedError("Oracle is shutting down and cannot start work.")
-        _require_bounded_string(
-            catalog_id,
-            label="replay catalog ID",
-            minimum=1,
-            maximum=256,
-        )
-        _require_sha256(expected_content_hash, label="replay content hash")
-        _require_bounded_string(
-            idempotency_key,
-            label="idempotency key",
-            minimum=8,
-            maximum=128,
-        )
-        with session_scope(self._session_factory) as session:
-            repository = OperationRepository(session)
-            existing = repository.get_by_idempotency_key(idempotency_key)
-            if existing is not None:
-                if (
-                    existing.kind is not OperationKind.REPLAY
-                    or existing.request.get("catalog_id") != catalog_id
-                    or existing.request.get("content_hash") != expected_content_hash
-                ):
-                    raise OperationStateError(
-                        f"idempotency key {idempotency_key!r} was already used for "
-                        "a different operation"
-                    )
-                return existing
-
-        preflight = self._replay_service.preflight(catalog_id)
-        if not preflight.ready or preflight.dataset.content_hash is None:
-            detail = "; ".join(preflight.blockers) or "dataset validation failed"
-            raise OperationStateError(f"replay preflight is blocked: {detail}")
-        if preflight.dataset.content_hash != expected_content_hash:
-            raise ReplayDatasetChangedError(
-                f"replay dataset {catalog_id!r} changed after preflight"
-            )
-        dataset_id = preflight.dataset.dataset_id
-        if dataset_id is None:
-            raise OperationStateError("replay preflight has no dataset ID")
-        _require_bounded_string(
-            dataset_id,
-            label="replay dataset ID",
-            minimum=1,
-            maximum=256,
-        )
-        request: dict[str, JsonValue] = {
-            "catalog_id": catalog_id,
-            "dataset_id": dataset_id,
-            "content_hash": expected_content_hash,
-            "preflight_hash": sha256_json(preflight.model_dump(mode="json")),
-            "mode": preflight.mode,
-            "total_records": preflight.dataset.validation.total_records,
-            "scored_records": preflight.dataset.validation.scored_records,
-            "uses_live_gemini": False,
-            "uses_firecrawl": False,
-            "uses_network": False,
-            "firecrawl_credit_ceiling": 0,
-        }
-        with session_scope(self._session_factory) as session:
-            repository = OperationRepository(session)
-            if repository.list_active_operations(limit=1):
-                raise OperationBusyError(
-                    "Oracle is already running work. Wait for it to finish or cancel it."
-                )
-            operation = repository.submit(
-                operation_id=f"op_{uuid4().hex}",
-                kind=OperationKind.REPLAY,
-                idempotency_key=idempotency_key,
-                request=request,
-            )
-        self._wake.set()
-        return operation
-
-    def list_experiments(self) -> tuple[ExperimentCatalogEntry, ...]:
-        return self._experiment_operations.list_experiments()
-
-    async def preflight_experiment(self, catalog_id: str) -> ExperimentPreflight:
-        return await self._experiment_operations.preflight(catalog_id)
-
-    async def submit_experiment(
-        self,
-        *,
-        catalog_id: str,
-        expected_config_fingerprint: str,
-        expected_authorization_fingerprint: str,
-        expected_preflight_hash: str,
-        idempotency_key: str,
-        confirm_live_cost: bool,
-    ) -> OperationRecord:
-        if self._stopping:
-            raise OperationManagerClosedError("Oracle is shutting down and cannot start work.")
-        operation = await self._experiment_operations.submit(
-            catalog_id=catalog_id,
-            expected_config_fingerprint=expected_config_fingerprint,
-            expected_authorization_fingerprint=expected_authorization_fingerprint,
-            expected_preflight_hash=expected_preflight_hash,
-            idempotency_key=idempotency_key,
-            confirm_live_cost=confirm_live_cost,
-            before_new_operation=lambda: self._require_live_readiness("Experiment"),
-        )
-        self._wake.set()
-        return operation
-
-    async def retry_experiment(
-        self,
-        operation_id: str,
-        *,
-        expected_config_fingerprint: str,
-        expected_authorization_fingerprint: str,
-        expected_preflight_hash: str,
-        idempotency_key: str,
-        confirm_live_cost: bool,
-    ) -> OperationRecord:
-        if self._stopping:
-            raise OperationManagerClosedError("Oracle is shutting down and cannot start work.")
-        operation = await self._experiment_operations.retry(
-            operation_id,
-            expected_config_fingerprint=expected_config_fingerprint,
-            expected_authorization_fingerprint=expected_authorization_fingerprint,
-            expected_preflight_hash=expected_preflight_hash,
-            idempotency_key=idempotency_key,
-            confirm_live_cost=confirm_live_cost,
-            before_new_operation=lambda: self._require_live_readiness("Experiment retry"),
-        )
-        self._wake.set()
-        return operation
-
-    def read_experiment_summary(
-        self,
-        operation_id: str,
-    ) -> VerifiedExperimentSummary:
-        return self._experiment_operations.read_summary(operation_id)
-
     def get(self, operation_id: str) -> OperationRecord | None:
         with session_scope(self._session_factory) as session:
             return OperationRepository(session).get(operation_id)
@@ -754,8 +472,6 @@ class ForecastOperationManager:
                 raise OperationStateError("a retry requires a fresh idempotency key")
             if source.kind is OperationKind.FORECAST:
                 raise OperationStateError("forecast retries require a fresh forecast preflight")
-            if source.kind is OperationKind.EXPERIMENT:
-                raise OperationStateError("experiment retries require a fresh experiment preflight")
             if self._handler_for(source.kind) is None:
                 raise OperationStateError(
                     f"manual retries for {source.kind.value} operations are not available"
@@ -888,9 +604,6 @@ class ForecastOperationManager:
     ) -> Callable[[OperationRecord], Awaitable[None]] | None:
         handlers: dict[OperationKind, Callable[[OperationRecord], Awaitable[None]]] = {
             OperationKind.FORECAST: self._execute_forecast,
-            OperationKind.OUTCOME_SYNC: self._execute_outcome_sync,
-            OperationKind.REPLAY: self._execute_replay,
-            OperationKind.EXPERIMENT: self._execute_experiment,
         }
         return handlers.get(kind)
 
@@ -1009,240 +722,6 @@ class ForecastOperationManager:
                 result=_forecast_result(response),
             )
 
-    async def _execute_outcome_sync(self, operation: OperationRecord) -> None:
-        sink = OperationOutcomeSyncSink(
-            session_factory=self._session_factory,
-            operation_id=operation.operation_id,
-        )
-        try:
-            limit = _required_int(operation.request, "limit", minimum=1, maximum=100)
-            summary = await self._outcome_sync_service.synchronize(
-                operation_id=operation.operation_id,
-                limit=limit,
-                progress=sink,
-            )
-        except asyncio.CancelledError:
-            if self._stopping:
-                raise
-            with session_scope(self._session_factory) as session:
-                OperationRepository(session).mark_cancelled(operation.operation_id)
-            return
-        except Exception as exc:
-            error_type, error_message = _public_error(exc)
-            logger.error(
-                "Outcome synchronization operation %s failed with %s",
-                operation.operation_id,
-                error_type,
-            )
-            with session_scope(self._session_factory) as session:
-                OperationRepository(session).mark_failed(
-                    operation.operation_id,
-                    error_type=error_type,
-                    error_message=error_message,
-                    result=(
-                        _outcome_sync_result(exc.summary)
-                        if isinstance(exc, OutcomeSyncPartialError)
-                        else None
-                    ),
-                )
-            return
-
-        with session_scope(self._session_factory) as session:
-            OperationRepository(session).mark_succeeded(
-                operation.operation_id,
-                result=_outcome_sync_result(summary),
-            )
-
-    async def _execute_replay(self, operation: OperationRecord) -> None:
-        sink = OperationReplaySink(
-            session_factory=self._session_factory,
-            operation_id=operation.operation_id,
-        )
-        try:
-            catalog_id = _required_string(
-                operation.request,
-                "catalog_id",
-                maximum=256,
-            )
-            content_hash = _required_sha256(operation.request, "content_hash")
-            expected_preflight_hash = _required_sha256(
-                operation.request,
-                "preflight_hash",
-            )
-            if (
-                operation.request.get("uses_live_gemini") is not False
-                or operation.request.get("uses_firecrawl") is not False
-                or operation.request.get("uses_network") is not False
-                or operation.request.get("firecrawl_credit_ceiling") != 0
-            ):
-                raise OperationStateError(
-                    "replay operation request does not preserve its zero-spend boundary"
-                )
-            current_preflight = self._replay_service.preflight(catalog_id)
-            current_preflight_hash = sha256_json(current_preflight.model_dump(mode="json"))
-            if current_preflight_hash != expected_preflight_hash:
-                raise ReplayDatasetChangedError(
-                    f"replay dataset {catalog_id!r} changed after preflight"
-                )
-            result = await self._replay_service.execute(
-                catalog_id,
-                expected_content_hash=content_hash,
-                on_progress=sink,
-                is_cancelled=lambda: self._cancellation_requested(operation.operation_id),
-            )
-            if self._cancellation_requested(operation.operation_id):
-                raise asyncio.CancelledError
-            self._validate_replay_result(operation, result)
-            with session_scope(self._session_factory) as session:
-                ArtifactRepository(session, self._blob_store).register_blob(
-                    result.summary_artifact_hash,
-                    content_type="application/json",
-                    created_at=utc_now(),
-                )
-                OperationRepository(session).mark_succeeded(
-                    operation.operation_id,
-                    result=_replay_result(result),
-                )
-        except asyncio.CancelledError:
-            if self._stopping:
-                raise
-            with session_scope(self._session_factory) as session:
-                OperationRepository(session).mark_cancelled(operation.operation_id)
-        except Exception as exc:
-            error_type, error_message = _public_error(
-                exc,
-                repository_root=self._repository_root,
-                workspace_root=self._workspace_root,
-            )
-            logger.error(
-                "Replay operation %s failed with %s",
-                operation.operation_id,
-                error_type,
-            )
-            with session_scope(self._session_factory) as session:
-                OperationRepository(session).mark_failed(
-                    operation.operation_id,
-                    error_type=error_type,
-                    error_message=error_message,
-                )
-
-    async def _execute_experiment(self, operation: OperationRecord) -> None:
-        sink = OperationExperimentSink(
-            session_factory=self._session_factory,
-            operation_id=operation.operation_id,
-        )
-        try:
-            self._require_live_readiness("Experiment execution")
-            result = await self._experiment_operations.execute(
-                operation,
-                on_progress=sink,
-                is_cancelled=lambda: self._cancellation_requested(operation.operation_id),
-            )
-            self._experiment_operations.complete(operation, result)
-        except asyncio.CancelledError as exc:
-            incomplete_result = _validated_experiment_incomplete_result(operation, exc)
-            if self._stopping:
-                with session_scope(self._session_factory) as session:
-                    OperationRepository(session).mark_interrupted(
-                        operation.operation_id,
-                        result=incomplete_result,
-                    )
-                return
-            with session_scope(self._session_factory) as session:
-                OperationRepository(session).mark_cancelled(
-                    operation.operation_id,
-                    result=incomplete_result,
-                )
-        except Exception as exc:
-            error_type, error_message = _public_error(
-                exc,
-                repository_root=self._repository_root,
-                workspace_root=self._workspace_root,
-            )
-            logger.error(
-                "Experiment operation %s failed with %s",
-                operation.operation_id,
-                error_type,
-            )
-            failure_result = _validated_experiment_incomplete_result(operation, exc)
-            with session_scope(self._session_factory) as session:
-                OperationRepository(session).mark_failed(
-                    operation.operation_id,
-                    error_type=error_type,
-                    error_message=error_message,
-                    result=failure_result,
-                )
-
-    def _validate_replay_result(
-        self,
-        operation: OperationRecord,
-        result: ReplayExecutionResult,
-    ) -> None:
-        expected_dataset_id = _required_string(
-            operation.request,
-            "dataset_id",
-            maximum=256,
-        )
-        expected_mode = _required_string(operation.request, "mode", maximum=64)
-        expected_total = _required_int(
-            operation.request,
-            "total_records",
-            minimum=0,
-            maximum=MAX_REPLAY_DATASET_RECORDS,
-        )
-        expected_scored = _required_int(
-            operation.request,
-            "scored_records",
-            minimum=0,
-            maximum=MAX_REPLAY_DATASET_RECORDS,
-        )
-        if expected_scored > expected_total:
-            raise OperationStateError(
-                "operation request scored_records cannot exceed total_records"
-            )
-        summary_dataset = result.summary.dataset
-        if (
-            result.catalog_id != operation.request.get("catalog_id")
-            or result.dataset_id != expected_dataset_id
-            or result.content_hash != operation.request.get("content_hash")
-            or result.mode != expected_mode
-            or result.summary.mode != expected_mode
-            or summary_dataset is None
-            or summary_dataset.dataset_id != expected_dataset_id
-            or summary_dataset.content_hash != result.content_hash
-            or result.summary.total_cases != expected_total
-            or result.summary.scored_cases != expected_scored
-            or result.summary.total_cases != len(result.summary.cases)
-            or result.summary.scored_cases
-            != sum(case.final_evaluation is not None for case in result.summary.cases)
-            or result.summary_payload != result.summary.model_dump(mode="json")
-        ):
-            raise OperationStateError(
-                "replay execution result disagrees with its submitted request"
-            )
-        _require_sha256(result.summary_artifact_hash, label="replay summary artifact hash")
-        try:
-            stored_payload = self._blob_store.get_json(result.summary_artifact_hash)
-            stored_byte_count = self._blob_store.byte_count(result.summary_artifact_hash)
-        except (OSError, ValueError) as exc:
-            raise OperationStateError(
-                "replay execution did not produce a readable summary artifact"
-            ) from exc
-        if (
-            sha256_json(result.summary_payload) != result.summary_artifact_hash
-            or stored_payload != result.summary_payload
-            or stored_byte_count != result.summary_artifact_byte_count
-        ):
-            raise OperationStateError("replay summary artifact failed integrity validation")
-
-    def _cancellation_requested(self, operation_id: str) -> bool:
-        with session_scope(self._session_factory) as session:
-            operation = OperationRepository(session).get(operation_id)
-        return operation is None or operation.status in {
-            OperationStatus.CANCEL_REQUESTED,
-            OperationStatus.CANCELLED,
-        }
-
     def _link_run(self, operation_id: str, run_id: str) -> None:
         with session_scope(self._session_factory) as session:
             OperationRepository(session).link_run(operation_id, run_id)
@@ -1271,63 +750,6 @@ class OperationTelemetrySink(TelemetrySink):
                 status=_stage_status(event),
                 payload=payload,
                 created_at=event.completed_at or event.started_at,
-            )
-
-
-class OperationOutcomeSyncSink(OutcomeSyncProgressSink):
-    def __init__(
-        self,
-        *,
-        session_factory: sessionmaker[Session],
-        operation_id: str,
-    ) -> None:
-        self._session_factory = session_factory
-        self._operation_id = operation_id
-
-    def emit(
-        self,
-        *,
-        stage: str,
-        status: StageStatus,
-        payload: dict[str, JsonValue],
-    ) -> None:
-        with session_scope(self._session_factory) as session:
-            OperationRepository(session).record_stage(
-                self._operation_id,
-                stage_name=stage,
-                status=status,
-                payload=payload,
-            )
-
-
-class OperationReplaySink:
-    def __init__(
-        self,
-        *,
-        session_factory: sessionmaker[Session],
-        operation_id: str,
-    ) -> None:
-        self._session_factory = session_factory
-        self._operation_id = operation_id
-
-    def __call__(self, progress: BacktestProgress) -> None:
-        payload: dict[str, JsonValue] = {
-            "completed_records": progress.completed_records,
-            "total_records": progress.total_records,
-        }
-        if progress.case_id is not None:
-            payload["case_id"] = progress.case_id
-        status = (
-            StageStatus.COMPLETED
-            if progress.completed_records == progress.total_records
-            else StageStatus.RUNNING
-        )
-        with session_scope(self._session_factory) as session:
-            OperationRepository(session).record_stage(
-                self._operation_id,
-                stage_name="replay_cases",
-                status=status,
-                payload=payload,
             )
 
 
@@ -1538,43 +960,7 @@ def _forecast_result(response: ForecastResponse) -> dict[str, JsonValue]:
     }
 
 
-def _outcome_sync_result(summary: OutcomeSyncSummary) -> dict[str, JsonValue]:
-    return {
-        "selected_markets": summary.selected_markets,
-        "local_repairs_selected": summary.local_repairs_selected,
-        "provider_candidates_selected": summary.provider_candidates_selected,
-        "provider_requests": summary.provider_requests,
-        "observations_persisted": summary.observations_persisted,
-        "outcomes_accepted": summary.outcomes_accepted,
-        "evaluated_runs": summary.evaluated_runs,
-        "forecast_evaluations": summary.forecast_evaluations,
-        "policy_evaluations": summary.policy_evaluations,
-        "resolved_markets": list(summary.resolved_markets),
-        "unresolved_markets": list(summary.unresolved_markets),
-        "debt_markets": list(summary.debt_markets),
-        "failure_count": len(summary.failures),
-    }
-
-
-def _replay_result(result: ReplayExecutionResult) -> dict[str, JsonValue]:
-    return {
-        "catalog_id": result.catalog_id,
-        "dataset_id": result.dataset_id,
-        "content_hash": result.content_hash,
-        "mode": result.mode,
-        "total_cases": result.summary.total_cases,
-        "scored_cases": result.summary.scored_cases,
-        "summary_artifact_hash": result.summary_artifact_hash,
-        "summary_artifact_byte_count": result.summary_artifact_byte_count,
-    }
-
-
-def _public_error(
-    exc: Exception,
-    *,
-    repository_root: Path | None = None,
-    workspace_root: Path | None = None,
-) -> tuple[str, str]:
+def _public_error(exc: Exception) -> tuple[str, str]:
     if isinstance(
         exc,
         (
@@ -1587,57 +973,9 @@ def _public_error(
         ),
     ):
         return type(exc).__name__, str(exc)[:1000]
-    if isinstance(exc, OutcomeSyncPartialError):
-        return type(exc).__name__, str(exc)[:1000]
-    if isinstance(exc, ReplayCatalogError):
-        message = str(exc)
-        if repository_root is not None:
-            message = message.replace(str(repository_root), ".")
-        if workspace_root is not None:
-            message = message.replace(str(workspace_root), ".")
-        return type(exc).__name__, message[:1000]
-    if isinstance(exc, ExperimentCatalogError):
-        message = str(exc)
-        if repository_root is not None:
-            message = message.replace(str(repository_root), ".")
-        if workspace_root is not None:
-            message = message.replace(str(workspace_root), ".")
-        return type(exc).__name__, message[:1000]
-    if isinstance(exc, ExperimentProviderContractError):
-        return type(exc).__name__, str(exc)[:1000]
     return (
         type(exc).__name__,
         "Operation execution failed. Inspect the local Oracle process for the failure type.",
-    )
-
-
-def _validated_experiment_incomplete_result(
-    operation: OperationRecord,
-    exc: BaseException,
-) -> dict[str, JsonValue] | None:
-    receipt = experiment_incomplete_usage_receipt(exc)
-    if receipt is None:
-        return None
-    if not _incomplete_receipt_matches_operation(receipt, operation):
-        logger.error(
-            "Discarded an experiment usage receipt that did not match operation %s",
-            operation.operation_id,
-        )
-        return None
-    return cast(dict[str, JsonValue], receipt.model_dump(mode="json"))
-
-
-def _incomplete_receipt_matches_operation(
-    receipt: ExperimentIncompleteUsageReceipt,
-    operation: OperationRecord,
-) -> bool:
-    market_count = operation.request.get("market_count")
-    return (
-        receipt.catalog_id == operation.request.get("catalog_id")
-        and receipt.config_fingerprint == operation.request.get("config_fingerprint")
-        and receipt.authorization_fingerprint == operation.request.get("authorization_fingerprint")
-        and type(market_count) is int
-        and receipt.requested_markets == market_count
     )
 
 

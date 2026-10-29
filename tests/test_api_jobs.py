@@ -59,10 +59,6 @@ from oracle.services.campaign_errors import (
     CampaignMandatePinError,
 )
 from oracle.services.execution import OperationBusyError
-from oracle.services.experiments import (
-    ExperimentIncompleteUsageReceipt,
-    ExperimentObservedUsage,
-)
 from oracle.services.forecasting import (
     ForecastRequest,
     ForecastRequestError,
@@ -74,7 +70,6 @@ from oracle.services.preflight import (
     forecast_question_from_preflight,
 )
 from oracle.services.readiness import ReadinessService
-from oracle.tools.schemas import ToolCostCeilingError
 
 _CSRF_TOKEN = "jobs-test-csrf-token"
 _MARKET = "KXABC-26DEC31-T1"
@@ -563,16 +558,21 @@ async def test_manager_retries_only_after_fresh_envelope_confirmation(
 
 
 @pytest.mark.asyncio
-async def test_replay_dispatch_terminalizes_malformed_persisted_request() -> None:
+@pytest.mark.parametrize(
+    "kind",
+    (OperationKind.OUTCOME_SYNC, OperationKind.REPLAY, OperationKind.EXPERIMENT),
+)
+async def test_retired_research_kinds_fail_closed_without_a_handler(kind: OperationKind) -> None:
+    # A legacy database can still hold queued research work; it must terminalize, not run.
     factory = _sqlite_memory_factory()
     manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
     with session_scope(factory) as session:
         repository = OperationRepository(session)
         repository.submit(
-            operation_id="malformed-replay",
-            kind=OperationKind.REPLAY,
-            idempotency_key="malformed-replay-key",
-            request={"dataset": "fixture"},
+            operation_id=f"retired-{kind.value}",
+            kind=kind,
+            idempotency_key=f"retired-{kind.value}-key",
+            request={"limit": 1},
         )
         operation = repository.claim_next()
 
@@ -580,11 +580,10 @@ async def test_replay_dispatch_terminalizes_malformed_persisted_request() -> Non
     await manager._dispatch_operation(operation)
 
     with session_scope(factory) as session:
-        terminal = OperationRepository(session).get("malformed-replay")
+        terminal = OperationRepository(session).get(f"retired-{kind.value}")
     assert terminal is not None
     assert terminal.status is OperationStatus.FAILED
-    assert terminal.error_type == "ForecastRequestError"
-    assert terminal.error_message == "operation request is missing catalog_id"
+    assert terminal.error_type == "UnsupportedOperationKind"
 
 
 @pytest.mark.asyncio
@@ -610,238 +609,6 @@ async def test_forecast_dispatch_terminalizes_malformed_persisted_request() -> N
     assert terminal.status is OperationStatus.FAILED
     assert terminal.error_type == "ForecastRequestError"
     assert terminal.error_message == "operation request is missing market"
-
-
-@pytest.mark.asyncio
-async def test_outcome_dispatch_terminalizes_malformed_persisted_request() -> None:
-    factory = _sqlite_memory_factory()
-    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
-    with session_scope(factory) as session:
-        repository = OperationRepository(session)
-        repository.submit(
-            operation_id="malformed-outcome-sync",
-            kind=OperationKind.OUTCOME_SYNC,
-            idempotency_key="malformed-outcome-sync-key",
-            request={"limit": True},
-        )
-        operation = repository.claim_next()
-
-    assert operation is not None
-    await manager._dispatch_operation(operation)
-
-    with session_scope(factory) as session:
-        terminal = OperationRepository(session).get("malformed-outcome-sync")
-    assert terminal is not None
-    assert terminal.status is OperationStatus.FAILED
-    assert terminal.error_type == "OperationStateError"
-    assert terminal.error_message == (
-        "operation request limit must be an integer from 1 through 100"
-    )
-
-
-@pytest.mark.asyncio
-async def test_experiment_execution_rechecks_server_readiness_before_providers(
-    monkeypatch: MonkeyPatch,
-) -> None:
-    factory = _sqlite_memory_factory()
-    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
-    coordinator = _UnexpectedExperimentCoordinator()
-    monkeypatch.setattr(manager, "_experiment_operations", coordinator)
-    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _blocked)
-    with session_scope(factory) as session:
-        repository = OperationRepository(session)
-        repository.submit(
-            operation_id="blocked-experiment-execution",
-            kind=OperationKind.EXPERIMENT,
-            idempotency_key="blocked-experiment-key",
-            request={"catalog_id": "experiment-test"},
-        )
-        operation = repository.claim_next()
-    assert operation is not None
-
-    await manager._dispatch_operation(operation)
-
-    assert not coordinator.execute_called
-    with session_scope(factory) as session:
-        terminal = OperationRepository(session).get(operation.operation_id)
-    assert terminal is not None
-    assert terminal.status is OperationStatus.FAILED
-    assert terminal.error_type == "OperationStateError"
-    assert terminal.error_message == "Experiment execution blocked: credentials disappeared"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("receipt_config", ("a" * 64, "c" * 64))
-async def test_fatal_experiment_operation_persists_sanitized_usage_receipt(
-    monkeypatch: MonkeyPatch,
-    receipt_config: str,
-) -> None:
-    factory = _sqlite_memory_factory()
-    receipt = ExperimentIncompleteUsageReceipt(
-        catalog_id="experiment-test",
-        config_fingerprint=receipt_config,
-        authorization_fingerprint="b" * 64,
-        requested_markets=1,
-        observed_usage=ExperimentObservedUsage(
-            complete=False,
-            gemini_calls=1,
-            gemini_provider_requests=1,
-            firecrawl_search_requests=1,
-            firecrawl_scrape_requests=0,
-            firecrawl_reported_or_estimated_credits=99,
-        ),
-    )
-    fatal = ToolCostCeilingError(
-        "Firecrawl search exceeded its authorized credit ceiling: 99 > 2",
-        provider="firecrawl",
-        operation="search",
-        credits_used=99,
-        estimated_credits=2,
-    )
-    fatal.__dict__["oracle_experiment_usage_receipt"] = receipt
-    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
-    monkeypatch.setattr(
-        manager,
-        "_experiment_operations",
-        _IncompleteUsageExperimentCoordinator(fatal),
-    )
-    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
-    with session_scope(factory) as session:
-        repository = OperationRepository(session)
-        repository.submit(
-            operation_id="fatal-experiment",
-            kind=OperationKind.EXPERIMENT,
-            idempotency_key="fatal-experiment-key",
-            request={
-                "catalog_id": "experiment-test",
-                "config_fingerprint": "a" * 64,
-                "authorization_fingerprint": "b" * 64,
-                "market_count": 1,
-            },
-        )
-        operation = repository.claim_next()
-    assert operation is not None
-
-    await manager._dispatch_operation(operation)
-
-    with session_scope(factory) as session:
-        terminal = OperationRepository(session).get(operation.operation_id)
-    assert terminal is not None
-    assert terminal.status is OperationStatus.FAILED
-    assert terminal.error_type == "ToolCostCeilingError"
-    assert terminal.error_message == str(fatal)
-    assert terminal.result == (
-        receipt.model_dump(mode="json") if receipt_config == "a" * 64 else None
-    )
-
-
-@pytest.mark.asyncio
-async def test_cancelled_experiment_operation_persists_sanitized_usage_receipt(
-    monkeypatch: MonkeyPatch,
-) -> None:
-    factory = _sqlite_memory_factory()
-    receipt = ExperimentIncompleteUsageReceipt(
-        catalog_id="experiment-test",
-        config_fingerprint="a" * 64,
-        authorization_fingerprint="b" * 64,
-        requested_markets=2,
-        observed_usage=ExperimentObservedUsage(
-            complete=False,
-            gemini_calls=3,
-            gemini_provider_requests=4,
-            firecrawl_search_requests=1,
-            firecrawl_scrape_requests=2,
-            firecrawl_reported_or_estimated_credits=5,
-        ),
-    )
-    cancelled = asyncio.CancelledError()
-    cancelled.__dict__["oracle_experiment_usage_receipt"] = receipt
-    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
-    monkeypatch.setattr(
-        manager,
-        "_experiment_operations",
-        _IncompleteUsageExperimentCoordinator(cancelled),
-    )
-    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
-    with session_scope(factory) as session:
-        repository = OperationRepository(session)
-        repository.submit(
-            operation_id="cancelled-experiment",
-            kind=OperationKind.EXPERIMENT,
-            idempotency_key="cancelled-experiment-key",
-            request={
-                "catalog_id": "experiment-test",
-                "config_fingerprint": "a" * 64,
-                "authorization_fingerprint": "b" * 64,
-                "market_count": 2,
-            },
-        )
-        operation = repository.claim_next()
-    assert operation is not None
-
-    await manager._dispatch_operation(operation)
-
-    with session_scope(factory) as session:
-        terminal = OperationRepository(session).get(operation.operation_id)
-    assert terminal is not None
-    assert terminal.status is OperationStatus.CANCELLED
-    assert terminal.result == receipt.model_dump(mode="json")
-
-
-@pytest.mark.asyncio
-async def test_manager_shutdown_interrupts_experiment_with_usage_receipt(
-    monkeypatch: MonkeyPatch,
-) -> None:
-    factory = _sqlite_memory_factory()
-    receipt = ExperimentIncompleteUsageReceipt(
-        catalog_id="experiment-stop",
-        config_fingerprint="a" * 64,
-        authorization_fingerprint="b" * 64,
-        requested_markets=2,
-        observed_usage=ExperimentObservedUsage(
-            complete=False,
-            gemini_calls=3,
-            gemini_provider_requests=4,
-            firecrawl_search_requests=1,
-            firecrawl_scrape_requests=2,
-            firecrawl_reported_or_estimated_credits=5,
-        ),
-    )
-    coordinator = _ShutdownExperimentCoordinator(receipt)
-    manager = ForecastOperationManager(settings=_settings(), session_factory=factory)
-    monkeypatch.setattr(manager, "_experiment_operations", coordinator)
-    monkeypatch.setattr(ReadinessService, "paid_forecast_blockers", _no_blockers)
-    await manager.start()
-    try:
-        with session_scope(factory) as session:
-            OperationRepository(session).submit(
-                operation_id="stopped-experiment",
-                kind=OperationKind.EXPERIMENT,
-                idempotency_key="stopped-experiment-key",
-                request={
-                    "catalog_id": receipt.catalog_id,
-                    "config_fingerprint": receipt.config_fingerprint,
-                    "authorization_fingerprint": receipt.authorization_fingerprint,
-                    "market_count": receipt.requested_markets,
-                },
-            )
-        manager._wake.set()
-        await asyncio.wait_for(coordinator.started.wait(), timeout=1.0)
-    finally:
-        await manager.stop()
-
-    with session_scope(factory) as session:
-        repository = OperationRepository(session)
-        terminal = repository.get("stopped-experiment")
-        events = repository.list_events("stopped-experiment", limit=None)
-
-    expected_result = receipt.model_dump(mode="json")
-    assert terminal is not None
-    assert terminal.status is OperationStatus.INTERRUPTED
-    assert terminal.error_type == "ProcessInterrupted"
-    assert terminal.result == expected_result
-    assert events[-1].operation_status is OperationStatus.INTERRUPTED
-    assert events[-1].payload["result_hash"] == sha256_json(expected_result)
 
 
 @pytest.mark.asyncio
@@ -1521,48 +1288,6 @@ class _UnexpectedForecastService:
         del args, kwargs
         self.prepare_called = True
         raise AssertionError("forecast provider preparation must remain unreachable")
-
-
-class _UnexpectedExperimentCoordinator:
-    def __init__(self) -> None:
-        self.execute_called = False
-
-    async def execute(self, *args: object, **kwargs: object) -> None:
-        del args, kwargs
-        self.execute_called = True
-        raise AssertionError("experiment providers must remain unreachable")
-
-
-class _IncompleteUsageExperimentCoordinator:
-    def __init__(self, error: BaseException) -> None:
-        self.error = error
-
-    async def execute(self, *args: object, **kwargs: object) -> None:
-        del args, kwargs
-        raise self.error
-
-    def complete(self, *args: object, **kwargs: object) -> None:
-        del args, kwargs
-        raise AssertionError("incomplete experiment execution must not complete")
-
-
-class _ShutdownExperimentCoordinator:
-    def __init__(self, receipt: ExperimentIncompleteUsageReceipt) -> None:
-        self.receipt = receipt
-        self.started = asyncio.Event()
-
-    async def execute(self, *args: object, **kwargs: object) -> None:
-        del args, kwargs
-        self.started.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError as exc:
-            exc.__dict__["oracle_experiment_usage_receipt"] = self.receipt
-            raise
-
-    def complete(self, *args: object, **kwargs: object) -> None:
-        del args, kwargs
-        raise AssertionError("interrupted experiment execution must not complete")
 
 
 def _forecast_preflight() -> ForecastPreflight:

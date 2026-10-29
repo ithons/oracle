@@ -107,7 +107,6 @@ class _FakeDispatcher:
     factory: sessionmaker[Session]
     errors: dict[str, list[Exception]] = field(default_factory=dict)
     submitted: list[str] = field(default_factory=list)
-    syncs: list[str] = field(default_factory=list)
 
     async def submit_campaign_forecast(
         self,
@@ -131,11 +130,6 @@ class _FakeDispatcher:
             )
         self.submitted.append(market)
         return record
-
-    def submit_outcome_sync(self, *, idempotency_key: str, limit: int = 100) -> object:
-        del limit
-        self.syncs.append(idempotency_key)
-        return idempotency_key
 
 
 @dataclass
@@ -690,21 +684,21 @@ async def test_open_reservations_of_ended_jobs_are_swept_every_tick() -> None:
     assert finalization.consumed.forecast_count == 1
 
 
-async def test_outcome_sync_is_scheduled_once_per_interval() -> None:
+async def test_idle_supervisor_queues_no_operations() -> None:
+    # Outcome sync used to take the single operation slot that campaign forecasts need.
     factory = _factory()
     clock_value = [_NOW]
     supervisor, _universe = _supervisor(factory, clock=lambda: clock_value[0])
     dispatcher = _FakeDispatcher(factory)
     supervisor.set_dispatcher(dispatcher)
 
-    await supervisor.run_once()
-    clock_value[0] = _NOW + timedelta(hours=1)
-    await supervisor.run_once()
+    assert await supervisor.run_once() == 0
     clock_value[0] = _NOW + timedelta(hours=7)
-    await supervisor.run_once()
+    assert await supervisor.run_once() == 0
 
-    assert len(dispatcher.syncs) == 2
-    assert dispatcher.syncs[0] != dispatcher.syncs[1]
+    with factory() as session:
+        assert OperationRepository(session).list_operations() == ()
+    assert dispatcher.submitted == []
 
 
 async def test_a_busy_worker_defers_dispatch_without_counting_an_attempt() -> None:

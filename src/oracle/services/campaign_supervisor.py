@@ -82,8 +82,6 @@ INTERRUPTED_INTENT_AGE = timedelta(minutes=10)
 # A forecast takes minutes; a market this close to closing is no longer worth one.
 MIN_DISPATCH_LEAD = timedelta(hours=1)
 STALE_SCHEDULED_JOB_AGE = timedelta(hours=24)
-OUTCOME_SYNC_INTERVAL = timedelta(hours=6)
-OUTCOME_SYNC_LIMIT = 100
 
 
 class CampaignForecastDispatcher(Protocol):
@@ -95,9 +93,6 @@ class CampaignForecastDispatcher(Protocol):
         expected_config_fingerprint: str,
         idempotency_key: str,
     ) -> object:
-        raise NotImplementedError
-
-    def submit_outcome_sync(self, *, idempotency_key: str, limit: int = 100) -> object:
         raise NotImplementedError
 
 
@@ -192,7 +187,6 @@ class CampaignSupervisor:
         await self._step("authority", lambda: self._load_authority(now, authorized))
         if authorized:
             await self._advance_campaign(authorized[0], now)
-        await self._step("outcome_sync", lambda: self._schedule_outcome_sync(now))
         self._record_tick(now)
         return self._step_failures
 
@@ -706,26 +700,6 @@ class CampaignSupervisor:
     def _operation_active(self) -> bool:
         with self._session_factory() as session:
             return bool(OperationRepository(session).list_active_operations(limit=1))
-
-    async def _schedule_outcome_sync(self, now: datetime) -> None:
-        """Keep outcomes flowing so calibration evidence accumulates unattended."""
-        dispatcher = self._dispatcher
-        if dispatcher is None or self._operation_active():
-            return
-        with self._session_factory() as session:
-            state = session.get(CampaignSupervisorStateRow, 1)
-            last = state.last_outcome_sync_at if state is not None else None
-        if last is not None and now - last < OUTCOME_SYNC_INTERVAL:
-            return
-        bucket = int(now.timestamp() // OUTCOME_SYNC_INTERVAL.total_seconds())
-        try:
-            dispatcher.submit_outcome_sync(
-                idempotency_key=f"campaign-outcome-sync-{bucket}",
-                limit=OUTCOME_SYNC_LIMIT,
-            )
-        except OperationBusyError:
-            return
-        self._update_state(now, last_outcome_sync_at=now)
 
     def _set_job_status(self, job_id: str, status: str, *, expected: str = "running") -> None:
         with self._session_factory.begin() as session:

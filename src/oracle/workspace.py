@@ -31,8 +31,6 @@ class PackagedAssets:
     tool_registry: Path
     agent_roster: Path
     prompts: Path
-    experiments: Path
-    replays: Path
 
     @classmethod
     def discover(cls) -> PackagedAssets:
@@ -43,8 +41,6 @@ class PackagedAssets:
             tool_registry=root / "config/tools.toml",
             agent_roster=root / "config/agents.toml",
             prompts=root / "prompts",
-            experiments=root / "config/experiments",
-            replays=root / "examples/backtests",
         )
 
 
@@ -54,8 +50,6 @@ class WorkspacePaths:
     database: ConfigSource | None
     blob_store: ConfigSource
     tool_cache: ConfigSource
-    experiments: ConfigSource
-    replays: ConfigSource
     execution_lease: ConfigSource | None
 
 
@@ -197,8 +191,6 @@ def workspace_paths(
         database=database,
         blob_store=blob_store,
         tool_cache=tool_cache,
-        experiments=ConfigSource(root / "config/experiments", "workspace"),
-        replays=ConfigSource(root / "data/replays", "workspace"),
         execution_lease=execution_lease,
     )
 

@@ -1,9 +1,0 @@
-experiment_id = "fixture_campaign"
-output_dir = "data/experiments/fixture_campaign"
-min_valid_markets = 1
-
-[[markets]]
-ticker = "KXABC-26DEC31-T1"
-label = "Fixture market"
-domain = "testing"
-series_ticker = "KXABC"
