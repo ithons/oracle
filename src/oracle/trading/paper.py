@@ -66,6 +66,21 @@ class PaperOrderRejectedError(RuntimeError):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class EntryBand:
+    """Inclusive offer-price range, in 1e-4 USD units, a mandate allows a buy to fill at."""
+
+    min_price_units: int
+    max_price_units: int
+
+    def __post_init__(self) -> None:
+        if not 0 < self.min_price_units <= self.max_price_units < 10_000:
+            raise ValueError("entry band must satisfy 0 < min <= max < 1")
+
+    def allows(self, price_units: int) -> bool:
+        return self.min_price_units <= price_units <= self.max_price_units
+
+
 class PaperBroker:
     def __init__(
         self,
@@ -91,6 +106,7 @@ class PaperBroker:
         expected_contract_hash: str,
         fee_multiplier: Decimal = Decimal(1),
         max_cost_microdollars: int | None = None,
+        entry_band: EntryBand | None = None,
     ) -> PaperExecutionResult:
         if intent.broker is not BrokerId.PAPER:
             raise PaperOrderRejectedError("paper broker accepts only paper order intents")
@@ -112,7 +128,7 @@ class PaperBroker:
             raise PaperOrderRejectedError("risk approval changed during dispatch")
         payload = await self._market_client.get_orderbook_payload(intent.ticker, depth=None)
         orderbook_hash = sha256_json(cast(JsonValue, payload))
-        crossed = cross_orderbook(intent, payload)
+        crossed = cross_orderbook(intent, payload, entry_band=entry_band)
         if max_cost_microdollars is not None:
             crossed = fit_order_cost(
                 crossed,
@@ -200,6 +216,8 @@ class PaperBroker:
 def cross_orderbook(
     intent: OrderIntent,
     payload: dict[str, JsonValue],
+    *,
+    entry_band: EntryBand | None = None,
 ) -> tuple[tuple[int, int], ...]:
     yes_bids, no_bids = exact_orderbook(payload)
     opposing = no_bids if intent.side is OutcomeSide.YES else yes_bids
@@ -209,6 +227,9 @@ def cross_orderbook(
     for bid_price_units, available in levels:
         offer_price_units = 10_000 - bid_price_units
         if offer_price_units > intent.limit_price_units:
+            continue
+        # A book that fell after the decision must not fill under the mandate's floor.
+        if entry_band is not None and not entry_band.allows(offer_price_units):
             continue
         quantity = min(remaining, available)
         if quantity <= 0:

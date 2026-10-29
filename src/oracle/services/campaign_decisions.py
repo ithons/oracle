@@ -102,6 +102,8 @@ class CampaignDecision:
     risk: RiskDecision
     intent: OrderIntent | None
     portfolio_id: str
+    # The broker re-applies the band at fill time; the book can move after the decision.
+    rules: StrategyRules | None = None
 
 
 class CampaignDecisionService:
@@ -194,7 +196,7 @@ class CampaignDecisionService:
                     risk=risk,
                     now=self._clock(),
                 )
-        return CampaignDecision(plan, risk, intent, portfolio_id)
+        return CampaignDecision(plan, risk, intent, portfolio_id, mandate.strategy_rules)
 
     async def _taker_fee_multiplier(self, event_ticker: str) -> Decimal | None:
         try:

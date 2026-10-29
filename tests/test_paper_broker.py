@@ -32,6 +32,7 @@ from oracle.trading.accounting import (
 )
 from oracle.trading.fees import accumulate_order_rounding, taker_fee_steps
 from oracle.trading.paper import (
+    EntryBand,
     PaperBroker,
     PaperOrderRejectedError,
     cross_orderbook,
@@ -154,6 +155,24 @@ def test_buy_no_crosses_yes_bids_and_honors_limit_equality() -> None:
         _book(yes=[["0.6100", "0.25"], ["0.6000", "0.50"], ["0.5900", "1.00"]]),
     )
     assert crossed == ((3_900, 25), (4_000, 50))
+
+
+def test_entry_band_skips_offers_outside_the_mandate_band_at_fill_time() -> None:
+    intent = _intent(OutcomeSide.YES, quantity=300, limit=9_950)
+    book = _book(no=[["0.9500", "1.00"], ["0.5000", "1.00"], ["0.0050", "1.00"]])
+
+    unbanded = cross_orderbook(intent, book)
+    banded = cross_orderbook(intent, book, entry_band=EntryBand(1_000, 9_900))
+
+    assert unbanded == ((500, 100), (5_000, 100), (9_950, 100))
+    assert banded == ((5_000, 100),)
+
+
+def test_entry_band_rejects_an_inverted_or_unbounded_range() -> None:
+    with pytest.raises(ValueError, match="entry band"):
+        EntryBand(5_000, 4_000)
+    with pytest.raises(ValueError, match="entry band"):
+        EntryBand(0, 9_900)
 
 
 def test_exact_orderbook_prefers_fixed_point_and_rejects_excess_precision() -> None:

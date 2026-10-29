@@ -17,7 +17,7 @@ from oracle.trading.accounting import (
     release_transaction,
     reservation_transaction,
 )
-from oracle.trading.paper import PaperBroker, PaperExecutionResult, order_event
+from oracle.trading.paper import EntryBand, PaperBroker, PaperExecutionResult, order_event
 from oracle.trading.schemas import LedgerAccount, OrderEventKind, OrderIntent
 
 logger = logging.getLogger(__name__)
@@ -43,6 +43,7 @@ class PaperExecutionService:
         reservation_microdollars: int,
         expected_contract_hash: str,
         fee_multiplier: Decimal = Decimal(1),
+        entry_band: EntryBand | None = None,
     ) -> PaperExecutionResult:
         self._persist_reservation(
             intent,
@@ -58,6 +59,7 @@ class PaperExecutionService:
                 expected_contract_hash=expected_contract_hash,
                 fee_multiplier=fee_multiplier,
                 max_cost_microdollars=reservation_microdollars,
+                entry_band=entry_band,
             )
         # BaseException: a supervisor stop cancels this await, and a cancelled dispatch must
         # not strand its reservation.

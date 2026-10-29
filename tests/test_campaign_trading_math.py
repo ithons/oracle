@@ -52,6 +52,7 @@ from oracle.trading.portfolio import campaign_portfolio_id
 from oracle.trading.schemas import (
     AccountEnvironment,
     AlphaSignal,
+    CampaignMandate,
     ForecastMode,
     LedgerAccount,
     OperatingModes,
@@ -59,6 +60,7 @@ from oracle.trading.schemas import (
     OutcomeSide,
     RiskDisposition,
     StrategyId,
+    StrategyRules,
     TradingMode,
     hash_model,
 )
@@ -159,7 +161,11 @@ class _Harness:
             return str(kind)
 
 
-async def _harness(recorded: RecordedKalshi | None = None) -> _Harness:
+async def _harness(
+    recorded: RecordedKalshi | None = None,
+    *,
+    mandate: CampaignMandate | None = None,
+) -> _Harness:
     recorded = recorded or RecordedKalshi()
     client = KalshiClient(BASE_URL, transport=recorded.transport, retry_delay_seconds=0)
     engine = create_engine("sqlite+pysqlite:///:memory:")
@@ -168,7 +174,7 @@ async def _harness(recorded: RecordedKalshi | None = None) -> _Harness:
     payload = await client.get_market_payload(_TICKER)
     market = parse_kalshi_market(cast(dict[str, Any], payload["market"]))
     contract = build_contract_version(market, observed_at=RECORDED_AT)
-    mandate = _mandate(max_daily_forecasts=1, max_forecasts=1)
+    mandate = mandate or _mandate(max_daily_forecasts=1, max_forecasts=1)
     with factory.begin() as session:
         CampaignMandateRepository(session).save(mandate)
         session.add(MarketRow(ticker=_TICKER, title=contract.title))
@@ -218,9 +224,14 @@ def _fractional_book() -> dict[str, JsonValue]:
     return response
 
 
-async def _decide(harness: _Harness, signal_id: str) -> CampaignDecision:
+async def _decide(
+    harness: _Harness,
+    signal_id: str,
+    *,
+    mandate: CampaignMandate | None = None,
+) -> CampaignDecision:
     decision = await harness.decisions().decide(
-        mandate=_mandate(max_daily_forecasts=1, max_forecasts=1),
+        mandate=mandate or _mandate(max_daily_forecasts=1, max_forecasts=1),
         signal_id=signal_id,
     )
     assert decision is not None
@@ -281,6 +292,41 @@ async def test_multi_level_allocation_is_approved_and_fills_across_levels() -> N
     ]
     spent = sum(fill.principal_microdollars + fill.fee_microdollars for fill in execution.fills)
     assert spent == decision.risk.approved_reservation_microdollars
+
+
+async def test_a_book_that_falls_after_the_decision_never_fills_under_the_entry_floor() -> None:
+    mandate = _banded_mandate()
+    recorded = RecordedKalshi()
+    recorded.orderbook = _fractional_book()
+    harness = await _harness(recorded, mandate=mandate)
+    signal_id = harness.add_signal("signal-floor", limit=8_600, lower=9_300, probability=9_500)
+    decision = await _decide(harness, signal_id, mandate=mandate)
+    assert decision.intent is not None
+    assert decision.intent.quantity_units == 225
+
+    # Between decision and dispatch a seller drops the ask to 5 cents, under the 10-cent floor.
+    recorded.orderbook = cast(
+        dict[str, JsonValue],
+        {
+            "orderbook_fp": {
+                "yes_dollars": [],
+                "no_dollars": [["0.1400", "1.00"], ["0.9500", "5.00"]],
+            }
+        },
+    )
+    execution = await harness.executor().execute(decision)
+
+    assert execution is not None
+    assert [(fill.price_units, fill.quantity_units) for fill in execution.fills] == [(8_600, 100)]
+    assert execution.cancelled_quantity_units == 125
+
+
+def _banded_mandate() -> CampaignMandate:
+    legacy = _mandate(max_daily_forecasts=1, max_forecasts=1)
+    draft = legacy.model_copy(update={"strategy_rules": StrategyRules(), "mandate_hash": "0" * 64})
+    return CampaignMandate.model_validate(
+        {**draft.model_dump(), "mandate_hash": hash_model(draft, "mandate_hash")}
+    )
 
 
 async def test_series_fee_multiplier_prices_allocation_fills_and_marks() -> None:

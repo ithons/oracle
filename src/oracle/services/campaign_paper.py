@@ -17,6 +17,7 @@ from oracle.services.campaign_decisions import (
 )
 from oracle.services.paper_execution import PaperExecutionService
 from oracle.trading.paper import (
+    EntryBand,
     ExchangeStatusClient,
     PaperBroker,
     PaperClock,
@@ -84,6 +85,7 @@ class CampaignPaperExecutor:
             reservation_microdollars=decision.risk.approved_reservation_microdollars,
             expected_contract_hash=expected_contract_hash,
             fee_multiplier=fee_policy.taker_multiplier,
+            entry_band=_entry_band(decision),
         )
 
     def _risk_is_approved(self, decision: CampaignDecision) -> bool:
@@ -99,3 +101,10 @@ class CampaignPaperExecutor:
                 and not runtime.emergency_stopped
                 and runtime.modes.trading_mode is TradingMode.PAPER
             )
+
+
+def _entry_band(decision: CampaignDecision) -> EntryBand | None:
+    rules = decision.rules
+    if rules is None:
+        return None
+    return EntryBand(rules.min_entry_price_units, rules.max_entry_price_units)
