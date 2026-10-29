@@ -1,7 +1,9 @@
 # CLAUDE.md
 
 Oracle forecasts Kalshi markets with six Gemini forecasters that never see the price, then runs
-approved paper campaigns that trade the blind and price-aware aggregates against live order books.
+approved paper campaigns that trade four isolated portfolios from each forecast against live order
+books: the blind aggregate, the price-aware aggregate, a 1/3 blind + 2/3 market log-odds blend, and
+a no-LLM favorite baseline.
 Python 3.12 (uv), SQLite, FastAPI loopback API, React/Vite cockpit in `web/`.
 
 ## Commands
@@ -58,6 +60,10 @@ uv run oracle campaign report-pnl | end
 - A mandate pins a fingerprint of all `src/oracle/**/*.py`, config, prompts and roster. Any code
   edit, reformat or `git pull` during a running campaign blocks all dispatch until the campaign
   is ended and a new one approved. Land changes before `campaign start`.
+- Strategy rules (blend weight, favorite band, entry band) live in `mandate.strategy_rules` and
+  bind the hash and approval token. The favorite baseline claims no edge and passes allocation
+  and risk only through the explicit `rule_based` path; never fake an edge for it. Fields added to
+  a stored hashed model must be listed in `HASH_OMITTED_WHEN_NONE` or legacy rows stop loading.
 - Migrations: append a new numbered `Migration` in `persistence/migrations.py` and never edit an
   applied one. History validation rejects gaps. Migrations run in one explicit transaction.
 - The authorized model is `gemini-3.8-flash`; `gemini-3.6-flash` stays only as historical rows.
