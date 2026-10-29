@@ -10,12 +10,7 @@ from oracle.api.jobs import ForecastOperationManager
 from oracle.api.security import BrowserSecurity
 from oracle.config import DatabaseSettings, StorageSettings, ToolSettings, load_settings
 from oracle.core.hashing import sha256_json
-from oracle.market.schemas import KalshiMarket, PriceSnapshot
-from oracle.orchestration.local import (
-    DeterministicForecastingEngine,
-    DeterministicResearchEngine,
-    StaticMarketClient,
-)
+from oracle.orchestration.local import StaticMarketClient
 from oracle.orchestration.workflow import OracleWorkflow
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.repositories import ForecastRunRepository
@@ -26,6 +21,8 @@ from oracle.persistence.session import (
     session_scope,
 )
 from oracle.research.source_cache import SourceCache
+from oracle.venue.kalshi.schemas import KalshiMarket, PriceSnapshot
+from tests.support.fakes import DeterministicForecastingEngine, DeterministicResearchEngine
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 _TEMPORARY_DIRECTORY = TemporaryDirectory(prefix="oracle-e2e-")

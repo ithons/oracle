@@ -12,8 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import parse_kalshi_market
-from oracle.market.schemas import KalshiMarket, MarketStatus
+from oracle.core.units import PRICE_SCALE, parse_price_units
 from oracle.persistence.models import (
     ContractVersionRow,
     PositionRow,
@@ -31,7 +30,8 @@ from oracle.trading.schemas import (
     SettlementVersion,
     StrategyId,
 )
-from oracle.trading.types import PRICE_SCALE, parse_price_units
+from oracle.venue.kalshi.rest import parse_kalshi_market
+from oracle.venue.kalshi.schemas import KalshiMarket, MarketStatus
 
 logger = logging.getLogger(__name__)
 

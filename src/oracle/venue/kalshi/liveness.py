@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from oracle.core.time import normalize_utc, utc_now
-from oracle.market.schemas import KalshiMarket, MarketStatus
+from oracle.venue.kalshi.schemas import KalshiMarket, MarketStatus
 
 
 class MarketLivenessError(ValueError):

@@ -7,7 +7,7 @@ from typing import Final, Literal, cast, get_args
 from pydantic import Field
 
 from oracle.core.types import JsonValue, NonNegativeFloat, OracleModel, PositiveFloat
-from oracle.recommendation.fees import KalshiMemberType
+from oracle.venue.kalshi.fees import KalshiMemberType
 from oracle.workspace import (
     PackagedAssets,
     RuntimeLayout,

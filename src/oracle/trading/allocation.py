@@ -5,8 +5,8 @@ from datetime import datetime
 from functools import cmp_to_key
 
 from oracle.core.hashing import sha256_json
+from oracle.core.units import PriceUnits
 from oracle.trading.schemas import AllocationLine, AllocationPlan, StrategyId, hash_model
-from oracle.trading.types import PriceUnits
 
 
 @dataclass(frozen=True, slots=True)

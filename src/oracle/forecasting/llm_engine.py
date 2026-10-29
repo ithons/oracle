@@ -22,10 +22,10 @@ from oracle.forecasting.schemas import (
 from oracle.llm.prompts import PromptRegistry, RenderedPrompt
 from oracle.llm.provider import LLMTraceProvider, StructuredLLMClient
 from oracle.market.quarantine import PriceLeakageError, assert_price_blind
-from oracle.market.schemas import ForecastQuestion
 from oracle.observability.provider_receipts import ProviderErrorCode
 from oracle.persistence.provider_receipts import FatalProviderJournalError
 from oracle.recommendation.schemas import MarketReveal
+from oracle.venue.kalshi.schemas import ForecastQuestion
 
 
 class ForecastEvidenceError(ValueError):

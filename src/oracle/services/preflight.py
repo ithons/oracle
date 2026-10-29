@@ -18,10 +18,6 @@ from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue, OracleModel
 from oracle.forecasting.schemas import AgentSpec
 from oracle.market.compiler import MarketCompiler
-from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
-from oracle.market.liveness import MarketLivenessError, require_active_market
-from oracle.market.schemas import ForecastQuestion, SiblingMarket
-from oracle.market.urls import parse_market_identifier
 from oracle.orchestration.workflow import RunExecutionMode
 from oracle.persistence.manifest import build_run_config_snapshot
 from oracle.research.gathering import (
@@ -35,6 +31,10 @@ from oracle.tools.web import (
     FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
     FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
 )
+from oracle.venue.kalshi.liveness import MarketLivenessError, require_active_market
+from oracle.venue.kalshi.rest import KalshiClient, parse_kalshi_market
+from oracle.venue.kalshi.schemas import ForecastQuestion, SiblingMarket
+from oracle.venue.kalshi.urls import parse_market_identifier
 
 FIRECRAWL_CREDIT_CEILING = (
     MAX_SEARCH_REQUESTS_PER_RUN * FIRECRAWL_SEARCH_CREDIT_ESTIMATE

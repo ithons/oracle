@@ -12,14 +12,6 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import (
-    MAX_EVENT_PAGE,
-    KalshiClientError,
-    KalshiPageLimitError,
-    enrich_market_payload,
-    parse_kalshi_market,
-)
-from oracle.market.schemas import KalshiMarket, MarketStatus
 from oracle.persistence.campaign_repositories import (
     CampaignBudgetExceededError,
     CampaignProviderBudgetRepository,
@@ -41,6 +33,14 @@ from oracle.trading.universe import (
     select_diverse_candidates,
     trade_cutoff,
 )
+from oracle.venue.kalshi.rest import (
+    MAX_EVENT_PAGE,
+    KalshiClientError,
+    KalshiPageLimitError,
+    enrich_market_payload,
+    parse_kalshi_market,
+)
+from oracle.venue.kalshi.schemas import KalshiMarket, MarketStatus
 
 T = TypeVar("T")
 BlockingRunner = Callable[[Callable[[], T]], Awaitable[T]]

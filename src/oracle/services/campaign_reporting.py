@@ -8,6 +8,7 @@ from datetime import datetime
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from oracle.core.units import PRICE_SCALE
 from oracle.persistence.models import (
     AllocationPlanRow,
     CampaignMandateEndingRow,
@@ -30,7 +31,6 @@ from oracle.persistence.trading_repositories import (
 from oracle.services.campaign_decisions import MarkSource, latest_equity_mark, position_mark
 from oracle.trading.portfolio import campaign_portfolio_id
 from oracle.trading.schemas import LedgerAccount, StrategyId
-from oracle.trading.types import PRICE_SCALE
 
 UNKNOWN_RESEARCH_QUALITY = "unknown"
 

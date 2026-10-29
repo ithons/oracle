@@ -7,13 +7,13 @@ from datetime import datetime
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
 from oracle.market.compiler import strip_rules_boilerplate
-from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
-from oracle.market.liveness import require_active_market
 from oracle.market.quarantine import assert_price_blind, redact_price_fields
-from oracle.market.urls import parse_market_identifier
 from oracle.research.source_cache import SourceDocument
 from oracle.tools.registry import ToolSpec
 from oracle.tools.schemas import ToolRequest, ToolResultPayload
+from oracle.venue.kalshi.liveness import require_active_market
+from oracle.venue.kalshi.rest import KalshiClient, parse_kalshi_market
+from oracle.venue.kalshi.urls import parse_market_identifier
 
 
 class KalshiMarketMetadataTool:

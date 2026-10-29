@@ -14,7 +14,6 @@ from sqlalchemy.orm import Session, sessionmaker
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import KalshiClientError
 from oracle.persistence.decision_repositories import TradingDecisionRepository
 from oracle.persistence.models import (
     AllocationPlanRow,
@@ -35,12 +34,6 @@ from oracle.persistence.trading_repositories import (
 from oracle.services.paper_execution import reject_interrupted_intent
 from oracle.trading.accounting import opening_balance_transaction
 from oracle.trading.allocation import AllocationCapacity, MarginalBlock, allocate_blocks
-from oracle.trading.fees import (
-    FeePolicy,
-    UnsupportedFeePolicyError,
-    fee_policy_from_metadata,
-    taker_trade_fee_per_unit_microdollars,
-)
 from oracle.trading.paper import exact_orderbook
 from oracle.trading.risk import (
     PortfolioRiskState,
@@ -64,6 +57,13 @@ from oracle.trading.schemas import (
     TradingMode,
     hash_model,
 )
+from oracle.venue.kalshi.fees import (
+    FeePolicy,
+    UnsupportedFeePolicyError,
+    fee_policy_from_metadata,
+    taker_trade_fee_per_unit_microdollars,
+)
+from oracle.venue.kalshi.rest import KalshiClientError
 
 logger = logging.getLogger(__name__)
 

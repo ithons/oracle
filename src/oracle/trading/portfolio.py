@@ -5,9 +5,9 @@ from decimal import Decimal
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
-from oracle.trading.fees import incremental_taker_fees_microdollars
 from oracle.trading.paper import exact_orderbook
 from oracle.trading.schemas import OutcomeSide, Position, Valuation
+from oracle.venue.kalshi.fees import incremental_taker_fees_microdollars
 
 
 def campaign_portfolio_id(mandate_id: str, strategy: str) -> str:

@@ -16,9 +16,6 @@ from oracle.config import Settings
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, StageStatus
-from oracle.market.kalshi_client import KalshiClientError
-from oracle.market.liveness import MarketLivenessError
-from oracle.market.urls import MarketIdentifierError, parse_market_identifier
 from oracle.observability.provider_receipts import build_crash_recovery_receipt
 from oracle.observability.telemetry import StageTelemetryEvent, TelemetrySink
 from oracle.persistence.manifest import current_mandate_fingerprint
@@ -52,6 +49,9 @@ from oracle.services.preflight import (
 )
 from oracle.services.readiness import ForecastModeError, ReadinessService
 from oracle.tools.schemas import ToolCostCeilingError
+from oracle.venue.kalshi.liveness import MarketLivenessError
+from oracle.venue.kalshi.rest import KalshiClientError
+from oracle.venue.kalshi.urls import MarketIdentifierError, parse_market_identifier
 
 logger = logging.getLogger(__name__)
 

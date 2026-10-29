@@ -13,8 +13,8 @@ from oracle.core.types import (
     Probability,
     RecommendationAction,
 )
-from oracle.market.schemas import MarketStatus
-from oracle.recommendation.fees import CURRENT_KALSHI_FEE_SCHEDULE, KalshiMemberType
+from oracle.venue.kalshi.fees import CURRENT_KALSHI_FEE_SCHEDULE, KalshiMemberType
+from oracle.venue.kalshi.schemas import MarketStatus
 
 
 class EdgeAuditRejectionReason(StrEnum):

@@ -22,7 +22,6 @@ from oracle.persistence.models import (
 from oracle.persistence.repositories import ConfigSnapshotRepository, OperationRepository
 from oracle.recommendation.schemas import MarketReveal
 from oracle.research.quality import ResearchQualityStatus
-from oracle.trading.fees import FeeType, taker_trade_fee_microdollars
 from oracle.trading.schemas import AlphaSignal, ResearchQualityFloor, StrategyId, StrategyRules
 from oracle.trading.signals import (
     SignalBelief,
@@ -32,6 +31,7 @@ from oracle.trading.signals import (
     materialize_favorite_signal,
     materialize_signal,
 )
+from oracle.venue.kalshi.fees import FeeType, taker_trade_fee_microdollars
 
 logger = logging.getLogger(__name__)
 

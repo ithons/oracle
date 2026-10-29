@@ -8,13 +8,7 @@ from typing import Protocol, cast
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import KalshiClientError, parse_kalshi_market
-from oracle.market.orderbook import OrderbookDepth, parse_exact_orderbook
-from oracle.market.schemas import KalshiMarket, MarketStatus
-from oracle.trading.fees import (
-    incremental_taker_fees_microdollars,
-    taker_order_cost_microdollars,
-)
+from oracle.core.units import parse_price_units, parse_quantity_units, principal_microdollars
 from oracle.trading.risk import take_ladder
 from oracle.trading.schemas import (
     BrokerId,
@@ -25,8 +19,18 @@ from oracle.trading.schemas import (
     OutcomeSide,
     hash_model,
 )
-from oracle.trading.types import parse_price_units, parse_quantity_units, principal_microdollars
 from oracle.trading.universe import build_contract_version, trade_cutoff
+from oracle.venue.kalshi.fees import (
+    incremental_taker_fees_microdollars,
+    taker_order_cost_microdollars,
+)
+from oracle.venue.kalshi.orderbook import OrderbookDepth, parse_exact_orderbook
+from oracle.venue.kalshi.rest import (
+    KalshiClientError,
+    exchange_trading_active,
+    parse_kalshi_market,
+)
+from oracle.venue.kalshi.schemas import KalshiMarket, MarketStatus
 
 
 class PaperClock(Protocol):
@@ -248,21 +252,6 @@ def market_exchange_index(market: KalshiMarket) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise PaperOrderRejectedError(f"market exchange_index is malformed: {value!r}")
     return value
-
-
-def exchange_trading_active(payload: dict[str, JsonValue], exchange_index: int) -> bool:
-    """Whether Kalshi permits trading on one shard (GET /exchange/status).
-
-    The top-level flags describe shard 0 only; they stand in for other shards only when Kalshi
-    omits the per-index breakdown.
-    """
-    statuses = payload.get("exchange_index_statuses")
-    if isinstance(statuses, list):
-        for entry in statuses:
-            if isinstance(entry, dict) and entry.get("exchange_index") == exchange_index:
-                return entry.get("exchange_active") is True and entry.get("trading_active") is True
-        return False
-    return payload.get("exchange_active") is True and payload.get("trading_active") is True
 
 
 def fit_order_cost(

@@ -7,16 +7,16 @@ from typing import Protocol, cast, runtime_checkable
 
 from oracle.core.types import JsonValue, VisibilityPhase
 from oracle.market.ingestion import MarketIngestionResult, MarketIngestionService, RawKalshiClient
-from oracle.market.kalshi_client import KalshiClientError, parse_kalshi_orderbook
-from oracle.market.schemas import KalshiMarket, OrderbookLevel, PriceSnapshot
 from oracle.persistence.blob_store import BlobStore
 from oracle.recommendation.schemas import MarketReveal
-from oracle.trading.fees import (
+from oracle.venue.kalshi.fees import (
     GENERAL_FEE_POLICY,
     FeePolicy,
     UnsupportedFeePolicyError,
     fee_policy_from_metadata,
 )
+from oracle.venue.kalshi.rest import KalshiClientError, parse_kalshi_orderbook
+from oracle.venue.kalshi.schemas import KalshiMarket, OrderbookLevel, PriceSnapshot
 
 logger = logging.getLogger(__name__)
 

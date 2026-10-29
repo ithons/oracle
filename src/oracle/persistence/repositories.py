@@ -54,7 +54,6 @@ from oracle.evidence.schemas import EvidenceGraph, ResearchCoverage, ResearchTas
 from oracle.forecasting.schemas import Critique, ForecastEstimate, GenerationMode
 from oracle.llm.provider import LLMCallRecord
 from oracle.market.ingestion import MarketIngestionResult
-from oracle.market.schemas import KalshiMarket, PriceSnapshot
 from oracle.observability.telemetry import StageTelemetryEvent
 from oracle.orchestration.workflow import (
     ForecastRunCheckpoint,
@@ -109,6 +108,7 @@ from oracle.recommendation.schemas import (
 from oracle.research.quality import ResearchQualityReport, ResearchQualityStatus
 from oracle.research.schemas import ResearchPlan
 from oracle.tools.schemas import ToolExecutionResult
+from oracle.venue.kalshi.schemas import KalshiMarket, PriceSnapshot
 
 
 @dataclass(frozen=True, slots=True)

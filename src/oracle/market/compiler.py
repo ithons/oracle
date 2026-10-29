@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 from oracle.market.quarantine import assert_price_blind
-from oracle.market.schemas import ForecastQuestion, KalshiMarket
+from oracle.venue.kalshi.schemas import ForecastQuestion, KalshiMarket
 
 
 class MarketCompiler:

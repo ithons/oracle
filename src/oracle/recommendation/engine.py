@@ -8,8 +8,6 @@ from decimal import Decimal
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, RecommendationAction
-from oracle.market.schemas import MarketStatus
-from oracle.recommendation.fees import CURRENT_KALSHI_FEE_SCHEDULE, KalshiMemberType
 from oracle.recommendation.schemas import (
     EdgeAudit,
     EdgeAuditRejectionReason,
@@ -22,6 +20,8 @@ from oracle.recommendation.schemas import (
     SideEdgeAudit,
     TradeCandidate,
 )
+from oracle.venue.kalshi.fees import CURRENT_KALSHI_FEE_SCHEDULE, KalshiMemberType
+from oracle.venue.kalshi.schemas import MarketStatus
 
 
 def recommend(

@@ -6,14 +6,14 @@ from datetime import datetime
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.persistence.order_repositories import OrderRepository
-from oracle.trading.kalshi_demo import (
+from oracle.trading.paper import order_event
+from oracle.trading.schemas import OrderEventKind, OrderIntent
+from oracle.venue.kalshi.trading import (
     DemoSubmission,
     KalshiDemoBroker,
     OrderLookupStatus,
     SubmissionUnknownError,
 )
-from oracle.trading.paper import order_event
-from oracle.trading.schemas import OrderEventKind, OrderIntent
 
 
 class DemoExecutionService:

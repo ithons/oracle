@@ -22,12 +22,7 @@ from oracle.evaluation.outcome_observations import (
     OutcomeFetchStatus,
     OutcomeProvider,
 )
-from oracle.market.schemas import KalshiMarket, PriceSnapshot
-from oracle.orchestration.local import (
-    DeterministicForecastingEngine,
-    DeterministicResearchEngine,
-    StaticMarketClient,
-)
+from oracle.orchestration.local import StaticMarketClient
 from oracle.orchestration.workflow import ForecastRunResult, OracleWorkflow
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.models import (
@@ -49,6 +44,8 @@ from oracle.persistence.repositories import (
     _derive_run_evaluations,
 )
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
+from oracle.venue.kalshi.schemas import KalshiMarket, PriceSnapshot
+from tests.support.fakes import DeterministicForecastingEngine, DeterministicResearchEngine
 
 _TICKER = "KX-EVALUATION-DEBT"
 

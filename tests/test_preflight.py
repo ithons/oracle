@@ -17,7 +17,6 @@ from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
 from oracle.llm.gemini import ADCCredentialBinding
 from oracle.market.ingestion import MarketIngestionService
-from oracle.market.kalshi_client import KalshiClient, KalshiClientError
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.services.preflight import (
@@ -27,6 +26,7 @@ from oracle.services.preflight import (
     forecast_question_from_preflight,
 )
 from oracle.services.readiness import ReadinessCheck, ReadinessReport, ReadinessService
+from oracle.venue.kalshi.rest import KalshiClient, KalshiClientError
 from tests.support.kalshi_fixtures import BASE_URL, RecordedKalshi
 
 _CSRF_TOKEN = "preflight-test-token"

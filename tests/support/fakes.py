@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import gettempdir
+
+from oracle.aggregation.schemas import AggregationResult
+from oracle.core.hashing import sha256_text
+from oracle.core.probability import clamp_probability
+from oracle.core.types import ForecastPhase
+from oracle.evidence.schemas import EvidenceGraph
+from oracle.forecasting.schemas import (
+    DEFAULT_AGENT_ROSTER,
+    AgentRole,
+    AgentSpec,
+    Critique,
+    ForecastEstimate,
+    GenerationMode,
+)
+from oracle.persistence.blob_store import BlobStore
+from oracle.recommendation.schemas import MarketReveal
+from oracle.research.extraction import DeterministicEvidenceExtractor
+from oracle.research.gathering import ResearchDocumentGatherer
+from oracle.research.planner import DeterministicResearchPlanner
+from oracle.research.schemas import ResearchPlan
+from oracle.research.source_cache import SourceCache
+from oracle.tools.executor import ToolExecutor
+from oracle.tools.schemas import ToolExecutionResult
+from oracle.venue.kalshi.schemas import ForecastQuestion
+
+
+class DeterministicResearchEngine:
+    def __init__(
+        self,
+        planner: DeterministicResearchPlanner | None = None,
+        source_cache: SourceCache | None = None,
+        extractor: DeterministicEvidenceExtractor | None = None,
+        tool_executor: ToolExecutor | None = None,
+        allow_bootstrap_fallback: bool = True,
+    ) -> None:
+        self._planner = planner or DeterministicResearchPlanner()
+        self._source_cache = source_cache or SourceCache(
+            BlobStore(Path(gettempdir()) / "oracle-research-cache")
+        )
+        self._extractor = extractor or DeterministicEvidenceExtractor()
+        self._gatherer = ResearchDocumentGatherer(
+            tool_executor,
+            allow_bootstrap_fallback=allow_bootstrap_fallback,
+        )
+
+    @property
+    def tool_results(self) -> tuple[ToolExecutionResult, ...]:
+        return self._gatherer.tool_results
+
+    async def plan(self, question: ForecastQuestion) -> ResearchPlan:
+        return self._planner.plan(question)
+
+    async def gather(self, plan: ResearchPlan) -> EvidenceGraph:
+        documents = await self._gatherer.gather_documents(plan)
+        cached_documents = self._source_cache.put_many(documents)
+        return self._extractor.extract(
+            plan=plan,
+            documents=cached_documents,
+            coverage=self._gatherer.coverage,
+        )
+
+
+@dataclass(frozen=True)
+class DeterministicForecastConfig:
+    base_probability: float = 0.5
+    blind_interval_width: float = 0.18
+    market_weight: float = 0.25
+
+
+class DeterministicForecastingEngine:
+    def __init__(
+        self,
+        *,
+        agents: tuple[AgentSpec, ...] = DEFAULT_AGENT_ROSTER,
+        config: DeterministicForecastConfig | None = None,
+    ) -> None:
+        self._agents = agents
+        self._config = config or DeterministicForecastConfig()
+
+    async def blind_forecasts(
+        self, question: ForecastQuestion, evidence: EvidenceGraph
+    ) -> tuple[ForecastEstimate, ...]:
+        return tuple(
+            self._estimate(
+                question=question,
+                evidence=evidence,
+                agent=agent,
+                phase=ForecastPhase.BLIND,
+                probability=self._blind_probability(agent.role, evidence),
+                summary="Deterministic blind bootstrap forecast pending LLM integration.",
+            )
+            for agent in self._agents
+        )
+
+    async def critiques(
+        self,
+        question: ForecastQuestion,
+        evidence: EvidenceGraph,
+        forecasts: tuple[ForecastEstimate, ...],
+    ) -> tuple[Critique, ...]:
+        del question, evidence
+        return tuple(
+            Critique(
+                critique_id=f"critique:{forecast.forecast_id}",
+                critic_agent_id="deterministic_critic",
+                target_forecast_id=forecast.forecast_id,
+                issues=(
+                    "Forecast uses deterministic bootstrap evidence only.",
+                    "Live research and model reasoning are not integrated yet.",
+                ),
+                overconfidence_risk=0.75,
+                settlement_rule_risk=0.5,
+                recommended_revision="Widen uncertainty and keep probability close to base rate.",
+                generation_mode=GenerationMode.DETERMINISTIC,
+            )
+            for forecast in forecasts
+        )
+
+    async def blind_revisions(
+        self,
+        question: ForecastQuestion,
+        evidence: EvidenceGraph,
+        forecasts: tuple[ForecastEstimate, ...],
+        critiques: tuple[Critique, ...],
+    ) -> tuple[ForecastEstimate, ...]:
+        del critiques
+        return tuple(
+            self._estimate(
+                question=question,
+                evidence=evidence,
+                agent=self._agent_for(forecast.agent_id),
+                phase=ForecastPhase.BLIND_REVISION,
+                probability=(forecast.probability + self._config.base_probability) / 2.0,
+                summary="Deterministic revision widened uncertainty after critique.",
+            )
+            for forecast in forecasts
+        )
+
+    async def market_aware_revisions(
+        self,
+        question: ForecastQuestion,
+        evidence: EvidenceGraph,
+        raw_aggregation: AggregationResult,
+        reveal: MarketReveal,
+    ) -> tuple[ForecastEstimate, ...]:
+        market_probability = _market_probability(reveal)
+        if market_probability is None:
+            blended = raw_aggregation.probability
+        else:
+            blended = (
+                1.0 - self._config.market_weight
+            ) * raw_aggregation.probability + self._config.market_weight * market_probability
+        return tuple(
+            self._estimate(
+                question=question,
+                evidence=evidence,
+                agent=agent,
+                phase=ForecastPhase.MARKET_AWARE,
+                probability=blended,
+                summary=(
+                    "Deterministic market-aware revision blended raw estimate with revealed price."
+                ),
+            )
+            for agent in self._agents
+        )
+
+    def _estimate(
+        self,
+        *,
+        question: ForecastQuestion,
+        evidence: EvidenceGraph,
+        agent: AgentSpec,
+        phase: ForecastPhase,
+        probability: float,
+        summary: str,
+    ) -> ForecastEstimate:
+        probability = clamp_probability(probability, epsilon=0.0)
+        width = self._config.blind_interval_width
+        evidence_ids = tuple(claim.claim_id for claim in evidence.claims[:4])
+        evidence_source_ids = tuple(sorted(evidence.source_overlap(evidence_ids)))
+        forecast_id = sha256_text(f"{question.market_ticker}:{agent.agent_id}:{phase.value}")[:24]
+        return ForecastEstimate(
+            forecast_id=forecast_id,
+            agent_id=agent.agent_id,
+            role=agent.role,
+            agent_name=agent.name,
+            agent_spec_hash=agent.content_hash,
+            phase=phase,
+            probability=probability,
+            interval_lower=max(0.0, probability - width),
+            interval_upper=min(1.0, probability + width),
+            confidence=0.35,
+            effective_sample_size=2.0,
+            agent_weight=agent.weight,
+            major_assumptions=("No live model or external research has been run.",),
+            key_uncertainties=("Live evidence integration is pending.",),
+            strongest_supporting_evidence=evidence_ids[:2],
+            strongest_opposing_evidence=evidence_ids[2:4],
+            failure_modes=("Bootstrap mode is not a real forecast.",),
+            important_unknowns=("Domain-specific base rates and current evidence.",),
+            reasoning_summary=summary,
+            estimated_calibration=0.45,
+            evidence_ids=evidence_ids,
+            evidence_source_ids=evidence_source_ids,
+            generation_mode=GenerationMode.DETERMINISTIC,
+        )
+
+    def _blind_probability(self, role: AgentRole, evidence: EvidenceGraph) -> float:
+        del evidence
+        offsets = {
+            AgentRole.BASE_RATE: -0.03,
+            AgentRole.DOMAIN_MODELER: 0.02,
+            AgentRole.CURRENT_EVENTS: 0.01,
+            AgentRole.RULES_ANALYST: -0.01,
+            AgentRole.SKEPTIC: -0.06,
+            AgentRole.INTEGRATOR: 0.0,
+        }
+        return self._config.base_probability + offsets[role]
+
+    def _agent_for(self, agent_id: str) -> AgentSpec:
+        for agent in self._agents:
+            if agent.agent_id == agent_id:
+                return agent
+        raise KeyError(f"unknown deterministic agent: {agent_id}")
+
+
+def _market_probability(reveal: MarketReveal) -> float | None:
+    if reveal.yes_bid is not None and reveal.yes_ask is not None:
+        return (reveal.yes_bid + reveal.yes_ask) / 2.0
+    if reveal.yes_ask is not None and reveal.no_ask is not None:
+        yes_cost = reveal.yes_ask
+        no_cost = reveal.no_ask
+        total = yes_cost + no_cost
+        if total > 0:
+            return yes_cost / total
+    return None

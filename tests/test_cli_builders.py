@@ -29,12 +29,9 @@ from oracle.core.types import ForecastPhase, JsonValue
 from oracle.evidence.schemas import EvidenceGraph
 from oracle.forecasting.drafts import ForecastDraft
 from oracle.llm.gemini import ADCCredentialBinding
-from oracle.market.kalshi_client import KalshiClient
-from oracle.market.schemas import ForecastQuestion
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.migrations import MIGRATIONS
 from oracle.providers.runtime import ProviderAttemptJournal
-from oracle.recommendation.fees import KalshiMemberType
 from oracle.research.drafts import EvidenceGraphDraft
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 from oracle.runtime_inputs import capture_runtime_inputs
@@ -51,6 +48,9 @@ from oracle.services.runtime import (
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolSpec
 from oracle.tools.web import FirecrawlScrapeTool, FirecrawlSearchTool
+from oracle.venue.kalshi.fees import KalshiMemberType
+from oracle.venue.kalshi.rest import KalshiClient
+from oracle.venue.kalshi.schemas import ForecastQuestion
 from tests.support.kalshi_fixtures import BASE_URL, RECORDED_AT, RecordedKalshi
 from tests.support.research_tool import SyntheticResearchTool
 

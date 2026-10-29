@@ -7,8 +7,8 @@ from typing import cast
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
-from oracle.market.schemas import KalshiMarket, MarketStatus
 from oracle.trading.schemas import ContractVersion, StrategyRules, UniverseRules
+from oracle.venue.kalshi.schemas import KalshiMarket, MarketStatus
 
 
 class UniverseReason(StrEnum):

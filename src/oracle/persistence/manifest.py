@@ -9,13 +9,13 @@ from oracle.config import Settings, build_settings_snapshot
 from oracle.core.hashing import sha256_bytes, sha256_json, sha256_text
 from oracle.core.types import JsonValue
 from oracle.orchestration.workflow import RunExecutionMode
-from oracle.recommendation.fees import CURRENT_KALSHI_FEE_SCHEDULE
 from oracle.runtime_inputs import (
     RuntimeInputs,
     RuntimePromptSource,
     RuntimeSource,
     capture_runtime_inputs,
 )
+from oracle.venue.kalshi.fees import CURRENT_KALSHI_FEE_SCHEDULE
 
 RUN_MANIFEST_VERSION = 2
 _DEFAULT_IMPLEMENTATION_ROOT = Path(__file__).resolve().parents[1]

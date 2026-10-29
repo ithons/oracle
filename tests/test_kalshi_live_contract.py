@@ -8,13 +8,13 @@ from typing import Any, cast
 import pytest
 
 from oracle.core.time import utc_now
-from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
-from oracle.market.orderbook import parse_exact_orderbook
 from oracle.services.campaign_settlement import settlement_terms
 from oracle.services.universe import collect_universe
 from oracle.trading.paper import exact_orderbook
 from oracle.trading.schemas import UniverseRules
 from oracle.trading.universe import build_contract_version
+from oracle.venue.kalshi.orderbook import parse_exact_orderbook
+from oracle.venue.kalshi.rest import KalshiClient, parse_kalshi_market
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("ORACLE_LIVE_KALSHI") != "1",

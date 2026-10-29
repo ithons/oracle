@@ -11,7 +11,6 @@ import pytest
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, VisibilityPhase
 from oracle.evidence.schemas import ResearchCoverage, ResearchTaskCoverage
-from oracle.market.kalshi_client import KalshiClient
 from oracle.market.quarantine import PriceLeakageError, assert_price_blind
 from oracle.observability.provider_receipts import (
     ProviderAttemptIdentity,
@@ -27,7 +26,6 @@ from oracle.observability.provider_receipts import (
     RedactedProviderStartMetadata,
     validate_provider_receipt_for_start,
 )
-from oracle.orchestration.local import DeterministicResearchEngine
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.provider_receipts import (
     FatalProviderJournalError,
@@ -64,6 +62,8 @@ from oracle.tools.schemas import (
     ToolResultPayload,
 )
 from oracle.tools.web import FirecrawlScrapeTool, FirecrawlSearchTool, WebToolError
+from oracle.venue.kalshi.rest import KalshiClient
+from tests.support.fakes import DeterministicResearchEngine
 from tests.support.research_tool import SyntheticResearchTool
 
 

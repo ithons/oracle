@@ -27,13 +27,8 @@ from oracle.evaluation.outcome_observations import (
 )
 from oracle.llm.provider import LLMCallRecord
 from oracle.market.ingestion import MarketIngestionService
-from oracle.market.schemas import KalshiMarket, MarketStatus, PriceSnapshot
 from oracle.observability.telemetry import StageTelemetryEvent
-from oracle.orchestration.local import (
-    DeterministicForecastingEngine,
-    DeterministicResearchEngine,
-    StaticMarketClient,
-)
+from oracle.orchestration.local import StaticMarketClient
 from oracle.orchestration.workflow import (
     ForecastRunCheckpoint,
     OracleWorkflow,
@@ -95,6 +90,8 @@ from oracle.tools.cache import LocalToolCache
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.registry import ToolRegistry, ToolSpec
 from oracle.tools.schemas import ToolExecutionResult, ToolRequest, ToolResultPayload
+from oracle.venue.kalshi.schemas import KalshiMarket, MarketStatus, PriceSnapshot
+from tests.support.fakes import DeterministicForecastingEngine, DeterministicResearchEngine
 from tests.support.research_tool import SyntheticResearchTool
 
 

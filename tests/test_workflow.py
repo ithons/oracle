@@ -5,16 +5,13 @@ import pytest
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, RecommendationAction
 from oracle.evidence.schemas import EvidenceGraph
-from oracle.market.schemas import ForecastQuestion, KalshiMarket, MarketStatus, PriceSnapshot
 from oracle.observability.telemetry import InMemoryTelemetrySink
-from oracle.orchestration.local import (
-    DeterministicForecastingEngine,
-    DeterministicResearchEngine,
-    StaticMarketClient,
-)
+from oracle.orchestration.local import StaticMarketClient
 from oracle.orchestration.workflow import OracleWorkflow
 from oracle.recommendation.schemas import MarketReveal
 from oracle.research.schemas import ResearchPlan
+from oracle.venue.kalshi.schemas import ForecastQuestion, KalshiMarket, MarketStatus, PriceSnapshot
+from tests.support.fakes import DeterministicForecastingEngine, DeterministicResearchEngine
 
 
 @pytest.mark.asyncio

@@ -5,7 +5,6 @@ from fractions import Fraction
 
 import pytest
 
-from oracle.market.kalshi_client import parse_kalshi_market
 from oracle.services.campaign_decisions import _banded_ladder, _blocks, _intent_limit
 from oracle.trading.allocation import AllocationCapacity, MarginalBlock, allocate_blocks
 from oracle.trading.risk import PortfolioRiskState, RiskLineContext, evaluate_risk
@@ -30,6 +29,7 @@ from oracle.trading.signals import (
     materialize_signal,
 )
 from oracle.trading.universe import UniverseReason, assess_market, buyable_sides
+from oracle.venue.kalshi.rest import parse_kalshi_market
 from tests.test_campaign_universe import _NOW, _mandate, _market
 
 _RULES = StrategyRules()

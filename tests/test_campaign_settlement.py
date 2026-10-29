@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import KalshiClientError, parse_kalshi_market
 from oracle.persistence.models import (
     CampaignMandateRow,
     ContractVersionRow,
@@ -24,6 +23,7 @@ from oracle.services.campaign_settlement import (
     settlement_terms,
 )
 from oracle.trading.schemas import SettlementResult
+from oracle.venue.kalshi.rest import KalshiClientError, parse_kalshi_market
 from tests.support.kalshi_fixtures import recorded_market
 
 _OBSERVED = datetime(2026, 10, 22, 12, 0, tzinfo=UTC)

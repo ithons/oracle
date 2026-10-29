@@ -10,12 +10,6 @@ from sqlalchemy.exc import DatabaseError
 
 from oracle.core.types import ForecastPhase, JsonValue
 from oracle.market.compiler import MarketCompiler, strip_rules_boilerplate
-from oracle.market.kalshi_client import (
-    KalshiClient,
-    enrich_market_payload,
-    parse_kalshi_market,
-)
-from oracle.market.orderbook import OrderbookFormatError, parse_exact_orderbook
 from oracle.market.quarantine import (
     PriceLeakageError,
     assert_price_blind,
@@ -26,6 +20,12 @@ from oracle.persistence.session import create_schema
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolSpec
 from oracle.tools.schemas import ToolRequest
+from oracle.venue.kalshi.orderbook import OrderbookFormatError, parse_exact_orderbook
+from oracle.venue.kalshi.rest import (
+    KalshiClient,
+    enrich_market_payload,
+    parse_kalshi_market,
+)
 from tests.support.kalshi_fixtures import (
     BASE_URL,
     RecordedKalshi,

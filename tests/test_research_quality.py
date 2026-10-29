@@ -22,11 +22,7 @@ from oracle.evidence.schemas import (
 )
 from oracle.forecasting.schemas import ForecastEstimate
 from oracle.llm.prompts import PromptRegistry
-from oracle.market.schemas import ForecastQuestion, KalshiMarket, MarketStatus
-from oracle.orchestration.local import (
-    DeterministicForecastingEngine,
-    StaticMarketClient,
-)
+from oracle.orchestration.local import StaticMarketClient
 from oracle.orchestration.workflow import (
     OracleWorkflow,
     ResearchQualityGateError,
@@ -46,6 +42,8 @@ from oracle.research.quality import (
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
 from oracle.research.source_cache import SourceCache, SourceDocument
 from oracle.research.verification import excerpt_appears_in, verify_supporting_excerpt
+from oracle.venue.kalshi.schemas import ForecastQuestion, KalshiMarket, MarketStatus
+from tests.support.fakes import DeterministicForecastingEngine
 
 T = TypeVar("T", bound=BaseModel)
 

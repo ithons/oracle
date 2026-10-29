@@ -24,7 +24,6 @@ from oracle.services.campaign_decisions import (
     latest_equity_mark,
     resolve_fee_policy,
 )
-from oracle.trading.fees import UnsupportedFeePolicyError
 from oracle.trading.portfolio import executable_exit_valuation
 from oracle.trading.schemas import (
     AlertSeverity,
@@ -34,6 +33,7 @@ from oracle.trading.schemas import (
     StrategyId,
     Valuation,
 )
+from oracle.venue.kalshi.fees import UnsupportedFeePolicyError
 
 logger = logging.getLogger(__name__)
 

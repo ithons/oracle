@@ -12,7 +12,6 @@ from sqlalchemy.orm import Session
 
 from oracle.api.trading_routes import universe_payload
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import KalshiClient, KalshiPageLimitError, parse_kalshi_market
 from oracle.persistence.campaign_repositories import (
     CampaignBudgetExceededError,
     CampaignMandateRepository,
@@ -59,6 +58,7 @@ from oracle.trading.universe import (
     trade_cutoff,
     trading_window_closed,
 )
+from oracle.venue.kalshi.rest import KalshiClient, KalshiPageLimitError, parse_kalshi_market
 from tests.support.kalshi_fixtures import (
     BASE_URL,
     RECORDED_AT,

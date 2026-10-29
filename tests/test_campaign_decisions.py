@@ -6,7 +6,6 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import parse_kalshi_market
 from oracle.persistence.campaign_repositories import CampaignMandateRepository
 from oracle.persistence.decision_repositories import TradingDecisionRepository
 from oracle.persistence.models import (
@@ -42,6 +41,7 @@ from oracle.trading.schemas import (
     hash_model,
 )
 from oracle.trading.universe import build_contract_version
+from oracle.venue.kalshi.rest import parse_kalshi_market
 from tests.support.kalshi_fixtures import load_fixture
 from tests.test_campaign_universe import _NOW, _mandate, _market
 

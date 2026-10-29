@@ -12,8 +12,8 @@ import httpx
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
-from oracle.market.orderbook import OrderbookFormatError, parse_exact_orderbook
-from oracle.market.schemas import (
+from oracle.venue.kalshi.orderbook import OrderbookFormatError, parse_exact_orderbook
+from oracle.venue.kalshi.schemas import (
     KalshiMarket,
     MarketStatus,
     OrderbookLevel,
@@ -552,6 +552,21 @@ def parse_kalshi_orderbook(payload: dict[str, Any]) -> OrderbookSnapshot:
             for level in exact.no_bids
         ),
     )
+
+
+def exchange_trading_active(payload: dict[str, JsonValue], exchange_index: int) -> bool:
+    """Whether Kalshi permits trading on one shard (GET /exchange/status).
+
+    The top-level flags describe shard 0 only; they stand in for other shards only when Kalshi
+    omits the per-index breakdown.
+    """
+    statuses = payload.get("exchange_index_statuses")
+    if isinstance(statuses, list):
+        for entry in statuses:
+            if isinstance(entry, dict) and entry.get("exchange_index") == exchange_index:
+                return entry.get("exchange_active") is True and entry.get("trading_active") is True
+        return False
+    return payload.get("exchange_active") is True and payload.get("trading_active") is True
 
 
 def _price_snapshot(payload: dict[str, Any]) -> PriceSnapshot:

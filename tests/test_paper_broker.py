@@ -9,8 +9,6 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import parse_kalshi_orderbook
-from oracle.market.schemas import KalshiMarket, MarketStatus
 from oracle.persistence.models import (
     AllocationPlanRow,
     CampaignMandateRow,
@@ -30,7 +28,6 @@ from oracle.trading.accounting import (
     reservation_transaction,
     settlement_transaction,
 )
-from oracle.trading.fees import accumulate_order_rounding, taker_fee_steps
 from oracle.trading.paper import (
     EntryBand,
     PaperBroker,
@@ -52,6 +49,9 @@ from oracle.trading.schemas import (
     hash_model,
 )
 from oracle.trading.universe import build_contract_version
+from oracle.venue.kalshi.fees import accumulate_order_rounding, taker_fee_steps
+from oracle.venue.kalshi.rest import parse_kalshi_orderbook
+from oracle.venue.kalshi.schemas import KalshiMarket, MarketStatus
 from tests.support.kalshi_fixtures import load_fixture
 
 _NOW = datetime(2026, 7, 31, 12, 0, tzinfo=UTC)

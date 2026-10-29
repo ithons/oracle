@@ -10,7 +10,6 @@ from pydantic import BaseModel
 from oracle.core.types import JsonValue
 from oracle.evidence.schemas import EvidenceStance
 from oracle.llm.prompts import PromptRegistry
-from oracle.market.schemas import ForecastQuestion
 from oracle.persistence.blob_store import BlobStore
 from oracle.research.drafts import (
     EvidenceClaimDraft,
@@ -24,6 +23,7 @@ from oracle.research.source_cache import SourceCache
 from oracle.tools.cache import LocalToolCache
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.registry import ToolRegistry, ToolSpec
+from oracle.venue.kalshi.schemas import ForecastQuestion
 from tests.support.research_tool import SyntheticResearchTool
 
 T = TypeVar("T", bound=BaseModel)

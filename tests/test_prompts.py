@@ -23,9 +23,9 @@ from oracle.forecasting.schemas import AgentRole, AgentSpec, GenerationMode
 from oracle.llm.gemini import GeminiClientError
 from oracle.llm.prompts import PromptRegistry, PromptRenderError
 from oracle.market.quarantine import PriceLeakageError
-from oracle.market.schemas import ForecastQuestion
 from oracle.observability.provider_receipts import ProviderErrorCode
 from oracle.recommendation.schemas import MarketReveal
+from oracle.venue.kalshi.schemas import ForecastQuestion
 
 T = TypeVar("T", bound=BaseModel)
 

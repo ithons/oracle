@@ -15,7 +15,6 @@ from oracle.config import Settings
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.forecasting.roster import parse_agent_roster
-from oracle.market.kalshi_client import KalshiClient
 from oracle.persistence.campaign_repositories import (
     CampaignMandateRepository,
     CampaignProviderBudgetRepository,
@@ -68,6 +67,7 @@ from oracle.trading.schemas import (
     TradingMode,
 )
 from oracle.trading.universe import trading_window_closed
+from oracle.venue.kalshi.rest import KalshiClient
 
 logger = logging.getLogger(__name__)
 

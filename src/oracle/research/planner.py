@@ -3,8 +3,8 @@ from __future__ import annotations
 import re
 
 from oracle.core.hashing import sha256_text
-from oracle.market.schemas import ForecastQuestion
 from oracle.research.schemas import ResearchPlan, ResearchTask, SourcePriority
+from oracle.venue.kalshi.schemas import ForecastQuestion
 
 BASE_TOOL_DOMAINS = ("web",)
 

@@ -21,22 +21,22 @@ from oracle.persistence.models import (
 )
 from oracle.persistence.session import create_schema, create_session_factory
 from oracle.trading.demo_execution import DemoExecutionService
-from oracle.trading.kalshi_auth import (
-    KalshiCredentialError,
-    KalshiCredentials,
-    demo_credentials_from_settings,
-)
-from oracle.trading.kalshi_demo import (
-    KalshiDemoBroker,
-    OrderLookupStatus,
-    SubmissionUnknownError,
-)
 from oracle.trading.schemas import (
     BrokerId,
     OrderIntent,
     OutcomeSide,
     StrategyId,
     hash_model,
+)
+from oracle.venue.kalshi.auth import (
+    KalshiCredentialError,
+    KalshiCredentials,
+    demo_credentials_from_settings,
+)
+from oracle.venue.kalshi.trading import (
+    KalshiDemoBroker,
+    OrderLookupStatus,
+    SubmissionUnknownError,
 )
 
 _NOW = datetime(2026, 7, 31, 12, tzinfo=UTC)

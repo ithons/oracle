@@ -36,12 +36,7 @@ from oracle.forecasting.schemas import (
 from oracle.llm.gemini import ADCCredentialBinding
 from oracle.llm.prompts import PromptRegistry
 from oracle.llm.provider import LLMCallRecord
-from oracle.market.schemas import ForecastQuestion, KalshiMarket, PriceSnapshot
-from oracle.orchestration.local import (
-    DeterministicForecastingEngine,
-    DeterministicResearchEngine,
-    StaticMarketClient,
-)
+from oracle.orchestration.local import StaticMarketClient
 from oracle.orchestration.workflow import OracleWorkflow, RunExecutionMode
 from oracle.persistence.manifest import (
     build_run_config_snapshot,
@@ -61,6 +56,8 @@ from oracle.persistence.models import (
 from oracle.persistence.repositories import ForecastRunRepository, build_config_hash
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
 from oracle.runtime_inputs import capture_runtime_inputs
+from oracle.venue.kalshi.schemas import ForecastQuestion, KalshiMarket, PriceSnapshot
+from tests.support.fakes import DeterministicForecastingEngine, DeterministicResearchEngine
 
 T = TypeVar("T", bound=BaseModel)
 

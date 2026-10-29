@@ -28,7 +28,6 @@ from oracle.config import (
 )
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue, StageStatus
-from oracle.market.kalshi_client import KalshiClientError
 from oracle.observability.provider_receipts import (
     ProviderAttemptIdentity,
     ProviderAttemptReceipt,
@@ -70,6 +69,7 @@ from oracle.services.preflight import (
     forecast_question_from_preflight,
 )
 from oracle.services.readiness import ReadinessService
+from oracle.venue.kalshi.rest import KalshiClientError
 
 _CSRF_TOKEN = "jobs-test-csrf-token"
 _MARKET = "KXABC-26DEC31-T1"

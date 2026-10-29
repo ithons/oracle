@@ -15,9 +15,6 @@ from oracle.forecasting.schemas import Critique, ForecastEstimate
 from oracle.llm.provider import LLMCallRecord, LLMTraceProvider
 from oracle.market.compiler import MarketCompiler
 from oracle.market.live_client import RecommendationMarketRefresher
-from oracle.market.liveness import require_active_market
-from oracle.market.schemas import ForecastQuestion, KalshiMarket
-from oracle.market.urls import parse_market_identifier
 from oracle.observability.telemetry import StageTelemetryEvent, TelemetrySink
 from oracle.recommendation.engine import recommend
 from oracle.recommendation.schemas import MarketReveal, Recommendation, RecommendationConfig
@@ -29,6 +26,9 @@ from oracle.research.quality import (
 )
 from oracle.research.schemas import ResearchPlan
 from oracle.tools.schemas import ToolExecutionResult
+from oracle.venue.kalshi.liveness import require_active_market
+from oracle.venue.kalshi.schemas import ForecastQuestion, KalshiMarket
+from oracle.venue.kalshi.urls import parse_market_identifier
 
 T = TypeVar("T")
 

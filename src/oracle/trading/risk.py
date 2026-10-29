@@ -6,7 +6,6 @@ from datetime import datetime
 from decimal import Decimal
 
 from oracle.core.hashing import sha256_json
-from oracle.trading.fees import taker_order_cost_microdollars
 from oracle.trading.schemas import (
     AllocationLine,
     AllocationPlan,
@@ -16,6 +15,7 @@ from oracle.trading.schemas import (
     RiskViolation,
     hash_model,
 )
+from oracle.venue.kalshi.fees import taker_order_cost_microdollars
 
 
 @dataclass(frozen=True, slots=True)

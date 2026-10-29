@@ -9,7 +9,7 @@ from pydantic import Field, model_validator
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue, OracleModel
-from oracle.trading.types import (
+from oracle.core.units import (
     Microdollars,
     NonNegativeMicrodollars,
     NonNegativeQuantityUnits,

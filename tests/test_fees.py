@@ -6,14 +6,12 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from oracle.recommendation.fees import (
+from oracle.venue.kalshi.fees import (
     CURRENT_KALSHI_FEE_SCHEDULE,
-    FeeRole,
-    KalshiMemberType,
-)
-from oracle.trading.fees import (
     GENERAL_FEE_POLICY,
+    FeeRole,
     FeeType,
+    KalshiMemberType,
     UnsupportedFeePolicyError,
     accumulate_order_rounding,
     fee_policy_from_metadata,

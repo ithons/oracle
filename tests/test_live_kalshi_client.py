@@ -8,10 +8,10 @@ import httpx
 import pytest
 
 from oracle.core.types import VisibilityPhase
-from oracle.market.kalshi_client import KalshiClient, KalshiClientError
 from oracle.market.live_client import LiveKalshiMarketClient, RecommendationMarketRefresher
 from oracle.persistence.blob_store import BlobStore
 from oracle.services.campaign_decisions import resolve_fee_policy
+from oracle.venue.kalshi.rest import KalshiClient, KalshiClientError
 from tests.support.kalshi_fixtures import BASE_URL, RecordedKalshi
 
 

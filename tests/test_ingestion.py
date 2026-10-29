@@ -4,17 +4,17 @@ import pytest
 from sqlalchemy import create_engine, select
 
 from oracle.market.ingestion import MarketIngestionService
-from oracle.market.kalshi_client import (
-    KalshiClientError,
-    parse_kalshi_market,
-    parse_kalshi_orderbook,
-)
 from oracle.market.quarantine import assert_price_blind
-from oracle.market.schemas import MarketStatus
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.models import ArtifactRow, MarketSnapshotRow
 from oracle.persistence.repositories import MarketSnapshotRepository
 from oracle.persistence.session import create_schema, create_session_factory, session_scope
+from oracle.venue.kalshi.rest import (
+    KalshiClientError,
+    parse_kalshi_market,
+    parse_kalshi_orderbook,
+)
+from oracle.venue.kalshi.schemas import MarketStatus
 
 
 def test_parse_docs_style_price_fields() -> None:

@@ -4,8 +4,8 @@ import pytest
 
 from oracle.market.compiler import MarketCompiler
 from oracle.market.quarantine import PriceLeakageError, assert_price_blind, redact_price_fields
-from oracle.market.schemas import KalshiMarket, PriceSnapshot
-from oracle.market.urls import MarketIdentifierError, parse_market_identifier
+from oracle.venue.kalshi.schemas import KalshiMarket, PriceSnapshot
+from oracle.venue.kalshi.urls import MarketIdentifierError, parse_market_identifier
 
 
 def test_parse_ticker() -> None:

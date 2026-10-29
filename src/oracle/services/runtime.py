@@ -7,7 +7,6 @@ from oracle.core.types import ForecastPhase
 from oracle.forecasting.llm_engine import StructuredLLMForecastingEngine
 from oracle.llm.gemini import GCloudADCAccessTokenProvider, VertexGeminiStructuredClient
 from oracle.llm.provider import LLMTraceProvider, StructuredLLMClient
-from oracle.market.kalshi_client import KalshiClient
 from oracle.persistence.blob_store import BlobStore
 from oracle.providers.runtime import ProviderAttemptJournal
 from oracle.recommendation.schemas import RecommendationConfig
@@ -19,6 +18,7 @@ from oracle.tools.executor import ResearchTool, ToolExecutor
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolSpec
 from oracle.tools.web import FirecrawlScrapeTool, FirecrawlSearchTool
+from oracle.venue.kalshi.rest import KalshiClient
 
 
 class RuntimeConfigurationError(ValueError):

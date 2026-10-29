@@ -3,13 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from oracle.core.types import ForecastPhase
-from oracle.market.schemas import ForecastQuestion
 from oracle.research.planner import (
     DeterministicResearchPlanner,
     contextualized_research_question,
     expand_tool_domains_for_text,
 )
 from oracle.tools.registry import ToolRegistry
+from oracle.venue.kalshi.schemas import ForecastQuestion
 
 
 def test_deterministic_research_planner_includes_question_domain_tags() -> None:

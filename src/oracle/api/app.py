@@ -44,8 +44,6 @@ from oracle.config import Settings, load_settings
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import KalshiClientError
-from oracle.market.urls import MarketIdentifierError
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.models import OperationKind, OperationStatus
 from oracle.persistence.repositories import (
@@ -62,6 +60,8 @@ from oracle.services.preflight import (
     ForecastPreflightService,
 )
 from oracle.services.readiness import ReadinessCheck, ReadinessService
+from oracle.venue.kalshi.rest import KalshiClientError
+from oracle.venue.kalshi.urls import MarketIdentifierError
 from oracle.workspace import ConfigSource, RuntimeLayout
 
 

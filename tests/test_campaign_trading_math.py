@@ -13,7 +13,6 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.api.trading_routes import portfolio_payload
 from oracle.core.types import JsonValue
-from oracle.market.kalshi_client import KalshiClient, parse_kalshi_market
 from oracle.persistence.campaign_repositories import CampaignMandateRepository
 from oracle.persistence.decision_repositories import TradingDecisionRepository
 from oracle.persistence.migrations import _localize_legacy_drawdown_halts
@@ -46,7 +45,6 @@ from oracle.services.campaign_supervisor import CampaignSupervisor
 from oracle.services.campaign_valuation import CampaignValuationService
 from oracle.services.paper_execution import PaperExecutionService
 from oracle.services.universe import UniverseEngine
-from oracle.trading.fees import incremental_taker_fees_microdollars
 from oracle.trading.paper import PaperBroker, PaperClock, PaperOrderRejectedError
 from oracle.trading.portfolio import campaign_portfolio_id
 from oracle.trading.schemas import (
@@ -65,6 +63,8 @@ from oracle.trading.schemas import (
     hash_model,
 )
 from oracle.trading.universe import build_contract_version
+from oracle.venue.kalshi.fees import incremental_taker_fees_microdollars
+from oracle.venue.kalshi.rest import KalshiClient, parse_kalshi_market
 from tests.support.kalshi_fixtures import BASE_URL, RECORDED_AT, RecordedKalshi, load_fixture
 from tests.test_campaign_universe import _mandate
 

@@ -7,6 +7,7 @@ from fractions import Fraction
 from typing import Protocol
 
 from oracle.core.hashing import sha256_json
+from oracle.core.units import PriceUnits
 from oracle.trading.schemas import (
     AlphaSignal,
     OutcomeSide,
@@ -15,7 +16,6 @@ from oracle.trading.schemas import (
     StrategyRules,
     hash_model,
 )
-from oracle.trading.types import PriceUnits
 
 MICRODOLLARS_PER_CONTRACT_BPS = 100
 _BPS_PER_PROBABILITY = 10_000

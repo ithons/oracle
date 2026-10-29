@@ -16,12 +16,7 @@ from oracle.evidence.schemas import (
     SourceFetch,
 )
 from oracle.market.quarantine import PriceLeakageError
-from oracle.market.schemas import ForecastQuestion, KalshiMarket, PriceSnapshot
-from oracle.orchestration.local import (
-    DeterministicForecastingEngine,
-    DeterministicResearchEngine,
-    StaticMarketClient,
-)
+from oracle.orchestration.local import StaticMarketClient
 from oracle.orchestration.workflow import OracleWorkflow
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.models import ArtifactRow, SourceFetchRow
@@ -30,6 +25,8 @@ from oracle.persistence.session import create_schema, create_session_factory, se
 from oracle.research.extraction import DeterministicEvidenceExtractor
 from oracle.research.planner import DeterministicResearchPlanner
 from oracle.research.source_cache import SourceCache, SourceDocument, normalize_source_uri
+from oracle.venue.kalshi.schemas import ForecastQuestion, KalshiMarket, PriceSnapshot
+from tests.support.fakes import DeterministicForecastingEngine, DeterministicResearchEngine
 
 
 def test_normalize_source_uri_sorts_query_and_strips_fragment() -> None:

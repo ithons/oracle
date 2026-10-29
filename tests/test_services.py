@@ -24,15 +24,8 @@ from oracle.config import (
 )
 from oracle.core.types import ForecastPhase, JsonValue, VisibilityPhase
 from oracle.llm.provider import LLMCallRecord
-from oracle.market.kalshi_client import parse_kalshi_market
-from oracle.market.liveness import MarketLivenessError
-from oracle.market.schemas import ForecastQuestion, KalshiMarket, MarketStatus
 from oracle.observability.telemetry import InMemoryTelemetrySink, StageTelemetryEvent
-from oracle.orchestration.local import (
-    DeterministicForecastingEngine,
-    DeterministicResearchEngine,
-    StaticMarketClient,
-)
+from oracle.orchestration.local import StaticMarketClient
 from oracle.orchestration.workflow import (
     ForecastRunCheckpoint,
     ForecastRunResult,
@@ -70,6 +63,10 @@ from oracle.services.readiness import (
     application_default_credentials_path,
 )
 from oracle.tools.schemas import ToolExecutionResult, ToolRequest, ToolResultPayload
+from oracle.venue.kalshi.liveness import MarketLivenessError
+from oracle.venue.kalshi.rest import parse_kalshi_market
+from oracle.venue.kalshi.schemas import ForecastQuestion, KalshiMarket, MarketStatus
+from tests.support.fakes import DeterministicForecastingEngine, DeterministicResearchEngine
 
 
 @pytest.mark.parametrize(

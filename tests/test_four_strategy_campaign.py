@@ -12,7 +12,6 @@ from sqlalchemy.orm import Session, sessionmaker
 from oracle.aggregation.schemas import AggregationResult
 from oracle.cli.main import render_pnl_report
 from oracle.core.types import ForecastPhase
-from oracle.market.kalshi_client import KalshiClient
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.campaign_repositories import CampaignMandateRepository
 from oracle.persistence.custody import audit_store, provider_journal_integrity_adapter
@@ -51,6 +50,7 @@ from oracle.trading.schemas import (
     StrategyRules,
     hash_model,
 )
+from oracle.venue.kalshi.rest import KalshiClient
 from tests.support.kalshi_fixtures import BASE_URL, RECORDED_AT, RecordedKalshi, recorded_market
 from tests.test_campaign_supervisor import (
     _ENVELOPE,

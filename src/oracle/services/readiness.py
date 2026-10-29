@@ -24,7 +24,7 @@ from oracle.persistence.session import create_db_engine
 from oracle.runtime_assets import resolve_runtime_path
 from oracle.services.runtime import build_research_tools
 from oracle.tools.registry import ToolRegistry
-from oracle.trading.kalshi_auth import KalshiCredentialError, demo_credentials_from_settings
+from oracle.venue.kalshi.auth import KalshiCredentialError, demo_credentials_from_settings
 
 ReadinessStatus = Literal["ok", "warn", "fail"]
 

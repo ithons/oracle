@@ -17,7 +17,7 @@ from sqlalchemy.engine import make_url
 
 from oracle.config import Settings, load_runtime_layout
 from oracle.core.time import utc_now
-from oracle.market.kalshi_client import KalshiClient, KalshiClientError
+from oracle.core.units import microdollars_to_decimal_string, parse_price_units
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.session import (
     create_db_engine,
@@ -53,7 +53,7 @@ from oracle.trading.schemas import (
     StrategyRules,
     UniverseRules,
 )
-from oracle.trading.types import microdollars_to_decimal_string, parse_price_units
+from oracle.venue.kalshi.rest import KalshiClient, KalshiClientError
 from oracle.workspace import RuntimeLayout
 
 app = typer.Typer(no_args_is_help=True)

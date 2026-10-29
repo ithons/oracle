@@ -7,8 +7,10 @@ the blind aggregate is locked.
 
 ## System Shape
 
-- `market` parses identifiers, fetches exact Kalshi records, compiles price-blind questions, and
-  enforces quarantine.
+- `venue/kalshi` is the Kalshi boundary: the public REST client and its parsers, market schemas,
+  exact orderbook and URL parsing, liveness and exchange-status checks, fee policy and rounding,
+  request signing, and the signed demo trading client (not used by paper campaigns).
+- `market` compiles price-blind questions, enforces quarantine, and builds the live market reveal.
 - `research` plans evidence needs, gathers Firecrawl documents, verifies excerpts, and records
   source coverage and quality. Firecrawl is the only external research provider; Kalshi supplies
   exact market metadata through the market boundary.
@@ -26,8 +28,8 @@ the blind aggregate is locked.
 - `api` exposes a loopback-only trading, inspection, and custody surface with Host, origin, CSRF,
   and content-security enforcement.
 - `trading` holds the exact paper-trading primitives: contract versions, universe eligibility,
-  Kalshi fee policy and rounding, ladder allocation, risk limits, the paper broker, double-entry
-  accounting, valuation, and the Kalshi demo broker (not used by paper campaigns).
+  ladder allocation, risk limits, the paper broker, double-entry accounting, and valuation. Integer
+  money, price and quantity units live in `core/units`.
 - `services/campaign_*` run approved mandates: the supervisor scans, dispatches budgeted forecast
   jobs, materializes signals, decides, fills on paper, values, settles, finalizes provider usage,
   and reports PnL.

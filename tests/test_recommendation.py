@@ -8,7 +8,6 @@ import pytest
 from oracle.aggregation.schemas import AggregationResult
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, RecommendationAction
-from oracle.market.schemas import MarketStatus
 from oracle.recommendation.engine import recommend
 from oracle.recommendation.schemas import (
     EdgeAuditRejectionReason,
@@ -17,6 +16,7 @@ from oracle.recommendation.schemas import (
     RecommendationConfig,
     ShadowPolicyId,
 )
+from oracle.venue.kalshi.schemas import MarketStatus
 
 
 def aggregation(probability: float, lower: float, upper: float) -> AggregationResult:

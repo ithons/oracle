@@ -8,7 +8,6 @@ from oracle.evidence.schemas import EvidenceClaim, EvidenceGraph, ResearchCovera
 from oracle.llm.prompts import PromptRegistry
 from oracle.llm.provider import StructuredLLMClient
 from oracle.market.quarantine import assert_price_blind
-from oracle.market.schemas import ForecastQuestion
 from oracle.research.drafts import (
     EvidenceClaimDraft,
     EvidenceGraphDraft,
@@ -22,6 +21,7 @@ from oracle.research.source_cache import CachedSourceDocument, SourceCache
 from oracle.research.verification import verify_supporting_excerpt
 from oracle.tools.executor import ToolExecutor
 from oracle.tools.schemas import ToolExecutionResult
+from oracle.venue.kalshi.schemas import ForecastQuestion
 
 
 class StructuredLLMResearchPlanner:

@@ -8,10 +8,10 @@ from pydantic import Field
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, OracleModel, VisibilityPhase
 from oracle.market.compiler import MarketCompiler
-from oracle.market.kalshi_client import parse_kalshi_market
 from oracle.market.quarantine import assert_price_blind
-from oracle.market.schemas import ForecastQuestion, KalshiMarket, PriceSnapshot
 from oracle.persistence.blob_store import BlobStore
+from oracle.venue.kalshi.rest import parse_kalshi_market
+from oracle.venue.kalshi.schemas import ForecastQuestion, KalshiMarket, PriceSnapshot
 
 
 class RawKalshiClient(Protocol):
