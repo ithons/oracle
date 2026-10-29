@@ -37,7 +37,8 @@ uv run oracle campaign report-pnl | end
 - **Campaign pipeline** (`services/campaign_*`): scan -> job reservation -> dispatch through the
   operation queue -> reconcile -> usage finalization -> signals -> decide (allocation, risk) ->
   paper fill -> valuation -> settlement. Scan/dispatch/trade need an active unhalted mandate;
-  reconcile, valuation, settlement and outcome sync run every tick regardless.
+  reconcile, valuation and settlement run every tick regardless. The operation queue runs only
+  forecasts; a queued legacy kind fails closed as `UnsupportedOperationKind`.
 - **Units.** Money is integer microdollars, prices are 1e-4 USD units, quantities are 1e-2
   contracts. Price x quantity units = microdollars. Never use floats for money.
 - **Immutability.** Run graphs, receipts, ledger, order events, valuations, settlements, rate
@@ -64,6 +65,9 @@ uv run oracle campaign report-pnl | end
   bind the hash and approval token. The favorite baseline claims no edge and passes allocation
   and risk only through the explicit `rule_based` path; never fake an edge for it. Fields added to
   a stored hashed model must be listed in `HASH_OMITTED_WHEN_NONE` or legacy rows stop loading.
+- The entry band is enforced twice: at decision (`_banded_ladder`, `_intent_limit`) and again at
+  paper fill (`PaperBroker.execute(entry_band=...)`). The intent limit only caps the top; without the
+  fill-time check a book that fell between decision and dispatch fills under the floor.
 - Migrations: append a new numbered `Migration` in `persistence/migrations.py` and never edit an
   applied one. History validation rejects gaps. Migrations run in one explicit transaction.
 - The authorized model is `gemini-3.8-flash`; `gemini-3.6-flash` stays only as historical rows.
