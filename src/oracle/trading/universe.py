@@ -8,7 +8,7 @@ from typing import cast
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
 from oracle.market.schemas import KalshiMarket, MarketStatus
-from oracle.trading.schemas import ContractVersion, UniverseRules
+from oracle.trading.schemas import ContractVersion, StrategyRules, UniverseRules
 
 
 class UniverseReason(StrEnum):
@@ -26,7 +26,14 @@ class UniverseReason(StrEnum):
     AMBIGUOUS_EARLY_CLOSE = "ambiguous_early_close"
     EXCLUDED_CATEGORY = "excluded_category"
     EXCLUDED_SERIES = "excluded_series"
+    OUTSIDE_ENTRY_BAND = "outside_entry_band"
     INVALID_PAYLOAD = "invalid_payload"
+
+
+# Kalshi's favorite-longshot bias concentrates taker losses at the extremes, so markets whose
+# YES ask sits inside this band (1e-4 USD units) rank ahead of every other market.
+PREFERRED_YES_ASK_MIN_UNITS = 1_000
+PREFERRED_YES_ASK_MAX_UNITS = 9_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,7 +129,12 @@ def assess_market(
     *,
     now: datetime,
     rules: UniverseRules,
+    entry_rules: StrategyRules | None = None,
 ) -> UniverseAssessment:
+    """Eligibility and rank; ``entry_rules`` drops markets no strategy may buy either side of.
+
+    Prices are read here only to choose what to forecast, before any blind phase exists.
+    """
     _require_aware(now)
     if market.status is not MarketStatus.ACTIVE:
         return _excluded(UniverseReason.INACTIVE, "market is not active")
@@ -154,6 +166,11 @@ def assess_market(
     )
     if excluded is not None:
         return excluded
+    if entry_rules is not None and not buyable_sides(market, entry_rules):
+        return _excluded(
+            UniverseReason.OUTSIDE_ENTRY_BAND,
+            "neither side has an ask inside the entry price band",
+        )
     return _metadata_assessment(market, seconds=seconds, max_seconds=rules.max_close_seconds)
 
 
@@ -181,6 +198,31 @@ def _metadata_assessment(
         )
     score = _forecastability_score(market, seconds=seconds, max_seconds=max_seconds)
     return UniverseAssessment(True, UniverseReason.INCLUDED, "eligible binary contract", score)
+
+
+def buyable_sides(market: KalshiMarket, rules: StrategyRules) -> tuple[str, ...]:
+    """Sides whose current ask lies inside the entry band; a missing ask is never buyable."""
+    yes_ask, no_ask = _ask_units(market)
+    return tuple(
+        side
+        for side, ask in (("yes", yes_ask), ("no", no_ask))
+        if ask is not None and rules.entry_price_allowed(ask)
+    )
+
+
+def _ask_units(market: KalshiMarket) -> tuple[int | None, int | None]:
+    snapshot = market.price_snapshot
+    if snapshot is None:
+        return None, None
+    yes_ask = snapshot.yes_ask
+    # A NO ask is the complement of the best YES bid when the snapshot omits it.
+    no_ask = snapshot.no_ask
+    if no_ask is None and snapshot.yes_bid is not None:
+        no_ask = 1.0 - snapshot.yes_bid
+    return (
+        None if yes_ask is None else round(yes_ask * 10_000),
+        None if no_ask is None else round(no_ask * 10_000),
+    )
 
 
 def build_contract_version(market: KalshiMarket, *, observed_at: datetime) -> ContractVersion:
@@ -274,20 +316,34 @@ def select_diverse_candidates(
     return tuple(selected)
 
 
+PRICE_TIER_SCORE = 5_000
+
+
 def _forecastability_score(market: KalshiMarket, *, seconds: float, max_seconds: int) -> int:
+    """Rank: a mid-priced YES ask first, then liquidity, then nearer resolution.
+
+    The price tier outweighs every other term combined (at most 4,999), so the order is
+    lexicographic in the tier.
+    """
     snapshot = market.price_snapshot
+    yes_ask, _ = _ask_units(market)
+    preferred = (
+        yes_ask is not None
+        and PREFERRED_YES_ASK_MIN_UNITS <= yes_ask <= PREFERRED_YES_ASK_MAX_UNITS
+    )
+    price_score = PRICE_TIER_SCORE if preferred else 0
     spread = (
         snapshot.yes_ask - snapshot.yes_bid
         if snapshot is not None and snapshot.yes_ask is not None and snapshot.yes_bid is not None
         else 1.0
     )
-    spread_score = max(0, min(3_000, round((1.0 - spread) * 3_000)))
+    spread_score = max(0, min(1_500, round((1.0 - spread) * 1_500)))
     volume = snapshot.volume if snapshot is not None and snapshot.volume is not None else 0.0
-    liquidity_score = max(0, min(2_000, round(volume)))
-    time_score = max(0, min(2_000, round((seconds / max_seconds) * 2_000)))
-    clarity_score = 2_000 if market.rules_secondary else 1_500
-    source_score = min(1_000, len(market.settlement_sources) * 500)
-    return spread_score + liquidity_score + time_score + clarity_score + source_score
+    liquidity_score = max(0, min(1_500, round(volume)))
+    time_score = max(0, min(1_000, round((1.0 - seconds / max_seconds) * 1_000)))
+    clarity_score = 600 if market.rules_secondary else 400
+    source_score = min(399, len(market.settlement_sources) * 200)
+    return price_score + spread_score + liquidity_score + time_score + clarity_score + source_score
 
 
 def _folded(values: tuple[str, ...]) -> frozenset[str]:

@@ -29,7 +29,7 @@ from oracle.persistence.universe_repositories import (
     PersistedUniverseDecision,
     UniverseRepository,
 )
-from oracle.trading.schemas import CampaignMandate, UniverseRules
+from oracle.trading.schemas import CampaignMandate, StrategyRules, UniverseRules
 from oracle.trading.universe import (
     RankedCandidate,
     UniverseAssessment,
@@ -225,6 +225,7 @@ async def collect_universe(
     now: datetime,
     horizon_cache: EventHorizonCache | None = None,
     is_cancelled: Callable[[], bool] | None = None,
+    entry_rules: StrategyRules | None = None,
 ) -> UniverseFunnel:
     """Rank eligible open markets without touching the database or providers."""
     _require_aware(now)
@@ -242,7 +243,7 @@ async def collect_universe(
             builder.events["not_expanded"] += len(expand) - start
             break
         batch = expand[start : start + EXPANSION_BATCH_SIZE]
-        await _expand_batch(source, rules, builder, batch, cache, now)
+        await _expand_batch(source, rules, builder, batch, cache, now, entry_rules)
         await asyncio.sleep(_EXPANSION_PAUSE_SECONDS)
     ranked = sorted(
         builder.candidates,
@@ -321,6 +322,7 @@ async def _expand_batch(
     batch: list[str],
     cache: EventHorizonCache,
     now: datetime,
+    entry_rules: StrategyRules | None,
 ) -> None:
     payload = await source.get_events_payload(
         tickers=tuple(batch),
@@ -338,7 +340,7 @@ async def _expand_batch(
         ticker = _text(event.get("event_ticker"))
         if ticker is not None:
             seen.add(ticker)
-        await _assess_event(source, rules, builder, event, cache, now)
+        await _assess_event(source, rules, builder, event, cache, now, entry_rules)
     builder.events["expanded"] += len(seen)
     builder.events["missing_from_expansion"] += len(set(batch) - seen)
 
@@ -350,6 +352,7 @@ async def _assess_event(
     event: dict[str, JsonValue],
     cache: EventHorizonCache,
     now: datetime,
+    entry_rules: StrategyRules | None,
 ) -> None:
     metadata = source.remember_event(event)
     series = await source.series_for_event(metadata)
@@ -368,7 +371,7 @@ async def _assess_event(
         horizon = horizon_time(market)
         if market.status is MarketStatus.ACTIVE and horizon is not None:
             earliest = horizon if earliest is None else min(earliest, horizon)
-        assessment = assess_market(market, now=now, rules=rules)
+        assessment = assess_market(market, now=now, rules=rules, entry_rules=entry_rules)
         builder.markets[assessment.reason.value] += 1
         if assessment.included:
             contract = build_contract_version(market, observed_at=now)
@@ -487,6 +490,7 @@ class UniverseEngine:
                 now=now,
                 horizon_cache=self._horizon_cache,
                 is_cancelled=is_cancelled,
+                entry_rules=mandate.strategy_rules,
             )
         except Exception:
             await self._run_blocking(lambda: self._fail_scan(scan_id, now=now))
