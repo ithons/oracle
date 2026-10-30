@@ -1882,7 +1882,34 @@ def core_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition
         *campaign_lifecycle_sqlite_trigger_definitions(),
         *portfolio_equity_mark_sqlite_trigger_definitions(),
         *portfolio_risk_halt_sqlite_trigger_definitions(),
+        *forecast_validation_sqlite_trigger_definitions(),
     )
+
+
+_FORECAST_VALIDATION_TABLES = (
+    "forecast_triage_results",
+    "forecast_job_selections",
+    "forecast_job_rule_risks",
+    "position_rule_risks",
+    "forecast_markouts",
+    "decision_recent_moves",
+)
+
+
+def forecast_validation_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
+    return tuple(
+        _sqlite_trigger_definition(_immutable_trigger_sql(table_name, operation))
+        for table_name in _FORECAST_VALIDATION_TABLES
+        for operation in ("UPDATE", "DELETE")
+    )
+
+
+def _add_forecast_validation_records(connection: Connection) -> None:
+    for table_name in _FORECAST_VALIDATION_TABLES:
+        Base.metadata.tables[table_name].create(connection, checkfirst=True)
+    if connection.dialect.name == "sqlite":
+        for definition in forecast_validation_sqlite_trigger_definitions():
+            _install_validated_sqlite_trigger(connection, definition)
 
 
 def portfolio_equity_mark_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
@@ -2559,6 +2586,8 @@ MIGRATIONS = (
     Migration(26, "forecast_job_trade_cutoff", _add_forecast_job_trade_cutoff),
     Migration(27, "per_portfolio_halts_and_dispatch_generations", _add_portfolio_halts),
     Migration(28, "forecast_job_default_alignment", _realign_forecast_job_defaults),
+    # 29 is reserved for the concurrent maker-engine schema.
+    Migration(30, "forecast_validation_records", _add_forecast_validation_records),
 )
 
 

@@ -200,6 +200,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (26, "forecast_job_trade_cutoff"),
         (27, "per_portfolio_halts_and_dispatch_generations"),
         (28, "forecast_job_default_alignment"),
+        (30, "forecast_validation_records"),
     ]
     assert [row.version for row in first] == [migration.version for migration in MIGRATIONS]
 
@@ -2071,7 +2072,8 @@ def test_migration_28_aligns_forecast_job_defaults_with_a_fresh_build(tmp_path: 
         raw.execute("ALTER TABLE forecast_jobs RENAME TO forecast_jobs_fresh")
         raw.execute(legacy)
         raw.execute("DROP TABLE forecast_jobs_fresh")
-        raw.execute("DELETE FROM schema_migrations WHERE version = 28")
+        # A store upgraded to 28 by a v27 build has none of the later migrations either.
+        raw.execute("DELETE FROM schema_migrations WHERE version >= 28")
         raw.commit()
     finally:
         raw.close()
@@ -2083,5 +2085,5 @@ def test_migration_28_aligns_forecast_job_defaults_with_a_fresh_build(tmp_path: 
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='forecast_jobs'"
         ).scalar_one()
         version = connection.exec_driver_sql("SELECT MAX(version) FROM schema_migrations")
-        assert version.scalar_one() == 28
+        assert version.scalar_one() == MIGRATIONS[-1].version
     assert repaired == fresh

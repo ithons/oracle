@@ -1262,6 +1262,107 @@ class PortfolioRiskHaltRow(Base):
     detail: Mapped[str] = mapped_column(Text)
 
 
+class ForecastTriageRow(Base):
+    """The one-call blind triage verdict of a forecast run, written with the run graph."""
+
+    __tablename__ = "forecast_triage_results"
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), primary_key=True)
+    worth_forecasting: Mapped[bool] = mapped_column(Boolean)
+    rule_risk_flags: Mapped[list[str]] = mapped_column(JSON)
+    llm_call_sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+
+
+class ForecastJobSelectionRow(Base):
+    """How a campaign job was chosen, so selection bias can be measured afterwards."""
+
+    __tablename__ = "forecast_job_selections"
+    __table_args__ = (
+        CheckConstraint(
+            "selection_mode IN ('ranked', 'exploration')", name="ck_job_selection_mode"
+        ),
+    )
+
+    job_id: Mapped[str] = mapped_column(ForeignKey("forecast_jobs.id"), primary_key=True)
+    mandate_id: Mapped[str] = mapped_column(ForeignKey("campaign_mandates.id"), index=True)
+    selection_mode: Mapped[str] = mapped_column(String(16), index=True)
+    selection_seed: Mapped[str] = mapped_column(String(64))
+    eligible_count: Mapped[int] = mapped_column(Integer)
+    selected_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class ForecastJobRuleRiskRow(Base):
+    """The triage verdict and rule-risk flags a finished campaign job carries."""
+
+    __tablename__ = "forecast_job_rule_risks"
+
+    job_id: Mapped[str] = mapped_column(ForeignKey("forecast_jobs.id"), primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
+    worth_forecasting: Mapped[bool] = mapped_column(Boolean)
+    rule_risk_flags: Mapped[list[str]] = mapped_column(JSON)
+    recorded_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class PositionRuleRiskRow(Base):
+    """Rule-risk flags behind an order, keyed to the position it opens or adds to."""
+
+    __tablename__ = "position_rule_risks"
+    __table_args__ = (
+        CheckConstraint("market_cap_bps BETWEEN 0 AND 10000", name="ck_position_rule_risk_cap"),
+    )
+
+    order_intent_id: Mapped[str] = mapped_column(ForeignKey("order_intents.id"), primary_key=True)
+    portfolio_id: Mapped[str] = mapped_column(String(128), index=True)
+    contract_version_id: Mapped[str] = mapped_column(ForeignKey("contract_versions.id"))
+    side: Mapped[str] = mapped_column(String(8))
+    rule_risk_flags: Mapped[list[str]] = mapped_column(JSON)
+    market_cap_bps: Mapped[int] = mapped_column(Integer)
+    recorded_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+
+class ForecastMarkoutRow(Base):
+    """One market midpoint observation at a fixed horizon around a forecast's reveal."""
+
+    __tablename__ = "forecast_markouts"
+    __table_args__ = (
+        CheckConstraint(
+            "horizon IN ('pre_7d', 'pre_24h', 'post_1h', 'post_6h', 'post_24h', 'cutoff')",
+            name="ck_markout_horizon",
+        ),
+        CheckConstraint(
+            "mid_units IS NULL OR mid_units BETWEEN 0 AND 10000", name="ck_markout_mid"
+        ),
+        UniqueConstraint("run_id", "horizon", name="uq_markout_run_horizon"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
+    horizon: Mapped[str] = mapped_column(String(16))
+    target_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    observed_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    mid_units: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source: Mapped[str] = mapped_column(String(16))
+
+
+class DecisionRecentMoveRow(Base):
+    """The recent market move an LLM buy was checked against, blocked or not."""
+
+    __tablename__ = "decision_recent_moves"
+
+    risk_decision_id: Mapped[str] = mapped_column(ForeignKey("risk_decisions.id"), primary_key=True)
+    signal_id: Mapped[str] = mapped_column(ForeignKey("alpha_signals.id"), index=True)
+    forecast_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    observed_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    move_1h_units: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    move_3h_units: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    move_6h_units: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    threshold_units: Mapped[int] = mapped_column(Integer)
+    blocking_horizon: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    blocked: Mapped[bool] = mapped_column(Boolean)
+
+
 class SettlementVersionRow(Base):
     __tablename__ = "settlement_versions"
     __table_args__ = (
