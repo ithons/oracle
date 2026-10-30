@@ -35,7 +35,8 @@ from oracle.orchestration.workflow import (
     RunExecutionMode,
 )
 from oracle.persistence.blob_store import BlobIntegrityError, BlobStore
-from oracle.persistence.migrations import MIGRATIONS, SchemaMigrationError
+from oracle.persistence.custody import audit_store, provider_journal_integrity_adapter
+from oracle.persistence.migrations import MIGRATIONS, SchemaMigrationError, current_schema_version
 from oracle.persistence.models import (
     AggregationRow,
     ArtifactRow,
@@ -2088,3 +2089,34 @@ def test_migration_28_aligns_forecast_job_defaults_with_a_fresh_build(tmp_path: 
         version = connection.exec_driver_sql("SELECT MAX(version) FROM schema_migrations")
         assert version.scalar_one() == MIGRATIONS[-1].version
     assert repaired == fresh
+
+
+def test_migration_29_upgrades_a_version_28_store_that_audits_clean(tmp_path: Path) -> None:
+    fresh = create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'fresh.sqlite3'}")
+    create_schema(fresh)
+    engine = create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'upgraded.sqlite3'}")
+    create_schema(engine)
+    raw = engine.raw_connection()
+    try:
+        # Roll the store back to version 28: no maker tables, triggers or history row.
+        for table in ("maker_fill_sources", "maker_quotes", "market_trade_prints"):
+            for operation in ("update", "delete"):
+                raw.execute(f"DROP TRIGGER trg_{table}_no_{operation}")
+            raw.execute(f"DROP TABLE {table}")
+        raw.execute("DELETE FROM schema_migrations WHERE version = 29")
+        raw.commit()
+    finally:
+        raw.close()
+    with engine.connect() as connection:
+        assert current_schema_version(connection) == 28
+
+    create_schema(engine)
+
+    for store_engine, name in ((fresh, "fresh"), (engine, "upgraded")):
+        audit = audit_store(
+            store_engine,
+            BlobStore(tmp_path / f"{name}-blobs"),
+            integrity_adapters=(provider_journal_integrity_adapter(),),
+        )
+        assert audit.schema_version == 29
+        assert [finding.code for finding in audit.findings] == []

@@ -12,6 +12,7 @@ from oracle.api.trading_schemas import (
     EmergencyStopRequest,
     EquityMarkPayload,
     FillPayload,
+    MakerPerformancePayload,
     MandatePinPayload,
     OrderListPayload,
     OrderPayload,
@@ -40,11 +41,13 @@ from oracle.core.units import (
     price_to_decimal_string,
     quantity_to_decimal_string,
 )
+from oracle.execution.paper_maker import FILL_MODEL_LABEL
 from oracle.persistence.browser_events import (
     BrowserActionRepository,
     TradingEventRecord,
     TradingEventRepository,
 )
+from oracle.persistence.campaign_repositories import CampaignMandateRepository
 from oracle.persistence.models import (
     CampaignSupervisorStateRow,
     ContractVersionRow,
@@ -70,6 +73,9 @@ from oracle.services.campaign_reporting import (
     mandate_for_reporting,
     mandate_pnl,
 )
+from oracle.services.maker_reporting import maker_stats
+from oracle.strategies.mentions_maker import kill_rule_armed, kill_rule_tripped
+from oracle.trading.schemas import StrategyId
 
 # Two missed 15-minute scan intervals plus slack for a long scan.
 FEED_STALE_AFTER_SECONDS = 45 * 60
@@ -389,8 +395,50 @@ def performance_payload(
         mandate_expires_at=mandate.expires_at,
         mandate_ended_at=mandate.ended_at,
         generated_at=now,
-        strategies=tuple(_strategy_performance(pnl) for pnl in mandate_pnl(session, mandate)),
+        strategies=tuple(
+            _strategy_performance(pnl, maker=_maker_performance(session, mandate.id, pnl.strategy))
+            for pnl in mandate_pnl(session, mandate)
+        ),
     )
+
+
+def _maker_performance(
+    session: Session, mandate_id: str, strategy: str
+) -> MakerPerformancePayload | None:
+    if strategy != StrategyId.MENTIONS_MAKER.value:
+        return None
+    mandate = CampaignMandateRepository(session).get(mandate_id)
+    rules = mandate.maker_rules if mandate is not None else None
+    if rules is None:
+        return None
+    stats = maker_stats(session, mandate_id)
+    outcomes = stats.outcomes
+    return MakerPerformancePayload(
+        fill_model=FILL_MODEL_LABEL,
+        posted_orders=stats.posted_orders,
+        rejected_posts=stats.rejected_posts,
+        resting_orders=stats.resting_orders,
+        cancelled_orders=stats.cancelled_orders,
+        orders_with_fills=stats.orders_with_fills,
+        fills=stats.fills,
+        filled_events=stats.filled_events,
+        posted_contracts=quantity_to_decimal_string(stats.posted_units),
+        filled_contracts=quantity_to_decimal_string(stats.filled_units),
+        order_fill_rate_bps=stats.order_fill_rate_bps,
+        contract_fill_rate_bps=stats.unit_fill_rate_bps,
+        maker_fees=microdollars_to_decimal_string(stats.maker_fees_microdollars),
+        average_fill_yes_price=_optional_price(stats.average_fill_yes_price_units),
+        settled_contracts=quantity_to_decimal_string(outcomes.settled_units),
+        settled_events=outcomes.settled_events,
+        fill_conditional_yes_rate=_optional_price(outcomes.yes_rate_units),
+        settled_average_fill_yes_price=_optional_price(outcomes.average_yes_price_units),
+        kill_rule_armed=kill_rule_armed(outcomes, rules),
+        kill_rule_tripped=kill_rule_tripped(outcomes, rules),
+    )
+
+
+def _optional_price(value: int | None) -> str | None:
+    return None if value is None else price_to_decimal_string(value)
 
 
 def trading_system_payload(session: Session, *, now: datetime) -> TradingSystemPayload:
@@ -476,7 +524,9 @@ def trading_system_payload(session: Session, *, now: datetime) -> TradingSystemP
     )
 
 
-def _strategy_performance(pnl: StrategyPnl) -> StrategyPerformancePayload:
+def _strategy_performance(
+    pnl: StrategyPnl, *, maker: MakerPerformancePayload | None = None
+) -> StrategyPerformancePayload:
     bankroll = pnl.bankroll_microdollars
     provider = pnl.provider
     return StrategyPerformancePayload(
@@ -539,6 +589,7 @@ def _strategy_performance(pnl: StrategyPnl) -> StrategyPerformancePayload:
             )
             for item in pnl.by_quality
         ),
+        maker=maker,
     )
 
 

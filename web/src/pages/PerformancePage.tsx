@@ -1,5 +1,9 @@
 import { getTradingPerformance } from "../api/client";
-import type { StrategyPerformanceResponse, TradingPerformanceResponse } from "../api/contracts";
+import type {
+  MakerPerformanceResponse,
+  StrategyPerformanceResponse,
+  TradingPerformanceResponse,
+} from "../api/contracts";
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
 import { useLiveApi } from "../hooks/useApi";
 import { isLivePerformance } from "../utils/campaign";
@@ -65,7 +69,7 @@ function StrategyPerformance({ strategy }: { readonly strategy: StrategyPerforma
       <p className="shared-cost-note">
         {strategy.uses_llm
           ? "Provider cost is shared: every strategy is charged the whole forecasting bill."
-          : "No LLM input: this baseline adds no provider cost, so it is shown with the shared bill and without it."}
+          : "No LLM input: this strategy adds no provider cost, so it is shown with the shared bill and without it."}
       </p>
       {provisional && (
         <p className="provisional-cost" role="note">
@@ -93,6 +97,7 @@ function StrategyPerformance({ strategy }: { readonly strategy: StrategyPerforma
         {!strategy.uses_llm && <Datum term="All-in P&L, own cost" value={`$${strategy.own_cost_all_in_pnl}`} />}
         {strategy.provider_overrun_jobs > 0 && <Datum term="Provider overrun, in gross" value={`$${strategy.provider_cost_overrun} over ${strategy.provider_overrun_jobs} forecasts`} />}
       </dl>
+      {strategy.maker != null && <MakerFills strategy={strategy.strategy} maker={strategy.maker} />}
       {strategy.risk_violations.length > 0 && (
         <ul className="system-count-list risk-violations" aria-label={`${strategy.strategy} risk cuts`}>
           {strategy.risk_violations.map((item) => <li key={item.code}><span>{item.label}</span><strong>{item.count}</strong></li>)}
@@ -114,6 +119,45 @@ function StrategyPerformance({ strategy }: { readonly strategy: StrategyPerforma
       </footer>
     </article>
   );
+}
+
+function MakerFills({ strategy, maker }: { readonly strategy: string; readonly maker: MakerPerformanceResponse }) {
+  return (
+    <section className="maker-fills" aria-label={`${strategy} maker fills`}>
+      <h3>Maker fills</h3>
+      <p className="shared-cost-note">
+        Paper fills are an upper bound: a quote fills only from prints strictly through its price.
+      </p>
+      <dl className="performance-ledger">
+        <Datum term="Quotes rested" value={`${maker.posted_orders} (${maker.posted_contracts} contracts)`} />
+        <Datum term="Refused post-only or self-trade" value={String(maker.rejected_posts)} />
+        <Datum term="Resting now" value={String(maker.resting_orders)} />
+        <Datum term="Fills" value={`${maker.fills} on ${maker.orders_with_fills} quotes, ${maker.filled_events} events`} />
+        <Datum term="Contracts filled" value={maker.filled_contracts} />
+        <Datum term="Fill rate, quotes" value={basisPoints(maker.order_fill_rate_bps)} />
+        <Datum term="Fill rate, contracts" value={basisPoints(maker.contract_fill_rate_bps)} />
+        <Datum term="Maker fees paid" value={`$${maker.maker_fees}`} />
+        <Datum term="Average fill YES price" value={price(maker.average_fill_yes_price)} />
+        <Datum term="Settled fills" value={`${maker.settled_contracts} contracts, ${maker.settled_events} events`} />
+        <Datum term="Fill-conditional YES rate" value={price(maker.fill_conditional_yes_rate)} />
+        <Datum term="Settled average fill YES price" value={price(maker.settled_average_fill_yes_price)} />
+        <Datum term="Kill rule" value={killRule(maker)} />
+      </dl>
+    </section>
+  );
+}
+
+function basisPoints(value: number | null): string {
+  return value === null ? "No quotes yet" : `${(value / 100).toFixed(2)}%`;
+}
+
+function price(value: string | null): string {
+  return value === null ? "None yet" : `$${value}`;
+}
+
+function killRule(maker: MakerPerformanceResponse): string {
+  if (maker.kill_rule_tripped) return "Tripped: halted";
+  return maker.kill_rule_armed ? "Armed, not tripped" : "Waiting for its sample";
 }
 
 function Return({ label, value }: { readonly label: string; readonly value: string }) {

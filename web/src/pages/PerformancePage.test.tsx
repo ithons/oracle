@@ -45,7 +45,46 @@ it("keeps strategy economics isolated and labels open snapshots", async () => {
   expect(within(baseline).getByText("0.300000%")).toBeVisible();
 });
 
+it("shows the maker's fills, fill rate and kill-criterion YES rate", async () => {
+  vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async () => {
+    const payload = {
+      campaign_id: "mandate-1",
+      campaign_active: true,
+      mandate_expires_at: "2026-08-14T12:00:00Z",
+      mandate_ended_at: null,
+      generated_at: "2026-07-31T12:00:00Z",
+      strategies: [{ ...strategy("mentions_maker", "0.125000%"), uses_llm: false, maker: maker() }],
+      units: { money: "microdollar", money_scale: 1_000_000, price: "0.0001 USD", quantity: "0.01 contract" },
+    };
+    return new Response(JSON.stringify(payload), { status: 200, headers: { "Content-Type": "application/json" } });
+  }));
+
+  render(<PerformancePage />);
+
+  const fills = await screen.findByRole("region", { name: "mentions_maker maker fills" });
+  expect(within(fills).getByText(/strictly through its price/)).toBeVisible();
+  expect(within(fills).getByText("6 on 3 quotes, 1 events")).toBeVisible();
+  expect(within(fills).getByText("75.00%")).toBeVisible();
+  expect(within(fills).getByText("60.00%")).toBeVisible();
+  expect(within(fills).getByText("$0.010000")).toBeVisible();
+  expect(within(fills).getByText("$0.4166")).toBeVisible();
+  expect(within(fills).getByText("Waiting for its sample")).toBeVisible();
+});
+
 afterEach(() => vi.unstubAllGlobals());
+
+function maker() {
+  return {
+    fill_model: "paper maker upper bound: strictly-through prints, last in queue",
+    posted_orders: 4, rejected_posts: 0, resting_orders: 0, cancelled_orders: 2,
+    orders_with_fills: 3, fills: 6, filled_events: 1,
+    posted_contracts: "40.00", filled_contracts: "24.00",
+    order_fill_rate_bps: 7_500, contract_fill_rate_bps: 6_000, maker_fees: "0.010000",
+    average_fill_yes_price: "0.4691", settled_contracts: "24.00", settled_events: 1,
+    fill_conditional_yes_rate: "0.4166", settled_average_fill_yes_price: "0.4691",
+    kill_rule_armed: false, kill_rule_tripped: false,
+  };
+}
 
 function strategy(name: string, roi: string) {
   return {

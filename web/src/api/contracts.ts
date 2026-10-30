@@ -236,6 +236,32 @@ export interface StrategyPerformanceResponse {
   readonly risk_halted_at: string | null;
   readonly by_research_quality: readonly ResearchQualityPerformanceResponse[];
   readonly risk_violations: readonly RiskViolationCountResponse[];
+  /** Present only for the mentions maker portfolio. */
+  readonly maker?: MakerPerformanceResponse | null;
+}
+
+/** Paper maker fills are an upper bound: only prints strictly through a quote fill it. */
+export interface MakerPerformanceResponse {
+  readonly fill_model: string;
+  readonly posted_orders: number;
+  readonly rejected_posts: number;
+  readonly resting_orders: number;
+  readonly cancelled_orders: number;
+  readonly orders_with_fills: number;
+  readonly fills: number;
+  readonly filled_events: number;
+  readonly posted_contracts: string;
+  readonly filled_contracts: string;
+  readonly order_fill_rate_bps: number | null;
+  readonly contract_fill_rate_bps: number | null;
+  readonly maker_fees: string;
+  readonly average_fill_yes_price: string | null;
+  readonly settled_contracts: string;
+  readonly settled_events: number;
+  readonly fill_conditional_yes_rate: string | null;
+  readonly settled_average_fill_yes_price: string | null;
+  readonly kill_rule_armed: boolean;
+  readonly kill_rule_tripped: boolean;
 }
 
 export interface ResearchQualityPerformanceResponse {

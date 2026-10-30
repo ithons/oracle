@@ -169,6 +169,31 @@ class EquityMarkPayload(OracleModel):
     fallback_marked_positions: int = Field(ge=0)
 
 
+class MakerPerformancePayload(OracleModel):
+    """Mentions maker readout; fills are a paper upper bound from strictly-through prints."""
+
+    fill_model: str
+    posted_orders: int = Field(ge=0)
+    rejected_posts: int = Field(ge=0)
+    resting_orders: int = Field(ge=0)
+    cancelled_orders: int = Field(ge=0)
+    orders_with_fills: int = Field(ge=0)
+    fills: int = Field(ge=0)
+    filled_events: int = Field(ge=0)
+    posted_contracts: str
+    filled_contracts: str
+    order_fill_rate_bps: int | None = Field(default=None, ge=0, le=10_000)
+    contract_fill_rate_bps: int | None = Field(default=None, ge=0, le=10_000)
+    maker_fees: str
+    average_fill_yes_price: str | None = None
+    settled_contracts: str
+    settled_events: int = Field(ge=0)
+    fill_conditional_yes_rate: str | None = None
+    settled_average_fill_yes_price: str | None = None
+    kill_rule_armed: bool
+    kill_rule_tripped: bool
+
+
 class StrategyPerformancePayload(OracleModel):
     mandate_id: str
     strategy: str
@@ -213,6 +238,7 @@ class StrategyPerformancePayload(OracleModel):
     risk_halted_at: AwareDatetime | None = None
     by_research_quality: tuple[ResearchQualityPerformancePayload, ...] = ()
     risk_violations: tuple[RiskViolationCountPayload, ...] = ()
+    maker: MakerPerformancePayload | None = None
 
 
 class TradingPerformancePayload(OracleModel):
