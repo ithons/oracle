@@ -334,8 +334,15 @@ class SelectorRules(OracleModel):
         return self
 
 
+# A triage reject frees its forecast slot; this many triages per forecast slot bound the churn.
+DEFAULT_TRIAGES_PER_FORECAST = 3
+
+
 class ForecastPolicy(OracleModel):
     """Forecast-spend parameters a mandate binds: profile, triage, selection, exploration."""
+
+    # Policies approved before the triage cap existed hash without the key.
+    HASH_OMITTED_WHEN_NONE: ClassVar[frozenset[str]] = frozenset({"max_daily_triage_calls"})
 
     profile: ForecastProfile = Field(default_factory=ForecastProfile)
     # Share of each day's forecast slots drawn uniformly from eligible markets.
@@ -343,6 +350,13 @@ class ForecastPolicy(OracleModel):
     # Triage rule-risk flags scale the per-market cap: 5% x 20% = 1% of bankroll.
     rule_risk_cap_multiplier_bps: BasisPoints = 2_000
     selector: SelectorRules = Field(default_factory=SelectorRules)
+    # Triage stages (one call and its re-ask) dispatched per UTC day, rejected or not.
+    max_daily_triage_calls: int | None = Field(default=None, ge=1)
+
+    def daily_triage_cap(self, daily_forecasts: int) -> int:
+        if self.max_daily_triage_calls is not None:
+            return self.max_daily_triage_calls
+        return DEFAULT_TRIAGES_PER_FORECAST * daily_forecasts
 
     def market_cap_bps(self, caps: RiskCaps, *, flagged: bool) -> int:
         if not flagged:

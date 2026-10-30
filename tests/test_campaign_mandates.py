@@ -92,6 +92,8 @@ def test_default_report_prices_ten_forecasts_a_day_for_two_weeks(tmp_path: Path)
     assert "$74.27 gross" in proposal.report
     assert "~$37.13 net" in proposal.report
     assert "Forecasting: 3 agents, full, triage" in proposal.report
+    assert proposal.policy.max_daily_triage_calls == 30
+    assert "At most 30 triages per UTC day" in proposal.report
     assert "5% per market (1% when triage flags a rule risk)" in proposal.report
     assert f"Approval token: {proposal.approval_token}" in proposal.report
 
@@ -431,6 +433,8 @@ def test_cli_strategy_flags_round_trip_through_the_start_command(
         "--no-triage",
         "--exploration-share",
         "0.1",
+        "--max-daily-triage",
+        "25",
     ]
 
     result = CliRunner().invoke(cli_main.app, ["campaign", "report", *flags])
@@ -451,13 +455,15 @@ def test_cli_strategy_flags_round_trip_through_the_start_command(
     assert terms.forecast_policy == ForecastPolicy(
         profile=ForecastProfile.preset(ForecastStagePreset.LEAN, agent_count=4, triage=False),
         exploration_share_bps=1_000,
+        max_daily_triage_calls=25,
     )
     command = start_command(terms, "token")
     assert command.endswith(
         "--strategy market_blend --strategy favorite_baseline --blend-llm-weight 1/4 "
         "--favorite-min-price 0.86 --favorite-max-price 0.94 --min-entry-price 0.12 "
         "--max-entry-price 0.98 --max-entry-spread 0.05 --recent-move-threshold 0.15 "
-        "--agent-count 4 --forecast-stages lean --no-triage --exploration-share 0.1"
+        "--agent-count 4 --forecast-stages lean --no-triage --exploration-share 0.1 "
+        "--max-daily-triage 25"
     )
     replay = CliRunner().invoke(cli_main.app, shlex.split(command)[1:])
     assert replay.exit_code == 0, replay.output

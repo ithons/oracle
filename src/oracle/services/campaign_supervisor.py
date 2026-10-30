@@ -69,6 +69,7 @@ from oracle.services.signal_materialization import CampaignSignalMaterializer
 from oracle.services.universe import UniverseEngine
 from oracle.trading.portfolio import campaign_portfolio_id
 from oracle.trading.schemas import (
+    DEFAULT_TRIAGES_PER_FORECAST,
     AlertSeverity,
     CampaignMandate,
     ForecastMode,
@@ -738,10 +739,11 @@ class CampaignSupervisor:
             return
 
     def _daily_dispatches_spent(self, mandate: CampaignMandate) -> bool:
-        """Whether today's UTC dispatches already reached the daily forecast cap.
+        """Whether today's UTC dispatches reached the daily forecast or triage cap.
 
         Reservations carry the UTC day they were scheduled on, so a backlog queued
-        late one day would otherwise run beside the next day's full quota.
+        late one day would otherwise run beside the next day's full quota. A job
+        triage rejected is not a forecast: it counts only against the triage cap.
         """
         now = self._clock().astimezone(UTC)
         day_start = datetime(now.year, now.month, now.day, tzinfo=UTC)
@@ -749,19 +751,36 @@ class CampaignSupervisor:
             mandate.universe_rules.max_daily_forecasts,
             mandate.provider_limits.max_daily_forecasts,
         )
+        triage_cap = (
+            mandate.forecast_policy.daily_triage_cap(limit)
+            if mandate.forecast_policy is not None
+            else DEFAULT_TRIAGES_PER_FORECAST * limit
+        )
         with self._session_factory() as session:
-            dispatched = session.scalar(
-                select(func.count())
+            dispatched, rejected = session.execute(
+                select(
+                    func.count(ForecastJobRow.id),
+                    func.count(ForecastJobRuleRiskRow.job_id),
+                )
                 .select_from(ForecastJobRow)
+                .outerjoin(
+                    ForecastJobRuleRiskRow,
+                    (ForecastJobRuleRiskRow.job_id == ForecastJobRow.id)
+                    & ForecastJobRuleRiskRow.worth_forecasting.is_(False),
+                )
                 .where(
                     ForecastJobRow.mandate_id == mandate.id,
                     ForecastJobRow.dispatched_at >= day_start,
                 )
-            )
-        spent = int(dispatched or 0) >= limit
-        if spent:
-            logger.info("campaign %s reached %d dispatches for this UTC day", mandate.id, limit)
-        return spent
+            ).one()
+        forecasts = int(dispatched) - int(rejected)
+        if forecasts >= limit:
+            logger.info("campaign %s reached %d forecasts for this UTC day", mandate.id, limit)
+            return True
+        if int(dispatched) >= triage_cap:
+            logger.info("campaign %s reached %d triages for this UTC day", mandate.id, triage_cap)
+            return True
+        return False
 
     def _mark_dispatched(self, job_id: str) -> None:
         with self._session_factory.begin() as session:

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import cast
 
-from sqlalchemy import Connection, func, select
+from sqlalchemy import Connection, case, func, select
 from sqlalchemy.orm import Session
 
 from oracle.core.hashing import sha256_json
@@ -312,11 +312,25 @@ class CampaignProviderBudgetRepository:
         return _authority(row)
 
     def _used(self, mandate_id: str, budget_date: date | None) -> ProviderBudgetEnvelope:
+        """Forecast capacity in use: open reservations at their envelope, finalized forecasts
+        at their spend.
+
+        A finalization without a forecast is either a release (all zero) or a run triage
+        rejected. Its spend is bounded by the mandate's daily triage cap instead, so it never
+        takes capacity from the forecasts the mandate authorizes.
+        """
         reservation = ProviderBudgetReservationRow
         finalization = ProviderBudgetFinalizationRow
         columns = tuple(
             func.coalesce(
-                func.sum(func.coalesce(getattr(finalization, field), getattr(reservation, field))),
+                func.sum(
+                    case(
+                        (finalization.forecast_count == 0, 0),
+                        else_=func.coalesce(
+                            getattr(finalization, field), getattr(reservation, field)
+                        ),
+                    )
+                ),
                 0,
             )
             for field in _ENVELOPE_FIELDS

@@ -17,6 +17,7 @@ from oracle.persistence.campaign_repositories import (
 )
 from oracle.persistence.models import (
     ForecastJobRow,
+    ForecastTriageRow,
     ProviderAttemptReceiptRow,
     ProviderAttemptRow,
     ProviderRateCardRow,
@@ -65,7 +66,8 @@ class CampaignUsageFinalizer:
 
         Usage above the reservation still finalizes at its observed amount, so
         the reservation closes, later capacity checks count the overrun, and the
-        forecast can trade; the overrun raises an alert instead of an error.
+        forecast can trade; the overrun raises an alert instead of an error. A run
+        triage rejected is charged its spend but no forecast, freeing its slot.
         """
         with self._session_factory.begin() as session:
             job = session.get(ForecastJobRow, job_id)
@@ -186,6 +188,8 @@ def _consumed_usage(
     cards: _MandateRateCards,
 ) -> tuple[ProviderBudgetEnvelope, CampaignRunCost]:
     attempts = _run_attempts(session, run_id)
+    triage = session.get(ForecastTriageRow, run_id)
+    forecasts = 0 if triage is not None and not triage.worth_forecasting else 1
     per_call = _per_call_maximum(reserved)
     usages = tuple(
         (attempt, _attempt_usage(attempt, receipt, per_call)) for attempt, receipt in attempts
@@ -193,7 +197,7 @@ def _consumed_usage(
     vertex = tuple(usage for attempt, usage in usages if attempt.provider == "vertex")
     gross = _gross_cost(tuple(usage for _, usage in usages), cards)
     consumed = ProviderBudgetEnvelope(
-        forecast_count=1,
+        forecast_count=forecasts,
         gemini_calls=len(vertex),
         provider_attempts=sum(usage.provider_requests for _, usage in usages),
         firecrawl_searches=_operation_count(usages, "search"),

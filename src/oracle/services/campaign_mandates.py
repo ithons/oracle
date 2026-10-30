@@ -43,12 +43,17 @@ from oracle.providers.rate_cards import (
     ProviderRateCard,
     ProviderRateUnit,
     build_rate_card,
+    gemini_flash_list_cost_microdollars,
     gemini_flash_rate_card,
 )
 from oracle.runtime_assets import resolve_runtime_path
 from oracle.runtime_inputs import capture_runtime_inputs
 from oracle.services.campaign_supervisor import maximum_forecast_envelope
-from oracle.services.preflight import expected_cost_per_forecast_microdollars
+from oracle.services.preflight import (
+    REASKS_PER_FORECAST_OUTPUT,
+    TRIAGE_GEMINI_CALLS_PER_FORECAST,
+    expected_cost_per_forecast_microdollars,
+)
 from oracle.services.readiness import ReadinessService
 from oracle.trading.accounting import opening_balance_transaction
 from oracle.trading.portfolio import campaign_portfolio_id
@@ -133,9 +138,15 @@ class CampaignTerms:
         )
 
     def resolved_policy(self, settings: Settings) -> ForecastPolicy:
-        if self.forecast_policy is not None:
-            return self.forecast_policy
-        return ForecastPolicy(profile=configured_forecast_profile(settings))
+        policy = self.forecast_policy or ForecastPolicy(
+            profile=configured_forecast_profile(settings)
+        )
+        if policy.max_daily_triage_calls is not None:
+            return policy
+        # Bound explicitly so the cap is in the mandate hash and the approval token.
+        return policy.model_copy(
+            update={"max_daily_triage_calls": policy.daily_triage_cap(self.forecasts_per_day)}
+        )
 
     def as_json(self, policy: ForecastPolicy) -> dict[str, JsonValue]:
         terms: dict[str, JsonValue] = {
@@ -528,6 +539,7 @@ def _report(
         f"Forecasting: {policy.profile.label()}; "
         f"{policy.exploration_share_bps / 100:g}% of daily slots chosen at random among "
         "eligible markets, the rest by expected PnL per forecast dollar.",
+        *_triage_lines(terms, policy, envelope),
         _risk_line(terms.risk_caps, policy),
         "Settlement: finalized exchange results only. Settlement and valuation keep "
         "running after the campaign ends until every position settles.",
@@ -552,6 +564,33 @@ def _report(
         "The token starts this campaign once; report again for any later campaign.",
     )
     return "\n".join(lines) + "\n"
+
+
+def triage_cost_ceiling_microdollars(envelope: ProviderBudgetEnvelope) -> int:
+    """Worst-case cost of a rejected run: the triage call and its re-ask at the per-call cap."""
+    if envelope.gemini_calls == 0:
+        return 0
+    calls = TRIAGE_GEMINI_CALLS_PER_FORECAST * (1 + REASKS_PER_FORECAST_OUTPUT)
+    return gemini_flash_list_cost_microdollars(
+        input_tokens=calls * (envelope.input_tokens // envelope.gemini_calls),
+        output_tokens=calls * (envelope.output_tokens // envelope.gemini_calls),
+    )
+
+
+def _triage_lines(
+    terms: CampaignTerms, policy: ForecastPolicy, envelope: ProviderBudgetEnvelope
+) -> tuple[str, ...]:
+    if not policy.profile.triage:
+        return ()
+    cap = policy.daily_triage_cap(terms.forecasts_per_day)
+    per_reject = triage_cost_ceiling_microdollars(envelope)
+    rejects = max(0, cap - terms.forecasts_per_day)
+    return (
+        "Triage: a market the triage call rejects frees its forecast slot for another "
+        f"candidate the same day and is charged only that call (at most ${_dollars(per_reject)} "
+        f"with its re-ask), outside the forecast ceiling below. At most {cap} triages per UTC "
+        f"day, so rejected markets cost at most ${_dollars(per_reject * rejects)} per day.",
+    )
 
 
 def _maker_only_report(*, terms: CampaignTerms, config_pin: str, approval_token: str) -> str:
@@ -737,6 +776,8 @@ def _policy_flags(policy: ForecastPolicy | None) -> list[str]:
         flags.append(
             f"--exploration-share {format(Decimal(share.numerator) / share.denominator, 'f')}"
         )
+    if policy.max_daily_triage_calls is not None:
+        flags.append(f"--max-daily-triage {policy.max_daily_triage_calls}")
     return flags
 
 

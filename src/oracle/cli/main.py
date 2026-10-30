@@ -330,6 +330,14 @@ ExplorationOption = Annotated[
         help="Share of daily forecast slots picked at random among eligible markets, e.g. 0.2.",
     ),
 ]
+MaxDailyTriageOption = Annotated[
+    int | None,
+    typer.Option(
+        "--max-daily-triage",
+        min=1,
+        help="Triage calls per UTC day, rejected or not; defaults to 3x forecasts per day.",
+    ),
+]
 MakerShrinkOption = Annotated[
     str | None,
     typer.Option("--maker-fair-shrink", help="Mentions maker fair value below mid, USD."),
@@ -387,6 +395,7 @@ def report_campaign(
     forecast_stages: StagesOption = None,
     no_triage: NoTriageOption = False,
     exploration_share: ExplorationOption = None,
+    max_daily_triage: MaxDailyTriageOption = None,
     maker_fair_shrink: MakerShrinkOption = None,
     maker_min_edge: MakerEdgeOption = None,
     maker_cancel_lead_minutes: MakerLeadOption = None,
@@ -421,7 +430,9 @@ def report_campaign(
             max_entry_spread,
             recent_move_threshold,
         ),
-        _forecast_policy(agent_count, forecast_stages, no_triage, exploration_share),
+        _forecast_policy(
+            agent_count, forecast_stages, no_triage, exploration_share, max_daily_triage
+        ),
         _maker_rules(
             maker_fair_shrink,
             maker_min_edge,
@@ -461,6 +472,7 @@ def start_campaign_command(
     forecast_stages: StagesOption = None,
     no_triage: NoTriageOption = False,
     exploration_share: ExplorationOption = None,
+    max_daily_triage: MaxDailyTriageOption = None,
     maker_fair_shrink: MakerShrinkOption = None,
     maker_min_edge: MakerEdgeOption = None,
     maker_cancel_lead_minutes: MakerLeadOption = None,
@@ -495,7 +507,9 @@ def start_campaign_command(
             max_entry_spread,
             recent_move_threshold,
         ),
-        _forecast_policy(agent_count, forecast_stages, no_triage, exploration_share),
+        _forecast_policy(
+            agent_count, forecast_stages, no_triage, exploration_share, max_daily_triage
+        ),
         _maker_rules(
             maker_fair_shrink,
             maker_min_edge,
@@ -695,9 +709,16 @@ def _forecast_policy(
     stages: ForecastStagePreset | None,
     no_triage: bool,
     exploration_share: str | None,
+    max_daily_triage: int | None = None,
 ) -> ForecastPolicy | None:
     """None keeps the roster file's profile; any flag binds an explicit policy."""
-    if agent_count is None and stages is None and not no_triage and exploration_share is None:
+    if (
+        agent_count is None
+        and stages is None
+        and not no_triage
+        and exploration_share is None
+        and max_daily_triage is None
+    ):
         return None
     defaults = ForecastProfile()
     try:
@@ -709,7 +730,9 @@ def _forecast_policy(
         share = ForecastPolicy().exploration_share_bps
         if exploration_share is not None:
             share = _share_bps(exploration_share)
-        return ForecastPolicy(profile=profile, exploration_share_bps=share)
+        return ForecastPolicy(
+            profile=profile, exploration_share_bps=share, max_daily_triage_calls=max_daily_triage
+        )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
