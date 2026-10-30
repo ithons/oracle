@@ -159,13 +159,13 @@ def test_a_store_upgraded_from_version_28_passes_custody(tmp_path: Path) -> None
             for operation in ("update", "delete"):
                 connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS trg_{table}_no_{operation}")
             connection.exec_driver_sql(f"DROP TABLE {table}")
-        connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version = 29")
+        connection.exec_driver_sql("DELETE FROM schema_migrations WHERE version >= 29")
         assert current_schema_version(connection) == 28
 
     create_schema(engine)
 
     with engine.connect() as connection:
-        assert current_schema_version(connection) == 29
+        assert current_schema_version(connection) == MIGRATIONS[-1].version
         tables = {
             str(name)
             for (name,) in connection.exec_driver_sql(

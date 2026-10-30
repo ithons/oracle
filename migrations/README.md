@@ -35,6 +35,10 @@ runtime-wide drawdown latch onto the portfolio its alert names, and adds a dispa
 generation, dispatch time and trade retry time to forecast jobs. Version 28 rebuilds
 forecast_jobs where 24 and 27 wrote integer defaults that differ from a fresh build, which made
 custody refuse backups of every upgraded store.
+Version 29 adds append-only forecast validation records: triage results, job selections, rule-risk
+flags, markouts and recent moves. Version 30 adds the paper maker's append-only tables: public
+trade prints keyed by Kalshi trade id, the book and schedule each resting maker quote was posted
+against, and the print behind each maker fill.
 Migrations run inside one explicit transaction with foreign-key checks compared before and after,
 so a failing migration leaves the schema unchanged.
 
