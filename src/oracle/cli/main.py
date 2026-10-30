@@ -31,6 +31,7 @@ from oracle.persistence.session import (
     create_schema,
     create_session_factory,
 )
+from oracle.reporting.stats import InsufficientSample
 from oracle.runtime_assets import (
     RuntimeAssetError,
     validated_frontend_dist_dir,
@@ -57,6 +58,7 @@ from oracle.services.maker_reporting import MakerStats, maker_stats
 from oracle.services.readiness import ReadinessService
 from oracle.services.universe import UniverseFunnel, collect_universe, render_funnel_report
 from oracle.services.validation_reporting import (
+    ALL_SELECTIONS,
     MarkoutDrift,
     RecentMoveSummary,
     markout_drift,
@@ -71,6 +73,7 @@ from oracle.trading.schemas import (
     StrategyRules,
     UniverseRules,
 )
+from oracle.venue.kalshi.candles import MID_FALLBACK_SPREAD_UNITS
 from oracle.venue.kalshi.rest import KalshiClient, KalshiClientError
 from oracle.workspace import RuntimeLayout
 
@@ -917,17 +920,27 @@ def render_validation_report(drift: tuple[MarkoutDrift, ...], moves: RecentMoveS
     lines = [
         "",
         "Markout drift toward the blind forecast (cents, signed by its disagreement with the "
-        "reveal mid; 95% interval of the mean). Above zero is the go signal:",
+        "reveal mid; 95% t interval of the mean). Above zero is the go signal:",
     ]
     for item in drift:
         label = f"  {item.selection:<11} {_MARKOUT_LABELS[item.horizon]:<7}"
         interval = item.interval
         if interval is None:
             lines.append(f"{label} no markouts yet")
-            continue
+        elif isinstance(interval, InsufficientSample):
+            lines.append(f"{label} insufficient data (n={interval.count})")
+        else:
+            lines.append(
+                f"{label} n={interval.count:<4} mean {interval.mean / 100:+.2f}  "
+                f"[{interval.lower / 100:+.2f}, {interval.upper / 100:+.2f}]"
+            )
+    excluded = next(
+        (item.excluded_wide_reveal for item in drift if item.selection == ALL_SELECTIONS), 0
+    )
+    if excluded:
         lines.append(
-            f"{label} n={interval.count:<4} mean {interval.mean / 100:+.2f}  "
-            f"[{interval.lower / 100:+.2f}, {interval.upper / 100:+.2f}]"
+            f"  {excluded} runs excluded: their reveal was one-sided or wider than the "
+            f"{MID_FALLBACK_SPREAD_UNITS // 100}c mid spread cap."
         )
     horizons = ", ".join(f"{horizon} {count}" for horizon, count in moves.blocked_by_horizon)
     lines.append(

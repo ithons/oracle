@@ -2,8 +2,11 @@
 
 Drift at a horizon is ``sign(q_blind - p_reveal) * (mid_horizon - p_reveal)`` in 1e-4 USD: how
 far the market moved toward the blind forecast, signed by the forecast's disagreement with
-the reveal midpoint. A mean drift whose interval stays above zero is the go signal; one at or
-below zero after a few hundred runs is the kill signal.
+the reveal midpoint. The reveal midpoint follows ``candles.candle_mid`` exactly, so it is the
+same mid every horizon is measured with; a reveal one-sided or wider than its spread cap has no
+quote mid to drift from, and its run is left out and counted as excluded. A mean drift whose
+interval stays above zero is the go signal; one at or below zero after a few hundred runs is
+the kill signal.
 """
 
 from __future__ import annotations
@@ -26,8 +29,9 @@ from oracle.persistence.models import (
     RiskDecisionRow,
 )
 from oracle.persistence.repositories import OperationRepository
-from oracle.reporting.stats import MeanInterval, mean_interval
+from oracle.reporting.stats import InsufficientSample, MeanInterval, mean_interval
 from oracle.services.campaign_markouts import POST_REVEAL_HORIZONS, MarkoutHorizon
+from oracle.venue.kalshi.candles import Candle, MidSource, candle_mid
 
 ALL_SELECTIONS = "all"
 
@@ -36,30 +40,40 @@ ALL_SELECTIONS = "all"
 class MarkoutDrift:
     horizon: MarkoutHorizon
     selection: str
-    interval: MeanInterval | None
+    interval: MeanInterval | InsufficientSample | None
+    # Runs of this selection left out because their reveal had no quote midpoint.
+    excluded_wide_reveal: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class _RunMarkouts:
     selection: str
     disagreement_sign: int
-    reveal_mid_units: float
+    reveal_mid_units: int
     mids: dict[str, int]
 
 
+@dataclass(frozen=True, slots=True)
+class _ExcludedRun:
+    selection: str
+
+
 def markout_drift(session: Session, mandate_id: str) -> tuple[MarkoutDrift, ...]:
-    runs = _run_markouts(session, mandate_id)
-    selections = (ALL_SELECTIONS, *sorted({run.selection for run in runs}))
+    outcomes = _run_markouts(session, mandate_id)
+    runs = [run for run in outcomes if isinstance(run, _RunMarkouts)]
+    excluded = [run for run in outcomes if isinstance(run, _ExcludedRun)]
+    selections = (ALL_SELECTIONS, *sorted({run.selection for run in outcomes}))
     rows: list[MarkoutDrift] = []
     for selection in selections:
         group = [run for run in runs if selection in {ALL_SELECTIONS, run.selection}]
+        excluded_count = sum(1 for run in excluded if selection in {ALL_SELECTIONS, run.selection})
         for horizon in POST_REVEAL_HORIZONS:
             drifts = [
-                run.disagreement_sign * (run.mids[horizon.value] - run.reveal_mid_units)
+                float(run.disagreement_sign * (run.mids[horizon.value] - run.reveal_mid_units))
                 for run in group
                 if horizon.value in run.mids
             ]
-            rows.append(MarkoutDrift(horizon, selection, mean_interval(drifts)))
+            rows.append(MarkoutDrift(horizon, selection, mean_interval(drifts), excluded_count))
     return tuple(rows)
 
 
@@ -88,9 +102,9 @@ def recent_move_summary(session: Session, mandate_id: str) -> RecentMoveSummary:
     )
 
 
-def _run_markouts(session: Session, mandate_id: str) -> list[_RunMarkouts]:
+def _run_markouts(session: Session, mandate_id: str) -> list[_RunMarkouts | _ExcludedRun]:
     operations = OperationRepository(session)
-    runs: list[_RunMarkouts] = []
+    runs: list[_RunMarkouts | _ExcludedRun] = []
     for job in session.scalars(
         select(ForecastJobRow).where(ForecastJobRow.mandate_id == mandate_id)
     ):
@@ -105,7 +119,9 @@ def _run_markouts(session: Session, mandate_id: str) -> list[_RunMarkouts]:
     return runs
 
 
-def _run_markout(session: Session, run_id: str, selection: str) -> _RunMarkouts | None:
+def _run_markout(
+    session: Session, run_id: str, selection: str
+) -> _RunMarkouts | _ExcludedRun | None:
     mids = {
         horizon: mid
         for horizon, mid in session.execute(
@@ -118,7 +134,7 @@ def _run_markout(session: Session, run_id: str, selection: str) -> _RunMarkouts 
     if not mids:
         return None
     reveal = session.execute(
-        select(MarketRevealRow.yes_bid, MarketRevealRow.yes_ask)
+        select(MarketRevealRow.yes_bid, MarketRevealRow.yes_ask, MarketRevealRow.revealed_at)
         .where(MarketRevealRow.run_id == run_id, MarketRevealRow.purpose == "forecast")
         .order_by(MarketRevealRow.revealed_at)
         .limit(1)
@@ -132,16 +148,27 @@ def _run_markout(session: Session, run_id: str, selection: str) -> _RunMarkouts 
         .order_by(AggregationRow.id.desc())
         .limit(1)
     )
-    if reveal is None or reveal[0] is None or reveal[1] is None or blind is None:
+    if reveal is None or blind is None:
         return None
-    reveal_mid = (reveal[0] + reveal[1]) / 2 * 10_000
-    disagreement = blind * 10_000 - reveal_mid
+    revealed_at = reveal[2]
+    reveal_mid = candle_mid(
+        Candle(
+            end=revealed_at,
+            yes_bid_units=_price_units(reveal[0]),
+            yes_ask_units=_price_units(reveal[1]),
+            last_trade_units=None,
+        )
+    )
+    if reveal_mid.source is not MidSource.QUOTE or reveal_mid.units is None:
+        return _ExcludedRun(selection)
+    # Integer units: float noise of 1e-13 once gave a forecast at the mid a drift sign.
+    disagreement = round(blind * 10_000) - reveal_mid.units
     if disagreement == 0:
         return None
     return _RunMarkouts(
         selection=selection,
         disagreement_sign=1 if disagreement > 0 else -1,
-        reveal_mid_units=reveal_mid,
+        reveal_mid_units=reveal_mid.units,
         mids={str(horizon): int(mid) for horizon, mid in mids.items()},
     )
 
@@ -149,3 +176,8 @@ def _run_markout(session: Session, run_id: str, selection: str) -> _RunMarkouts 
 def _selection_mode(session: Session, job_id: str) -> str:
     row = session.get(ForecastJobSelectionRow, job_id)
     return "unrecorded" if row is None else row.selection_mode
+
+
+def _price_units(probability: float | None) -> int | None:
+    """A stored float dollar price in 1e-4 units, the scale every markout mid uses."""
+    return None if probability is None else round(probability * 10_000)

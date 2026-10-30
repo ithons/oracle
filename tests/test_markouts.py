@@ -19,7 +19,7 @@ from oracle.persistence.models import (
     MarketRow,
 )
 from oracle.persistence.repositories import ConfigSnapshotRepository, OperationRepository
-from oracle.reporting.stats import mean_interval
+from oracle.reporting.stats import InsufficientSample, MeanInterval, mean_interval
 from oracle.services.campaign_markouts import (
     CampaignMarkoutService,
     MarkoutHorizon,
@@ -77,8 +77,8 @@ def test_markout_targets_by_hand() -> None:
 @dataclass(frozen=True)
 class _Reveal:
     at: datetime
-    bid: float
-    ask: float
+    bid: float | None
+    ask: float | None
     blind: float
 
 
@@ -194,19 +194,8 @@ async def test_markout_drift_is_signed_by_disagreement_with_intervals() -> None:
         (_Reveal(revealed, 0.49, 0.51, 0.6), _Reveal(revealed, 0.49, 0.51, 0.3)),
     )
     up, down = f"run-{first}", f"run-{second}"
-    with factory.begin() as session:
-        for run_id, mid in ((up, 5_300), (down, 5_100)):
-            session.add(
-                ForecastMarkoutRow(
-                    id=f"markout-{run_id}",
-                    run_id=run_id,
-                    horizon="post_1h",
-                    target_at=revealed + timedelta(hours=1),
-                    observed_at=revealed + timedelta(hours=2),
-                    mid_units=mid,
-                    source="quote_mid",
-                )
-            )
+    for run_id, mid in ((up, 5_300), (down, 5_100)):
+        _add_post_1h_markout(factory, run_id, revealed, mid)
 
     with factory() as session:
         drift = {
@@ -215,15 +204,70 @@ async def test_markout_drift_is_signed_by_disagreement_with_intervals() -> None:
         }
 
     interval = drift[("all", MarkoutHorizon.POST_1H)]
-    assert interval is not None
-    # Mean of +300 and -100 is 100; SD 282.84; SE 200; 95% half-width 392.
+    # Mean of +300 and -100 is 100, but two runs are far too few for an interval.
+    assert isinstance(interval, InsufficientSample)
     assert interval.count == 2
     assert interval.mean == pytest.approx(100)
-    assert interval.lower == pytest.approx(100 - 1.959964 * 200)
-    assert interval.upper == pytest.approx(100 + 1.959964 * 200)
     assert drift[("all", MarkoutHorizon.POST_24H)] is None
     assert drift[("unrecorded", MarkoutHorizon.POST_1H)] == interval
     assert mean_interval([]) is None
+
+
+def _add_post_1h_markout(
+    factory: sessionmaker[Session], run_id: str, revealed: datetime, mid: int
+) -> None:
+    with factory.begin() as session:
+        session.add(
+            ForecastMarkoutRow(
+                id=f"markout-{run_id}",
+                run_id=run_id,
+                horizon="post_1h",
+                target_at=revealed + timedelta(hours=1),
+                observed_at=revealed + timedelta(hours=2),
+                mid_units=mid,
+                source="quote_mid",
+            )
+        )
+
+
+async def test_drift_excludes_and_counts_runs_whose_reveal_has_no_quote_mid() -> None:
+    factory = _factory()
+    revealed = datetime(2026, 7, 31, 12, tzinfo=UTC)
+    # A 15 cent reveal spread is past the 10 cent cap every horizon mid is held to, and a
+    # one-sided reveal has no midpoint at all; only the 2 cent reveal yields a drift.
+    jobs = await _completed_jobs(
+        factory,
+        (
+            _Reveal(revealed, 0.30, 0.45, 0.6),
+            _Reveal(revealed, None, 0.45, 0.6),
+            _Reveal(revealed, 0.49, 0.51, 0.6),
+        ),
+    )
+    for job_id in jobs:
+        _add_post_1h_markout(factory, f"run-{job_id}", revealed, 5_300)
+
+    with factory() as session:
+        rows = [row for row in markout_drift(session, "campaign-1") if row.selection == "all"]
+
+    post_1h = next(row for row in rows if row.horizon is MarkoutHorizon.POST_1H)
+    assert post_1h.interval == InsufficientSample(count=1, mean=300.0)
+    assert {row.excluded_wide_reveal for row in rows} == {2}
+
+
+async def test_a_forecast_at_the_reveal_mid_has_no_drift_sign() -> None:
+    factory = _factory()
+    revealed = datetime(2026, 7, 31, 12, tzinfo=UTC)
+    # In floats 0.15 * 1e4 - (0.14 + 0.16) / 2 * 1e4 is -2.3e-13, which once signed the run.
+    (job_id,) = await _completed_jobs(factory, (_Reveal(revealed, 0.14, 0.16, 0.15),))
+    _add_post_1h_markout(factory, f"run-{job_id}", revealed, 1_700)
+
+    with factory() as session:
+        drift = {
+            (row.selection, row.horizon): row.interval
+            for row in markout_drift(session, "campaign-1")
+        }
+
+    assert drift[("all", MarkoutHorizon.POST_1H)] is None
 
 
 async def test_a_triage_skip_cancels_the_job_without_a_failure_alert() -> None:
@@ -286,3 +330,21 @@ async def test_a_triage_skip_cancels_the_job_without_a_failure_alert() -> None:
         assert session.get(ForecastJobRow, job_id) is not None
     assert recorded is not None and not recorded.worth_forecasting
     assert recorded.rule_risk_flags == ["live_broadcast_settlement_source"]
+
+
+def test_validation_report_prints_insufficient_data_and_excluded_runs() -> None:
+    from oracle.cli.main import render_validation_report
+    from oracle.services.validation_reporting import MarkoutDrift, RecentMoveSummary
+
+    drift = (
+        MarkoutDrift(MarkoutHorizon.POST_1H, "all", InsufficientSample(4, 120.0), 3),
+        MarkoutDrift(MarkoutHorizon.POST_6H, "all", MeanInterval(12, 150.0, 50.0, 250.0), 3),
+        MarkoutDrift(MarkoutHorizon.POST_24H, "all", None, 3),
+    )
+    text = render_validation_report(drift, RecentMoveSummary(0, 0, ()))
+
+    assert "insufficient data (n=4)" in text
+    assert "n=12   mean +1.50  [+0.50, +2.50]" in text
+    assert "no markouts yet" in text
+    assert "3 runs excluded" in text
+    assert text.count("excluded") == 1

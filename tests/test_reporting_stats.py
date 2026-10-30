@@ -52,3 +52,40 @@ def test_roi_bps_rounds_symmetrically() -> None:
 def test_roi_bps_rejects_non_positive_bankroll() -> None:
     with pytest.raises(ValueError, match="bankroll"):
         roi_bps(1, 0)
+
+
+def test_mean_interval_below_ten_values_is_insufficient_not_zero_width() -> None:
+    from oracle.reporting import stats
+
+    single = stats.mean_interval([250.0])
+    small = stats.mean_interval([float(value) for value in range(9)])
+
+    assert isinstance(single, stats.InsufficientSample)
+    assert single.count == 1
+    assert isinstance(small, stats.InsufficientSample)
+    assert small.count == 9
+    assert stats.mean_interval([]) is None
+
+
+def test_mean_interval_uses_student_t_for_small_samples() -> None:
+    from oracle.reporting import stats
+
+    values = [float(value) for value in range(10)]
+    interval = stats.mean_interval(values)
+
+    assert isinstance(interval, stats.MeanInterval)
+    # Mean 4.5, sample SD 3.02765, SE 0.957427; t(0.975, df=9) = 2.262157.
+    assert interval.count == 10
+    assert interval.mean == pytest.approx(4.5)
+    assert interval.upper - interval.mean == pytest.approx(2.262157 * 0.957427, rel=1e-5)
+    assert interval.mean - interval.lower == pytest.approx(2.262157 * 0.957427, rel=1e-5)
+
+
+def test_mean_interval_t_quantile_shrinks_toward_normal() -> None:
+    from oracle.reporting import stats
+
+    assert stats.t_quantile_975(9) == pytest.approx(2.262157)
+    assert stats.t_quantile_975(30) == pytest.approx(2.042272)
+    # Between tabled degrees of freedom the larger, conservative quantile applies.
+    assert stats.t_quantile_975(35) == pytest.approx(2.042272)
+    assert stats.t_quantile_975(10_000) == pytest.approx(1.959964)
