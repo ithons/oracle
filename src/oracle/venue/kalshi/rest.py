@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, cast
 
@@ -268,6 +268,43 @@ class KalshiClient:
 
     async def get_series_payload(self, series_ticker: str) -> dict[str, JsonValue]:
         return await self._get_json(f"/series/{series_ticker}")
+
+    async def get_series_list_payload(self, *, category: str) -> dict[str, JsonValue]:
+        return await self._get_json("/series", params={"category": category})
+
+    async def get_milestones_payload(
+        self,
+        *,
+        category: str,
+        minimum_start_date: datetime,
+        limit: int = MAX_EVENT_PAGE,
+        cursor: str | None = None,
+    ) -> dict[str, JsonValue]:
+        params: QueryParams = {
+            "category": category,
+            "minimum_start_date": minimum_start_date.astimezone(UTC).isoformat(),
+            "limit": limit,
+        }
+        if cursor is not None:
+            params["cursor"] = cursor
+        return await self._get_json("/milestones", params=params)
+
+    async def get_trades_payload(
+        self,
+        *,
+        ticker: str,
+        min_ts: datetime | None = None,
+        limit: int = 1_000,
+        cursor: str | None = None,
+    ) -> dict[str, JsonValue]:
+        if not 1 <= limit <= 1_000:
+            raise ValueError("Kalshi trade page limit must be between 1 and 1000")
+        params: QueryParams = {"ticker": ticker, "limit": limit}
+        if min_ts is not None:
+            params["min_ts"] = _unix_timestamp(min_ts)
+        if cursor is not None:
+            params["cursor"] = cursor
+        return await self._get_json("/markets/trades", params=params)
 
     async def get_historical_market_payload(self, ticker: str) -> dict[str, JsonValue]:
         return await self._get_json(f"/historical/markets/{ticker}")

@@ -1,0 +1,54 @@
+{
+ "market": {
+  "can_close_early": true,
+  "close_time": "2026-11-12T15:00:00Z",
+  "created_time": "2026-10-26T18:51:54.239786Z",
+  "custom_strike": {
+   "Word": "Iran / Iranian"
+  },
+  "early_close_condition": "This market will close and expire early if the event occurs.",
+  "event_ticker": "KXVANCEMENTION-26OCT29",
+  "exchange_index": 0,
+  "expected_expiration_time": "2026-11-12T15:00:00Z",
+  "expiration_time": "2026-11-12T15:00:00Z",
+  "expiration_value": "",
+  "last_price_dollars": "0.8300",
+  "latest_expiration_time": "2026-11-12T15:00:00Z",
+  "market_type": "binary",
+  "no_ask_dollars": "0.1700",
+  "no_bid_dollars": "0.1600",
+  "no_sub_title": "Iran / Iranian",
+  "notional_value_dollars": "1.0000",
+  "occurrence_datetime": "2026-11-12T15:00:00Z",
+  "open_interest_fp": "2691.96",
+  "open_time": "2026-10-26T19:15:00Z",
+  "previous_price_dollars": "0.8300",
+  "previous_yes_ask_dollars": "0.8300",
+  "previous_yes_bid_dollars": "0.7900",
+  "price_level_structure": "linear_cent",
+  "price_ranges": [
+   {
+    "end": "1.0000",
+    "start": "0.0000",
+    "step": "0.0100"
+   }
+  ],
+  "result": "",
+  "rules_primary": "If \n JD Vance says Iran / Iranian as part of Fox News: town hall with JD Vance originally scheduled for October 29, 2026\n, then the market resolves to Yes.",
+  "rules_secondary": "How this is resolved\nVideo of the Fox News: town hall with JD Vance originally scheduled for October 29, 2026 using the live broadcast or stream.\nIf a consensus by Kalshi employees cannot be reached using video, internal & external (official) transcripts of the Fox News: town hall with JD Vance originally scheduled for October 29, 2026 will be used.\n\nPayout Criteria\nThe exact phrase/word, or a plural or possessive form of the phrase/word. \nPlural nouns occurring within proper nouns and noun phrases (e.g. names, titles, etc).\nJD Vance speaking in an official capacity.\nFor phrases with slashes like \"Doge/Dogecoin,\" either word satisfies the criterion.\n\nDoesn't count for payout\nGrammatical/tense inflections are otherwise not included. \nAdditional content not included in the original broadcast or stream.\nPresence alone during a livestream is not sufficient for the market to qualify (e.g., inaudible private conversations on camera, unofficial statements picked up on a hot mic).\nExcept as otherwise specified, previously aired content, archival footage, and recordings captured at times, places, or events wholly separate from the featured address.\n\nPayout for cancellations and delays\nIf an event is definitively cancelled or the event fails to qualify under the Payout Criterion, or any other circumstance prevents normal resolution, then the market for \"Event does not qualify\" resolves to Yes and all other markets will resolve to No.  \nIf the event is postponed, and such a postponement is announced by the end of the following calendar day to be rescheduled to a time within 14 calendar days, the markets shall remain open.",
+  "settlement_bounds_type": "default",
+  "settlement_timer_seconds": 1800,
+  "status": "active",
+  "strike_type": "custom",
+  "ticker": "KXVANCEMENTION-26OCT29-IRAN",
+  "title": "What will JD Vance say during Fox News: town hall with JD Vance originally scheduled for October 29, 2026?",
+  "updated_time": "2026-10-26T19:15:00.320714Z",
+  "volume_24h_fp": "808.75",
+  "volume_fp": "3501.59",
+  "yes_ask_dollars": "0.8400",
+  "yes_ask_size_fp": "68.00",
+  "yes_bid_dollars": "0.8300",
+  "yes_bid_size_fp": "3.73",
+  "yes_sub_title": "Iran / Iranian"
+ }
+}

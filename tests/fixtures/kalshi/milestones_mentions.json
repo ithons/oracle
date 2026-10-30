@@ -1,0 +1,3609 @@
+{
+ "cursor": "",
+ "milestones": [
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONMA-26OCT29",
+    "quarter": "Q3 2026",
+    "ticker": "MA"
+   },
+   "end_date": "2026-10-29T14:30:00Z",
+   "id": "96c03a3b-c6cc-5d7b-8167-2f938e83dbfb",
+   "last_updated_ts": "2026-10-28T00:35:29.676032Z",
+   "notification_message": "What will be said during the Mastercard Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONMA-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONMA-26OCT29"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T13:00:00Z",
+   "title": "Mastercard Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONLLY-26OCT29",
+    "quarter": "Q3 2026",
+    "ticker": "LLY"
+   },
+   "end_date": "2026-10-29T15:30:00Z",
+   "id": "d028c273-f3d0-55e6-b13a-af31ca198610",
+   "last_updated_ts": "2026-10-28T00:35:29.710321Z",
+   "notification_message": "What will be said during the Eli Lilly Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONLLY-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONLLY-26OCT29"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T14:00:00Z",
+   "title": "Eli Lilly Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONSBUX-26OCT29",
+    "quarter": "Q4 2026",
+    "ticker": "SBUX"
+   },
+   "end_date": "2026-10-29T22:00:00Z",
+   "id": "27c471f0-078c-55eb-bae4-cf6c66f4e3ef",
+   "last_updated_ts": "2026-10-28T00:35:30.048337Z",
+   "notification_message": "What will be said during the Starbucks Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONSBUX-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONSBUX-26OCT29",
+    "KXSBUXCC-26NOV07",
+    "KXSBUXA-26NOVHEAD",
+    "KXSBUXA-28JANCOMPTXN",
+    "KXSBUXA-28JANSTORES",
+    "KXSBUXFT-26NOV08",
+    "KXSBUX-27JANSTORES",
+    "KXSBUX-27JANTXGRW"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T20:15:00Z",
+   "title": "Starbucks Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONRDDT-26OCT29",
+    "quarter": "Q3 2026",
+    "ticker": "RDDT"
+   },
+   "end_date": "2026-10-29T22:00:00Z",
+   "id": "cac52859-5995-596c-b9ab-a2e96350e95c",
+   "last_updated_ts": "2026-10-28T00:35:30.095082Z",
+   "notification_message": "What will be said during the Reddit Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONRDDT-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONRDDT-26OCT29",
+    "KXRDDTA-28JANDAU",
+    "KXRDDT-26OCTDAU"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T20:30:00Z",
+   "title": "Reddit Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONINTC-26OCT22",
+    "quarter": "Q3 2026",
+    "ticker": "INTC"
+   },
+   "id": "5cb54a61-51b1-4534-91ac-ba4f53eb4723",
+   "last_updated_ts": "2026-10-22T14:00:35.46981Z",
+   "notification_message": "Intel earnings call",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONINTC-26OCT22"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONINTC-26OCT22",
+    "KXINTCA-28JANHEAD",
+    "KXINTC-26OCTHEAD"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T21:00:00Z",
+   "title": "Intel earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONCOINBASE-26OCT29",
+    "period_label": "Q3 2026",
+    "quarter": "Q3 2026",
+    "ticker": "COIN"
+   },
+   "end_date": "2026-10-22T22:56:03.736912Z",
+   "id": "92639c5c-8dc0-5400-9409-07875a35910e",
+   "last_updated_ts": "2026-10-28T00:35:30.169926Z",
+   "notification_message": "What will be said during the Coinbase Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONCOINBASE-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONCOINBASE-26OCT29"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T21:00:00Z",
+   "title": "Coinbase Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONAMZN-26OCT29",
+    "quarter": "Q3 2026",
+    "ticker": "AMZN"
+   },
+   "id": "b973241c-83fc-471c-b41f-46eb05a88cc8",
+   "last_updated_ts": "2026-10-22T14:00:41.797069Z",
+   "notification_message": "Amazon earnings call",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONAMZN-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONAMZN-26OCT29",
+    "KXAMZNCC-26NOV07",
+    "KXAMZNA-28JANHEAD",
+    "KXAMZN-26OCTEMP"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T21:00:00Z",
+   "title": "Amazon earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "quarter": "Q3 2026",
+    "ticker": "ROKU"
+   },
+   "end_date": "2026-09-22T18:48:33.135314Z",
+   "id": "e26d2aa3-6d6f-4709-a261-9c663ee68f7a",
+   "last_updated_ts": "2026-10-28T00:35:30.204068Z",
+   "notification_message": "What will be said during the Roku Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONROKU-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONROKU-26OCT29"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T21:00:00Z",
+   "title": "Roku Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONRIVN-26OCT29",
+    "quarter": "Q3 2026",
+    "ticker": "RIVN"
+   },
+   "end_date": "2026-10-29T23:00:00Z",
+   "id": "eacfb619-07af-5ab1-9aad-27ae409f870d",
+   "last_updated_ts": "2026-10-28T00:35:30.237337Z",
+   "notification_message": "What will be said during the Rivian Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONRIVN-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONRIVN-26OCT29"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T21:00:00Z",
+   "title": "Rivian Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONAC-26OCT29",
+    "quarter": "Q3 2026",
+    "ticker": "AC"
+   },
+   "end_date": "2026-10-29T23:30:00Z",
+   "id": "7ca9aa05-9284-53c9-9ce9-9b54978cb277",
+   "last_updated_ts": "2026-10-28T00:35:30.270966Z",
+   "notification_message": "What will be said during the Air Canada Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONAC-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONAC-26OCT29"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T21:30:00Z",
+   "title": "Air Canada Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONAAPL-26OCT29",
+    "quarter": "Q4 2026",
+    "ticker": "AAPL"
+   },
+   "end_date": "2026-11-03T00:00:00Z",
+   "id": "6b9ae9b3-1230-4819-87ee-272d4ea7fea9",
+   "last_updated_ts": "2026-10-28T14:01:33.828482Z",
+   "notification_message": "What will be said during the Apple Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONAAPL-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONAAPL-26OCT29",
+    "KXAAPLA-28JANHEAD"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-02T22:00:00Z",
+   "title": "Apple Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONON-26NOV02",
+    "quarter": "Q3 2026",
+    "ticker": "ON"
+   },
+   "end_date": "2026-11-02T23:30:00Z",
+   "id": "91badc53-58ce-4886-a0b5-a914bbde11a8",
+   "last_updated_ts": "2026-10-23T00:29:47.266381Z",
+   "notification_message": "What will be said during the ON Semiconductor earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONON-26NOV02"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONON-26NOV02"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-02T22:00:00Z",
+   "title": "ON Semiconductor earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONPLTR-26NOV02",
+    "quarter": "Q3 2026",
+    "ticker": "PLTR"
+   },
+   "end_date": "2026-11-03T00:00:00Z",
+   "id": "ae8dc19c-f5f7-4cbe-b038-2db5b1ae28ff",
+   "last_updated_ts": "2026-10-28T14:01:52.178587Z",
+   "notification_message": "What will be said during the Palantir Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONPLTR-26NOV02"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONPLTR-26NOV02",
+    "KXPLTRA-28JANCUST",
+    "KXPLTR-26NOVCUST"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-02T22:00:00Z",
+   "title": "Palantir Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONGRAB-26NOV02",
+    "quarter": "Q3 2026",
+    "ticker": "GRAB"
+   },
+   "end_date": "2026-11-03T01:30:00Z",
+   "id": "0edecaeb-64e1-48b0-9099-7aaa08e9b372",
+   "last_updated_ts": "2026-10-23T00:29:47.153117Z",
+   "notification_message": "What will be said during Grab Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONGRAB-26NOV02"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONGRAB-26NOV02"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-03T00:00:00Z",
+   "title": "Grab Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONTLN-26NOV03",
+    "quarter": "Q3 2026",
+    "ticker": "TLN"
+   },
+   "end_date": "2026-11-03T14:30:00Z",
+   "id": "4ea4f6a7-8bea-4da0-a611-21dff8f933bb",
+   "last_updated_ts": "2026-10-23T00:29:47.612221Z",
+   "notification_message": "What will be said during the Talen Energy Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONTLN-26NOV03"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONTLN-26NOV03"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-03T13:00:00Z",
+   "title": "Talen Energy Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONYUM-26NOV03",
+    "quarter": "Q3 2026",
+    "ticker": "YUM"
+   },
+   "end_date": "2026-11-03T14:45:00Z",
+   "id": "8468c193-8b37-5e51-a6e7-c6b8f51f503e",
+   "last_updated_ts": "2026-10-28T00:35:30.786351Z",
+   "notification_message": "What will be said during the Yum! Brands Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONYUM-26NOV03"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONYUM-26NOV03",
+    "KXYUMA-27FEBKFCSSS",
+    "KXYUMA-27FEBTBSSS",
+    "KXYUMTBFT-26NOV08",
+    "KXYUM-26NOVKFCSSS",
+    "KXYUM-26NOVTBSSS"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-03T13:15:00Z",
+   "title": "Yum! Brands Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONSHOP-26NOV03",
+    "quarter": "Q3 2026",
+    "ticker": "SHOP"
+   },
+   "end_date": "2026-11-03T15:00:00Z",
+   "id": "db108dc1-1fb7-4df1-96e3-8585e749a6c4",
+   "last_updated_ts": "2026-10-23T00:29:47.562715Z",
+   "notification_message": "What will be said during the Shopify Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONSHOP-26NOV03"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONSHOP-26NOV03"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-03T13:30:00Z",
+   "title": "Shopify Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONRACE-26NOV03",
+    "quarter": "Q3 2026",
+    "ticker": "RACE"
+   },
+   "end_date": "2026-11-03T15:30:00Z",
+   "id": "b6f9b724-6b57-48f7-89a4-7a6c838f001f",
+   "last_updated_ts": "2026-10-23T00:29:47.524783Z",
+   "notification_message": "What will be said during the Ferrari Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONRACE-26NOV03"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONRACE-26NOV03"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-03T14:00:00Z",
+   "title": "Ferrari Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONPGR-26NOV03",
+    "quarter": "Q3 2026",
+    "ticker": "PGR"
+   },
+   "end_date": "2026-11-03T16:00:00Z",
+   "id": "f7c104a8-ae0b-4d13-a082-97f9b558a859",
+   "last_updated_ts": "2026-10-28T14:02:02.053788Z",
+   "notification_message": "What will be said during the Progressive Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONPGR-26NOV03"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONPGR-26NOV03"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-03T14:30:00Z",
+   "title": "Progressive Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONZETA-26NOV03",
+    "quarter": "Q3 2026",
+    "ticker": "ZETA"
+   },
+   "end_date": "2026-11-03T23:30:00Z",
+   "id": "c04c8c07-598a-44c6-918d-21314b38719b",
+   "last_updated_ts": "2026-10-23T00:29:47.751067Z",
+   "notification_message": "What will be said during the Zeta Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONZETA-26NOV03"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONZETA-26NOV03"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-03T21:30:00Z",
+   "title": "Zeta Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONAMD-26NOV03",
+    "quarter": "Q3 2026",
+    "ticker": "AMD"
+   },
+   "end_date": "2026-11-04T00:00:00Z",
+   "id": "30b2109f-fb61-447f-ad05-bf25f1fc5d27",
+   "last_updated_ts": "2026-10-23T00:29:47.307175Z",
+   "notification_message": "What will be said on the AMD earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONAMD-26NOV03"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONAMD-26NOV03"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-03T22:00:00Z",
+   "title": "AMD Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONDUOL-26NOV03",
+    "quarter": "Q3 2026",
+    "ticker": "DUOL"
+   },
+   "end_date": "2026-11-03T23:30:00Z",
+   "id": "36008d2f-8404-48db-a396-725374cb4de4",
+   "last_updated_ts": "2026-10-23T00:29:47.394791Z",
+   "notification_message": "What will be said during Duolingo Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONDUOL-26NOV03"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONDUOL-26NOV03"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-03T22:00:00Z",
+   "title": "Duolingo Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONTOST-26NOV03",
+    "quarter": "Q3 2026",
+    "ticker": "TOST"
+   },
+   "end_date": "2026-11-03T23:30:00Z",
+   "id": "6d400dfa-3db7-4ed6-b91c-72c749fa5758",
+   "last_updated_ts": "2026-10-23T00:29:47.711542Z",
+   "notification_message": "What will be said during the Toast Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONTOST-26NOV03"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONTOST-26NOV03"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-03T22:00:00Z",
+   "title": "Toast Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONCRCL-26NOV04",
+    "quarter": "Q3 2026",
+    "ticker": "CRCL"
+   },
+   "end_date": "2026-11-04T14:30:00Z",
+   "id": "4290797c-2166-4e58-8084-0fd289cad088",
+   "last_updated_ts": "2026-10-23T00:29:47.82726Z",
+   "notification_message": "What will be said during the Circle earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONCRCL-26NOV04"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONCRCL-26NOV04"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T13:00:00Z",
+   "title": "Circle earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONYOU-26NOV04",
+    "quarter": "Q3 2026",
+    "ticker": "YOU"
+   },
+   "end_date": "2026-11-04T14:30:00Z",
+   "id": "59de3aa9-14bb-4047-af8f-ca15fa71e00f",
+   "last_updated_ts": "2026-10-23T00:29:48.19655Z",
+   "notification_message": "What will be said during the Clear earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONYOU-26NOV04"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONYOU-26NOV04"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T13:00:00Z",
+   "title": "Clear Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONUBER-26NOV04",
+    "quarter": "Q3 2026",
+    "ticker": "UBER"
+   },
+   "end_date": "2026-11-04T15:30:00Z",
+   "id": "b5113041-4011-436d-be15-1ff38e887c21",
+   "last_updated_ts": "2026-10-23T00:29:48.128115Z",
+   "notification_message": "What will be said during Uber Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONUBER-26NOV04"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONUBER-26NOV04"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T13:00:00Z",
+   "title": "Uber Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONNYT-26NOV04",
+    "quarter": "Q3 2026",
+    "ticker": "NYT"
+   },
+   "end_date": "2026-11-04T14:30:00Z",
+   "id": "f53c1c31-ae69-4ddb-8a05-ef2d792924da",
+   "last_updated_ts": "2026-10-23T00:29:47.986378Z",
+   "notification_message": "What will be said during the New York Times earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONNYT-26NOV04"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONNYT-26NOV04"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T13:00:00Z",
+   "title": "New York Times earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONCAR-26NOV04",
+    "quarter": "Q3 2026",
+    "ticker": "CAR"
+   },
+   "end_date": "2026-11-04T15:00:00Z",
+   "id": "994704b0-4fb0-493a-9548-782c7d5caa3d",
+   "last_updated_ts": "2026-10-23T00:29:47.348015Z",
+   "notification_message": "What will be said during the Avis earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONCAR-26NOV04"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONCAR-26NOV04"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T13:30:00Z",
+   "title": "Avis earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONMCD-26NOV04",
+    "quarter": "Q3 2026",
+    "ticker": "MCD"
+   },
+   "end_date": "2026-11-04T15:00:00Z",
+   "id": "e124429a-b949-41e6-9745-94553c3eedf6",
+   "last_updated_ts": "2026-10-28T14:02:23.783966Z",
+   "notification_message": "What will be said during the McDonald\u2019s Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONMCD-26NOV04"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONMCD-26NOV04",
+    "KXMCDA-27JANCOMP",
+    "KXMCDA-27JANREST",
+    "KXMCDCC-26NOV07",
+    "KXMCDFT-26NOV08",
+    "KXMCD-26NOVCOMP",
+    "KXMCD-26NOVREST"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T13:30:00Z",
+   "title": "McDonald\u2019s Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONDASH-26NOV04",
+    "quarter": "Q3 2026",
+    "ticker": "DASH"
+   },
+   "end_date": "2026-11-04T23:00:00Z",
+   "id": "ad6aa389-519e-4625-96ff-50d31231bc05",
+   "last_updated_ts": "2026-10-23T00:29:47.874762Z",
+   "notification_message": "What will be said during the DoorDash Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONDASH-26NOV04"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONDASH-26NOV04"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T21:30:00Z",
+   "title": "DoorDash Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONCOHR-26NOV04",
+    "quarter": "Q1 2027",
+    "ticker": "COHR"
+   },
+   "end_date": "2026-11-04T23:00:00Z",
+   "id": "fd107f12-1f63-46e5-ba0d-cea47754a83d",
+   "last_updated_ts": "2026-10-23T00:29:47.789565Z",
+   "notification_message": "What will be said during the Coherent earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONCOHR-26NOV04"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONCOHR-26NOV04"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T21:30:00Z",
+   "title": "Coherent Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONQCOM-26NOV04",
+    "quarter": "Q4 2026",
+    "ticker": "QCOM"
+   },
+   "end_date": "2026-11-04T23:15:00Z",
+   "id": "14988576-f1e1-496c-9d3a-b7d0adc66dfa",
+   "last_updated_ts": "2026-10-23T00:29:48.033324Z",
+   "notification_message": "What will be said during the Qualcomm earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONQCOM-26NOV04"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONQCOM-26NOV04"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T21:45:00Z",
+   "title": "Qualcomm earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONFIG-26NOV04",
+    "quarter": "Q3 2026",
+    "ticker": "FIG"
+   },
+   "end_date": "2026-11-04T23:30:00Z",
+   "id": "3dc39004-25dd-4a0b-ab09-4cf9619520d0",
+   "last_updated_ts": "2026-10-23T00:29:47.91543Z",
+   "notification_message": "What will be said during Figma Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONFIG-26NOV04"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONFIG-26NOV04"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T22:00:00Z",
+   "title": "Figma Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONSNAP-26NOV04",
+    "quarter": "Q3 2026",
+    "ticker": "SNAP"
+   },
+   "end_date": "2026-11-04T23:30:00Z",
+   "id": "76bede6b-cbf6-46f3-813b-8c07a2ad576b",
+   "last_updated_ts": "2026-10-23T00:29:48.085639Z",
+   "notification_message": "What will be said during Snapchat Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONSNAP-26NOV04"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONSNAP-26NOV04"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T22:00:00Z",
+   "title": "Snapchat Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONCAVA-26NOV03",
+    "quarter": "Q3 2026",
+    "ticker": "CAVA"
+   },
+   "id": "b741c21d-3830-4063-85e2-3c4ca837c3a1",
+   "last_updated_ts": "2026-10-22T14:00:44.693366Z",
+   "notification_message": "CAVA earnings call",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONCAVA-26NOV03"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONCAVA-26NOV03",
+    "KXCAVAA-27FEBREST",
+    "KXCAVAA-27MARCOMP",
+    "KXCAVAFT-26NOV08",
+    "KXCAVA-26NOVCOMP",
+    "KXCAVA-26NOVREST"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T22:00:00Z",
+   "title": "CAVA earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONMELI-26NOV04",
+    "quarter": "Q3 2026",
+    "ticker": "MELI"
+   },
+   "end_date": "2026-11-05T00:00:00Z",
+   "id": "ee171c89-0f93-48bf-98d3-6e6fd75cea8f",
+   "last_updated_ts": "2026-10-23T00:29:47.228764Z",
+   "notification_message": "What will be said during the MercadoLibre Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONMELI-26NOV04"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONMELI-26NOV04"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T22:00:00Z",
+   "title": "MercadoLibre Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONCELH-26NOV05",
+    "quarter": "Q3 2026",
+    "ticker": "CELH"
+   },
+   "end_date": "2026-11-05T15:00:00Z",
+   "id": "cf42ad90-9776-4b07-a5ee-bc6fa19e5f82",
+   "last_updated_ts": "2026-10-23T00:29:48.402321Z",
+   "notification_message": "What will be said during the Celsius earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONCELH-26NOV05"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONCELH-26NOV05"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-05T13:00:00Z",
+   "title": "Celsius earnings call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONAAP-26NOV05",
+    "quarter": "Q3 2026",
+    "ticker": "AAP"
+   },
+   "end_date": "2026-11-05T14:30:00Z",
+   "id": "fcc37612-81df-4f05-9431-16aa6613abd8",
+   "last_updated_ts": "2026-10-23T00:29:48.296175Z",
+   "notification_message": "What will be said during Advance Auto Parts Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONAAP-26NOV05"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONAAP-26NOV05"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-05T13:00:00Z",
+   "title": "Advance Auto Parts Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONWEN-26NOV05",
+    "quarter": "Q3 2026",
+    "ticker": "WEN"
+   },
+   "end_date": "2026-11-05T15:00:00Z",
+   "id": "1b8657e1-2ccb-4ebb-8909-0e9c1bd16340",
+   "last_updated_ts": "2026-10-23T00:29:48.62536Z",
+   "notification_message": "What will be said during Wendy\u2019s Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONWEN-26NOV05"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONWEN-26NOV05"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-05T13:30:00Z",
+   "title": "Wendy\u2019s Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONAAOI-26NOV05",
+    "quarter": "Q3 2026",
+    "ticker": "AAOI"
+   },
+   "end_date": "2026-11-05T23:00:00Z",
+   "id": "6f144e14-d5b3-4eb6-aaa5-bc58e0fc5aee",
+   "last_updated_ts": "2026-10-23T00:29:48.257874Z",
+   "notification_message": "What will be said during the Applied Optoelectronics earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONAAOI-26NOV05"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONAAOI-26NOV05"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-05T21:30:00Z",
+   "title": "Applied Optoelectronics Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONKTOS-26NOV03",
+    "quarter": "Q3 2026",
+    "ticker": "KTOS"
+   },
+   "end_date": "2026-11-06T00:00:00Z",
+   "id": "435f05bd-285b-4df1-88f8-ef8e04144cd8",
+   "last_updated_ts": "2026-10-27T14:01:03.659922Z",
+   "notification_message": "What will be said during the Kratos earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONKTOS-26NOV03"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONKTOS-26NOV03"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-05T22:00:00Z",
+   "title": "Kratos earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONABNB-26NOV05",
+    "quarter": "Q3 2026",
+    "ticker": "ABNB"
+   },
+   "end_date": "2026-11-05T23:30:00Z",
+   "id": "56b9497f-b040-4afa-8619-e7279a834925",
+   "last_updated_ts": "2026-10-23T00:29:48.346505Z",
+   "notification_message": "What will be said during the Airbnb Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONABNB-26NOV05"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONABNB-26NOV05"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-05T22:00:00Z",
+   "title": "Airbnb Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONLYFT-26NOV05",
+    "quarter": "Q3 2026",
+    "ticker": "LYFT"
+   },
+   "end_date": "2026-11-05T23:30:00Z",
+   "id": "d4243206-51a4-4c3f-a5c7-a388674d15c6",
+   "last_updated_ts": "2026-10-23T00:29:48.547081Z",
+   "notification_message": "What will be said during the Lyft Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONLYFT-26NOV05"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONLYFT-26NOV05"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-05T22:00:00Z",
+   "title": "Lyft Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONOKLO-26NOV10",
+    "quarter": "Q3 2026",
+    "ticker": "OKLO"
+   },
+   "end_date": "2026-11-06T15:30:00Z",
+   "id": "601b1d06-af6a-4595-8f84-8c8c8a82d68c",
+   "last_updated_ts": "2026-10-24T14:02:15.950028Z",
+   "notification_message": "What will be said during the Oklo earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONOKLO-26NOV10"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONOKLO-26NOV10"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-06T13:30:00Z",
+   "title": "Oklo earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONDKNG-26NOV06",
+    "quarter": "Q3 2026",
+    "ticker": "DKNG"
+   },
+   "end_date": "2026-11-06T15:00:00Z",
+   "id": "6a14832a-195c-4db6-903c-87c8774a6d91",
+   "last_updated_ts": "2026-10-23T00:29:48.465041Z",
+   "notification_message": "What will be said during DraftKings Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONDKNG-26NOV06"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONDKNG-26NOV06"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-06T13:30:00Z",
+   "title": "DraftKings Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONVST-26NOV06",
+    "quarter": "Q3 2026",
+    "ticker": "VST"
+   },
+   "end_date": "2026-11-06T16:00:00Z",
+   "id": "036cf745-fde1-49c4-bd57-211c1cee7f0a",
+   "last_updated_ts": "2026-10-23T00:29:48.665133Z",
+   "notification_message": "What will be said during the Vistra Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONVST-26NOV06"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONVST-26NOV06"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-06T15:00:00Z",
+   "title": "Vistra Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONKKR-26NOV09",
+    "quarter": "Q3 2026",
+    "ticker": "KKR"
+   },
+   "end_date": "2026-11-09T16:30:00Z",
+   "id": "84937aa0-a8ec-4636-becf-e828ea9cdc64",
+   "last_updated_ts": "2026-10-23T00:29:48.765472Z",
+   "notification_message": "What will be said during the KKR earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONKKR-26NOV09"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONKKR-26NOV09"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-09T15:00:00Z",
+   "title": "KKR earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONTTWO-26NOV09",
+    "quarter": "Q2 2027",
+    "ticker": "TTWO"
+   },
+   "end_date": "2026-11-09T23:00:00Z",
+   "id": "3db8be65-eaa2-41bb-9bd8-56908113162c",
+   "last_updated_ts": "2026-10-23T00:29:48.896357Z",
+   "notification_message": "What will be said during the Take-Two earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONTTWO-26NOV09"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONTTWO-26NOV09"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-09T21:30:00Z",
+   "title": "Take-Two earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONPSKY-26NOV09",
+    "quarter": "Q3 2026",
+    "ticker": "PSKY"
+   },
+   "id": "7106bfc0-18c8-401c-86bd-0a518fe1249f",
+   "last_updated_ts": "2026-10-22T14:00:48.342233Z",
+   "notification_message": "Paramount earnings call",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONPSKY-26NOV09"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONPSKY-26NOV09",
+    "KXPARAMOUNTAPP-26NOV08"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-09T22:00:00Z",
+   "title": "Paramount earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONHIMS-26NOV02",
+    "quarter": "Q3 2026",
+    "ticker": "HIMS"
+   },
+   "end_date": "2026-11-10T00:00:00Z",
+   "id": "7f816a3b-a066-4094-a796-da143020ce79",
+   "last_updated_ts": "2026-10-28T14:01:46.498537Z",
+   "notification_message": "What will be said during the Hims Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONHIMS-26NOV02"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONHIMS-26NOV02",
+    "KXHIMSA-28JANSUBS",
+    "KXHIMSCC-26NOV07",
+    "KXHIMS-26NOVSUBS"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-09T22:00:00Z",
+   "title": "Hims Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONRKLB-26NOV09",
+    "quarter": "Q3 2026",
+    "ticker": "RKLB"
+   },
+   "end_date": "2026-11-09T23:30:00Z",
+   "id": "c7df71c0-edaf-444e-9cfc-8cd23df05dd4",
+   "last_updated_ts": "2026-10-23T00:29:48.835956Z",
+   "notification_message": "What will be said during the Rocket Lab earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONRKLB-26NOV09"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONRKLB-26NOV09"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-09T22:00:00Z",
+   "title": "Rocket Lab earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONLUCID-26NOV09",
+    "quarter": "Q3 2026",
+    "ticker": "LCID"
+   },
+   "end_date": "2026-11-10T00:00:00Z",
+   "id": "8d06bcac-b3a8-450e-aa2d-f94e3ef8825b",
+   "last_updated_ts": "2026-10-23T00:29:48.799246Z",
+   "notification_message": "What will be said during the Lucid earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONLUCID-26NOV09"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONLUCID-26NOV09"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-09T22:30:00Z",
+   "title": "Lucid earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONNBIS-26NOV10",
+    "quarter": "Q3 2026",
+    "ticker": "NBIS"
+   },
+   "end_date": "2026-11-10T15:00:00Z",
+   "id": "cafa7ff9-cec6-47a6-ae4e-fc5e78952e2a",
+   "last_updated_ts": "2026-10-23T00:29:49.021878Z",
+   "notification_message": "What will be said during the Nebius Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONNBIS-26NOV10"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONNBIS-26NOV10"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-10T13:00:00Z",
+   "title": "Nebius Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONETOR-26NOV10",
+    "quarter": "Q3 2026",
+    "ticker": "ETOR"
+   },
+   "end_date": "2026-11-10T15:00:00Z",
+   "id": "6171a82b-a882-47ee-9e0f-ffb4336efd0b",
+   "last_updated_ts": "2026-10-23T00:29:48.956153Z",
+   "notification_message": "What will be said during the eToro earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONETOR-26NOV10"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONETOR-26NOV10"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-10T13:30:00Z",
+   "title": "eToro earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONCRWV-26NOV09",
+    "quarter": "Q3 2026",
+    "ticker": "CRWV"
+   },
+   "end_date": "2026-11-11T00:00:00Z",
+   "id": "4e0ec604-9355-4e04-a798-27f701b4fa5b",
+   "last_updated_ts": "2026-10-28T14:03:07.692554Z",
+   "notification_message": "What will be said during CoreWeave Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONCRWV-26NOV09"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONCRWV-26NOV09"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-10T22:00:00Z",
+   "title": "CoreWeave Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONASTS-26NOV10",
+    "quarter": "Q3 2026",
+    "ticker": "ASTS"
+   },
+   "end_date": "2026-11-11T00:00:00Z",
+   "id": "7e14f78e-26a5-5448-aa87-faac39c843ed",
+   "last_updated_ts": "2026-10-28T00:35:32.324259Z",
+   "notification_message": "What will be said during the AST SpaceMobile Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONASTS-26NOV10"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONASTS-26NOV10"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-10T22:00:00Z",
+   "title": "AST SpaceMobile Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONYETI-26NOV12",
+    "quarter": "Q3 2026",
+    "ticker": "YETI"
+   },
+   "end_date": "2026-11-12T15:00:00Z",
+   "id": "883ad6ee-eaae-4cd8-b288-f7533aaabf12",
+   "last_updated_ts": "2026-10-25T14:01:48.444878Z",
+   "notification_message": "What will be said during YETI Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONYETI-26NOV12"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONYETI-26NOV12"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-12T13:00:00Z",
+   "title": "YETI Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONLUNR-26NOV12",
+    "quarter": "Q3 2026",
+    "ticker": "LUNR"
+   },
+   "end_date": "2026-11-12T15:30:00Z",
+   "id": "91aa023a-28f6-4db2-8143-953537e37f47",
+   "last_updated_ts": "2026-10-23T00:29:49.219592Z",
+   "notification_message": "What will be said during Intuitive Machines Earnings Call (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONLUNR-26NOV12"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONLUNR-26NOV12"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-12T13:30:00Z",
+   "title": "Intuitive Machines Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONAMAT-26NOV12",
+    "quarter": "Q4 2026",
+    "ticker": "AMAT"
+   },
+   "end_date": "2026-11-12T23:30:00Z",
+   "id": "e52ccbbf-4606-42cc-a762-4e51f956c0c5",
+   "last_updated_ts": "2026-10-25T14:01:51.815506Z",
+   "notification_message": "What will be said during the Applied Materials earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONAMAT-26NOV12"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONAMAT-26NOV12"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-12T21:30:00Z",
+   "title": "Applied Materials earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONCBRS-26NOV12",
+    "quarter": "Q3 2026",
+    "ticker": "CBRS"
+   },
+   "end_date": "2026-11-12T23:30:00Z",
+   "id": "ebdc21f0-a283-4f4a-9da5-928deae4d788",
+   "last_updated_ts": "2026-10-23T00:29:49.183707Z",
+   "notification_message": "What will be said during the Cerebras earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONCBRS-26NOV12"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONCBRS-26NOV12"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-12T22:00:00Z",
+   "title": "Cerebras Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONFUTU-26NOV17",
+    "quarter": "Q3 2026",
+    "ticker": "FUTU"
+   },
+   "end_date": "2026-11-17T14:30:00Z",
+   "id": "b2ceb66d-1270-4825-b173-07bf5415dc02",
+   "last_updated_ts": "2026-10-23T00:29:49.384616Z",
+   "notification_message": "What will be said during Futu Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONFUTU-26NOV17"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONFUTU-26NOV17"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-17T12:30:00Z",
+   "title": "Futu Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONMDT-26NOV17",
+    "quarter": "Q2 2027",
+    "ticker": "MDT"
+   },
+   "end_date": "2026-11-17T15:00:00Z",
+   "id": "6d012d6c-81de-4873-8ecf-eceef4314e19",
+   "last_updated_ts": "2026-10-23T00:29:49.525298Z",
+   "notification_message": "What will be said during the Medtronic earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONMDT-26NOV17"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONMDT-26NOV17"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-17T13:00:00Z",
+   "title": "Medtronic earnings call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONAS-26NOV17",
+    "quarter": "Q3 2026",
+    "ticker": "AS"
+   },
+   "end_date": "2026-11-17T15:00:00Z",
+   "id": "d77dcccc-da6e-4668-9253-a807e6bb3906",
+   "last_updated_ts": "2026-10-25T14:01:59.784789Z",
+   "notification_message": "What will be said during the Amer Sports earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONAS-26NOV17"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONAS-26NOV17"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-17T13:00:00Z",
+   "title": "Amer Sports earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONDIS-26NOV17",
+    "quarter": "Q4 2026",
+    "ticker": "DIS"
+   },
+   "end_date": "2026-11-17T15:30:00Z",
+   "id": "28740db2-7897-4ece-b10c-c790acecd1e8",
+   "last_updated_ts": "2026-10-23T00:29:49.351167Z",
+   "notification_message": "What will be said during the Disney earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONDIS-26NOV17"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONDIS-26NOV17"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-17T13:30:00Z",
+   "title": "Disney Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONKLAR-26NOV17",
+    "quarter": "Q3 2026",
+    "ticker": "KLAR"
+   },
+   "end_date": "2026-11-17T15:00:00Z",
+   "id": "e8de54a8-a3cc-451a-a791-31cec19cfa6d",
+   "last_updated_ts": "2026-10-23T00:29:49.491998Z",
+   "notification_message": "What will be said during Klarna Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONKLAR-26NOV17"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONKLAR-26NOV17"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-17T13:30:00Z",
+   "title": "Klarna Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONHD-26NOV17",
+    "quarter": "Q3 2026",
+    "ticker": "HD"
+   },
+   "end_date": "2026-11-17T15:30:00Z",
+   "id": "ab9afe44-1e40-4202-9530-5e30fd595d85",
+   "last_updated_ts": "2026-10-23T00:29:49.454237Z",
+   "notification_message": "What will be said during the Home Depot earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONHD-26NOV17"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONHD-26NOV17"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-17T14:00:00Z",
+   "title": "Home Depot earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONNVDA-26NOV18",
+    "quarter": "Q3 2027",
+    "ticker": "NVDA"
+   },
+   "end_date": "2026-11-17T23:30:00Z",
+   "id": "0f2ac6ce-303b-4a85-859a-4cf6172d94a6",
+   "last_updated_ts": "2026-10-29T14:04:02.299138Z",
+   "notification_message": "What will be said during Nvidia Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONNVDA-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONNVDA-26NOV18",
+    "KXNVDAA-28JANHEAD"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-17T22:00:00Z",
+   "title": "Nvidia Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONTGT-26NOV18",
+    "quarter": "Q3 2026",
+    "ticker": "TGT"
+   },
+   "end_date": "2026-11-18T14:30:00Z",
+   "id": "6522459d-2c03-5bf3-b762-ff35b984862a",
+   "last_updated_ts": "2026-10-28T00:35:32.752464Z",
+   "notification_message": "What will be said during the Target earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONTGT-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONTGT-26NOV18",
+    "KXTGTA-27MARCOMP",
+    "KXTGT-26NOVCOMP"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-18T13:00:00Z",
+   "title": "Target Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONLOW-26NOV18",
+    "quarter": "Q3 2026",
+    "ticker": "LOW"
+   },
+   "end_date": "2026-11-18T16:00:00Z",
+   "id": "9c7331ca-24bf-474e-b888-0e7abe5cda1d",
+   "last_updated_ts": "2026-10-23T00:29:49.561706Z",
+   "notification_message": "What will be said during the Lowe's earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONLOW-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONLOW-26NOV18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-18T14:00:00Z",
+   "title": "Lowe's earnings call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONPANW-26NOV18",
+    "quarter": "Q1 2027",
+    "ticker": "PANW"
+   },
+   "end_date": "2026-11-18T23:30:00Z",
+   "id": "e8e63a80-dbd2-47fe-9404-742a67c099e1",
+   "last_updated_ts": "2026-10-23T00:29:49.5983Z",
+   "notification_message": "What will be said during the Palo Alto Networks earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONPANW-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONPANW-26NOV18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-18T21:30:00Z",
+   "title": "Palo Alto Networks earnings call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONWMT-26NOV19",
+    "quarter": "Q3 2027",
+    "ticker": "WMT"
+   },
+   "end_date": "2026-11-19T14:30:00Z",
+   "id": "a766fee8-0ae3-4a57-87fb-d541b2f01fc3",
+   "last_updated_ts": "2026-10-23T00:29:49.771813Z",
+   "notification_message": "What will be said during the Walmart Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONWMT-26NOV19"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONWMT-26NOV19"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-19T13:00:00Z",
+   "title": "Walmart Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONROST-26NOV19",
+    "quarter": "Q3 2026",
+    "ticker": "ROST"
+   },
+   "end_date": "2026-11-19T23:15:00Z",
+   "id": "57e8a369-c126-4fee-bb1c-128ba9538c54",
+   "last_updated_ts": "2026-10-23T00:29:49.710793Z",
+   "notification_message": "What will be said during Ross Stores Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONROST-26NOV19"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONROST-26NOV19"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-19T21:15:00Z",
+   "title": "Ross Stores Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONINTU-26NOV19",
+    "quarter": "Q1 2027",
+    "ticker": "INTU"
+   },
+   "end_date": "2026-11-19T23:30:00Z",
+   "id": "710c3e06-e92c-4b70-9bbf-f265e68f1e11",
+   "last_updated_ts": "2026-10-23T00:29:49.67177Z",
+   "notification_message": "What will be said during Intuit Earnings Call (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONINTU-26NOV19"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONINTU-26NOV19"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-19T21:30:00Z",
+   "title": "Intuit Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONBULL-26NOV19",
+    "quarter": "Q3 2026",
+    "ticker": "BULL"
+   },
+   "end_date": "2026-11-20T00:00:00Z",
+   "id": "503c5057-a4e3-43ff-aa6e-7b5e63bea5c2",
+   "last_updated_ts": "2026-10-23T00:29:49.636691Z",
+   "notification_message": "What will be said during the Webull Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONBULL-26NOV19"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONBULL-26NOV19"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-19T22:00:00Z",
+   "title": "Webull Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONBJ-26NOV20",
+    "quarter": "Q3 2026",
+    "ticker": "BJ"
+   },
+   "end_date": "2026-11-20T15:30:00Z",
+   "id": "86e418cb-7c82-4e34-8a62-2757f75c6230",
+   "last_updated_ts": "2026-10-23T00:29:49.846946Z",
+   "notification_message": "What will be said during BJ\u2019s Wholesale Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONBJ-26NOV20"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONBJ-26NOV20"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-20T13:30:00Z",
+   "title": "BJ\u2019s Wholesale Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONZM-26NOV23",
+    "quarter": "Q3 2027",
+    "ticker": "ZM"
+   },
+   "end_date": "2026-11-24T00:00:00Z",
+   "id": "13304681-568f-4438-a4c4-c6d3775d051f",
+   "last_updated_ts": "2026-10-23T00:29:49.884775Z",
+   "notification_message": "What will be said during Zoom Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONZM-26NOV23"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONZM-26NOV23"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-23T22:00:00Z",
+   "title": "Zoom Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONDKS-26NOV24",
+    "quarter": "Q3 2026",
+    "ticker": "DKS"
+   },
+   "end_date": "2026-11-24T15:00:00Z",
+   "id": "c32a5a0d-e952-4e93-b5b0-79a0be6fa6da",
+   "last_updated_ts": "2026-10-23T00:29:50.02153Z",
+   "notification_message": "What will be said during Dick\u2019s Sporting Goods Earnings Call (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONDKS-26NOV24"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONDKS-26NOV24"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-24T13:00:00Z",
+   "title": "Dick\u2019s Sporting Goods Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONANF-26NOV24",
+    "quarter": "Q3 2026",
+    "ticker": "ANF"
+   },
+   "end_date": "2026-11-24T15:30:00Z",
+   "id": "e40d0058-bfd8-461e-ab63-28621d7ea9b6",
+   "last_updated_ts": "2026-10-23T00:29:49.919665Z",
+   "notification_message": "What will be said during the Abercrombie & Fitch earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONANF-26NOV24"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONANF-26NOV24"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-24T13:30:00Z",
+   "title": "Abercrombie & Fitch earnings call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONSJM-26NOV24",
+    "quarter": "Q2 2027",
+    "ticker": "SJM"
+   },
+   "end_date": "2026-11-24T16:00:00Z",
+   "id": "acaa5b6c-cf24-4be8-8b22-d8faea909d0d",
+   "last_updated_ts": "2026-10-23T00:29:50.062661Z",
+   "notification_message": "What will be said during the JM Smucker earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONSJM-26NOV24"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONSJM-26NOV24"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-24T14:00:00Z",
+   "title": "JM Smucker earnings call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONDELL-26NOV24",
+    "quarter": "Q3 2027",
+    "ticker": "DELL"
+   },
+   "end_date": "2026-11-24T23:00:00Z",
+   "id": "a72cecb2-1e57-4c93-898b-9d83286cb6b3",
+   "last_updated_ts": "2026-10-23T00:29:49.976108Z",
+   "notification_message": "What will be said during the Dell earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONDELL-26NOV24"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONDELL-26NOV24"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-24T21:30:00Z",
+   "title": "Dell earnings call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONZS-26NOV24",
+    "quarter": "Q1 2027",
+    "ticker": "ZS"
+   },
+   "end_date": "2026-11-24T23:30:00Z",
+   "id": "d4acfa00-3873-45d7-9343-9d3a8c562cc8",
+   "last_updated_ts": "2026-10-23T00:29:50.137136Z",
+   "notification_message": "What will be said during the Zscaler earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONZS-26NOV24"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONZS-26NOV24"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-24T21:30:00Z",
+   "title": "Zscaler earnings call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONURBN-26NOV24",
+    "quarter": "Q3 2027",
+    "ticker": "URBN"
+   },
+   "end_date": "2026-11-25T00:00:00Z",
+   "id": "5bdccbc9-1026-4848-a66e-11bf8d0ae81d",
+   "last_updated_ts": "2026-10-29T14:04:32.339266Z",
+   "notification_message": "What will be said during the Urban Outfitters earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONURBN-26NOV24"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONURBN-26NOV24"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-24T22:00:00Z",
+   "title": "Urban Outfitters Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONKR-26DEC03",
+    "quarter": "Q3 2026",
+    "ticker": "KR"
+   },
+   "end_date": "2026-12-03T15:00:00Z",
+   "id": "0a611494-bd0e-5573-b816-48a29d9be3fe",
+   "last_updated_ts": "2026-10-19T16:31:11.565142Z",
+   "notification_message": "What will be said during the Kroger earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONKR-26DEC03"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONKR-26DEC03",
+    "KXKRA-27MARIDSALES",
+    "KXKR-26DECIDSALES"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-03T13:00:00Z",
+   "title": "Kroger earnings call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONAVAV-26DEC08",
+    "quarter": "Q2 2027",
+    "ticker": "AVAV"
+   },
+   "end_date": "2026-12-09T04:59:00Z",
+   "id": "7924ffee-da00-41df-a742-1ab9771bc5ca",
+   "last_updated_ts": "2026-10-28T00:35:33.460385Z",
+   "notification_message": "What will be said during the AeroVironment Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONAVAV-26DEC08"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONAVAV-26DEC08"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-08T05:00:00Z",
+   "title": "AeroVironment Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "quarter": "Q1 2027",
+    "ticker": "CBRL"
+   },
+   "id": "f43cd9ec-286b-4f38-b60b-b2cbd166137e",
+   "last_updated_ts": "2026-09-24T15:52:11.609409Z",
+   "notification_message": "Cracker Barrel earnings call (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONCBRL-26DEC08"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONCBRL-26DEC08"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-08T13:15:00Z",
+   "title": "Cracker Barrel earnings call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "quarter": "Q1 2027",
+    "ticker": "AZO"
+   },
+   "end_date": "2026-12-08T17:00:00Z",
+   "id": "c9a727aa-01d0-49d0-9dca-dfbf08f828cc",
+   "last_updated_ts": "2026-09-24T15:52:11.66104Z",
+   "notification_message": "What will be said during the AutoZone Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONAZO-26DEC08"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONAZO-26DEC08"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-08T15:00:00Z",
+   "title": "AutoZone Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONCHWY-26DEC09",
+    "quarter": "Q3 2026",
+    "ticker": "CHWY"
+   },
+   "end_date": "2026-12-09T15:00:00Z",
+   "id": "e65f9401-15c1-594a-8154-b27cc6ef3d28",
+   "last_updated_ts": "2026-10-28T00:35:33.522078Z",
+   "notification_message": "What will be said during the Chewy Q3 FY2026 earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONCHWY-26DEC09"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONCHWY-26DEC09"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-09T13:00:00Z",
+   "title": "Chewy Q3 FY2026 Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONADBE-26DEC09",
+    "quarter": "Q4 2026",
+    "ticker": "ADBE"
+   },
+   "end_date": "2026-12-10T00:00:00Z",
+   "id": "31ed88e2-9d12-46ab-a1df-8950a4ef974b",
+   "last_updated_ts": "2026-10-28T14:04:15.801898Z",
+   "notification_message": "What will be said during the Adobe Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONADBE-26DEC09"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONADBE-26DEC09"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-09T22:00:00Z",
+   "title": "Adobe Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "quarter": "Q1 2027",
+    "ticker": "MTN"
+   },
+   "end_date": "2026-12-10T00:00:00Z",
+   "id": "6d68d79e-92a1-5808-b7bb-22aa4e6bd590",
+   "last_updated_ts": "2026-10-28T00:35:33.619978Z",
+   "notification_message": "What will be said during the Vail Resorts Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONMTN-26DEC09"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONMTN-26DEC09"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-09T22:00:00Z",
+   "title": "Vail Resorts Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "quarter": "Q1 2027",
+    "ticker": "COST"
+   },
+   "end_date": "2026-12-10T23:30:00Z",
+   "id": "ae9ab466-6146-4311-b26f-3b6fb50b3fb6",
+   "last_updated_ts": "2026-10-28T14:04:19.564499Z",
+   "notification_message": "What will be said during the Costco Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONCOST-26DEC10"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONCOST-26DEC10"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-10T22:00:00Z",
+   "title": "Costco Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "quarter": "Q2 2027",
+    "ticker": "GIS"
+   },
+   "id": "a301be58-54eb-4556-ba5f-b1f76e1b8c72",
+   "last_updated_ts": "2026-09-24T15:52:11.687869Z",
+   "notification_message": "General Mills earnings call (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONGIS-26DEC16"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONGIS-26DEC16"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-16T14:00:00Z",
+   "title": "General Mills earnings call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONNKE-26DEC17",
+    "quarter": "Q2 2027",
+    "ticker": "NKE"
+   },
+   "end_date": "2026-12-18T04:59:00Z",
+   "id": "c8abde3d-5f92-4fbe-9810-7213d53593b4",
+   "last_updated_ts": "2026-10-28T00:35:33.683125Z",
+   "notification_message": "What will be said during the Nike Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONNKE-26DEC17"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONNKE-26DEC17"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-17T05:00:00Z",
+   "title": "Nike Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "quarter": "Q3 2027",
+    "ticker": "KMX"
+   },
+   "end_date": "2026-12-17T15:00:00Z",
+   "id": "d7eb4963-5fbf-50d7-943a-5aa14e34688f",
+   "last_updated_ts": "2026-10-28T14:04:25.081784Z",
+   "notification_message": "What will be said during the CarMax Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONKMX-26DEC17"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONKMX-26DEC17"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-17T13:00:00Z",
+   "title": "CarMax Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "quarter": "Q3 2027",
+    "ticker": "BB"
+   },
+   "end_date": "2026-12-17T15:00:00Z",
+   "id": "e39e05d3-ad13-4bfb-b07a-3b9f9c383f1b",
+   "last_updated_ts": "2026-10-28T00:35:33.778784Z",
+   "notification_message": "What will be said during the BlackBerry Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONBB-26DEC17"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONBB-26DEC17"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-17T13:00:00Z",
+   "title": "BlackBerry Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONACN-26DEC17",
+    "quarter": "Q1 2027",
+    "ticker": "ACN"
+   },
+   "end_date": "2026-12-17T15:00:00Z",
+   "id": "ebe972b0-0c06-5cfd-904e-98e283ca59dd",
+   "last_updated_ts": "2026-10-28T00:35:33.810389Z",
+   "notification_message": "What will be said during the Accenture Q1 FY2027 Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONACN-26DEC17"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONACN-26DEC17"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-17T13:00:00Z",
+   "title": "Accenture Q1 FY2027 Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "quarter": "Q4 2026",
+    "ticker": "CCL"
+   },
+   "end_date": "2026-12-18T17:00:00Z",
+   "id": "4db85be0-f450-5de0-af8c-99276cf79e94",
+   "last_updated_ts": "2026-10-28T00:35:33.84011Z",
+   "notification_message": "What will be said during the next Carnival Cruise Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONCCL-26DEC18"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONCCL-26DEC18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-18T15:00:00Z",
+   "title": "Carnival Cruise Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONWGO-26DEC18",
+    "quarter": "Q1 2027",
+    "ticker": "WGO"
+   },
+   "end_date": "2026-12-18T16:30:00Z",
+   "id": "ecf36df6-a742-5e26-9622-9a7304c73830",
+   "last_updated_ts": "2026-10-28T00:35:33.869891Z",
+   "notification_message": "What will be said during the Winnebago Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONWGO-26DEC18"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONWGO-26DEC18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-18T15:00:00Z",
+   "title": "Winnebago Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "quarter": "Q2 2027",
+    "ticker": "AIR"
+   },
+   "end_date": "2027-01-06T00:00:00Z",
+   "id": "260f54ac-e72c-51c2-97af-39f762afc2a9",
+   "last_updated_ts": "2026-10-28T00:35:34.00167Z",
+   "notification_message": "What will be said during the AAR Corp Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXMENTIONEARNAIR-27JAN05"
+   ],
+   "related_event_tickers": [
+    "KXMENTIONEARNAIR-27JAN05"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-05T22:00:00Z",
+   "title": "AAR Corp Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONCALM-27JAN06",
+    "quarter": "Q2 2027",
+    "ticker": "CALM"
+   },
+   "end_date": "2027-01-06T16:00:00Z",
+   "id": "fb69165c-eb78-57a7-8c45-3e6d08f14e2b",
+   "last_updated_ts": "2026-10-28T00:35:34.03967Z",
+   "notification_message": "What will be said during the Cal-Maine Foods Q2 FY2027 earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONCALM-27JAN06"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONCALM-27JAN06"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-06T14:00:00Z",
+   "title": "Cal-Maine Foods Q2 FY2027 Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONSTZ-27JAN07",
+    "quarter": "Q3 2027",
+    "ticker": "STZ"
+   },
+   "end_date": "2027-01-07T17:00:00Z",
+   "id": "7a92ae88-69f6-5704-bb7f-e8bdc943c63c",
+   "last_updated_ts": "2026-10-28T00:35:34.075469Z",
+   "notification_message": "What will be said during the Constellation Brands earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONSTZ-27JAN07"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONSTZ-27JAN07"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-07T15:00:00Z",
+   "title": "Constellation Brands Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONACI-27JAN13",
+    "quarter": "Q3 2026",
+    "ticker": "ACI"
+   },
+   "end_date": "2027-01-13T17:00:00Z",
+   "id": "76ba1470-bdcd-5a61-bf4a-18e0c4fa5499",
+   "last_updated_ts": "2026-10-28T00:35:34.108082Z",
+   "notification_message": "What will be said during the Albertsons earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONACI-27JAN13"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONACI-27JAN13"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-13T15:00:00Z",
+   "title": "Albertsons Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONDAL-27JAN13",
+    "quarter": "Q4 2026",
+    "ticker": "DAL"
+   },
+   "end_date": "2027-01-13T17:00:00Z",
+   "id": "a50e88ce-a731-5091-8898-3b4237c79b51",
+   "last_updated_ts": "2026-10-28T00:35:34.138954Z",
+   "notification_message": "What will be said during the Delta earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONDAL-27JAN13"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONDAL-27JAN13"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-13T15:00:00Z",
+   "title": "Delta Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONBLK-27JAN14",
+    "quarter": "Q4 2026",
+    "ticker": "BLK"
+   },
+   "end_date": "2027-01-14T14:00:00Z",
+   "id": "e6bb1d3b-99c5-4414-bc14-0039dcd41131",
+   "last_updated_ts": "2026-10-28T00:35:34.171125Z",
+   "notification_message": "What will be said during the BlackRock Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONBLK-27JAN14"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONBLK-27JAN14"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-14T12:30:00Z",
+   "title": "BlackRock Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONJPM-27JAN14",
+    "quarter": "Q4 2026",
+    "ticker": "JPM"
+   },
+   "end_date": "2027-01-14T15:30:00Z",
+   "id": "66e6dbfd-3afb-58cd-b19d-cb027f3d8e8d",
+   "last_updated_ts": "2026-10-28T00:35:34.204733Z",
+   "notification_message": "What will be said during the JPMorgan earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONJPM-27JAN14"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONJPM-27JAN14"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-14T13:30:00Z",
+   "title": "JPMorgan Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONMS-27JAN14",
+    "quarter": "Q4 2026",
+    "ticker": "MS"
+   },
+   "end_date": "2027-01-14T16:00:00Z",
+   "id": "a4475b41-d76c-5389-b870-a06ac672d6ae",
+   "last_updated_ts": "2026-10-28T00:35:34.239289Z",
+   "notification_message": "What will be said during the Morgan Stanley Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONMS-27JAN14"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONMS-27JAN14"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-14T14:30:00Z",
+   "title": "Morgan Stanley Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONWFC-27JAN14",
+    "quarter": "Q4 2026",
+    "ticker": "WFC"
+   },
+   "end_date": "2027-01-14T17:00:00Z",
+   "id": "9d71d8f5-2cc0-59c8-b340-8b8682f606ac",
+   "last_updated_ts": "2026-10-28T00:35:34.270671Z",
+   "notification_message": "What will be said during the Wells Fargo earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONWFC-27JAN14"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONWFC-27JAN14"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-14T15:00:00Z",
+   "title": "Wells Fargo Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONARITZIA-27JAN14",
+    "quarter": "Q3 2027",
+    "ticker": "ATZ"
+   },
+   "end_date": "2027-01-14T16:00:00Z",
+   "id": "dc888fc9-5a61-5a93-9ad6-6fec245bee03",
+   "last_updated_ts": "2026-10-28T00:35:34.311146Z",
+   "notification_message": "What will be said during the Aritzia earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONARITZIA-27JAN14"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONARITZIA-27JAN14"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-14T15:00:00Z",
+   "title": "Aritzia Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONC-27JAN14",
+    "quarter": "Q4 2026",
+    "ticker": "C"
+   },
+   "end_date": "2027-01-14T18:00:00Z",
+   "id": "d495a97d-9804-5a5d-a135-16f420bf76c6",
+   "last_updated_ts": "2026-10-28T00:35:34.348546Z",
+   "notification_message": "What will be said during the Citigroup earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONC-27JAN14"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONC-27JAN14"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-14T16:00:00Z",
+   "title": "Citigroup Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONBAC-27JAN15",
+    "quarter": "Q4 2026",
+    "ticker": "BAC"
+   },
+   "end_date": "2027-01-15T15:00:00Z",
+   "id": "d44c7b39-efb3-5e5f-9feb-01286be31358",
+   "last_updated_ts": "2026-10-28T00:35:34.382362Z",
+   "notification_message": "What will be said during the Bank of America Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONBAC-27JAN15"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONBAC-27JAN15"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-15T13:30:00Z",
+   "title": "Bank of America Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONGS-27JAN19",
+    "quarter": "Q4 2026",
+    "ticker": "GS"
+   },
+   "end_date": "2027-01-19T16:30:00Z",
+   "id": "664f5eeb-3152-5a87-a1c7-bbcee10639b7",
+   "last_updated_ts": "2026-10-28T00:35:34.450634Z",
+   "notification_message": "What will be said during the Goldman Sachs earnings call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONGS-27JAN19"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONGS-27JAN19"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-19T14:30:00Z",
+   "title": "Goldman Sachs Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONNFLX-27JAN19",
+    "quarter": "Q4 2026",
+    "ticker": "NFLX"
+   },
+   "end_date": "2027-01-19T23:35:00Z",
+   "id": "37a35f42-2f19-5ab6-9d49-aa81f8cd5a26",
+   "last_updated_ts": "2026-10-28T00:35:34.483482Z",
+   "notification_message": "What will be said during the Netflix Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONNFLX-27JAN19"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONNFLX-27JAN19"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-19T21:45:00Z",
+   "title": "Netflix Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONUAL-27JAN20",
+    "quarter": "Q4 2026",
+    "ticker": "UAL"
+   },
+   "end_date": "2027-01-20T17:00:00Z",
+   "id": "95f30862-2963-5f6e-9718-6cbff15f7f89",
+   "last_updated_ts": "2026-10-28T00:35:34.522112Z",
+   "notification_message": "What will be said during the United Airlines Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONUAL-27JAN20"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONUAL-27JAN20"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-20T15:30:00Z",
+   "title": "United Airlines Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONISRG-27JAN21",
+    "quarter": "Q4 2026",
+    "ticker": "ISRG"
+   },
+   "end_date": "2027-01-21T23:00:00Z",
+   "id": "db35dc27-a90f-5fe0-a0b9-1ddb540c6d5e",
+   "last_updated_ts": "2026-10-28T00:35:34.615502Z",
+   "notification_message": "What will be said during the Intuitive Surgical Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONISRG-27JAN21"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONISRG-27JAN21"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-21T21:30:00Z",
+   "title": "Intuitive Surgical Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONPG-27JAN22",
+    "period_label": "Q2 2027",
+    "quarter": "Q2 2027",
+    "ticker": "PG"
+   },
+   "end_date": "2026-10-22T22:56:03.734965Z",
+   "id": "0f2d0e5a-af03-5393-b04a-61000b4d7d46",
+   "last_updated_ts": "2026-10-28T00:35:34.682327Z",
+   "notification_message": "What will be said during the Procter & Gamble Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONPG-27JAN22"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONPG-27JAN22"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-22T13:30:00Z",
+   "title": "Procter & Gamble Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONALK-27JAN22",
+    "period_label": "FY 2026",
+    "quarter": "Q4 2026",
+    "ticker": "ALK"
+   },
+   "end_date": "2027-01-22T17:30:00Z",
+   "id": "b978d4c9-2c13-55db-be8c-607e9947f726",
+   "last_updated_ts": "2026-10-28T00:35:34.718976Z",
+   "notification_message": "What will be said during the Alaska Air Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONALK-27JAN22"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONALK-27JAN22"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-22T16:30:00Z",
+   "title": "Alaska Air Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONJNJ-27JAN26",
+    "quarter": "Q4 2026",
+    "ticker": "JNJ"
+   },
+   "end_date": "2027-01-26T17:00:00Z",
+   "id": "e8bea908-ff94-534c-bca9-3a678ff06150",
+   "last_updated_ts": "2026-10-28T00:35:34.786227Z",
+   "notification_message": "What will be said during the Johnson & Johnson earnings call? (time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONJNJ-27JAN26"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONJNJ-27JAN26"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-26T15:00:00Z",
+   "title": "Johnson & Johnson Earnings Call (time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONSPCX-27JAN26",
+    "period_label": "FY 2026",
+    "quarter": "Q4 2026",
+    "ticker": "SPCX"
+   },
+   "end_date": "2027-01-26T23:00:00Z",
+   "id": "7681977c-ccd9-5b26-8656-2818b3513c71",
+   "last_updated_ts": "2026-10-28T00:35:34.859936Z",
+   "notification_message": "SpaceX earnings call (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONSPCX-27JAN26"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONSPCX-27JAN26"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-26T21:30:00Z",
+   "title": "SpaceX earnings call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONGEV-27JAN27",
+    "period_label": "FY 2026",
+    "quarter": "Q4 2026",
+    "ticker": "GEV"
+   },
+   "end_date": "2027-01-27T14:00:00Z",
+   "id": "508bdefe-42f1-5308-9c95-72d791556c77",
+   "last_updated_ts": "2026-10-29T14:05:24.47221Z",
+   "notification_message": "What will be said during the GE Vernova Earnings Call?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONGEV-27JAN27"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONGEV-27JAN27"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-27T12:30:00Z",
+   "title": "GE Vernova Earnings Call",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONGM-27JAN27",
+    "quarter": "Q4 2026",
+    "ticker": "GM"
+   },
+   "end_date": "2027-01-27T15:00:00Z",
+   "id": "557043fb-bb9c-5b33-9ce2-a49b37fd6766",
+   "last_updated_ts": "2026-10-28T00:35:35.06154Z",
+   "notification_message": "What will be said during the General Motors Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONGM-27JAN27"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONGM-27JAN27"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-27T13:30:00Z",
+   "title": "General Motors Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONLEVI-27JAN27",
+    "quarter": "Q4 2026",
+    "ticker": "LEVI"
+   },
+   "end_date": "2027-01-27T16:30:00Z",
+   "id": "fe1e5920-9c06-580f-9b2e-905967043a5e",
+   "last_updated_ts": "2026-10-28T00:35:35.095679Z",
+   "notification_message": "What will be said during the Levi's earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONLEVI-27JAN27"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONLEVI-27JAN27"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-27T15:00:00Z",
+   "title": "Levi's Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONBA-27JAN27",
+    "quarter": "Q4 2026",
+    "ticker": "BA"
+   },
+   "end_date": "2027-01-27T17:00:00Z",
+   "id": "480ee908-20bb-5f4c-9ff4-c9913d0d5a7c",
+   "last_updated_ts": "2026-10-28T00:35:28.738764Z",
+   "notification_message": "What will be said during the Boeing Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONBA-27JAN27"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONBA-27JAN27"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-27T15:30:00Z",
+   "title": "Boeing Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONMETA-27JAN27",
+    "period_label": "FY 2026",
+    "quarter": "Q4 2026",
+    "ticker": "META"
+   },
+   "end_date": "2027-01-27T23:00:00Z",
+   "id": "23f57e57-f099-5390-bfea-6a2692736e43",
+   "last_updated_ts": "2026-10-28T00:35:35.36688Z",
+   "notification_message": "What will be said during the Meta earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONMETA-27JAN27"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONMETA-27JAN27"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-27T21:30:00Z",
+   "title": "Meta Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONTSLA-27JAN27",
+    "period_label": "FY 2026",
+    "quarter": "Q4 2026",
+    "ticker": "TSLA"
+   },
+   "end_date": "2027-01-28T00:30:00Z",
+   "id": "863600dd-d962-535f-afa2-24737a8b41e1",
+   "last_updated_ts": "2026-10-28T00:35:35.401741Z",
+   "notification_message": "What will be said during the Tesla Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONTSLA-27JAN27"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONTSLA-27JAN27"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-27T22:30:00Z",
+   "title": "Tesla Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONMKC-27JAN28",
+    "quarter": "Q4 2026",
+    "ticker": "MKC"
+   },
+   "end_date": "2027-01-29T04:59:00Z",
+   "id": "500b837d-ae0f-50cf-8370-fcdadfadf99b",
+   "last_updated_ts": "2026-10-28T00:35:35.436632Z",
+   "notification_message": "What will be said during the McCormick Q4 / FY2026 Earnings Call (estimated date; time TBD)?",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONMKC-27JAN28"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONMKC-27JAN28"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-28T05:00:00Z",
+   "title": "McCormick Q4 / FY2026 Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONAAL-27JAN28",
+    "period_label": "FY 2026",
+    "quarter": "Q4 2026",
+    "ticker": "AAL"
+   },
+   "end_date": "2027-01-28T15:00:00Z",
+   "id": "23f88eb9-6f42-5215-9128-3d5ab336dc29",
+   "last_updated_ts": "2026-10-28T00:35:35.470014Z",
+   "notification_message": "What will be said during the American Airlines Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONAAL-27JAN28"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONAAL-27JAN28"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-28T13:30:00Z",
+   "title": "American Airlines Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONLMT-27JAN28",
+    "period_label": "FY 2026",
+    "quarter": "Q4 2026",
+    "ticker": "LMT"
+   },
+   "end_date": "2027-01-28T15:00:00Z",
+   "id": "39d29bb2-0067-534f-a1a4-09facdf2f437",
+   "last_updated_ts": "2026-10-28T00:35:35.502374Z",
+   "notification_message": "What will be said during the Lockheed Martin Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONLMT-27JAN28"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONLMT-27JAN28"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-28T13:30:00Z",
+   "title": "Lockheed Martin Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONV-27JAN28",
+    "period_label": "Q1 2027",
+    "quarter": "Q1 2027",
+    "ticker": "V"
+   },
+   "end_date": "2027-01-29T00:00:00Z",
+   "id": "8f2428f8-f0df-5fe6-acad-f4254101ad0e",
+   "last_updated_ts": "2026-10-28T17:17:35.500334Z",
+   "notification_message": "What will be said during Visa Earnings Call (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONV-27JAN28"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONV-27JAN28"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-28T22:00:00Z",
+   "title": "Visa Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONAXP-27JAN29",
+    "period_label": "FY 2026",
+    "quarter": "Q4 2026",
+    "ticker": "AXP"
+   },
+   "end_date": "2027-01-29T15:00:00Z",
+   "id": "328f3584-a8c6-54e5-a2d8-bc1bdd0014a1",
+   "last_updated_ts": "2026-10-28T17:17:35.661605Z",
+   "notification_message": "What will be said during the American Express Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONAXP-27JAN29"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONAXP-27JAN29"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-29T13:30:00Z",
+   "title": "American Express Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONVZ-27JAN29",
+    "period_label": "FY 2026",
+    "quarter": "Q4 2026",
+    "ticker": "VZ"
+   },
+   "end_date": "2027-01-29T15:00:00Z",
+   "id": "f732e451-78b7-5665-bff7-38a726d75049",
+   "last_updated_ts": "2026-10-28T17:17:35.702417Z",
+   "notification_message": "What will be said during the Verizon earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONVZ-27JAN29"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONVZ-27JAN29"
+   ],
+   "source_ids": {},
+   "start_date": "2027-01-29T13:30:00Z",
+   "title": "Verizon Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONPYPL-27FEB02",
+    "quarter": "Q4 2026",
+    "ticker": "PYPL"
+   },
+   "end_date": "2027-02-02T14:30:00Z",
+   "id": "3fbc4a82-c20d-5834-a0cb-e3d372b4d781",
+   "last_updated_ts": "2026-10-28T00:35:28.776667Z",
+   "notification_message": "What will be said during the PayPal Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONPYPL-27FEB02"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONPYPL-27FEB02"
+   ],
+   "source_ids": {},
+   "start_date": "2027-02-02T13:00:00Z",
+   "title": "PayPal Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONSPOT-27FEB02",
+    "period_label": "FY 2026",
+    "quarter": "Q4 2026",
+    "ticker": "SPOT"
+   },
+   "end_date": "2027-02-02T15:00:00Z",
+   "id": "907dba67-76c0-5577-adfd-e5ef48c11e9a",
+   "last_updated_ts": "2026-10-28T00:35:35.90817Z",
+   "notification_message": "What will be said during Spotify Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONSPOT-27FEB02"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONSPOT-27FEB02"
+   ],
+   "source_ids": {},
+   "start_date": "2027-02-02T13:00:00Z",
+   "title": "Spotify Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONPEP-27FEB02",
+    "quarter": "Q4 2026",
+    "ticker": "PEP"
+   },
+   "end_date": "2027-02-02T17:00:00Z",
+   "id": "b400ce5e-9549-52cd-91af-fd337f8d4b64",
+   "last_updated_ts": "2026-10-28T00:35:35.938995Z",
+   "notification_message": "What will be said during the PepsiCo earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONPEP-27FEB02"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONPEP-27FEB02"
+   ],
+   "source_ids": {},
+   "start_date": "2027-02-02T15:00:00Z",
+   "title": "PepsiCo Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONKO-27FEB09",
+    "quarter": "Q4 2026",
+    "ticker": "KO"
+   },
+   "end_date": "2027-02-09T15:00:00Z",
+   "id": "b6670195-5eec-50a3-8144-dfb345e36e6d",
+   "last_updated_ts": "2026-10-28T00:35:28.814482Z",
+   "notification_message": "What will be said during the Coca Cola Earnings Call (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONKO-27FEB09"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONKO-27FEB09"
+   ],
+   "source_ids": {},
+   "start_date": "2027-02-09T13:30:00Z",
+   "title": "Coca Cola Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONHOOD-27FEB09",
+    "period_label": "FY 2026",
+    "quarter": "Q4 2026",
+    "ticker": "HOOD"
+   },
+   "end_date": "2027-02-09T23:30:00Z",
+   "id": "3228a838-968f-5a48-aa41-0c7474cb2744",
+   "last_updated_ts": "2026-10-28T17:17:35.450854Z",
+   "notification_message": "What will be said during the Robinhood Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONHOOD-27FEB09"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONHOOD-27FEB09"
+   ],
+   "source_ids": {},
+   "start_date": "2027-02-09T22:00:00Z",
+   "title": "Robinhood Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONHLT-27FEB10",
+    "quarter": "Q4 2026",
+    "ticker": "HLT"
+   },
+   "end_date": "2027-02-10T16:00:00Z",
+   "id": "afe96aae-c8fe-5c20-b07d-fdc7256f1511",
+   "last_updated_ts": "2026-10-28T00:35:28.854577Z",
+   "notification_message": "What will be said during the Hilton Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONHLT-27FEB10"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONHLT-27FEB10"
+   ],
+   "source_ids": {},
+   "start_date": "2027-02-10T14:00:00Z",
+   "title": "Hilton Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONMCO-27FEB17",
+    "quarter": "Q4 2026",
+    "ticker": "MCO"
+   },
+   "end_date": "2027-02-17T15:30:00Z",
+   "id": "c948c6b1-56f6-5e9f-8f13-469d9e0fbbc4",
+   "last_updated_ts": "2026-10-28T00:35:37.024867Z",
+   "notification_message": "What will be said during the Moody's Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONMCO-27FEB17"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONMCO-27FEB17"
+   ],
+   "source_ids": {},
+   "start_date": "2027-02-17T14:00:00Z",
+   "title": "Moody's Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONWING-27FEB17",
+    "period_label": "FY 2026",
+    "quarter": "Q4 2026",
+    "ticker": "WING"
+   },
+   "end_date": "2027-02-17T17:00:00Z",
+   "id": "efd695c6-108c-50b9-afdf-153c8f8f0b7f",
+   "last_updated_ts": "2026-10-28T17:17:35.582601Z",
+   "notification_message": "What will be said during the Wingstop Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONWING-27FEB17"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONWING-27FEB17"
+   ],
+   "source_ids": {},
+   "start_date": "2027-02-17T15:00:00Z",
+   "title": "Wingstop Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXEARNINGSMENTIONDPZ-27MAR01",
+    "quarter": "Q4 2026",
+    "ticker": "DPZ"
+   },
+   "end_date": "2027-03-01T16:30:00Z",
+   "id": "eff01152-20f0-517d-8ecb-02e636c7174f",
+   "last_updated_ts": "2026-10-28T00:35:38.086957Z",
+   "notification_message": "What will be said during the Dominos earnings call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXEARNINGSMENTIONDPZ-27MAR01"
+   ],
+   "related_event_tickers": [
+    "KXEARNINGSMENTIONDPZ-27MAR01"
+   ],
+   "source_ids": {},
+   "start_date": "2027-03-01T15:00:00Z",
+   "title": "Dominos Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {
+    "main_game_event_ticker": "KXMENTIONEARNSFD-27MAR23",
+    "period_label": "FY 2026",
+    "quarter": "Q4 2026",
+    "ticker": "SFD"
+   },
+   "end_date": "2027-03-23T14:30:00Z",
+   "id": "f9504a30-71c3-5df4-9ea3-cae532248823",
+   "last_updated_ts": "2026-10-28T17:17:35.621208Z",
+   "notification_message": "What will be said during the Smithfield Foods Earnings Call? (estimated date; time TBD)",
+   "primary_event_tickers": [
+    "KXMENTIONEARNSFD-27MAR23"
+   ],
+   "related_event_tickers": [
+    "KXMENTIONEARNSFD-27MAR23"
+   ],
+   "source_ids": {},
+   "start_date": "2027-03-23T13:00:00Z",
+   "title": "Smithfield Foods Earnings Call (estimated date; time TBD)",
+   "type": "company_report"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-10-29T15:00:00Z",
+   "id": "e3c0288d-63e8-5859-926a-93a0e0f73d41",
+   "last_updated_ts": "2026-10-28T21:36:16.136007Z",
+   "notification_message": "What will John Thune say?",
+   "primary_event_tickers": [
+    "KXFOXNEWSMENTION-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXFOXNEWSMENTION-26OCT29"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T13:00:00Z",
+   "title": "John Thune joins Fox News: America\u2019s Newsroom",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-10-29T19:30:00Z",
+   "id": "f1b6cd84-2fdf-4010-a715-d87dc4753d2d",
+   "last_updated_ts": "2026-10-29T16:29:52.503464Z",
+   "notification_message": "What will Trump say?",
+   "primary_event_tickers": [
+    "KXTRUMPMENTION-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXTRUMPMENTION-26OCT29"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T16:30:00Z",
+   "title": "Trump holds Midterm Rally in Rock Hill, South Carolina",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-10-29T20:50:00Z",
+   "id": "cd5cc712-f1b8-451f-b69c-0a08b328f8c5",
+   "last_updated_ts": "2026-10-29T16:29:31.102374Z",
+   "notification_message": "What will JD Vance say?",
+   "primary_event_tickers": [
+    "KXVANCEMENTION-26OCT29B"
+   ],
+   "related_event_tickers": [
+    "KXVANCEMENTION-26OCT29B"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T18:50:00Z",
+   "title": "JD Vance speaks in Weatherford",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-10-29T23:00:00Z",
+   "id": "89a86e86-144c-48ce-aeab-d85e52512580",
+   "last_updated_ts": "2026-10-29T17:54:50.086269Z",
+   "notification_message": "What will the reporters say?",
+   "primary_event_tickers": [
+    "KXWORLDNEWSMENTION-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXWORLDNEWSMENTION-26OCT29"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T22:30:00Z",
+   "title": "ABC World News Tonight",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-10-30T00:00:00Z",
+   "id": "22e16d04-6a25-4270-a72f-4d0f52e7afac",
+   "last_updated_ts": "2026-10-29T20:23:11.044038Z",
+   "notification_message": "What will Gina Hinojosa say?",
+   "primary_event_tickers": [
+    "KXTHEWEEKNIGHTMENTION-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXTHEWEEKNIGHTMENTION-26OCT29"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-29T23:00:00Z",
+   "title": "Gina Hinojosa joins The Weeknight",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-10-30T01:00:00Z",
+   "id": "702a10a4-4713-481f-98fb-ccbdcc6fc7bc",
+   "last_updated_ts": "2026-10-26T19:14:18.091718Z",
+   "notification_message": "What will JD Vance say?",
+   "primary_event_tickers": [
+    "KXVANCEMENTION-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXVANCEMENTION-26OCT29"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-30T00:00:00Z",
+   "title": "JD Vance participates in a Fox News town hall",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-10-30T02:00:00Z",
+   "id": "072e34e3-cc4c-4f7e-9aac-7ab76fca1061",
+   "last_updated_ts": "2026-10-29T20:23:15.231431Z",
+   "notification_message": "What will Jon Ossoff say?",
+   "primary_event_tickers": [
+    "KXPSAKIMENTION-26OCT29"
+   ],
+   "related_event_tickers": [
+    "KXPSAKIMENTION-26OCT29"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-30T01:00:00Z",
+   "title": "Jon Ossoff joins The Briefing with Jen Psaki",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-10-30T17:30:00Z",
+   "id": "3533715c-62af-4c9c-991b-164fe28989f0",
+   "last_updated_ts": "2026-10-29T14:45:49.920712Z",
+   "notification_message": "What will JD Vance say?",
+   "primary_event_tickers": [
+    "KXVANCEMENTION-26OCT30"
+   ],
+   "related_event_tickers": [
+    "KXVANCEMENTION-26OCT30"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-30T15:30:00Z",
+   "title": "JD Vance speaks on fraud in St. Cloud",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-10-31T02:00:00Z",
+   "id": "98df9b5c-b92e-4098-95c4-c04181438380",
+   "last_updated_ts": "2026-10-27T02:28:09.137328Z",
+   "notification_message": "What will Trump say?",
+   "primary_event_tickers": [
+    "KXTRUMPMENTION-26OCT30"
+   ],
+   "related_event_tickers": [
+    "KXTRUMPMENTION-26OCT30"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-30T23:00:00Z",
+   "title": "Trump holds Midterm Rally in Daytona Beach, Florida",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-01T04:00:00Z",
+   "id": "d4e40c26-9732-48e6-8ca3-c5c23102b254",
+   "last_updated_ts": "2026-10-01T14:18:17.882187Z",
+   "notification_message": "What will Trump say in October?",
+   "primary_event_tickers": [
+    "KXTRUMPSAYMONTH-26NOV01"
+   ],
+   "related_event_tickers": [
+    "KXTRUMPSAYMONTH-26NOV01"
+   ],
+   "source_ids": {},
+   "start_date": "2026-10-31T04:00:00Z",
+   "title": "Trump monthly",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-02T05:00:00Z",
+   "id": "d8bd8ba5-d350-4125-85de-c0da57183ae7",
+   "last_updated_ts": "2026-10-26T00:52:07.096145Z",
+   "notification_message": "What will Trump say this week?",
+   "primary_event_tickers": [
+    "KXTRUMPSAY-26NOV02"
+   ],
+   "related_event_tickers": [
+    "KXTRUMPSAY-26NOV02"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-01T04:00:00Z",
+   "title": "Trump weekly",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-02T00:00:00Z",
+   "id": "dbeb17db-ef9e-4e7b-822a-53dbc55bfe88",
+   "last_updated_ts": "2026-10-27T02:28:09.198341Z",
+   "notification_message": "What will Trump say?",
+   "primary_event_tickers": [
+    "KXTRUMPMENTION-26NOV01"
+   ],
+   "related_event_tickers": [
+    "KXTRUMPMENTION-26NOV01"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-01T21:00:00Z",
+   "title": "Trump holds Midterm Rally in Dubuque, Iowa",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-03T19:00:00Z",
+   "id": "47804e1e-0c1b-4699-b021-06ff8f76b75d",
+   "last_updated_ts": "2026-10-19T18:03:35.645356Z",
+   "notification_message": "What will Sridhar Ramaswamy say?",
+   "primary_event_tickers": [
+    "KXSNOWMENTION-26NOV03"
+   ],
+   "related_event_tickers": [
+    "KXSNOWMENTION-26NOV03"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-03T18:00:00Z",
+   "title": "Sridhar Ramaswamy speaks at Snowflake Expedition 2026 \u2014 The Next Frontier: Driving Efficient Intelligence in the Agentic Enterprise",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-04T13:00:00Z",
+   "id": "c70bffea-0a70-4a6f-a832-3bba0fdf7975",
+   "last_updated_ts": "2026-10-28T19:54:49.285635Z",
+   "notification_message": "What will Andy Burnham say?",
+   "primary_event_tickers": [
+    "KXBURNHAMMENTION-26NOV04"
+   ],
+   "related_event_tickers": [
+    "KXBURNHAMMENTION-26NOV04"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-04T11:45:00Z",
+   "title": "UK Prime Minister's Questions",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-10T16:00:00Z",
+   "id": "29a397c8-7737-4d0e-a111-79c5cfe8cb66",
+   "last_updated_ts": "2026-10-15T17:41:26.725669Z",
+   "notification_message": "What will Shantanu Narayen say?",
+   "primary_event_tickers": [
+    "KXADBEMENTION-26NOV10"
+   ],
+   "related_event_tickers": [
+    "KXADBEMENTION-26NOV10"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-10T14:00:00Z",
+   "title": "Shantanu Narayen speaks at Adobe MAX 2026 \u2014 Opening Keynote [GS1]",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-17T20:00:00Z",
+   "id": "5d68faaa-3678-41ee-86d1-99cf560abc7b",
+   "last_updated_ts": "2026-10-01T17:08:46.323834Z",
+   "notification_message": "What will Satya Nadella say?",
+   "primary_event_tickers": [
+    "KXMSFTMENTION-26NOV17"
+   ],
+   "related_event_tickers": [
+    "KXMSFTMENTION-26NOV17"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-17T18:00:00Z",
+   "title": "Satya Nadella speaks at Microsoft Ignite opening keynote",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-19T01:00:00Z",
+   "id": "2a13ec06-ad95-4be8-a046-90653b71a27f",
+   "last_updated_ts": "2026-10-13T18:32:52.235475Z",
+   "notification_message": "What will David Ellison say at the NYT DealBook Summit?",
+   "primary_event_tickers": [
+    "KXELLISONMENTION-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXELLISONMENTION-26NOV18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-18T13:00:00Z",
+   "title": "David Ellison at NYT DealBook Summit",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-19T01:00:00Z",
+   "id": "632c4c12-beea-4c31-9ceb-0efa823fce8d",
+   "last_updated_ts": "2026-10-13T18:32:52.129444Z",
+   "notification_message": "What will Sam Altman say at the NYT DealBook Summit?",
+   "primary_event_tickers": [
+    "KXALTMANMENTION-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXALTMANMENTION-26NOV18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-18T13:00:00Z",
+   "title": "Sam Altman at NYT DealBook Summit",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-19T01:00:00Z",
+   "id": "721e2924-891c-431a-b1c5-198eda018c71",
+   "last_updated_ts": "2026-10-13T18:32:52.01796Z",
+   "notification_message": "What will JD Vance say at the NYT DealBook Summit?",
+   "primary_event_tickers": [
+    "KXVANCEMENTION-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXVANCEMENTION-26NOV18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-18T13:00:00Z",
+   "title": "JD Vance at NYT DealBook Summit",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-19T01:00:00Z",
+   "id": "765ae80d-efbf-4039-952b-3e48079187d1",
+   "last_updated_ts": "2026-10-13T18:32:52.272757Z",
+   "notification_message": "What will Palmer Luckey say at the NYT DealBook Summit?",
+   "primary_event_tickers": [
+    "KXLUCKEYMENTION-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXLUCKEYMENTION-26NOV18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-18T13:00:00Z",
+   "title": "Palmer Luckey at NYT DealBook Summit",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-19T01:00:00Z",
+   "id": "773fa9d9-b823-4b77-806e-8bf4814bec9b",
+   "last_updated_ts": "2026-10-13T18:32:52.487031Z",
+   "notification_message": "What will Vlad Tenev say at the NYT DealBook Summit?",
+   "primary_event_tickers": [
+    "KXVLADTENEVMENTION-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXVLADTENEVMENTION-26NOV18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-18T13:00:00Z",
+   "title": "Vlad Tenev at NYT DealBook Summit",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-19T01:00:00Z",
+   "id": "77468cf2-4680-447f-acd7-d95967582acb",
+   "last_updated_ts": "2026-10-13T18:32:52.413721Z",
+   "notification_message": "What will Elon Musk say at the NYT DealBook Summit?",
+   "primary_event_tickers": [
+    "KXELONMENTION-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXELONMENTION-26NOV18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-18T13:00:00Z",
+   "title": "Elon Musk at NYT DealBook Summit",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-19T01:00:00Z",
+   "id": "93d40f6e-3b5c-4738-a7f1-b525a869a650",
+   "last_updated_ts": "2026-10-13T18:32:52.062176Z",
+   "notification_message": "What will Mark Carney say at the NYT DealBook Summit?",
+   "primary_event_tickers": [
+    "KXCARNEYMENTION-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXCARNEYMENTION-26NOV18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-18T13:00:00Z",
+   "title": "Mark Carney at NYT DealBook Summit",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-19T01:00:00Z",
+   "id": "bdffa238-c63d-46b1-b3b1-b15485a122b4",
+   "last_updated_ts": "2026-10-13T18:32:52.449339Z",
+   "notification_message": "What will Satya Nadella say at the NYT DealBook Summit?",
+   "primary_event_tickers": [
+    "KXNADELLAMENTION-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXNADELLAMENTION-26NOV18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-18T13:00:00Z",
+   "title": "Satya Nadella at NYT DealBook Summit",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-19T01:00:00Z",
+   "id": "c96619a6-9c5f-4236-90e8-7cc01dc573cc",
+   "last_updated_ts": "2026-10-13T18:32:52.344594Z",
+   "notification_message": "What will Mamdani say at the NYT DealBook Summit?",
+   "primary_event_tickers": [
+    "KXMAMDANIMENTION-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXMAMDANIMENTION-26NOV18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-18T13:00:00Z",
+   "title": "Mamdani at NYT DealBook Summit",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-11-19T01:00:00Z",
+   "id": "fad6631f-87f6-4343-9961-523ae4bae0b4",
+   "last_updated_ts": "2026-10-13T18:32:52.192812Z",
+   "notification_message": "What will Hailey Bieber say at the NYT DealBook Summit?",
+   "primary_event_tickers": [
+    "KXBIEBERMENTION-26NOV18"
+   ],
+   "related_event_tickers": [
+    "KXBIEBERMENTION-26NOV18"
+   ],
+   "source_ids": {},
+   "start_date": "2026-11-18T13:00:00Z",
+   "title": "Hailey Bieber at NYT DealBook Summit",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-12-01T21:00:00Z",
+   "id": "d7d040d6-37b6-4eb6-a77f-09a0f2df8973",
+   "last_updated_ts": "2026-10-22T16:46:54.19793Z",
+   "notification_message": "What will Jensen Huang say?",
+   "primary_event_tickers": [
+    "KXNVDAMENTION-26DEC01"
+   ],
+   "related_event_tickers": [
+    "KXNVDAMENTION-26DEC01"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-01T19:00:00Z",
+   "title": "Jensen Huang delivers NVIDIA GTC Washington, D.C. Keynote",
+   "type": "one_off_milestone"
+  },
+  {
+   "category": "Mentions",
+   "details": {},
+   "end_date": "2026-12-09T21:15:00Z",
+   "id": "a2630cb9-aa31-4cba-9e88-5aae091df784",
+   "last_updated_ts": "2026-10-28T20:07:52.714424Z",
+   "notification_message": "What will Kevin Warsh say?",
+   "primary_event_tickers": [
+    "KXFEDMENTION-26DEC"
+   ],
+   "related_event_tickers": [
+    "KXFEDMENTION-26DEC"
+   ],
+   "source_ids": {},
+   "start_date": "2026-12-09T19:30:00Z",
+   "title": "FOMC press conference",
+   "type": "one_off_milestone"
+  }
+ ]
+}
