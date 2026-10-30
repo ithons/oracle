@@ -1,8 +1,9 @@
 # Oracle
 
-Oracle trades Kalshi markets on paper from price-blind LLM forecasts. Six Gemini forecasters
-answer a compiled question that carries no price, critique and revise their beliefs, and lock a
-blind aggregate before Oracle reveals a fresh executable quote.
+Oracle trades Kalshi markets on paper from price-blind LLM forecasts. One cheap blind triage call
+decides whether a market earns a full forecast; then Gemini forecasters (three by default) answer
+a compiled question that carries no price, optionally critique and revise their beliefs, and lock
+a blind aggregate before Oracle reveals a fresh executable quote.
 
 An approved paper campaign runs under a persistent supervisor: it scans live Kalshi markets,
 dispatches forecasts within a daily provider budget, sizes simulated orders against the live order
@@ -100,8 +101,9 @@ Only a campaign forecast can spend provider resources. Forecast preflight comput
 generation calls and maximum HTTP attempts from the current roster and retry configuration. A
 forecast can use up to four Firecrawl searches and six selected-page scrapes, with a hard 14-credit
 pre-cache ceiling. PDF parsing is disabled and binary or PDF content is refused so one scrape
-cannot expand into per-page charges. The Gemini call ceiling is 2 + 7 per agent: four calls per
-agent plus one re-ask for each of its three forecast outputs. Gemini ceilings bound calls and
+cannot expand into per-page charges. The Gemini call ceiling follows the forecast profile: 2 research calls, triage
+and one re-ask, then per agent one call and one re-ask per forecast output plus the critique, or
+2 + 2 + 7 per agent for the full profile and 2 + 2 + 2 per agent for the lean one. Gemini ceilings bound calls and
 attempts, not input/output tokens or dollar spend; the campaign's daily and total budget
 reservations bound spend.
 

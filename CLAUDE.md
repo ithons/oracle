@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Oracle forecasts Kalshi markets with six Gemini forecasters that never see the price, then runs
+Oracle forecasts Kalshi markets with Gemini forecasters (three by default) that never see the price, then runs
 approved paper campaigns that trade four isolated portfolios from each forecast against live order
 books: the blind aggregate, the price-aware aggregate, a 1/3 blind + 2/3 market log-odds blend, and
 a no-LLM favorite baseline.
@@ -52,8 +52,22 @@ uv run oracle campaign report-pnl | end
 - The quarantine must never strip text before matching. A "boilerplate" strip once let
   "Kalshi traders give 62% chance" reach the blind forecasters. Disclaimers are removed only from
   a market's own rules via `market/compiler.strip_rules_boilerplate`.
-- The Gemini call ceiling is `preflight.forecast_gemini_call_ceiling` (2 + 7 per agent): each
-  forecast output may be re-asked once. A 26-call ceiling made the re-ask fail the run's last call.
+- The Gemini call ceiling is `preflight.forecast_gemini_call_ceiling(profile)`: 2 research calls,
+  triage plus one re-ask, then per agent 1 call and 1 re-ask per enabled forecast output (blind,
+  blind revision, market-aware) plus 1 critique (no re-ask). Full is 2 + 2 + 7 per agent; lean is
+  2 + 2 + 2 per agent. A 26-call ceiling once made the re-ask fail the run's last call.
+- The forecast profile (agent count, debate, market-aware, triage) comes from `[profile]` in
+  `config/agents.toml` or the mandate's `forecast_policy`; it is in the preflight authorization,
+  the run manifest, the mandate hash and the approval token. Agents run in file order. A skipped
+  stage is carried forward as deterministic copies so every phase still exists downstream; a
+  profile without market-aware cannot fund the price-aware strategy.
+- Triage is one blind call (`prompts/triage.md`, `forecasting/triage_engine.py`) run before
+  research. A reject fails the run with `TriageRejectedError`; the supervisor cancels the job with
+  a labeled `last_error`, no retry. Rule-risk flags scale the market cap by
+  `forecast_policy.rule_risk_cap_multiplier_bps` (5% to 1%) and are recorded per job and position.
+- Markouts (`services/campaign_markouts.py`) record the mid at -7d, -24h, +1h, +6h, +24h and the
+  trade cutoff of every completed campaign run from public candlesticks; `report-pnl` prints the
+  drift toward the blind forecast with 95% intervals. That drift is the go/kill signal.
 - Settlement books only `finalized` results, paid from `settlement_value_dollars`.
 - Drawdown halts are per strategy portfolio. A global latch once froze both strategies forever.
 - Usage finalization never raises on overrun; it records, alerts, and closes the reservation.
@@ -61,16 +75,31 @@ uv run oracle campaign report-pnl | end
 - A mandate pins a fingerprint of all `src/oracle/**/*.py`, config, prompts and roster. Any code
   edit, reformat or `git pull` during a running campaign blocks all dispatch until the campaign
   is ended and a new one approved. Land changes before `campaign start`.
-- Strategy rules (blend weight, favorite band, entry band) live in `mandate.strategy_rules` and
-  bind the hash and approval token. The favorite baseline claims no edge and passes allocation
+- Strategy rules (blend weight, favorite band 0.85 to 0.95, entry band 0.30 to 0.95, entry spread
+  cap 10c, recent-move threshold 10c) live in `mandate.strategy_rules` and bind the hash and
+  approval token. Nested models list new None-default fields in their own
+  `HASH_OMITTED_WHEN_NONE`; `hash_model` drops them at every depth. The favorite baseline claims no edge and passes allocation
   and risk only through the explicit `rule_based` path; never fake an edge for it. Fields added to
   a stored hashed model must be listed in `HASH_OMITTED_WHEN_NONE` or legacy rows stop loading.
 - The entry band is enforced twice: at decision (`_banded_ladder`, `_intent_limit`) and again at
   paper fill (`PaperBroker.execute(entry_band=...)`). The intent limit only caps the top; without the
   fill-time check a book that fell between decision and dispatch fills under the floor. The
   favorite baseline's fills use its narrower favorite band in place of the entry band.
+- The spread cap is enforced the same way for every taker strategy, including the baseline: a
+  one-sided book or a YES spread over `max_entry_spread_units` rejects as `spread_too_wide` at
+  decision and fills nothing at paper fill (`EntryBand.max_spread_units`). The universe applies it
+  too. The mentions maker strategy is exempt.
+- LLM buys that fade a 1, 3 or 6 hour move of at least `recent_move_threshold_units` that began
+  after the forecast's reveal reject as `against_recent_move`; every check is recorded in
+  `decision_recent_moves`. The favorite baseline is never checked.
+- Universe rank for a mandate with `forecast_policy` is expected PnL per forecast dollar
+  (`trading/selection.py`); `exploration_share_bps` of each scan's slots are drawn uniformly with a
+  seed from the mandate and scan and recorded in `forecast_job_selections`.
 - Migrations: append a new numbered `Migration` in `persistence/migrations.py` and never edit an
-  applied one. History validation rejects gaps. Migrations run in one explicit transaction.
+  applied one. History validation rejects gaps below the newest applied version; 29 is reserved for
+  the maker engine and 30 holds the forecast validation tables. Migrations run in one explicit
+  transaction. Add new tables rather than ALTER columns: custody compares each table's DDL with a
+  fresh build, and SQLite appends altered columns where a fresh build does not.
 - The authorized model is `gemini-3.8-flash`; `gemini-3.6-flash` stays only as historical rows.
   A served `modelVersion` other than the authorized model fails the call.
 

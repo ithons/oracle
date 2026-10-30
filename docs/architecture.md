@@ -14,8 +14,10 @@ the blind aggregate is locked.
 - `research` plans evidence needs, gathers Firecrawl documents, verifies excerpts, and records
   source coverage and quality. Firecrawl is the only external research provider; Kalshi supplies
   exact market metadata through the market boundary.
-- `forecasting` runs the configured six-agent roster through blind forecast, critique, blind
-  revision, and market-aware revision using Vertex Gemini 3.8 Flash with high thinking.
+- `forecasting` triages each question with one blind call, then runs the profile's agents (the
+  first N of the roster, three by default) through blind forecast and, unless the lean profile
+  skips them, critique, blind revision and market-aware revision, using Vertex Gemini 3.8 Flash
+  with high thinking. Skipped stages carry the previous phase forward deterministically.
 - `aggregation` pools locked forecasts on log odds with trimming, roster priors, source-overlap
   penalties, and disagreement widening.
 - `recommendation` records a per-run quote check against a newly fetched executable quote. Trading
@@ -24,7 +26,8 @@ the blind aggregate is locked.
   operations, provider-attempt starts and receipts, campaign mandates, the ledger, orders, fills,
   valuations, and settlements in SQLite.
 - `services` owns the forecast, preflight, readiness, execution-lease, and campaign boundaries.
-- `reporting` holds the event-clustered bootstrap for ROI intervals.
+- `reporting` holds the event-clustered bootstrap for ROI intervals and the normal interval of a
+  mean used for markout drift.
 - `api` exposes a loopback-only trading, inspection, and custody surface with Host, origin, CSRF,
   and content-security enforcement.
 - `trading` holds the exact paper-trading primitives: contract versions, universe eligibility,
@@ -67,7 +70,11 @@ rules within a budget, and enriches each market with its event and series metada
 are built from that enriched payload at scan and again at paper dispatch, so a changed contract is
 rejected. Paper fills walk the live order book with exact series fee policy, are capped by the
 decision-time reservation, and skip any level outside the mandate's entry price band, so a book
-that moves after the decision cannot fill below the floor or above the ceiling. Positions are marked to executable bids, peak equity is an append-only
+that moves after the decision cannot fill below the floor or above the ceiling. A one-sided book or
+a YES spread over the mandate's cap fills nothing. Ranking is expected PnL per forecast dollar
+from scan-time quotes and top-of-book depth, with a seeded exploration share drawn uniformly. Every
+completed forecast gets append-only markouts from public candlesticks, and LLM buys that fade a
+large recent move the forecast never saw are refused. Positions are marked to executable bids, peak equity is an append-only
 high-water mark, and settlement books only `finalized` results from `settlement_value_dollars`.
 Provider cost is priced from the mandate's persisted rate cards, reported gross and net of credit,
 and split evenly across strategies.
