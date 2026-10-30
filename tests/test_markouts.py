@@ -4,7 +4,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import DatabaseError
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.core.types import ForecastPhase, JsonValue
@@ -17,6 +18,7 @@ from oracle.persistence.models import (
     ForecastTriageRow,
     MarketRevealRow,
     MarketRow,
+    TradingAlertRow,
 )
 from oracle.persistence.repositories import ConfigSnapshotRepository, OperationRepository
 from oracle.reporting.stats import InsufficientSample, MeanInterval, mean_interval
@@ -348,3 +350,122 @@ def test_validation_report_prints_insufficient_data_and_excluded_runs() -> None:
     assert "no markouts yet" in text
     assert "3 runs excluded" in text
     assert text.count("excluded") == 1
+
+
+class _FlakyCandleClient(_CandleClient):
+    """Fails every request for the tickers it is told to, serves the recording otherwise."""
+
+    def __init__(self, failing: set[str]) -> None:
+        super().__init__()
+        self.failing = failing
+
+    async def get_candlesticks_payload(
+        self, ticker: str, *, start: datetime, end: datetime, period_minutes: int
+    ) -> dict[str, JsonValue]:
+        if ticker in self.failing:
+            self.requests.append((ticker, start, end, period_minutes))
+            raise RuntimeError(f"candles for {ticker} unavailable")
+        return await super().get_candlesticks_payload(
+            ticker, start=start, end=end, period_minutes=period_minutes
+        )
+
+
+async def _two_revealed_runs(factory: sessionmaker[Session]) -> tuple[str, str]:
+    revealed = _MINUTE_END - timedelta(hours=1)
+    first, second = await _completed_jobs(
+        factory,
+        (_Reveal(revealed, 0.6, 0.62, 0.7), _Reveal(revealed, 0.6, 0.62, 0.7)),
+    )
+    return f"run-{first}", f"run-{second}"
+
+
+async def test_one_failing_markout_target_does_not_stall_the_rest() -> None:
+    from oracle.persistence.models import ForecastMarkoutAttemptRow
+
+    factory = _factory()
+    bad_run, good_run = await _two_revealed_runs(factory)
+    clock_now = _MINUTE_END + timedelta(minutes=1)
+    client = _FlakyCandleClient({"KX-MARK-0"})
+    sleeps: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    service = CampaignMarkoutService(
+        session_factory=factory,
+        market_client=client,
+        clock=lambda: clock_now,
+        sleep=sleep,
+    )
+
+    # Both runs have 3 due horizons; the bad run's 3 fail, the good run's 3 are written.
+    assert await service.poll() == 3
+
+    with factory() as session:
+        written = {row.run_id for row in session.scalars(select(ForecastMarkoutRow))}
+        attempts = session.scalars(select(ForecastMarkoutAttemptRow)).all()
+    assert written == {good_run}
+    assert {(row.run_id, row.attempt) for row in attempts} == {(bad_run, 1)}
+    assert len(attempts) == 3
+    assert all("unavailable" in row.error_detail for row in attempts)
+    assert "markout_fetch_failed" in _alert_codes(factory)
+    # Six requests are paced: a wait before each one after the first.
+    assert len(client.requests) == 6
+    assert sleeps == [0.5] * 5
+    with factory.begin() as session, pytest.raises(DatabaseError, match="append-only"):
+        session.execute(text("UPDATE forecast_markout_attempts SET attempt = 9"))
+
+
+async def test_a_markout_target_is_abandoned_after_its_attempt_bound() -> None:
+    factory = _factory()
+    bad_run, _ = await _two_revealed_runs(factory)
+    clock_now = _MINUTE_END + timedelta(minutes=1)
+    client = _FlakyCandleClient({"KX-MARK-0"})
+
+    async def sleep(seconds: float) -> None:
+        return None
+
+    def service() -> CampaignMarkoutService:
+        # A new service per poll: the attempt count must survive a supervisor restart.
+        return CampaignMarkoutService(
+            session_factory=factory,
+            market_client=client,
+            clock=lambda: clock_now,
+            sleep=sleep,
+            max_attempts=3,
+        )
+
+    for _ in range(3):
+        await service().poll()
+    with factory() as session:
+        due = due_markouts(session, now=clock_now, max_attempts=3)
+    assert due == ()
+    requests = len(client.requests)
+    assert await service().poll() == 0
+    assert len(client.requests) == requests
+    with factory() as session:
+        abandoned = session.scalars(
+            select(TradingAlertRow).where(TradingAlertRow.code == "markout_abandoned")
+        ).all()
+    assert {row.related_id for row in abandoned} == {bad_run}
+    assert {row.severity for row in abandoned} == {"critical"}
+    assert len(abandoned) == 3
+
+
+async def test_markout_attempts_default_to_five_before_abandoning() -> None:
+    factory = _factory()
+    await _two_revealed_runs(factory)
+    clock_now = _MINUTE_END + timedelta(minutes=1)
+    client = _FlakyCandleClient({"KX-MARK-0", "KX-MARK-1"})
+
+    async def sleep(seconds: float) -> None:
+        return None
+
+    service = CampaignMarkoutService(
+        session_factory=factory, market_client=client, clock=lambda: clock_now, sleep=sleep
+    )
+    for _ in range(6):
+        await service.poll()
+
+    # Six due targets, each tried five times and then never again.
+    assert len(client.requests) == 6 * 5

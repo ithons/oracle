@@ -1374,6 +1374,28 @@ class ForecastMarkoutRow(Base):
     source: Mapped[str] = mapped_column(String(16))
 
 
+class ForecastMarkoutAttemptRow(Base):
+    """One failed attempt to observe a markout; enough of them abandon the horizon."""
+
+    __tablename__ = "forecast_markout_attempts"
+    __table_args__ = (
+        CheckConstraint(
+            "horizon IN ('pre_7d', 'pre_24h', 'post_1h', 'post_6h', 'post_24h', 'cutoff')",
+            name="ck_markout_attempt_horizon",
+        ),
+        CheckConstraint("attempt > 0", name="ck_markout_attempt_number"),
+        UniqueConstraint("run_id", "horizon", "attempt", name="uq_markout_attempt"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("forecast_runs.id"), index=True)
+    horizon: Mapped[str] = mapped_column(String(16))
+    attempt: Mapped[int] = mapped_column(Integer)
+    attempted_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    error_type: Mapped[str] = mapped_column(String(128))
+    error_detail: Mapped[str] = mapped_column(Text)
+
+
 class DecisionRecentMoveRow(Base):
     """The recent market move an LLM buy was checked against, blocked or not."""
 

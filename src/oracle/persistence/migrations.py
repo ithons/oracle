@@ -1885,7 +1885,22 @@ def core_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition
         *forecast_validation_sqlite_trigger_definitions(),
         *maker_sqlite_trigger_definitions(),
         *favorite_scan_sqlite_trigger_definitions(),
+        *markout_attempt_sqlite_trigger_definitions(),
     )
+
+
+def markout_attempt_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
+    return tuple(
+        _sqlite_trigger_definition(_immutable_trigger_sql("forecast_markout_attempts", operation))
+        for operation in ("UPDATE", "DELETE")
+    )
+
+
+def _add_markout_attempts(connection: Connection) -> None:
+    Base.metadata.tables["forecast_markout_attempts"].create(connection, checkfirst=True)
+    if connection.dialect.name == "sqlite":
+        for definition in markout_attempt_sqlite_trigger_definitions():
+            _install_validated_sqlite_trigger(connection, definition)
 
 
 def favorite_scan_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
@@ -2624,6 +2639,7 @@ MIGRATIONS = (
     Migration(29, "forecast_validation_records", _add_forecast_validation_records),
     Migration(30, "paper_maker_trade_prints_and_quotes", _add_paper_maker_tables),
     Migration(31, "favorite_baseline_scan_signals", _add_favorite_scan_signals),
+    Migration(32, "forecast_markout_attempts", _add_markout_attempts),
 )
 
 
