@@ -3,7 +3,9 @@
 Oracle forecasts Kalshi markets with Gemini forecasters (three by default) that never see the price, then runs
 approved paper campaigns that trade four isolated portfolios from each forecast against live order
 books: the blind aggregate, the price-aware aggregate, a 1/3 blind + 2/3 market log-odds blend, and
-a no-LLM favorite baseline.
+a no-LLM favorite baseline. An opt-in fifth portfolio, `mentions_maker`
+(`--strategy mentions_maker`), rests paper NO bids on Kalshi mention markets on its own
+60-second loop and never reads a forecast.
 Python 3.12 (uv), SQLite, FastAPI loopback API, React/Vite cockpit in `web/`.
 
 ## Commands
@@ -95,6 +97,12 @@ uv run oracle campaign report-pnl | end
 - Universe rank for a mandate with `forecast_policy` is expected PnL per forecast dollar
   (`trading/selection.py`); `exploration_share_bps` of each scan's slots are drawn uniformly with a
   seed from the mandate and scan and recorded in `forecast_job_selections`.
+- Mentions maker (`services/mentions_maker.py`, `oms/`, `execution/paper_maker.py`): a mention
+  event's start comes only from its `/milestones` start date; `occurrence_datetime` and
+  `close_time` are a backstop weeks after the speech, so an event without a milestone is never
+  quoted. Paper maker fills are an upper bound: only prints strictly through the quote, after
+  post time plus one poll, before the pre-event cutoff. `maker_rules` binds the mandate hash and
+  token, and is in `HASH_OMITTED_WHEN_NONE`. The OMS self-trade guard also runs in the taker path.
 - Migrations: append a new numbered `Migration` in `persistence/migrations.py` and never edit an
   applied one. History validation rejects gaps below the newest applied version; 29 holds the
   forecast validation tables. Migrations run in one explicit transaction. Add new tables rather
