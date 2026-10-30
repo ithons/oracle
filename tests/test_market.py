@@ -83,6 +83,51 @@ def test_price_quarantine_rejects_semantic_price_signals(text: str) -> None:
         assert_price_blind({"content": text})
 
 
+def _fullwidth(text: str) -> str:
+    # Built at runtime so the source stays ASCII and ruff's ambiguous-character rule holds.
+    return "".join(chr(ord(char) + 0xFEE0) for char in text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        "Kalshi: 62 pct",
+        "Kalshi traders put it at 62pct.",
+        "Kalshi says 62/100",
+        "Kalshi says 62 / 100 odds",
+        "priced at .62 on kalshi",
+        "Kalshi has it at $.62",
+        f"Kalshi traders give {_fullwidth('62')}% chance",
+        f"Kalshi traders give 62{_fullwidth('%')} chance",
+        f"{_fullwidth('Kalshi')} traders give 62% chance",
+        "K a l s h i 62%",
+        "K a l s h i traders give 6 2 % chance",
+        "Kalshi traders give 6 2 percent",
+        "P o l y m a r k e t: 0.62",
+    ),
+)
+def test_price_quarantine_catches_obfuscated_market_quotes(text: str) -> None:
+    with pytest.raises(PriceLeakageError):
+        assert_price_blind({"content": text})
+
+
+@pytest.mark.parametrize(
+    "text",
+    (
+        "Version 1.62 of the app ships in March.",
+        "The team scored 62/100 on the review.",
+        "CPI rose 0.62% in September.",
+        "Kalshi will settle at 10 a.m. ET using the U.S. BLS release.",
+        "Kalshi lists Team A vs Team B as one event.",
+        "Kalshi rules v.2 apply; see section 1.62 of the handbook.",
+        "Kalshi resolves on the 3.62 mile mark.",
+        "A B C D votes were counted.",
+    ),
+)
+def test_price_quarantine_normalization_adds_no_false_positives(text: str) -> None:
+    assert_price_blind({"content": text})
+
+
 def test_price_quarantine_allows_task_ids_and_event_thresholds() -> None:
     assert_price_blind(
         {

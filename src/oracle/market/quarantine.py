@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 
 from pydantic import BaseModel
@@ -36,8 +37,9 @@ SAFE_KEY_EXCEPTIONS = {
     "expectedexpirationtime",
 }
 
-_PROBABILITY_VALUE = r"(?:100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?)\s*(?:%|percent\b)"
-_CONTRACT_VALUE = r"(?:\$?\s*0\.\d{1,3}\b|[0-9]{1,3}(?:\.[0-9]+)?\s*(?:¢|cents?\b))"
+_PROBABILITY_VALUE = r"(?:100(?:\.0+)?|[0-9]{1,2}(?:\.[0-9]+)?)\s*(?:%|percent\b|pct\b|/\s*100\b)"
+# A bare ".62" is a contract quote; the lookbehind keeps "1.62" and "v.2" out.
+_CONTRACT_VALUE = r"(?:\$?\s*(?<![\w.,])0?\.\d{1,3}\b|[0-9]{1,3}(?:\.[0-9]+)?\s*(?:¢|cents?\b))"
 _PRICE_LIKE_VALUE = rf"(?:{_PROBABILITY_VALUE}|{_CONTRACT_VALUE})"
 _MARKET_SIGNAL = (
     r"(?:kalshi|polymarket|predictit|manifold(?:\.markets)?|prediction[ -]market|"
@@ -114,7 +116,31 @@ def find_price_leaks(value: object, path: str = "$") -> tuple[str, ...]:
 
 
 def contains_semantic_price_signal(value: str) -> bool:
+    """Match the raw text and a normalized copy; a hit in either one is a leak.
+
+    The normalized copy only adds hits: it folds fullwidth digits and letters (NFKC), drops
+    invisible format characters and joins letters spelled out one at a time ("K a l s h i").
+    The raw text is always matched as is, so normalizing can never hide a quote.
+    """
     compact = " ".join(value.split())
+    normalized = _normalized(compact)
+    return _signal_in(compact) or (normalized != compact and _signal_in(normalized))
+
+
+_SPACED_SINGLE_CHARACTERS = re.compile(r"\b\w\b(?:\s+\w\b)+")
+
+
+def _normalized(compact: str) -> str:
+    folded = "".join(
+        char
+        for char in unicodedata.normalize("NFKC", compact)
+        if unicodedata.category(char) != "Cf"
+    )
+    folded = " ".join(folded.split())
+    return _SPACED_SINGLE_CHARACTERS.sub(lambda match: "".join(match[0].split()), folded)
+
+
+def _signal_in(compact: str) -> bool:
     if any(pattern.search(compact) is not None for pattern in _SEMANTIC_PRICE_PATTERNS):
         return True
     return any(
