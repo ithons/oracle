@@ -9,6 +9,7 @@ from oracle.services.campaign_decisions import _banded_ladder, _blocks, _intent_
 from oracle.trading.allocation import AllocationCapacity, MarginalBlock, allocate_blocks
 from oracle.trading.risk import PortfolioRiskState, RiskLineContext, evaluate_risk
 from oracle.trading.schemas import (
+    ALL_STRATEGIES,
     AlphaSignal,
     CampaignMandate,
     OutcomeSide,
@@ -172,7 +173,7 @@ def test_legacy_payloads_without_new_keys_keep_their_hashes() -> None:
 
 def test_new_strategies_require_bound_rules() -> None:
     legacy = _mandate(max_daily_forecasts=1, max_forecasts=1)
-    draft = legacy.model_copy(update={"strategies": tuple(StrategyId)})
+    draft = legacy.model_copy(update={"strategies": ALL_STRATEGIES})
     with pytest.raises(ValueError, match="require mandate strategy rules"):
         CampaignMandate.model_validate(
             {**draft.model_dump(), "mandate_hash": hash_model(draft, "mandate_hash")}

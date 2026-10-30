@@ -49,14 +49,21 @@ class StrategyId(StrEnum):
     PRICE_AWARE_AGGREGATE = "price_aware_aggregate"
     MARKET_BLEND = "market_blend"
     FAVORITE_BASELINE = "favorite_baseline"
+    MENTIONS_MAKER = "mentions_maker"
 
     @property
     def uses_llm(self) -> bool:
-        """Whether the strategy consumes the paid forecast; the baseline reads only the book."""
-        return self is not StrategyId.FAVORITE_BASELINE
+        """Whether the strategy consumes the paid forecast; rule strategies read only books."""
+        return self not in {StrategyId.FAVORITE_BASELINE, StrategyId.MENTIONS_MAKER}
+
+    @property
+    def trades_forecasts(self) -> bool:
+        """Whether the strategy trades once per finished forecast; the maker quotes on its own."""
+        return self is not StrategyId.MENTIONS_MAKER
 
 
-ALL_STRATEGIES = tuple(StrategyId)
+# The default campaign: every strategy that trades a forecast. The maker is opt-in.
+ALL_STRATEGIES = tuple(strategy for strategy in StrategyId if strategy.trades_forecasts)
 
 
 class SignalReason(StrEnum):
@@ -343,6 +350,36 @@ class ForecastPolicy(OracleModel):
         return caps.max_market_exposure_bps * self.rule_risk_cap_multiplier_bps // 10_000
 
 
+class MakerRules(OracleModel):
+    """Mentions maker parameters a mandate binds; prices are 1e-4 USD units."""
+
+    # Recorded mention markets resolved YES about 4c below their pre-event mid in every bucket.
+    fair_shrink_units: int = Field(default=400, ge=0, le=5_000)
+    min_edge_units: int = Field(default=100, ge=1, le=5_000)
+    cancel_lead_minutes: int = Field(default=10, ge=1, le=1_440)
+    # Quote only events starting within this horizon; farther ones are not polled.
+    max_lead_hours: int = Field(default=72, ge=1, le=720)
+    # Mid band; the calibration gap is thin at the extremes.
+    min_yes_mid_units: int = Field(default=1_000, ge=100, le=9_900)
+    max_yes_mid_units: int = Field(default=9_000, ge=100, le=9_900)
+    max_order_quantity_units: int = Field(default=1_000, ge=100, le=1_000_000)
+    # Words of one event are correlated, so one event is capped below the mandate event cap.
+    max_event_exposure_bps: BasisPoints = 300
+    max_quoted_markets: int = Field(default=40, ge=1, le=500)
+    poll_interval_seconds: int = Field(default=60, ge=10, le=900)
+    kill_min_contracts: int = Field(default=300, ge=1)
+    kill_min_events: int = Field(default=30, ge=1)
+    kill_margin_units: int = Field(default=100, ge=0, le=5_000)
+
+    @model_validator(mode="after")
+    def ordered(self) -> MakerRules:
+        if not self.min_yes_mid_units < self.max_yes_mid_units:
+            raise ValueError("maker mid band minimum must precede its maximum")
+        if self.max_event_exposure_bps == 0:
+            raise ValueError("maker event exposure cap must be positive")
+        return self
+
+
 class ProviderLimits(OracleModel):
     max_forecasts: int = Field(ge=0)
     max_gemini_calls: int = Field(ge=0)
@@ -367,7 +404,7 @@ class ProviderLimits(OracleModel):
 class CampaignMandate(OracleModel):
     # Mandates approved before strategy rules existed hash without the key.
     HASH_OMITTED_WHEN_NONE: ClassVar[frozenset[str]] = frozenset(
-        {"strategy_rules", "forecast_policy"}
+        {"strategy_rules", "forecast_policy", "maker_rules"}
     )
 
     id: str = Field(min_length=1, max_length=64)
@@ -383,6 +420,7 @@ class CampaignMandate(OracleModel):
     min_research_quality: ResearchQualityFloor = ResearchQualityFloor.PASS
     strategy_rules: StrategyRules | None = None
     forecast_policy: ForecastPolicy | None = None
+    maker_rules: MakerRules | None = None
     forecast_config_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     rate_card_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     mandate_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -397,8 +435,15 @@ class CampaignMandate(OracleModel):
         legacy = {StrategyId.BLIND_AGGREGATE, StrategyId.PRICE_AWARE_AGGREGATE}
         if self.strategy_rules is None and not set(self.strategies) <= legacy:
             raise ValueError("blend and baseline strategies require mandate strategy rules")
+        # One encoding per campaign: maker rules exist exactly when the maker trades.
+        if (self.maker_rules is not None) is not (StrategyId.MENTIONS_MAKER in self.strategies):
+            raise ValueError("maker rules are required by, and only by, the mentions maker")
         _require_hash(self, "mandate_hash")
         return self
+
+    @property
+    def forecast_strategies(self) -> tuple[StrategyId, ...]:
+        return tuple(strategy for strategy in self.strategies if strategy.trades_forecasts)
 
 
 class ContractVersion(OracleModel):
