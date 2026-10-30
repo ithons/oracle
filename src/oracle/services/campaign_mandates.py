@@ -22,15 +22,13 @@ from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
 from oracle.forecasting.profile import ForecastProfile
 from oracle.forecasting.roster import parse_forecast_profile
-from oracle.orchestration.workflow import RunExecutionMode
 from oracle.persistence.campaign_repositories import (
     CampaignMandateRepository,
     ProviderBudgetEnvelope,
 )
 from oracle.persistence.manifest import (
-    build_run_config_snapshot,
+    credential_free_mandate_fingerprint,
     current_mandate_fingerprint,
-    mandate_config_fingerprint,
 )
 from oracle.persistence.models import CampaignMandateRow
 from oracle.persistence.rate_cards import ProviderRateCardRepository
@@ -46,7 +44,6 @@ from oracle.providers.rate_cards import (
     gemini_flash_rate_card,
 )
 from oracle.runtime_assets import resolve_runtime_path
-from oracle.runtime_inputs import capture_runtime_inputs
 from oracle.services.campaign_supervisor import (
     daily_triage_spend_ceiling_microdollars,
     maximum_forecast_envelope,
@@ -208,7 +205,7 @@ def build_campaign_proposal(
     policy = terms.resolved_policy(settings)
     _require_profile_supports(terms.strategies, policy.profile)
     _require_rule_strategies_trade(terms)
-    config_pin = _credential_free_pin(settings)
+    config_pin = credential_free_mandate_fingerprint(settings)
     envelope = (
         maximum_forecast_envelope(settings, policy.profile)
         if terms.calls_providers
@@ -284,6 +281,7 @@ def start_campaign(
         policy=proposal.policy,
         envelope=proposal.envelope,
         forecast_pin=forecast_pin,
+        trading_pin=proposal.config_pin,
         rate_card_hash=sha256_json(
             {"model": model_card.rate_card_hash, "firecrawl": firecrawl_card.rate_card_hash}
         ),
@@ -371,22 +369,13 @@ def end_campaign(
     )
 
 
-def _credential_free_pin(settings: Settings) -> str:
-    inputs = capture_runtime_inputs(settings)
-    snapshot = build_run_config_snapshot(
-        settings,
-        execution_mode=RunExecutionMode.LIVE,
-        runtime_inputs=inputs,
-    )
-    return mandate_config_fingerprint(snapshot, include_credentials=False)
-
-
 def _mandate(
     terms: CampaignTerms,
     *,
     policy: ForecastPolicy,
     envelope: ProviderBudgetEnvelope,
     forecast_pin: str,
+    trading_pin: str,
     rate_card_hash: str,
     now: datetime,
 ) -> CampaignMandate:
@@ -410,6 +399,7 @@ def _mandate(
         universe_rules=terms.mandate_universe_rules(),
         min_research_quality=terms.min_research_quality,
         forecast_config_hash=forecast_pin,
+        trading_config_pin=trading_pin,
         rate_card_hash=rate_card_hash,
         mandate_hash="0" * 64,
     )

@@ -166,6 +166,7 @@ def test_a_maker_only_campaign_starts_without_adc_and_reserves_nothing(
     assert mandate.forecast_strategies == ()
     assert set(mandate.provider_limits.model_dump().values()) == {0}
     assert mandate.forecast_config_hash == proposal.config_pin
+    assert mandate.trading_pin == (proposal.config_pin, False)
 
 
 def test_any_llm_strategy_keeps_the_adc_guard(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
@@ -312,7 +313,8 @@ class _CountingMaker:
         self.ticks = 0
         self.error = error
 
-    async def run_once(self) -> object:
+    async def run_once(self, *, stand_down: str | None = None) -> object:
+        del stand_down
         self.ticks += 1
         if self.error is not None:
             raise self.error

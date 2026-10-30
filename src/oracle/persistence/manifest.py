@@ -115,6 +115,16 @@ def current_mandate_fingerprint(settings: Settings) -> str:
     return mandate_config_fingerprint(snapshot)
 
 
+def credential_free_mandate_fingerprint(settings: Settings) -> str:
+    """The campaign pin without credentials: code, config, prompts and roster only."""
+    snapshot = build_run_config_snapshot(
+        settings,
+        execution_mode=RunExecutionMode.LIVE,
+        runtime_inputs=capture_runtime_inputs(settings),
+    )
+    return mandate_config_fingerprint(snapshot, include_credentials=False)
+
+
 def _prompt_manifest(prompt_source: RuntimePromptSource) -> dict[str, JsonValue]:
     prompt = prompt_source.template
     return {

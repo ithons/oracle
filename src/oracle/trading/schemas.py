@@ -426,7 +426,7 @@ class ProviderLimits(OracleModel):
 class CampaignMandate(OracleModel):
     # Mandates approved before strategy rules existed hash without the key.
     HASH_OMITTED_WHEN_NONE: ClassVar[frozenset[str]] = frozenset(
-        {"strategy_rules", "forecast_policy", "maker_rules"}
+        {"strategy_rules", "forecast_policy", "maker_rules", "trading_config_pin"}
     )
 
     id: str = Field(min_length=1, max_length=64)
@@ -444,6 +444,8 @@ class CampaignMandate(OracleModel):
     forecast_policy: ForecastPolicy | None = None
     maker_rules: MakerRules | None = None
     forecast_config_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    # The credential-free pin every trading path compares; None on mandates approved before it.
+    trading_config_pin: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     rate_card_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     mandate_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
@@ -471,6 +473,17 @@ class CampaignMandate(OracleModel):
     def calls_providers(self) -> bool:
         """Whether the mandate pays for forecasts; only an LLM strategy reads one."""
         return any(strategy.uses_llm for strategy in self.strategies)
+
+    @property
+    def trading_pin(self) -> tuple[str, bool]:
+        """The pin trading paths compare, and whether it includes Vertex credentials.
+
+        A mandate that pays for no forecast was always pinned without credentials. A paid
+        mandate approved before the trading pin existed can only be compared like dispatch.
+        """
+        if self.trading_config_pin is not None:
+            return self.trading_config_pin, False
+        return self.forecast_config_hash, self.calls_providers
 
 
 class ContractVersion(OracleModel):

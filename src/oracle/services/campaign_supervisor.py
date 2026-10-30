@@ -23,6 +23,10 @@ from oracle.persistence.campaign_repositories import (
     campaign_job_idempotency_key,
     mandate_forecast_envelope,
 )
+from oracle.persistence.manifest import (
+    credential_free_mandate_fingerprint,
+    current_mandate_fingerprint,
+)
 from oracle.persistence.models import (
     CampaignSupervisorStateRow,
     ContractVersionRow,
@@ -79,6 +83,7 @@ from oracle.trading.schemas import (
     CampaignMandate,
     ForecastMode,
     OrderEventKind,
+    StrategyId,
     TradingMode,
 )
 from oracle.trading.universe import trading_window_closed
@@ -100,7 +105,11 @@ STALE_SCHEDULED_JOB_AGE = timedelta(hours=24)
 
 
 class MakerLoop(Protocol):
-    async def run_once(self) -> object: ...
+    async def run_once(self, *, stand_down: str | None = None) -> object: ...
+
+
+# Blocking: returns the pin the current build gives ``mandate``; raises when it cannot.
+TradingPinVerifier = Callable[[CampaignMandate], str]
 
 
 class FavoriteScanLoop(Protocol):
@@ -162,6 +171,7 @@ class CampaignSupervisor:
         maker_service: MakerLoop | None = None,
         maker_interval: timedelta = timedelta(seconds=60),
         favorite_service: FavoriteScanLoop | None = None,
+        pin_verifier: TradingPinVerifier | None = None,
     ) -> None:
         if scan_interval.total_seconds() <= 0:
             raise ValueError("campaign scan interval must be positive")
@@ -185,6 +195,7 @@ class CampaignSupervisor:
         self._markout_service = markout_service
         self._maker_service = maker_service
         self._favorite_service = favorite_service
+        self._pin_verifier = pin_verifier
         self._maker_interval = maker_interval
         self._maker_task: asyncio.Task[None] | None = None
         self._step_failures = 0
@@ -220,6 +231,15 @@ class CampaignSupervisor:
         if service is None or self._stop.is_set():
             return True
         try:
+            mandate = self._authorized_mandate(self._clock())
+            if (
+                mandate is not None
+                and StrategyId.MENTIONS_MAKER in mandate.strategies
+                and not await self._trading_pin_holds(mandate)
+            ):
+                # Fills of quotes already resting still book; every quote is then cancelled.
+                await service.run_once(stand_down="pin_mismatch")
+                return False
             await service.run_once()
         except asyncio.CancelledError:
             raise
@@ -272,7 +292,61 @@ class CampaignSupervisor:
         favorites = self._favorite_service
         if favorites is not None and scans:
             # Its own candidates: no forecast slot, reservation or provider call.
-            await self._step("favorites", lambda: favorites.trade(mandate, scans[0]))
+            await self._step("favorites", lambda: self._trade_favorites(favorites, mandate, scans))
+
+    async def _trade_favorites(
+        self,
+        favorites: FavoriteScanLoop,
+        mandate: CampaignMandate,
+        scans: list[UniverseScanResult],
+    ) -> None:
+        if await self._trading_pin_holds(mandate):
+            await favorites.trade(mandate, scans[0])
+
+    async def _trading_pin_holds(self, mandate: CampaignMandate) -> bool:
+        """Compare the build with the mandate's pin before any new buy or post.
+
+        Dispatch refuses a forecast on a pin mismatch; every trading path refuses the same
+        way, so an edited build never trades. Settlement and valuation never check it.
+        """
+        verifier = self._pin_verifier
+        if verifier is None:
+            return True
+        expected, _ = mandate.trading_pin
+        try:
+            observed = await asyncio.to_thread(verifier, mandate)
+        except (OSError, ValueError) as exc:
+            detail = f"campaign trading pin unavailable: {exc}"
+            self._record_pin(mandate.id, "error", detail)
+            self._alert(
+                code="campaign_trading_blocked",
+                severity=AlertSeverity.CRITICAL,
+                detail=detail,
+                related_type="campaign_mandate",
+                related_id=mandate.id,
+                dedupe_key=sha256_json(detail),
+            )
+            return False
+        if observed != expected:
+            detail = (
+                f"campaign mandate pin mismatch: the build gives {observed}, the mandate pins "
+                f"{expected}; no strategy trades until the campaign is ended and a new one "
+                "approved"
+            )
+            self._record_pin(mandate.id, "mismatch", detail)
+            self._alert(
+                code="mandate_pin_mismatch",
+                severity=AlertSeverity.CRITICAL,
+                detail=detail,
+                related_type="campaign_mandate",
+                related_id=mandate.id,
+                dedupe_key=f"trading:{observed}",
+            )
+            return False
+        if not mandate.calls_providers:
+            # A paid mandate's status belongs to dispatch, which also checks credentials.
+            self._record_pin(mandate.id, "match", None)
+        return True
 
     async def _step(self, name: str, work: Callable[[], Awaitable[object]]) -> None:
         if self._stop.is_set():
@@ -615,6 +689,9 @@ class CampaignSupervisor:
         if past_cutoff:
             # The paper broker would refuse it anyway; a late forecast is evidence, not a trade.
             logger.info("campaign job %s finished after its trade cutoff", job.job_id)
+            return
+        if not await self._trading_pin_holds(mandate):
+            self._label_job(job.job_id, "not traded: the build no longer matches the mandate pin")
             return
         signal_ids = self._signal_materializer.materialize(
             job_id=job.job_id,
@@ -1076,7 +1153,16 @@ def build_campaign_supervisor(
         markout_service=markouts,
         maker_service=maker,
         favorite_service=favorites,
+        pin_verifier=lambda mandate: observed_trading_pin(settings, mandate),
     )
+
+
+def observed_trading_pin(settings: Settings, mandate: CampaignMandate) -> str:
+    """The pin the current build gives ``mandate``, computed the way it was approved."""
+    _, with_credentials = mandate.trading_pin
+    if with_credentials:
+        return current_mandate_fingerprint(settings)
+    return credential_free_mandate_fingerprint(settings)
 
 
 def maximum_forecast_envelope(

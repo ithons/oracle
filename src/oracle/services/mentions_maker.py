@@ -189,7 +189,8 @@ class MentionsMakerService:
         self._events: dict[str, tuple[datetime, MentionEvent | None]] = {}
         self._fee_multipliers: dict[str, Decimal | None] = {}
 
-    async def run_once(self) -> MakerTick:
+    async def run_once(self, *, stand_down: str | None = None) -> MakerTick:
+        """One maker tick; ``stand_down`` books fills, then cancels every quote and posts none."""
         now = self._clock()
         mandate = self._authorized_mandate(now)
         if mandate is None:
@@ -204,6 +205,10 @@ class MentionsMakerService:
         if halted:
             return MakerTick(
                 fills=fills, cancels=self._cancel_all(mandate.id, now, "halted"), halted=True
+            )
+        if stand_down is not None:
+            return MakerTick(
+                fills=fills, cancels=self._cancel_all(mandate.id, now, stand_down), halted=True
             )
         if not await self._exchange_open():
             cancelled = self._cancel_all(mandate.id, now, "exchange_closed")
