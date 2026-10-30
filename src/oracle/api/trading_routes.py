@@ -489,6 +489,9 @@ def trading_system_payload(session: Session, *, now: datetime) -> TradingSystemP
                 peak_equity=microdollars_to_decimal_string(mark.peak_equity_microdollars),
                 drawdown_bps=mark.drawdown_bps,
                 fallback_marked_positions=mark.fallback_marked_positions,
+                current_equity=microdollars_to_decimal_string(item.equity_microdollars),
+                current_peak_equity=microdollars_to_decimal_string(item.peak_equity_microdollars),
+                current_drawdown_bps=item.drawdown_bps,
             )
             for item in strategies
             if (mark := item.equity_mark) is not None

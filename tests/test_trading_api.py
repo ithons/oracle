@@ -271,6 +271,7 @@ def test_drawdown_follows_the_equity_high_water_mark() -> None:
     with _client(factory) as client:
         blind = client.get("/api/v1/trading/performance").json()["strategies"][0]
         status = client.get("/api/v1/trading/status").json()
+        system = client.get("/api/v1/trading/system").json()
     with factory() as session:
         summary = mandate_for_reporting(session, now=_NOW)
         assert summary is not None
@@ -284,6 +285,13 @@ def test_drawdown_follows_the_equity_high_water_mark() -> None:
     assert blind["fallback_marked_positions"] == 0
     assert status["drawdown_bps"] == str(expected)
     assert settled_only.drawdown_bps == expected
+    # The system page reads the same live drawdown, and names the stored mark's age.
+    (mark,) = system["equity_marks"]
+    assert mark["current_drawdown_bps"] == expected
+    assert mark["current_equity"] == blind["equity"]
+    assert mark["current_peak_equity"] == "1010.000000"
+    assert mark["drawdown_bps"] == 500
+    assert mark["marked_at"] == "2026-07-31T12:00:00Z"
 
 
 def test_a_failing_scanner_reads_as_a_stale_feed() -> None:

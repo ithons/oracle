@@ -315,6 +315,10 @@ export interface EquityMarkResponse {
   readonly peak_equity: string;
   readonly drawdown_bps: number;
   readonly fallback_marked_positions: number;
+  /** Live values, as the other surfaces show; the stored mark above can be old. */
+  readonly current_equity: string;
+  readonly current_peak_equity: string;
+  readonly current_drawdown_bps: number;
 }
 
 export interface TradingSystemResponse {

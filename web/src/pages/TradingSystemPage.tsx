@@ -1,5 +1,5 @@
 import { getTradingSystem } from "../api/client";
-import type { MandatePinResponse, TradingSystemResponse } from "../api/contracts";
+import type { EquityMarkResponse, MandatePinResponse, TradingSystemResponse } from "../api/contracts";
 import { EmptyState, ErrorState, LoadingState } from "../components/AsyncState";
 import { SystemNavigation } from "../components/SystemNavigation";
 import { useLiveApi } from "../hooks/useApi";
@@ -48,10 +48,10 @@ export function TradingSystemPage() {
           </section>
           {system.data.equity_marks.length > 0 && (
             <section className="system-record" aria-labelledby="equity-marks-heading">
-              <div className="section-heading"><h2 id="equity-marks-heading">Drawdown marks</h2></div>
+              <div className="section-heading"><h2 id="equity-marks-heading">Drawdown</h2></div>
               <ul className="system-count-list">{system.data.equity_marks.map((mark) => <li key={mark.strategy}>
-                <span>{sentenceCase(mark.strategy)}: ${mark.equity} of peak ${mark.peak_equity}{mark.fallback_marked_positions > 0 ? `, ${mark.fallback_marked_positions} at last executable value` : ""}</span>
-                <strong>{(mark.drawdown_bps / 100).toFixed(2)}%</strong>
+                <span>{sentenceCase(mark.strategy)}: ${mark.current_equity} of peak ${mark.current_peak_equity}. {markLabel(mark)}</span>
+                <strong>{percent(mark.current_drawdown_bps)}</strong>
               </li>)}</ul>
             </section>
           )}
@@ -86,6 +86,16 @@ function PinAlert({ pin }: { readonly pin: MandatePinResponse }) {
       <p>{pin.detail ?? "The live configuration no longer matches the mandate pin."}</p>
     </section>
   );
+}
+
+// Marks append only on a new peak, a fallback change or 15 minutes of drift, so one can be old.
+function markLabel(mark: EquityMarkResponse): string {
+  const fallback = mark.fallback_marked_positions > 0 ? `, ${mark.fallback_marked_positions} at last executable value` : "";
+  return `Last mark ${formatDate(mark.marked_at)}: ${percent(mark.drawdown_bps)}${fallback}`;
+}
+
+function percent(bps: number): string {
+  return `${(bps / 100).toFixed(2)}%`;
 }
 
 function mandateState(system: TradingSystemResponse): string {

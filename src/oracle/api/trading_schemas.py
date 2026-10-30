@@ -161,12 +161,17 @@ class RiskViolationCountPayload(OracleModel):
 
 
 class EquityMarkPayload(OracleModel):
+    """The latest stored mark and the live drawdown; marks append only on change, so can be old."""
+
     strategy: str
     marked_at: AwareDatetime
     equity: str
     peak_equity: str
     drawdown_bps: int = Field(ge=0, le=10_000)
     fallback_marked_positions: int = Field(ge=0)
+    current_equity: str
+    current_peak_equity: str
+    current_drawdown_bps: int = Field(ge=0, le=10_000)
 
 
 class MakerPerformancePayload(OracleModel):
