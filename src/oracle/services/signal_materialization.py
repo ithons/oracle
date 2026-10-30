@@ -136,11 +136,9 @@ def _favorite_held_elsewhere(
     if row is None:
         raise ValueError(f"unknown contract version {contract!r}")
     tickers, events = UniverseRepository(session).favorite_pick_keys(mandate_id)
-    if row.ticker in tickers or (row.event_ticker is not None and row.event_ticker in events):
+    if row.ticker in tickers or row.event_ticker in events:
         logger.warning("Baseline signal withheld for run %s: a scan pick holds it", run_id)
         return True
-    if row.event_ticker is None:
-        return False
     held = session.scalar(
         select(AlphaSignalRow.id)
         .join(ContractVersionRow, ContractVersionRow.id == AlphaSignalRow.contract_version_id)
