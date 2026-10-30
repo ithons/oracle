@@ -26,6 +26,7 @@ _REQUIRED_SOURCE_PATHS: Final = (
     "tsconfig.e2e.json",
     "src",
     "e2e",
+    "scripts",
 )
 
 

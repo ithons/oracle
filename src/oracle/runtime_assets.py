@@ -16,6 +16,9 @@ _PACKAGE_ROOT = Path(__file__).resolve().parent
 _PACKAGED_ASSET_DIRECTORY: Final = "_assets"
 _FRONTEND_MANIFEST: Final = "_oracle-assets.json"
 _FRONTEND_MANIFEST_FORMAT: Final = 1
+_FRONTEND_BUILD_STAMP: Final = ".oracle-build.json"
+_FRONTEND_BUILD_STAMP_FORMAT: Final = 1
+_FRONTEND_LOCKFILE: Final = "package-lock.json"
 
 
 def source_checkout_root() -> Path | None:
@@ -52,9 +55,45 @@ def validated_frontend_dist_dir() -> Path:
     root = frontend_dist_dir()
     if source_checkout_root() is not None and not (root / _FRONTEND_MANIFEST).exists():
         _validate_unmanifested_frontend_dist(root)
-        return root
-    _validate_frontend_dist(root)
+    else:
+        _validate_frontend_dist(root)
+    # A source checkout once served a dist built before its latest client edits.
+    if (root.parent / "src").is_dir():
+        _validate_build_stamp(root.parent)
     return root
+
+
+def frontend_source_hash(web_root: Path) -> str:
+    """Digest of web/src and the lockfile; web/vite.config.ts computes the same one."""
+    sources = [_FRONTEND_LOCKFILE] + [
+        path.relative_to(web_root).as_posix()
+        for path in (web_root / "src").rglob("*")
+        if path.is_file()
+    ]
+    lines = "".join(
+        f"{relative}\n{sha256((web_root / relative).read_bytes()).hexdigest()}\n"
+        for relative in sorted(sources)
+    )
+    return sha256(lines.encode("utf-8")).hexdigest()
+
+
+def _validate_build_stamp(web_root: Path) -> None:
+    stamp_path = web_root / "dist" / _FRONTEND_BUILD_STAMP
+    rebuild = f"run npm run build in {web_root}"
+    try:
+        payload: object = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise RuntimeAssetError(f"Oracle browser build has no source stamp; {rebuild}") from exc
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeAssetError(f"Oracle browser build stamp is invalid; {rebuild}") from exc
+    if not isinstance(payload, dict) or payload.get("format") != _FRONTEND_BUILD_STAMP_FORMAT:
+        raise RuntimeAssetError(f"Oracle browser build stamp is invalid; {rebuild}")
+    try:
+        current = frontend_source_hash(web_root)
+    except OSError as exc:
+        raise RuntimeAssetError(f"Oracle browser sources are unreadable; {rebuild}") from exc
+    if payload.get("source_sha256") != current:
+        raise RuntimeAssetError(f"Oracle browser build is older than its sources; {rebuild}")
 
 
 def _validate_unmanifested_frontend_dist(root: Path) -> None:

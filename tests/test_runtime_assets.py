@@ -118,6 +118,70 @@ def test_source_checkout_frontend_uses_validated_compiled_dist(
     assert runtime_assets.validated_frontend_dist_dir() == dist
 
 
+def test_source_checkout_frontend_accepts_a_build_stamp_of_the_current_sources(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    checkout, dist = _source_checkout_with_frontend(tmp_path, monkeypatch)
+    _write_build_stamp(checkout / "web")
+
+    assert runtime_assets.validated_frontend_dist_dir() == dist
+
+
+def test_source_checkout_frontend_rejects_a_build_older_than_its_sources(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    checkout, _ = _source_checkout_with_frontend(tmp_path, monkeypatch)
+    _write_build_stamp(checkout / "web")
+    (checkout / "web/src/App.tsx").write_text("export const App = 2;\n", encoding="utf-8")
+
+    with pytest.raises(runtime_assets.RuntimeAssetError, match="run npm run build"):
+        runtime_assets.validated_frontend_dist_dir()
+
+
+def test_source_checkout_frontend_rejects_a_changed_lockfile(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    checkout, _ = _source_checkout_with_frontend(tmp_path, monkeypatch)
+    _write_build_stamp(checkout / "web")
+    (checkout / "web/package-lock.json").write_text('{"v": 2}\n', encoding="utf-8")
+
+    with pytest.raises(runtime_assets.RuntimeAssetError, match="run npm run build"):
+        runtime_assets.validated_frontend_dist_dir()
+
+
+def test_source_checkout_frontend_rejects_a_build_without_a_stamp(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    _source_checkout_with_frontend(tmp_path, monkeypatch)
+
+    with pytest.raises(runtime_assets.RuntimeAssetError, match="run npm run build"):
+        runtime_assets.validated_frontend_dist_dir()
+
+
+def test_frontend_source_hash_is_the_documented_canonical_digest(tmp_path: Path) -> None:
+    web = tmp_path / "web"
+    (web / "src/pages").mkdir(parents=True)
+    (web / "src/pages/b.tsx").write_bytes(b"b\n")
+    (web / "src/a.ts").write_bytes(b"a\n")
+    (web / "package-lock.json").write_bytes(b"{}\n")
+    expected = sha256(
+        "".join(
+            f"{path}\n{sha256(content).hexdigest()}\n"
+            for path, content in (
+                ("package-lock.json", b"{}\n"),
+                ("src/a.ts", b"a\n"),
+                ("src/pages/b.tsx", b"b\n"),
+            )
+        ).encode()
+    ).hexdigest()
+
+    assert runtime_assets.frontend_source_hash(web) == expected
+
+
 def test_frontend_dist_rejects_missing_manifest(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
@@ -318,6 +382,33 @@ def _write_compiled_frontend(dist: Path, *, manifest: bool = True) -> None:
     )
     if manifest:
         _write_manifest(dist)
+
+
+def _source_checkout_with_frontend(tmp_path: Path, monkeypatch: MonkeyPatch) -> tuple[Path, Path]:
+    checkout = tmp_path / "checkout"
+    package_root = checkout / "src/oracle"
+    package_root.mkdir(parents=True)
+    (checkout / "pyproject.toml").write_text("[project]\nname='fixture'\n", encoding="utf-8")
+    web = checkout / "web"
+    (web / "src").mkdir(parents=True)
+    (web / "src/App.tsx").write_text("export const App = 1;\n", encoding="utf-8")
+    (web / "package-lock.json").write_text('{"v": 1}\n', encoding="utf-8")
+    dist = web / "dist"
+    _write_compiled_frontend(dist, manifest=False)
+    monkeypatch.setattr(runtime_assets, "_PACKAGE_ROOT", package_root)
+    return checkout, dist
+
+
+def _write_build_stamp(web: Path) -> None:
+    sources = ["package-lock.json"] + [
+        path.relative_to(web).as_posix() for path in (web / "src").rglob("*") if path.is_file()
+    ]
+    lines = "".join(
+        f"{relative}\n{sha256((web / relative).read_bytes()).hexdigest()}\n"
+        for relative in sorted(sources)
+    )
+    stamp = {"format": 1, "source_sha256": sha256(lines.encode()).hexdigest()}
+    (web / "dist/.oracle-build.json").write_text(json.dumps(stamp), encoding="utf-8")
 
 
 def _write_manifest(dist: Path) -> None:
