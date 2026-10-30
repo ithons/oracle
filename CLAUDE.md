@@ -96,10 +96,10 @@ uv run oracle campaign report-pnl | end
   (`trading/selection.py`); `exploration_share_bps` of each scan's slots are drawn uniformly with a
   seed from the mandate and scan and recorded in `forecast_job_selections`.
 - Migrations: append a new numbered `Migration` in `persistence/migrations.py` and never edit an
-  applied one. History validation rejects gaps below the newest applied version; 29 is reserved for
-  the maker engine and 30 holds the forecast validation tables. Migrations run in one explicit
-  transaction. Add new tables rather than ALTER columns: custody compares each table's DDL with a
-  fresh build, and SQLite appends altered columns where a fresh build does not.
+  applied one. History validation rejects gaps below the newest applied version; 29 holds the
+  forecast validation tables. Migrations run in one explicit transaction. Add new tables rather
+  than ALTER columns: custody compares each table's DDL with a fresh build, and SQLite appends
+  altered columns where a fresh build does not.
 - The authorized model is `gemini-3.8-flash`; `gemini-3.6-flash` stays only as historical rows.
   A served `modelVersion` other than the authorized model fails the call.
 

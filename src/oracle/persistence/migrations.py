@@ -2586,8 +2586,7 @@ MIGRATIONS = (
     Migration(26, "forecast_job_trade_cutoff", _add_forecast_job_trade_cutoff),
     Migration(27, "per_portfolio_halts_and_dispatch_generations", _add_portfolio_halts),
     Migration(28, "forecast_job_default_alignment", _realign_forecast_job_defaults),
-    # 29 is reserved for the concurrent maker-engine schema.
-    Migration(30, "forecast_validation_records", _add_forecast_validation_records),
+    Migration(29, "forecast_validation_records", _add_forecast_validation_records),
 )
 
 
