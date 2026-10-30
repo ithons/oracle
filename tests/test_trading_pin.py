@@ -184,3 +184,37 @@ async def test_an_edited_build_never_trades_a_finished_forecast() -> None:
     # A paid mandate approved before the trading pin is compared with credentials, like dispatch.
     assert mandate.trading_pin == (mandate.forecast_config_hash, True)
     assert len(_alerts(factory, "mandate_pin_mismatch")) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unverifiable_build_stands_the_maker_down_as_unavailable() -> None:
+    clock = Clock(POST_AT)
+    factory = store()
+    start(factory, maker_mandate(POST_AT))
+    verifiable = [True]
+
+    def pin(mandate: CampaignMandate) -> str:
+        if not verifiable[0]:
+            raise OSError("prompts directory is unreadable")
+        return mandate.trading_pin[0]
+
+    supervisor = CampaignSupervisor(
+        session_factory=factory,
+        universe_engine=cast(UniverseEngine, object()),
+        clock=clock,
+        maker_service=maker_service(factory, recorded_client(RecordedMentions(clock)), clock),
+        pin_verifier=pin,
+    )
+    assert await supervisor.run_maker_once()
+    verifiable[0] = False
+    clock.now = POST_AT + timedelta(seconds=30)
+
+    assert not await supervisor.run_maker_once()
+
+    with factory() as session:
+        assert open_orders(session, strategy="mentions_maker") == ()
+        reasons = set(
+            session.scalars(select(OrderEventRow.detail).where(OrderEventRow.kind == "cancelled"))
+        )
+    assert reasons == {"pin_unavailable"}
+    assert len(_alerts(factory, "campaign_trading_blocked")) == 1

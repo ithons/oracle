@@ -233,13 +233,14 @@ class CampaignSupervisor:
             return True
         try:
             mandate = self._authorized_mandate(self._clock())
-            if (
-                mandate is not None
-                and StrategyId.MENTIONS_MAKER in mandate.strategies
-                and not await self._trading_pin_holds(mandate)
-            ):
+            problem = (
+                await self._trading_pin_problem(mandate)
+                if mandate is not None and StrategyId.MENTIONS_MAKER in mandate.strategies
+                else None
+            )
+            if problem is not None:
                 # Fills of quotes already resting still book; every quote is then cancelled.
-                await service.run_once(stand_down="pin_mismatch")
+                await service.run_once(stand_down=problem)
                 return False
             await service.run_once()
         except asyncio.CancelledError:
@@ -305,14 +306,18 @@ class CampaignSupervisor:
             await favorites.trade(mandate, scans[0])
 
     async def _trading_pin_holds(self, mandate: CampaignMandate) -> bool:
+        return await self._trading_pin_problem(mandate) is None
+
+    async def _trading_pin_problem(self, mandate: CampaignMandate) -> str | None:
         """Compare the build with the mandate's pin before any new buy or post.
 
         Dispatch refuses a forecast on a pin mismatch; every trading path refuses the same
         way, so an edited build never trades. Settlement and valuation never check it.
+        Returns None when trading may go on, else why it may not.
         """
         verifier = self._pin_verifier
         if verifier is None:
-            return True
+            return None
         expected, _ = mandate.trading_pin
         try:
             observed = await asyncio.to_thread(verifier, mandate)
@@ -327,7 +332,7 @@ class CampaignSupervisor:
                 related_id=mandate.id,
                 dedupe_key=sha256_json(detail),
             )
-            return False
+            return "pin_unavailable"
         if observed != expected:
             detail = (
                 f"campaign mandate pin mismatch: the build gives {observed}, the mandate pins "
@@ -343,11 +348,11 @@ class CampaignSupervisor:
                 related_id=mandate.id,
                 dedupe_key=f"trading:{observed}",
             )
-            return False
+            return "pin_mismatch"
         if not mandate.calls_providers:
             # A paid mandate's status belongs to dispatch, which also checks credentials.
             self._record_pin(mandate.id, "match", None)
-        return True
+        return None
 
     async def _step(self, name: str, work: Callable[[], Awaitable[object]]) -> None:
         if self._stop.is_set():
