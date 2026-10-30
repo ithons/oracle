@@ -756,8 +756,8 @@ async def test_valuation_polls_record_time_and_skip_unchanged_marks() -> None:
         times = sorted(row.valued_at for row in session.scalars(select(ValuationRow)))
         marks = tuple(session.scalars(select(PortfolioEquityMarkRow)))
     assert times[-1] == _NOW + timedelta(minutes=30)
-    # Every poll records the portfolio's equity so peak drawdown tracks rises.
-    assert len(marks) == 3
+    # The unchanged poll records no equity mark; the changed one does.
+    assert [mark.marked_at for mark in marks] == [_NOW, _NOW + timedelta(minutes=30)]
     assert _alert_codes(factory) == []
 
 

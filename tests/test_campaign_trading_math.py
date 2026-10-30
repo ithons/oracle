@@ -531,7 +531,7 @@ def test_equity_marks_carry_a_running_peak() -> None:
                 bankroll_microdollars=1_000_000_000,
                 equity_microdollars=equity,
                 fallback_marked_positions=0,
-                marked_at=RECORDED_AT + timedelta(minutes=index),
+                marked_at=RECORDED_AT + timedelta(minutes=15 * index),
             )
             for index, equity in enumerate(observed)
         ]
@@ -547,6 +547,85 @@ def test_equity_marks_carry_a_running_peak() -> None:
     with factory() as session:
         assert session.query(PortfolioEquityMarkRow).count() == 5
         assert session.query(FillRow).count() == 0
+
+
+def test_minute_marks_append_every_new_peak_and_throttle_the_rest() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    bankroll = 1_000_000_000
+    # A maker tick every minute: equity wanders, sets two new highs, then sits still.
+    observed = (
+        1_000_000_000,
+        1_000_000_000,
+        1_010_000_000,
+        1_005_000_000,
+        1_020_000_000,
+        1_018_000_000,
+        1_018_000_000,
+        *(1_018_000_000 for _ in range(20)),
+        1_021_000_000,
+        1_019_000_000,
+    )
+    returned_peaks: list[int] = []
+    running_peak = bankroll
+    with factory.begin() as session:
+        for minute, equity in enumerate(observed):
+            running_peak = max(running_peak, equity)
+            row = record_equity_mark(
+                session,
+                portfolio_id="portfolio-minutes",
+                bankroll_microdollars=bankroll,
+                equity_microdollars=equity,
+                fallback_marked_positions=0,
+                marked_at=RECORDED_AT + timedelta(minutes=minute),
+            )
+            returned_peaks.append(row.peak_equity_microdollars)
+            # The peak the risk engine reads is the true running peak on every tick.
+            assert row.peak_equity_microdollars == running_peak
+        # 15 minutes after the last appended mark, a changed equity is due once.
+        late = record_equity_mark(
+            session,
+            portfolio_id="portfolio-minutes",
+            bankroll_microdollars=bankroll,
+            equity_microdollars=1_015_000_000,
+            fallback_marked_positions=0,
+            marked_at=RECORDED_AT + timedelta(minutes=len(observed) + 15),
+        )
+        again = record_equity_mark(
+            session,
+            portfolio_id="portfolio-minutes",
+            bankroll_microdollars=bankroll,
+            equity_microdollars=1_015_000_000,
+            fallback_marked_positions=0,
+            marked_at=RECORDED_AT + timedelta(minutes=len(observed) + 600),
+        )
+    with factory() as session:
+        rows = session.scalars(
+            select(PortfolioEquityMarkRow)
+            .where(PortfolioEquityMarkRow.portfolio_id == "portfolio-minutes")
+            .order_by(PortfolioEquityMarkRow.sequence)
+        ).all()
+    assert [row.equity_microdollars for row in rows] == [
+        1_000_000_000,
+        1_010_000_000,
+        1_020_000_000,
+        # 1,018 is appended once 15 minutes have passed since the 1,020 mark.
+        1_018_000_000,
+        1_021_000_000,
+        1_015_000_000,
+    ]
+    assert [row.peak_equity_microdollars for row in rows] == [
+        1_000_000_000,
+        1_010_000_000,
+        1_020_000_000,
+        1_020_000_000,
+        1_021_000_000,
+        1_021_000_000,
+    ]
+    assert max(returned_peaks) == rows[-1].peak_equity_microdollars == max(observed)
+    assert late.sequence == again.sequence == len(rows)
+    assert rows[-1].drawdown_bps == (1_021_000_000 - 1_015_000_000) * 10_000 // 1_021_000_000
 
 
 async def test_one_portfolio_drawdown_halts_only_that_portfolio() -> None:

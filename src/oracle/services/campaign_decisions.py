@@ -549,6 +549,10 @@ def _current_basis_mark(position: PositionRow, valuation: ValuationRow) -> int:
     return valuation.market_value_microdollars + (basis_now - basis_then)
 
 
+# The maker builds a risk state every 60-second tick; a mark per tick was ~20k rows in 2 weeks.
+EQUITY_MARK_INTERVAL = timedelta(minutes=15)
+
+
 def record_equity_mark(
     session: Session,
     *,
@@ -557,14 +561,29 @@ def record_equity_mark(
     equity_microdollars: int,
     fallback_marked_positions: int,
     marked_at: datetime,
+    min_interval: timedelta = EQUITY_MARK_INTERVAL,
 ) -> PortfolioEquityMarkRow:
-    """Append an equity observation and carry the running peak (initially the bankroll)."""
+    """Carry the running peak (initially the bankroll), appending only what is new.
+
+    A new peak or fallback count is always appended, so the stored high-water mark is
+    never behind the true one. A changed equity alone is appended at most once per
+    ``min_interval``, and an unchanged observation never is; the latest row stands in.
+    """
     previous = latest_equity_mark(session, portfolio_id)
     peak = max(
         bankroll_microdollars,
         previous.peak_equity_microdollars if previous is not None else 0,
         equity_microdollars,
     )
+    if previous is not None and not _equity_mark_due(
+        previous,
+        peak=peak,
+        equity_microdollars=equity_microdollars,
+        fallback_marked_positions=fallback_marked_positions,
+        marked_at=marked_at,
+        min_interval=min_interval,
+    ):
+        return previous
     sequence = previous.sequence + 1 if previous is not None else 1
     loss = max(0, peak - equity_microdollars)
     row = PortfolioEquityMarkRow(
@@ -580,6 +599,24 @@ def record_equity_mark(
     session.add(row)
     session.flush()
     return row
+
+
+def _equity_mark_due(
+    previous: PortfolioEquityMarkRow,
+    *,
+    peak: int,
+    equity_microdollars: int,
+    fallback_marked_positions: int,
+    marked_at: datetime,
+    min_interval: timedelta,
+) -> bool:
+    if (peak, fallback_marked_positions) != (
+        previous.peak_equity_microdollars,
+        previous.fallback_marked_positions,
+    ):
+        return True
+    changed = equity_microdollars != previous.equity_microdollars
+    return changed and marked_at - previous.marked_at >= min_interval
 
 
 def latest_equity_mark(session: Session, portfolio_id: str) -> PortfolioEquityMarkRow | None:
