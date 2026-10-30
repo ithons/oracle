@@ -8,10 +8,12 @@ from pathlib import Path
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from oracle.core.types import JsonValue
 from oracle.persistence.blob_store import BlobStore
 from oracle.persistence.campaign_repositories import CampaignMandateRepository
 from oracle.persistence.custody import audit_store, provider_journal_integrity_adapter
 from oracle.persistence.models import (
+    AllocationPlanRow,
     AlphaSignalRow,
     FavoriteScanSignalRow,
     FillRow,
@@ -22,7 +24,7 @@ from oracle.persistence.models import (
     UniverseScanRow,
 )
 from oracle.persistence.universe_repositories import UniverseRepository
-from oracle.services.campaign_decisions import CampaignDecisionService
+from oracle.services.campaign_decisions import CampaignDecision, CampaignDecisionService
 from oracle.services.campaign_paper import CampaignPaperExecutor
 from oracle.services.campaign_reporting import mandate_for_reporting, mandate_pnl
 from oracle.services.campaign_settlement import CampaignSettlementService
@@ -43,7 +45,7 @@ from oracle.trading.schemas import (
 from oracle.venue.kalshi.rest import KalshiClient
 from tests.support.kalshi_fixtures import BASE_URL, RECORDED_AT, RecordedKalshi
 from tests.test_campaign_supervisor import _ENVELOPE, _factory, _FakeDispatcher, _paper
-from tests.test_campaign_universe import _mandate
+from tests.test_campaign_universe import _NOW, FakeUniverseClient, _mandate, _market
 from tests.test_four_strategy_campaign import _SteppingClock
 
 _TICKER = "KXNBAGAME-26OCT22CLEPHI-CLE"
@@ -256,3 +258,72 @@ async def test_the_daily_favorite_count_caps_scan_buys() -> None:
         with factory() as session:
             assert _count(session, OrderIntentRow) == bought[per_day]
     assert bought == {1: 0, 2: 1}
+
+
+class _EmptyBooks:
+    """Public market data after both scanned books emptied before the decision."""
+
+    async def get_orderbook_payload(
+        self, ticker: str, *, depth: int | None = None
+    ) -> dict[str, JsonValue]:
+        del ticker, depth
+        return {"orderbook_fp": {"yes_dollars": [], "no_dollars": []}}
+
+    async def get_candlesticks_payload(
+        self, ticker: str, *, start: datetime, end: datetime, period_minutes: int
+    ) -> dict[str, JsonValue]:
+        raise AssertionError(f"the baseline never reads recent moves ({ticker})")
+
+    async def get_event_metadata(self, event_ticker: str) -> dict[str, JsonValue]:
+        return {"event_ticker": event_ticker, "series_ticker": ""}
+
+    async def get_series_metadata(self, series_ticker: str) -> dict[str, JsonValue]:
+        raise AssertionError(f"no series lookup expected for {series_ticker}")
+
+
+class _NoFills:
+    async def execute(self, decision: CampaignDecision) -> object:
+        raise AssertionError(f"nothing is approved to fill: {decision.plan.id}")
+
+
+async def test_two_picks_of_one_tick_whose_books_emptied_keep_separate_decisions() -> None:
+    factory = _factory()
+    draft = _favorite_mandate().model_copy(
+        update={
+            "created_at": _NOW - timedelta(days=1),
+            "starts_at": _NOW - timedelta(hours=1),
+            "expires_at": _NOW + timedelta(days=14),
+        }
+    )
+    mandate = CampaignMandate.model_validate(
+        {**draft.model_dump(), "mandate_hash": hash_model(draft, "mandate_hash")}
+    )
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    _paper(factory)
+    # Each asks 0.45 YES over a 0.40 bid: the NO side asks 0.60, inside the moved band.
+    markets = tuple(_market(f"KX-FAV-{n}", category=f"Cat{n}", volume=50) for n in (1, 2))
+    scan = await UniverseEngine(
+        session_factory=factory,
+        market_client=FakeUniverseClient(markets),
+        per_forecast_budget=_ENVELOPE,
+    ).scan(mandate, now=_NOW)
+    assert scan.funnel is not None and len(scan.funnel.favorite_candidates) == 2
+    books = _EmptyBooks()
+    trader = FavoriteScanTrader(
+        session_factory=factory,
+        market_client=books,
+        decision_service=CampaignDecisionService(
+            session_factory=factory, market_client=books, clock=lambda: _NOW
+        ),
+        paper_executor=_NoFills(),
+        clock=lambda: _NOW,
+    )
+
+    picked = await trader.trade(mandate, scan)
+
+    assert len(picked) == 2
+    with factory() as session:
+        assert _count(session, FavoriteScanSignalRow) == 2
+        assert _count(session, AllocationPlanRow) == _count(session, RiskDecisionRow) == 2
+        assert _count(session, OrderIntentRow) == 0

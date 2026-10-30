@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 from sqlalchemy import func, select
@@ -72,9 +72,13 @@ class FavoriteScanTrader:
         now = self._clock()
         failures: list[Exception] = []
         traded: list[str] = []
-        for candidate in self._choose(mandate, rules, scan.funnel.favorite_candidates, now):
+        chosen = self._choose(mandate, rules, scan.funnel.favorite_candidates, now)
+        for ordinal, candidate in enumerate(chosen):
+            # Plan and risk ids hash the signal time, not the signal: two picks of one tick
+            # whose books both emptied would otherwise share one plan and one risk decision.
+            at = now + timedelta(microseconds=ordinal)
             try:
-                signal = await self._signal(mandate, rules, scan.scan_id, candidate, now)
+                signal = await self._signal(mandate, rules, scan.scan_id, candidate, at)
                 if signal is None:
                     continue
                 self._save_contract(candidate)
