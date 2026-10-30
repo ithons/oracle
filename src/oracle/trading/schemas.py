@@ -467,6 +467,11 @@ class CampaignMandate(OracleModel):
     def forecast_strategies(self) -> tuple[StrategyId, ...]:
         return tuple(strategy for strategy in self.strategies if strategy.trades_forecasts)
 
+    @property
+    def calls_providers(self) -> bool:
+        """Whether the mandate pays for forecasts; only an LLM strategy reads one."""
+        return any(strategy.uses_llm for strategy in self.strategies)
+
 
 class ContractVersion(OracleModel):
     id: str = Field(min_length=1, max_length=128)

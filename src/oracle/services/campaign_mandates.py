@@ -123,7 +123,16 @@ class CampaignTerms:
 
     @property
     def calls_providers(self) -> bool:
-        """Whether the campaign dispatches forecasts; a maker-only campaign reads only books."""
+        """Whether the campaign pays for forecasts: only an LLM strategy reads one.
+
+        The rule strategies read only books, so a favorite-only or maker-only campaign
+        dispatches nothing and reserves no provider budget.
+        """
+        return any(strategy.uses_llm for strategy in self.strategies)
+
+    @property
+    def trades_takers(self) -> bool:
+        """Whether any strategy crosses the book, so the taker entry rules bind it."""
         return any(strategy.trades_forecasts for strategy in self.strategies)
 
     @property
@@ -198,6 +207,7 @@ def build_campaign_proposal(
     _require_aware(now)
     policy = terms.resolved_policy(settings)
     _require_profile_supports(terms.strategies, policy.profile)
+    _require_rule_strategies_trade(terms)
     config_pin = _credential_free_pin(settings)
     envelope = (
         maximum_forecast_envelope(settings, policy.profile)
@@ -490,6 +500,19 @@ def _require_profile_supports(strategies: tuple[StrategyId, ...], profile: Forec
         )
 
 
+def _require_rule_strategies_trade(terms: CampaignTerms) -> None:
+    # With no forecast to trade, the baseline buys only its own scan candidates.
+    if (
+        not terms.calls_providers
+        and StrategyId.FAVORITE_BASELINE in terms.strategies
+        and terms.strategy_rules.favorite_markets_per_day is None
+    ):
+        raise ValueError(
+            "a favorite baseline without an LLM strategy buys only scan candidates; "
+            "set favorite_markets_per_day or add a forecast strategy"
+        )
+
+
 def _expected_net(
     terms: CampaignTerms, card: ProviderRateCard, per_forecast: int, *, now: datetime
 ) -> int:
@@ -515,7 +538,9 @@ def _report(
     daily_ceiling: int,
 ) -> str:
     if not terms.calls_providers:
-        return _maker_only_report(terms=terms, config_pin=config_pin, approval_token=approval_token)
+        return _provider_free_report(
+            terms=terms, config_pin=config_pin, approval_token=approval_token
+        )
     rules = terms.mandate_universe_rules()
     bankroll = terms.bankroll_per_strategy_microdollars
     quality = (
@@ -583,25 +608,37 @@ def _triage_lines(
     )
 
 
-def _maker_only_report(*, terms: CampaignTerms, config_pin: str, approval_token: str) -> str:
+def _provider_free_report(*, terms: CampaignTerms, config_pin: str, approval_token: str) -> str:
     bankroll = terms.bankroll_per_strategy_microdollars
     caps = terms.risk_caps
+    labels = ", ".join(STRATEGY_LABELS[strategy] for strategy in terms.strategies)
+    portfolios = "portfolio" if len(terms.strategies) == 1 else "portfolios each"
+    title = (
+        "mentions maker only"
+        if terms.strategies == (StrategyId.MENTIONS_MAKER,)
+        else f"{labels} without forecasts"
+    )
+    per_market = (
+        f"{caps.max_market_exposure_bps / 100:g}% per market, "
+        f"{caps.max_event_exposure_bps / 100:g}% per event, "
+        if terms.trades_takers
+        else ""
+    )
     lines = (
-        f"Oracle paper campaign: mentions maker only for {terms.days} days",
+        f"Oracle paper campaign: {title} for {terms.days} days",
         "",
-        f"Funds: {len(terms.strategies)} isolated simulated portfolio of ${_dollars(bankroll)}, "
-        f"{', '.join(STRATEGY_LABELS[strategy] for strategy in terms.strategies)}. "
-        "No demo or production account orders.",
+        f"Funds: {len(terms.strategies)} isolated simulated {portfolios} of "
+        f"${_dollars(bankroll)}, {labels}. No demo or production account orders.",
         *_strategy_lines(terms),
-        f"Risk: {caps.max_category_exposure_bps / 100:g}% per category, "
+        *_scan_lines(terms),
+        f"Risk: {per_market}{caps.max_category_exposure_bps / 100:g}% per category, "
         f"{caps.max_total_open_exposure_bps / 100:g}% total open exposure, and a durable halt "
         f"at {caps.max_drawdown_bps / 100:g}% drawdown.",
         "Settlement: finalized exchange results only. Settlement and valuation keep "
         "running after the campaign ends until every position settles.",
         "",
-        "Provider cost: none. No forecast is scanned for or dispatched, so the campaign makes "
-        "no Gemini or Firecrawl call, reserves no provider budget and needs no Vertex "
-        "credentials.",
+        "Provider cost: none. No forecast is dispatched, so the campaign makes no Gemini or "
+        "Firecrawl call, reserves no provider budget and needs no Vertex credentials.",
         "",
         f"Configuration pin (credentials excluded): {config_pin}",
         f"Approval token: {approval_token}",
@@ -609,6 +646,18 @@ def _maker_only_report(*, terms: CampaignTerms, config_pin: str, approval_token:
         "The token starts this campaign once; report again for any later campaign.",
     )
     return "\n".join(lines) + "\n"
+
+
+def _scan_lines(terms: CampaignTerms) -> tuple[str, ...]:
+    if not terms.trades_takers:
+        return ()
+    rules = terms.mandate_universe_rules()
+    return (
+        f"Universe: binary, non-combo Kalshi markets closing in "
+        f"{_hours(rules.min_close_seconds)} to {_hours(rules.max_close_seconds)}"
+        f"{_filters(rules)}. Scanned at startup and every 15 minutes for favorite "
+        "candidates only; no market is scheduled for a forecast.",
+    )
 
 
 def _risk_line(caps: RiskCaps, policy: ForecastPolicy) -> str:
@@ -649,7 +698,7 @@ def _taker_rule_lines(rules: StrategyRules) -> list[str]:
 def _strategy_lines(terms: CampaignTerms) -> tuple[str, ...]:
     rules = terms.strategy_rules
     lines: list[str] = []
-    if terms.calls_providers:
+    if terms.trades_takers:
         lines.extend(_taker_rule_lines(rules))
     if StrategyId.MARKET_BLEND in terms.strategies:
         weight = rules.blend_llm_weight
@@ -658,11 +707,16 @@ def _strategy_lines(terms: CampaignTerms) -> tuple[str, ...]:
             f"{1 - weight} market midpoint in log-odds, then the same edge gate."
         )
     if StrategyId.FAVORITE_BASELINE in terms.strategies:
-        lines.append(
+        band = (
             "Favorite baseline: no LLM input; buys the one side asking "
             f"${_price(rules.favorite_min_price_units)} to "
-            f"${_price(rules.favorite_max_price_units)} on every forecast market, sized by the "
-            "same risk caps. Provider cost is shared, not caused by it."
+            f"${_price(rules.favorite_max_price_units)}"
+        )
+        lines.append(
+            f"{band} on every forecast market, sized by the same risk caps, one bet per "
+            "event. Provider cost is shared, not caused by it."
+            if terms.calls_providers
+            else f"{band}, sized by the same risk caps. It pays no provider cost."
         )
         if rules.favorite_markets_per_day is not None:
             lines.append(

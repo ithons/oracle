@@ -327,3 +327,33 @@ async def test_two_picks_of_one_tick_whose_books_emptied_keep_separate_decisions
         assert _count(session, FavoriteScanSignalRow) == 2
         assert _count(session, AllocationPlanRow) == _count(session, RiskDecisionRow) == 2
         assert _count(session, OrderIntentRow) == 0
+
+
+async def test_a_favorite_only_mandate_scans_but_never_forecasts() -> None:
+    factory = _factory()
+    # A legacy favorite-only mandate kept forecast limits; it must still never dispatch.
+    draft = _favorite_mandate(StrategyRules.current()).model_copy(
+        update={"strategies": (StrategyId.FAVORITE_BASELINE,), "forecast_policy": None}
+    )
+    mandate = CampaignMandate.model_validate(
+        {**draft.model_dump(), "mandate_hash": hash_model(draft, "mandate_hash")}
+    )
+    assert mandate.provider_limits.max_daily_forecasts > 0 and not mandate.calls_providers
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    _paper(factory)
+    recorded = RecordedKalshi()
+    recorded.restrict_to_recorded_market()
+    clock = [RECORDED_AT]
+    supervisor, dispatcher = _supervisor(
+        factory, KalshiClient(BASE_URL, transport=recorded.transport), clock
+    )
+
+    assert await supervisor.run_once() == 0
+
+    with factory() as session:
+        scan = session.scalars(select(UniverseScanRow)).one()
+        assert scan.funnel is not None and scan.funnel["eligible"] == 1
+        assert _count(session, ForecastJobRow) == 0
+        assert _count(session, ProviderBudgetReservationRow) == 0
+    assert dispatcher.submitted == []

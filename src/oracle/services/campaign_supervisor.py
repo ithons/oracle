@@ -259,12 +259,16 @@ class CampaignSupervisor:
         if not mandate.forecast_strategies:
             # A maker-only campaign reads books; it never scans for or pays for a forecast.
             return
-        await self._step("expire", lambda: self._expire_stale_jobs(mandate, now))
-        await self._step("dispatch", lambda: self._dispatch(mandate))
+        # Only an LLM strategy reads a forecast; a favorite-only campaign scans but never pays.
+        paid = mandate.calls_providers
+        if paid:
+            await self._step("expire", lambda: self._expire_stale_jobs(mandate, now))
+            await self._step("dispatch", lambda: self._dispatch(mandate))
         scans: list[UniverseScanResult] = []
         if not self._stop.is_set():
             await self._step("scan", lambda: self._scan(mandate, now, scans))
-        await self._step("dispatch", lambda: self._dispatch(mandate))
+        if paid:
+            await self._step("dispatch", lambda: self._dispatch(mandate))
         favorites = self._favorite_service
         if favorites is not None and scans:
             # Its own candidates: no forecast slot, reservation or provider call.

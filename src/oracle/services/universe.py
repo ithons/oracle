@@ -621,7 +621,11 @@ class UniverseEngine:
                 if candidate.contract.id not in taken_contracts
                 and candidate.market.ticker not in taken_tickers
             )
-            limit = min(rules.max_daily_forecasts, mandate.provider_limits.max_daily_forecasts)
+            limit = (
+                min(rules.max_daily_forecasts, mandate.provider_limits.max_daily_forecasts)
+                if mandate.calls_providers
+                else 0
+            )
             slots = (
                 ()
                 if cancelled

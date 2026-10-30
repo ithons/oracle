@@ -33,6 +33,7 @@ from oracle.trading.schemas import (
     LedgerAccount,
     MakerRules,
     StrategyId,
+    StrategyRules,
     hash_model,
 )
 from tests.support.maker_campaign import maker_mandate, start, store
@@ -166,13 +167,11 @@ def test_a_maker_only_campaign_starts_without_adc_and_reserves_nothing(
     assert mandate.forecast_config_hash == proposal.config_pin
 
 
-def test_any_forecast_strategy_keeps_the_adc_guard(
-    tmp_path: Path, monkeypatch: MonkeyPatch
-) -> None:
+def test_any_llm_strategy_keeps_the_adc_guard(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     settings = _campaign_settings(tmp_path)
     _refuse_providers(monkeypatch)
     for strategies in (
-        (StrategyId.FAVORITE_BASELINE, StrategyId.MENTIONS_MAKER),
+        (StrategyId.BLIND_AGGREGATE, StrategyId.FAVORITE_BASELINE),
         (StrategyId.BLIND_AGGREGATE, StrategyId.MENTIONS_MAKER),
     ):
         terms = CampaignTerms(strategies=strategies)
@@ -186,6 +185,50 @@ def test_any_forecast_strategy_keeps_the_adc_guard(
                 approval_token=proposal.approval_token,
                 now=_NOW,
             )
+
+
+@pytest.mark.parametrize(
+    "strategies",
+    [
+        (StrategyId.FAVORITE_BASELINE,),
+        (StrategyId.FAVORITE_BASELINE, StrategyId.MENTIONS_MAKER),
+    ],
+    ids=["favorite_only", "favorite_and_maker"],
+)
+def test_rule_only_campaigns_pay_for_no_forecast(
+    tmp_path: Path, monkeypatch: MonkeyPatch, strategies: tuple[StrategyId, ...]
+) -> None:
+    settings = _campaign_settings(tmp_path)
+    _refuse_providers(monkeypatch)
+    terms = CampaignTerms(strategies=strategies)
+    proposal = build_campaign_proposal(settings, terms, now=_NOW)
+
+    assert proposal.envelope.as_tuple() == (0,) * 9
+    assert proposal.expected_gross_microdollars == proposal.ceiling_microdollars == 0
+    assert "Provider cost: none." in proposal.report
+    assert "shared, not caused by it" not in proposal.report
+    assert "Hard ceiling" not in proposal.report
+    assert "Favorite baseline: no LLM input" in proposal.report
+    # The baseline still crosses the book, so the taker rules still bind it.
+    assert "Entry band" in proposal.report and "Spread:" in proposal.report
+    mandate = start_campaign(
+        settings=settings,
+        session_factory=_memory_factory(),
+        terms=terms,
+        approval_token=proposal.approval_token,
+        now=_NOW,
+    )
+    assert not mandate.calls_providers
+    assert set(mandate.provider_limits.model_dump().values()) == {0}
+
+
+def test_a_favorite_only_campaign_without_scan_picks_is_refused(tmp_path: Path) -> None:
+    terms = CampaignTerms(
+        strategies=(StrategyId.FAVORITE_BASELINE,),
+        strategy_rules=StrategyRules.current(favorite_markets_per_day=None),
+    )
+    with pytest.raises(ValueError, match="buys only scan candidates"):
+        build_campaign_proposal(_campaign_settings(tmp_path), terms, now=_NOW)
 
 
 def test_maker_rules_exist_exactly_when_the_maker_trades() -> None:
