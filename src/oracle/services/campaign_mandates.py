@@ -636,8 +636,8 @@ def _risk_line(caps: RiskCaps, policy: ForecastPolicy) -> str:
     )
 
 
-def _strategy_lines(terms: CampaignTerms) -> tuple[str, ...]:
-    rules = terms.strategy_rules
+def _taker_rule_lines(rules: StrategyRules) -> list[str]:
+    # The maker rests bids: it is exempt from the taker band, spread and recent-move rules.
     lines = [
         f"Entry band: no strategy buys a contract priced below "
         f"${_price(rules.min_entry_price_units)} or above ${_price(rules.max_entry_price_units)}.",
@@ -653,6 +653,14 @@ def _strategy_lines(terms: CampaignTerms) -> tuple[str, ...]:
             f"${_price(rules.recent_move_threshold_units)} or more over the last 1, 3 or 6 "
             "hours that began after the forecast."
         )
+    return lines
+
+
+def _strategy_lines(terms: CampaignTerms) -> tuple[str, ...]:
+    rules = terms.strategy_rules
+    lines: list[str] = []
+    if terms.calls_providers:
+        lines.extend(_taker_rule_lines(rules))
     if StrategyId.MARKET_BLEND in terms.strategies:
         weight = rules.blend_llm_weight
         lines.append(

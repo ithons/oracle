@@ -132,7 +132,15 @@ def test_a_maker_only_report_prints_no_forecast_cost(tmp_path: Path) -> None:
     assert proposal.ceiling_microdollars == proposal.daily_ceiling_microdollars == 0
     assert "mentions maker only for 14 days" in proposal.report
     assert "Provider cost: none." in proposal.report
-    for forecast_line in ("forecasts/day", "Expected provider cost", "Hard ceiling", "envelope"):
+    for forecast_line in (
+        "forecasts/day",
+        "Expected provider cost",
+        "Hard ceiling",
+        "envelope",
+        "Triage",
+        "Entry band",
+        "Recent moves",
+    ):
         assert forecast_line not in proposal.report
     assert "Mentions maker: no LLM input" in proposal.report
 
