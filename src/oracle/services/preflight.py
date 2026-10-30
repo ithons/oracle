@@ -39,6 +39,7 @@ from oracle.tools.web import (
     FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
     FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
 )
+from oracle.venue.kalshi.budget import shared_request_budget
 from oracle.venue.kalshi.liveness import MarketLivenessError, require_active_market
 from oracle.venue.kalshi.rest import KalshiClient, parse_kalshi_market
 from oracle.venue.kalshi.schemas import ForecastQuestion, SiblingMarket
@@ -236,6 +237,7 @@ class ForecastPreflightService:
         self._market_client = market_client or KalshiClient(
             base_url=settings.kalshi.base_url,
             timeout_seconds=settings.kalshi.timeout_seconds,
+            request_budget=shared_request_budget(settings.kalshi.requests_per_second),
         )
         self._compiler = MarketCompiler()
 

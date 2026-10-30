@@ -73,6 +73,7 @@ from oracle.trading.schemas import (
     StrategyRules,
     UniverseRules,
 )
+from oracle.venue.kalshi.budget import shared_request_budget
 from oracle.venue.kalshi.candles import MID_FALLBACK_SPREAD_UNITS
 from oracle.venue.kalshi.rest import KalshiClient, KalshiClientError
 from oracle.workspace import RuntimeLayout
@@ -239,6 +240,7 @@ async def _dry_run_funnel(
     async with KalshiClient(
         settings.kalshi.base_url,
         timeout_seconds=settings.kalshi.timeout_seconds,
+        request_budget=shared_request_budget(settings.kalshi.requests_per_second),
     ) as client:
         return await collect_universe(client, rules, now=now, entry_rules=StrategyRules.current())
 

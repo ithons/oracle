@@ -72,6 +72,7 @@ from oracle.tools.web import (
     FIRECRAWL_SCRAPE_CREDIT_ESTIMATE,
     FIRECRAWL_SEARCH_CREDIT_ESTIMATE,
 )
+from oracle.venue.kalshi.budget import shared_request_budget
 from oracle.venue.kalshi.rest import KalshiClient
 from oracle.venue.kalshi.schemas import ForecastQuestion
 from oracle.venue.kalshi.urls import parse_market_identifier
@@ -792,6 +793,7 @@ def build_market_client(
         client=KalshiClient(
             base_url=settings.kalshi.base_url,
             timeout_seconds=settings.kalshi.timeout_seconds,
+            request_budget=shared_request_budget(settings.kalshi.requests_per_second),
         ),
         blob_store=blob_store,
     )

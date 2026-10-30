@@ -18,6 +18,7 @@ from oracle.tools.executor import ResearchTool, ToolExecutor
 from oracle.tools.kalshi import KalshiMarketMetadataTool
 from oracle.tools.registry import ToolSpec
 from oracle.tools.web import FirecrawlScrapeTool, FirecrawlSearchTool
+from oracle.venue.kalshi.budget import shared_request_budget
 from oracle.venue.kalshi.rest import KalshiClient
 
 
@@ -275,6 +276,7 @@ def _build_live_tool(
             client=KalshiClient(
                 base_url=settings.kalshi.base_url,
                 timeout_seconds=settings.kalshi.timeout_seconds,
+                request_budget=shared_request_budget(settings.kalshi.requests_per_second),
             ),
         )
     if not settings.tools.live_web_enabled:

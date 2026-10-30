@@ -87,6 +87,7 @@ from oracle.trading.schemas import (
     TradingMode,
 )
 from oracle.trading.universe import trading_window_closed
+from oracle.venue.kalshi.budget import shared_request_budget
 from oracle.venue.kalshi.rest import KalshiClient
 
 logger = logging.getLogger(__name__)
@@ -1110,6 +1111,7 @@ def build_campaign_supervisor(
     market_client = KalshiClient(
         settings.kalshi.base_url,
         timeout_seconds=settings.kalshi.timeout_seconds,
+        request_budget=shared_request_budget(settings.kalshi.requests_per_second),
     )
     universe = UniverseEngine(
         session_factory=session_factory,

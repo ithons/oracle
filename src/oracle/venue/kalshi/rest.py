@@ -12,6 +12,7 @@ import httpx
 
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
+from oracle.venue.kalshi.budget import KalshiRequestBudget
 from oracle.venue.kalshi.orderbook import OrderbookFormatError, parse_exact_orderbook
 from oracle.venue.kalshi.schemas import (
     KalshiMarket,
@@ -54,6 +55,7 @@ class KalshiClient:
         metadata_ttl_seconds: float = 3_600.0,
         clock: Callable[[], float] = time.monotonic,
         metadata_cache_max_entries: int = METADATA_CACHE_MAX_ENTRIES,
+        request_budget: KalshiRequestBudget | None = None,
     ) -> None:
         if retry_delay_seconds < 0:
             raise ValueError("Kalshi retry delay must be nonnegative")
@@ -63,6 +65,8 @@ class KalshiClient:
         self._timeout = timeout_seconds
         self._transport = transport
         self._retry_delay_seconds = retry_delay_seconds
+        # None only for recorded-payload tests; production clients share one process budget.
+        self._budget = request_budget
         self._http: httpx.AsyncClient | None = None
         self._http_loop: asyncio.AbstractEventLoop | None = None
         self._events = _MetadataCache(metadata_ttl_seconds, clock, metadata_cache_max_entries)
@@ -392,6 +396,8 @@ class KalshiClient:
         url = f"{self._base_url}{path}"
         client = self._client()
         for attempt in range(_MAX_REQUEST_ATTEMPTS):
+            if self._budget is not None:
+                await self._budget.acquire()
             try:
                 response = await client.get(url, params=params)
             except httpx.TransportError as exc:
@@ -405,7 +411,13 @@ class KalshiClient:
                 response.status_code in _RETRYABLE_STATUS_CODES
                 and attempt + 1 < _MAX_REQUEST_ATTEMPTS
             ):
-                await asyncio.sleep(self._retry_delay(response, attempt))
+                if response.status_code == 429 and self._budget is not None:
+                    # Rate limiting is shared: every loop waits, not only this request.
+                    self._budget.pause(
+                        _retry_after(response) or self._retry_delay(response, attempt)
+                    )
+                else:
+                    await asyncio.sleep(self._retry_delay(response, attempt))
                 continue
             raise KalshiClientError(
                 f"Kalshi request failed with {response.status_code}: {url}",
@@ -835,3 +847,13 @@ def _split_sources(value: str | None) -> tuple[str, ...]:
     if value is None:
         return ()
     return tuple(part.strip() for part in value.replace(";", "\n").splitlines() if part.strip())
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    value = response.headers.get("Retry-After")
+    if value is None:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        return None
