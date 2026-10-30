@@ -26,7 +26,7 @@ from oracle.persistence.universe_repositories import (
     UniverseRepository,
 )
 from oracle.services.preflight import expected_cost_per_forecast_microdollars
-from oracle.trading.schemas import CampaignMandate, StrategyRules, UniverseRules
+from oracle.trading.schemas import CampaignMandate, StrategyId, StrategyRules, UniverseRules
 from oracle.trading.selection import SelectionContext
 from oracle.trading.universe import (
     RankedCandidate,
@@ -34,6 +34,7 @@ from oracle.trading.universe import (
     UniverseReason,
     assess_market,
     build_contract_version,
+    favorite_assessment,
     horizon_time,
     rule_exclusion,
     select_diverse_candidates,
@@ -157,6 +158,8 @@ class UniverseFunnel:
     index_pages: int
     expansion_requests: int
     excluded_sample: tuple[dict[str, JsonValue], ...] = ()
+    # Markets the favorite baseline may buy without a forecast; scheduling never reads them.
+    favorite_candidates: tuple[RankedCandidate, ...] = ()
 
     def as_json(self, outcome: FunnelOutcome | None = None) -> dict[str, JsonValue]:
         outcome = outcome or FunnelOutcome()
@@ -175,6 +178,7 @@ class UniverseFunnel:
             "markets": cast(JsonValue, dict(sorted(self.market_counts.items()))),
             "observed": sum(self.market_counts.values()),
             "eligible": len(self.candidates),
+            "favorite_eligible": len(self.favorite_candidates),
             "selected": [candidate.market.ticker for candidate in outcome.scheduled],
             "already_scheduled": outcome.already_scheduled,
             "budget_exhausted": outcome.budget_exhausted,
@@ -211,6 +215,7 @@ class _FunnelBuilder:
     events: Counter[str] = field(default_factory=Counter)
     markets: Counter[str] = field(default_factory=Counter)
     candidates: list[RankedCandidate] = field(default_factory=list)
+    favorite_candidates: list[RankedCandidate] = field(default_factory=list)
     excluded_sample: list[dict[str, JsonValue]] = field(default_factory=list)
     index_events: int = 0
     expansion_requests: int = 0
@@ -233,8 +238,12 @@ async def collect_universe(
     is_cancelled: Callable[[], bool] | None = None,
     entry_rules: StrategyRules | None = None,
     selection: SelectionContext | None = None,
+    favorite_rules: StrategyRules | None = None,
 ) -> UniverseFunnel:
-    """Rank eligible open markets without touching the database or providers."""
+    """Rank eligible open markets without touching the database or providers.
+
+    With ``favorite_rules`` it also collects the markets the favorite baseline may buy.
+    """
     _require_aware(now)
     cache = horizon_cache or EventHorizonCache()
     builder = _FunnelBuilder()
@@ -250,7 +259,15 @@ async def collect_universe(
             builder.events["not_expanded"] += len(expand) - start
             break
         batch = expand[start : start + EXPANSION_BATCH_SIZE]
-        await _expand_batch(source, rules, builder, batch, cache, now, entry_rules, selection)
+        await _expand_batch(
+            source,
+            rules,
+            builder,
+            batch,
+            cache,
+            now,
+            _Assessors(entry_rules, selection, favorite_rules),
+        )
         await asyncio.sleep(_EXPANSION_PAUSE_SECONDS)
     ranked = sorted(
         builder.candidates,
@@ -263,6 +280,7 @@ async def collect_universe(
         index_pages=max(1, -(-builder.index_events // MAX_EVENT_PAGE)),
         expansion_requests=builder.expansion_requests,
         excluded_sample=tuple(builder.excluded_sample),
+        favorite_candidates=tuple(builder.favorite_candidates),
     )
 
 
@@ -329,8 +347,7 @@ async def _expand_batch(
     batch: list[str],
     cache: EventHorizonCache,
     now: datetime,
-    entry_rules: StrategyRules | None,
-    selection: SelectionContext | None,
+    assessors: _Assessors,
 ) -> None:
     payload = await source.get_events_payload(
         tickers=tuple(batch),
@@ -348,7 +365,7 @@ async def _expand_batch(
         ticker = _text(event.get("event_ticker"))
         if ticker is not None:
             seen.add(ticker)
-        await _assess_event(source, rules, builder, event, cache, now, entry_rules, selection)
+        await _assess_event(source, rules, builder, event, cache, now, assessors)
     builder.events["expanded"] += len(seen)
     builder.events["missing_from_expansion"] += len(set(batch) - seen)
 
@@ -360,8 +377,7 @@ async def _assess_event(
     event: dict[str, JsonValue],
     cache: EventHorizonCache,
     now: datetime,
-    entry_rules: StrategyRules | None,
-    selection: SelectionContext | None,
+    assessors: _Assessors,
 ) -> None:
     metadata = source.remember_event(event)
     series = await source.series_for_event(metadata)
@@ -381,7 +397,11 @@ async def _assess_event(
         if market.status is MarketStatus.ACTIVE and horizon is not None:
             earliest = horizon if earliest is None else min(earliest, horizon)
         assessment = assess_market(
-            market, now=now, rules=rules, entry_rules=entry_rules, selection=selection
+            market,
+            now=now,
+            rules=rules,
+            entry_rules=assessors.entry_rules,
+            selection=assessors.selection,
         )
         builder.markets[assessment.reason.value] += 1
         if assessment.included:
@@ -389,9 +409,39 @@ async def _assess_event(
             builder.candidates.append(RankedCandidate(market, contract, assessment))
         else:
             builder.sample_exclusion(market, assessment)
+        _collect_favorite(builder, market, now=now, rules=rules, assessors=assessors)
     ticker = _text(event.get("event_ticker"))
     if ticker is not None:
         cache.record(ticker, earliest, now=now)
+
+
+@dataclass(frozen=True, slots=True)
+class _Assessors:
+    entry_rules: StrategyRules | None
+    selection: SelectionContext | None
+    favorite_rules: StrategyRules | None = None
+
+
+def _collect_favorite(
+    builder: _FunnelBuilder,
+    market: KalshiMarket,
+    *,
+    now: datetime,
+    rules: UniverseRules,
+    assessors: _Assessors,
+) -> None:
+    if assessors.favorite_rules is None:
+        return
+    assessment = favorite_assessment(
+        market,
+        now=now,
+        rules=rules,
+        entry_rules=assessors.favorite_rules,
+        selection=assessors.selection,
+    )
+    if assessment is not None:
+        contract = build_contract_version(market, observed_at=now)
+        builder.favorite_candidates.append(RankedCandidate(market, contract, assessment))
 
 
 def _date_hint_priority(event_ticker: str, window: tuple[datetime, datetime]) -> int:
@@ -503,6 +553,7 @@ class UniverseEngine:
                 is_cancelled=is_cancelled,
                 entry_rules=mandate.strategy_rules,
                 selection=mandate_selection_context(mandate),
+                favorite_rules=scan_favorite_rules(mandate),
             )
         except Exception:
             await self._run_blocking(lambda: self._fail_scan(scan_id, now=now))
@@ -746,6 +797,18 @@ def select_with_exploration(
         for position in range(total)
     ]
     return tuple(slots)
+
+
+def scan_favorite_rules(mandate: CampaignMandate) -> StrategyRules | None:
+    """The rules under which the favorite baseline buys from scans; None when it does not."""
+    rules = mandate.strategy_rules
+    if (
+        StrategyId.FAVORITE_BASELINE not in mandate.strategies
+        or rules is None
+        or rules.favorite_markets_per_day is None
+    ):
+        return None
+    return rules
 
 
 def mandate_selection_context(mandate: CampaignMandate) -> SelectionContext | None:

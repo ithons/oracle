@@ -59,6 +59,7 @@ from oracle.services.campaign_settlement import CampaignSettlementService
 from oracle.services.campaign_usage import CampaignUsageFinalizer
 from oracle.services.campaign_valuation import CampaignValuationService
 from oracle.services.execution import OperationBusyError
+from oracle.services.favorite_scan import FavoriteScanTrader
 from oracle.services.mentions_maker import MentionsMakerService
 from oracle.services.paper_execution import reject_interrupted_intent
 from oracle.services.preflight import (
@@ -66,7 +67,7 @@ from oracle.services.preflight import (
     forecast_gemini_call_ceiling,
 )
 from oracle.services.signal_materialization import CampaignSignalMaterializer
-from oracle.services.universe import UniverseEngine
+from oracle.services.universe import UniverseEngine, UniverseScanResult
 from oracle.trading.portfolio import campaign_portfolio_id
 from oracle.trading.schemas import (
     DEFAULT_TRIAGES_PER_FORECAST,
@@ -96,6 +97,10 @@ STALE_SCHEDULED_JOB_AGE = timedelta(hours=24)
 
 class MakerLoop(Protocol):
     async def run_once(self) -> object: ...
+
+
+class FavoriteScanLoop(Protocol):
+    async def trade(self, mandate: CampaignMandate, scan: UniverseScanResult) -> object: ...
 
 
 class CampaignForecastDispatcher(Protocol):
@@ -152,6 +157,7 @@ class CampaignSupervisor:
         markout_service: CampaignMarkoutService | None = None,
         maker_service: MakerLoop | None = None,
         maker_interval: timedelta = timedelta(seconds=60),
+        favorite_service: FavoriteScanLoop | None = None,
     ) -> None:
         if scan_interval.total_seconds() <= 0:
             raise ValueError("campaign scan interval must be positive")
@@ -174,6 +180,7 @@ class CampaignSupervisor:
         self._valuation_service = valuation_service
         self._markout_service = markout_service
         self._maker_service = maker_service
+        self._favorite_service = favorite_service
         self._maker_interval = maker_interval
         self._maker_task: asyncio.Task[None] | None = None
         self._step_failures = 0
@@ -250,9 +257,14 @@ class CampaignSupervisor:
             return
         await self._step("expire", lambda: self._expire_stale_jobs(mandate, now))
         await self._step("dispatch", lambda: self._dispatch(mandate))
+        scans: list[UniverseScanResult] = []
         if not self._stop.is_set():
-            await self._step("scan", lambda: self._scan(mandate, now))
+            await self._step("scan", lambda: self._scan(mandate, now, scans))
         await self._step("dispatch", lambda: self._dispatch(mandate))
+        favorites = self._favorite_service
+        if favorites is not None and scans:
+            # Its own candidates: no forecast slot, reservation or provider call.
+            await self._step("favorites", lambda: favorites.trade(mandate, scans[0]))
 
     async def _step(self, name: str, work: Callable[[], Awaitable[object]]) -> None:
         if self._stop.is_set():
@@ -274,8 +286,12 @@ class CampaignSupervisor:
                 dedupe_key=f"{now.date().isoformat()}:{type(exc).__name__}",
             )
 
-    async def _scan(self, mandate: CampaignMandate, now: datetime) -> None:
-        await self._universe_engine.scan(mandate, now=now, is_cancelled=self._stop.is_set)
+    async def _scan(
+        self, mandate: CampaignMandate, now: datetime, into: list[UniverseScanResult]
+    ) -> None:
+        into.append(
+            await self._universe_engine.scan(mandate, now=now, is_cancelled=self._stop.is_set)
+        )
 
     async def _load_authority(self, now: datetime, into: list[CampaignMandate]) -> None:
         mandate = self._authorized_mandate(now)
@@ -991,6 +1007,12 @@ def build_campaign_supervisor(
         market_client=market_client,
     )
     maker = MentionsMakerService(session_factory=session_factory, market_client=market_client)
+    favorites = FavoriteScanTrader(
+        session_factory=session_factory,
+        market_client=market_client,
+        decision_service=decisions,
+        paper_executor=paper,
+    )
     return CampaignSupervisor(
         session_factory=session_factory,
         universe_engine=universe,
@@ -1000,6 +1022,7 @@ def build_campaign_supervisor(
         valuation_service=valuations,
         markout_service=markouts,
         maker_service=maker,
+        favorite_service=favorites,
     )
 
 

@@ -203,6 +203,7 @@ def test_create_schema_records_version_and_is_idempotent() -> None:
         (28, "forecast_job_default_alignment"),
         (29, "forecast_validation_records"),
         (30, "paper_maker_trade_prints_and_quotes"),
+        (31, "favorite_baseline_scan_signals"),
     ]
     assert [row.version for row in first] == [migration.version for migration in MIGRATIONS]
 
@@ -2098,12 +2099,17 @@ def test_migration_30_upgrades_a_version_29_store_that_audits_clean(tmp_path: Pa
     create_schema(engine)
     raw = engine.raw_connection()
     try:
-        # Roll the store back to version 29: no maker tables, triggers or history row.
-        for table in ("maker_fill_sources", "maker_quotes", "market_trade_prints"):
+        # Roll the store back to version 29: no maker or later tables, triggers or history.
+        for table in (
+            "favorite_scan_signals",
+            "maker_fill_sources",
+            "maker_quotes",
+            "market_trade_prints",
+        ):
             for operation in ("update", "delete"):
                 raw.execute(f"DROP TRIGGER trg_{table}_no_{operation}")
             raw.execute(f"DROP TABLE {table}")
-        raw.execute("DELETE FROM schema_migrations WHERE version = 30")
+        raw.execute("DELETE FROM schema_migrations WHERE version >= 30")
         raw.commit()
     finally:
         raw.close()
@@ -2118,5 +2124,43 @@ def test_migration_30_upgrades_a_version_29_store_that_audits_clean(tmp_path: Pa
             BlobStore(tmp_path / f"{name}-blobs"),
             integrity_adapters=(provider_journal_integrity_adapter(),),
         )
-        assert audit.schema_version == 30
+        assert audit.schema_version == MIGRATIONS[-1].version
+        assert [finding.code for finding in audit.findings] == []
+
+
+def test_migration_31_upgrades_a_version_30_store_that_audits_clean(tmp_path: Path) -> None:
+    fresh = create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'fresh.sqlite3'}")
+    create_schema(fresh)
+    engine = create_db_engine(f"sqlite+pysqlite:///{tmp_path / 'upgraded.sqlite3'}")
+    create_schema(engine)
+    raw = engine.raw_connection()
+    try:
+        # Roll the store back to version 30: no favorite scan signals, triggers or history row.
+        for operation in ("update", "delete"):
+            raw.execute(f"DROP TRIGGER trg_favorite_scan_signals_no_{operation}")
+        raw.execute("DROP TABLE favorite_scan_signals")
+        raw.execute("DELETE FROM schema_migrations WHERE version = 31")
+        raw.commit()
+    finally:
+        raw.close()
+    with engine.connect() as connection:
+        assert current_schema_version(connection) == 30
+
+    create_schema(engine)
+
+    favorite_ddl = (
+        "SELECT sql FROM sqlite_master WHERE name LIKE '%favorite_scan_signals%' ORDER BY name"
+    )
+    with engine.connect() as connection:
+        upgraded = connection.exec_driver_sql(favorite_ddl).scalars().all()
+    with fresh.connect() as connection:
+        built = connection.exec_driver_sql(favorite_ddl).scalars().all()
+    assert upgraded == built and len(built) >= 3
+    for store_engine, name in ((fresh, "fresh"), (engine, "upgraded")):
+        audit = audit_store(
+            store_engine,
+            BlobStore(tmp_path / f"{name}-blobs"),
+            integrity_adapters=(provider_journal_integrity_adapter(),),
+        )
+        assert audit.schema_version == 31
         assert [finding.code for finding in audit.findings] == []

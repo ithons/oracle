@@ -1016,6 +1016,34 @@ class AlphaSignalRow(Base):
     payload: Mapped[dict[str, object]] = mapped_column(JSON)
 
 
+class FavoriteScanSignalRow(Base):
+    """A favorite baseline buy signal taken straight from a scan, with no forecast behind it.
+
+    Signals of forecast runs live in alpha_signals, whose run reference is mandatory.
+    """
+
+    __tablename__ = "favorite_scan_signals"
+    __table_args__ = (
+        CheckConstraint("limit_price_units BETWEEN 0 AND 10000", name="ck_favorite_scan_price"),
+        CheckConstraint("fee_microdollars >= 0", name="ck_favorite_scan_fee"),
+        CheckConstraint("side IN ('yes', 'no')", name="ck_favorite_scan_side"),
+        CheckConstraint("length(signal_hash) = 64", name="ck_favorite_scan_hash"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    mandate_id: Mapped[str] = mapped_column(ForeignKey("campaign_mandates.id"), index=True)
+    scan_id: Mapped[str] = mapped_column(ForeignKey("universe_scans.id"), index=True)
+    contract_version_id: Mapped[str] = mapped_column(ForeignKey("contract_versions.id"))
+    ticker: Mapped[str] = mapped_column(String(128), index=True)
+    event_ticker: Mapped[str] = mapped_column(String(128), index=True)
+    side: Mapped[str] = mapped_column(String(8))
+    limit_price_units: Mapped[int] = mapped_column(Integer)
+    fee_microdollars: Mapped[int] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), index=True)
+    signal_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    payload: Mapped[dict[str, object]] = mapped_column(JSON)
+
+
 class AllocationPlanRow(Base):
     __tablename__ = "allocation_plans"
     __table_args__ = (CheckConstraint("reserved_microdollars >= 0", name="ck_allocation_reserved"),)

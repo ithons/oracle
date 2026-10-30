@@ -291,6 +291,15 @@ FavoriteMinOption = Annotated[
 FavoriteMaxOption = Annotated[
     str | None, typer.Option("--favorite-max-price", help="Favorite baseline maximum ask, USD.")
 ]
+FavoriteMarketsOption = Annotated[
+    int | None,
+    typer.Option(
+        "--favorite-markets-per-day",
+        min=1,
+        max=96,
+        help="Markets the favorite baseline buys a UTC day straight from scans, no forecast.",
+    ),
+]
 MinEntryOption = Annotated[
     str | None, typer.Option("--min-entry-price", help="Lowest price any strategy buys, USD.")
 ]
@@ -387,6 +396,7 @@ def report_campaign(
     blend_llm_weight: BlendWeightOption = None,
     favorite_min_price: FavoriteMinOption = None,
     favorite_max_price: FavoriteMaxOption = None,
+    favorite_markets_per_day: FavoriteMarketsOption = None,
     min_entry_price: MinEntryOption = None,
     max_entry_price: MaxEntryOption = None,
     max_entry_spread: MaxSpreadOption = None,
@@ -429,6 +439,7 @@ def report_campaign(
             max_entry_price,
             max_entry_spread,
             recent_move_threshold,
+            favorite_markets_per_day,
         ),
         _forecast_policy(
             agent_count, forecast_stages, no_triage, exploration_share, max_daily_triage
@@ -464,6 +475,7 @@ def start_campaign_command(
     blend_llm_weight: BlendWeightOption = None,
     favorite_min_price: FavoriteMinOption = None,
     favorite_max_price: FavoriteMaxOption = None,
+    favorite_markets_per_day: FavoriteMarketsOption = None,
     min_entry_price: MinEntryOption = None,
     max_entry_price: MaxEntryOption = None,
     max_entry_spread: MaxSpreadOption = None,
@@ -506,6 +518,7 @@ def start_campaign_command(
             max_entry_price,
             max_entry_spread,
             recent_move_threshold,
+            favorite_markets_per_day,
         ),
         _forecast_policy(
             agent_count, forecast_stages, no_triage, exploration_share, max_daily_triage
@@ -670,6 +683,7 @@ def _strategy_rules(
     max_entry_price: str | None,
     max_entry_spread: str | None = None,
     recent_move_threshold: str | None = None,
+    favorite_markets_per_day: int | None = None,
 ) -> StrategyRules:
     defaults = StrategyRules.current()
     weight = _blend_weight(blend_llm_weight) if blend_llm_weight is not None else None
@@ -695,6 +709,7 @@ def _strategy_rules(
             recent_move_threshold_units=_optional_price_units(
                 recent_move_threshold, defaults.recent_move_threshold_units
             ),
+            favorite_markets_per_day=favorite_markets_per_day or defaults.favorite_markets_per_day,
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc

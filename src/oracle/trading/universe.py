@@ -197,6 +197,34 @@ def assess_market(
     )
 
 
+def favorite_assessment(
+    market: KalshiMarket,
+    *,
+    now: datetime,
+    rules: UniverseRules,
+    entry_rules: StrategyRules,
+    selection: SelectionContext | None = None,
+) -> UniverseAssessment | None:
+    """The rank of a market the favorite baseline may buy straight from a scan, or None.
+
+    Every eligibility rule a forecast market passes applies except the selector's mid range,
+    which exists to find forecast edge and excludes the favorite band by design. Series the
+    selector reserves for another strategy stay excluded, and exactly one side must ask
+    inside the favorite band. The rank is the legacy liquidity and horizon score.
+    """
+    if selection is not None and series_excluded(market.series_ticker, selection.selector):
+        return None
+    assessment = assess_market(market, now=now, rules=rules, entry_rules=entry_rules)
+    if not assessment.included:
+        return None
+    favorites = tuple(
+        ask
+        for ask in ask_units(market)
+        if ask is not None and entry_rules.favorite_price_allowed(ask)
+    )
+    return assessment if len(favorites) == 1 else None
+
+
 def _selector_exclusion(
     market: KalshiMarket, selection: SelectionContext
 ) -> UniverseAssessment | None:
@@ -268,6 +296,11 @@ def _yes_quote_units(market: KalshiMarket) -> tuple[int | None, int | None]:
         None if snapshot.yes_bid is None else round(snapshot.yes_bid * 10_000),
         None if snapshot.yes_ask is None else round(snapshot.yes_ask * 10_000),
     )
+
+
+def ask_units(market: KalshiMarket) -> tuple[int | None, int | None]:
+    """The YES and NO asks of a scanned market in price units."""
+    return _ask_units(market)
 
 
 def _ask_units(market: KalshiMarket) -> tuple[int | None, int | None]:

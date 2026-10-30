@@ -214,6 +214,7 @@ class UniverseRules(OracleModel):
 
 DEFAULT_MAX_ENTRY_SPREAD_UNITS = 1_000
 DEFAULT_RECENT_MOVE_THRESHOLD_UNITS = 1_000
+DEFAULT_FAVORITE_MARKETS_PER_DAY = 10
 
 
 class StrategyRules(OracleModel):
@@ -221,7 +222,7 @@ class StrategyRules(OracleModel):
 
     # Rules approved before these checks existed hash without the keys and skip the check.
     HASH_OMITTED_WHEN_NONE: ClassVar[frozenset[str]] = frozenset(
-        {"max_entry_spread_units", "recent_move_threshold_units"}
+        {"max_entry_spread_units", "recent_move_threshold_units", "favorite_markets_per_day"}
     )
 
     # Published LLM forecasters do best at about 1/3 LLM, 2/3 market in log-odds.
@@ -240,6 +241,10 @@ class StrategyRules(OracleModel):
     # LLM buys against a move at least this large that the forecast never saw are refused:
     # blind fades of 10 cent moves over 1 to 6 hours lost 18 to 25% per trade.
     recent_move_threshold_units: PriceUnits | None = None
+    # The selector's mid range excludes the favorite band, so the baseline also buys this many
+    # markets a UTC day straight from each scan, outside the forecast slots and at no provider
+    # cost. None (rules approved before it existed) trades only forecast markets.
+    favorite_markets_per_day: int | None = Field(default=None, ge=1, le=96)
 
     @model_validator(mode="after")
     def ordered(self) -> StrategyRules:
@@ -275,6 +280,7 @@ class StrategyRules(OracleModel):
         values: dict[str, int | None] = {
             "max_entry_spread_units": DEFAULT_MAX_ENTRY_SPREAD_UNITS,
             "recent_move_threshold_units": DEFAULT_RECENT_MOVE_THRESHOLD_UNITS,
+            "favorite_markets_per_day": DEFAULT_FAVORITE_MARKETS_PER_DAY,
             **overrides,
         }
         return cls.model_validate(values)

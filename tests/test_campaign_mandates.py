@@ -94,6 +94,7 @@ def test_default_report_prices_ten_forecasts_a_day_for_two_weeks(tmp_path: Path)
     assert "Forecasting: 3 agents, full, triage" in proposal.report
     assert proposal.policy.max_daily_triage_calls == 30
     assert "At most 30 triages per UTC day" in proposal.report
+    assert "buys up to 10 eligible markets a UTC day straight from each scan" in proposal.report
     assert "5% per market (1% when triage flags a rule risk)" in proposal.report
     assert f"Approval token: {proposal.approval_token}" in proposal.report
 
@@ -426,6 +427,8 @@ def test_cli_strategy_flags_round_trip_through_the_start_command(
         "0.05",
         "--recent-move-threshold",
         "0.15",
+        "--favorite-markets-per-day",
+        "4",
         "--agent-count",
         "4",
         "--forecast-stages",
@@ -451,6 +454,7 @@ def test_cli_strategy_flags_round_trip_through_the_start_command(
         max_entry_price_units=9_800,
         max_entry_spread_units=500,
         recent_move_threshold_units=1_500,
+        favorite_markets_per_day=4,
     )
     assert terms.forecast_policy == ForecastPolicy(
         profile=ForecastProfile.preset(ForecastStagePreset.LEAN, agent_count=4, triage=False),
@@ -462,8 +466,8 @@ def test_cli_strategy_flags_round_trip_through_the_start_command(
         "--strategy market_blend --strategy favorite_baseline --blend-llm-weight 1/4 "
         "--favorite-min-price 0.86 --favorite-max-price 0.94 --min-entry-price 0.12 "
         "--max-entry-price 0.98 --max-entry-spread 0.05 --recent-move-threshold 0.15 "
-        "--agent-count 4 --forecast-stages lean --no-triage --exploration-share 0.1 "
-        "--max-daily-triage 25"
+        "--favorite-markets-per-day 4 --agent-count 4 --forecast-stages lean --no-triage "
+        "--exploration-share 0.1 --max-daily-triage 25"
     )
     replay = CliRunner().invoke(cli_main.app, shlex.split(command)[1:])
     assert replay.exit_code == 0, replay.output

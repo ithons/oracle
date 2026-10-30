@@ -227,8 +227,18 @@ class CampaignDecisionService:
         mandate: CampaignMandate,
         signal_id: str,
     ) -> CampaignDecision | None:
-        with self._session_factory.begin() as session:
+        with self._session_factory() as session:
             signal = _load_signal(session, signal_id)
+        return await self.decide_signal(mandate=mandate, signal=signal)
+
+    async def decide_signal(
+        self,
+        *,
+        mandate: CampaignMandate,
+        signal: AlphaSignal,
+    ) -> CampaignDecision | None:
+        """Allocate, risk-check and size one signal; its contract version must be stored."""
+        with self._session_factory.begin() as session:
             if signal.mandate_id != mandate.id:
                 raise ValueError("signal belongs to a different campaign mandate")
             ordered = _signal_intent_ids(session, signal.id)

@@ -666,6 +666,13 @@ def _strategy_lines(terms: CampaignTerms) -> tuple[str, ...]:
             f"${_price(rules.favorite_max_price_units)} on every forecast market, sized by the "
             "same risk caps. Provider cost is shared, not caused by it."
         )
+        if rules.favorite_markets_per_day is not None:
+            lines.append(
+                f"Favorite candidates: it also buys up to {rules.favorite_markets_per_day} "
+                "eligible markets a UTC day straight from each scan, one per event, under the "
+                "same spread cap and risk caps. They use no forecast slot and cost nothing in "
+                "provider calls."
+            )
     maker = terms.mandate_maker_rules()
     if maker is not None:
         lines.append(
@@ -756,6 +763,9 @@ def _strategy_flags(terms: CampaignTerms, defaults: CampaignTerms) -> list[str]:
     ):
         if value != default and value is not None:
             flags.append(f"{flag} {_price(value)}")
+    favorites = rules.favorite_markets_per_day
+    if favorites != default_rules.favorite_markets_per_day and favorites is not None:
+        flags.append(f"--favorite-markets-per-day {favorites}")
     flags.extend(_policy_flags(terms.forecast_policy))
     return flags + _maker_flags(terms, defaults)
 

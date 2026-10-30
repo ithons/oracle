@@ -1884,7 +1884,22 @@ def core_integrity_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition
         *portfolio_risk_halt_sqlite_trigger_definitions(),
         *forecast_validation_sqlite_trigger_definitions(),
         *maker_sqlite_trigger_definitions(),
+        *favorite_scan_sqlite_trigger_definitions(),
     )
+
+
+def favorite_scan_sqlite_trigger_definitions() -> tuple[SQLiteTriggerDefinition, ...]:
+    return tuple(
+        _sqlite_trigger_definition(_immutable_trigger_sql("favorite_scan_signals", operation))
+        for operation in ("UPDATE", "DELETE")
+    )
+
+
+def _add_favorite_scan_signals(connection: Connection) -> None:
+    Base.metadata.tables["favorite_scan_signals"].create(connection, checkfirst=True)
+    if connection.dialect.name == "sqlite":
+        for definition in favorite_scan_sqlite_trigger_definitions():
+            _install_validated_sqlite_trigger(connection, definition)
 
 
 _MAKER_TABLES = ("market_trade_prints", "maker_quotes", "maker_fill_sources")
@@ -2608,6 +2623,7 @@ MIGRATIONS = (
     Migration(28, "forecast_job_default_alignment", _realign_forecast_job_defaults),
     Migration(29, "forecast_validation_records", _add_forecast_validation_records),
     Migration(30, "paper_maker_trade_prints_and_quotes", _add_paper_maker_tables),
+    Migration(31, "favorite_baseline_scan_signals", _add_favorite_scan_signals),
 )
 
 
