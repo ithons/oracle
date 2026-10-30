@@ -59,8 +59,14 @@ category or series filters; the approval token binds every flag, the configurati
 latest mandate, so it starts one campaign only. The
 pin covers code, configuration, prompts, roster, project, and principal, so any code or config
 change during a campaign blocks dispatch until the campaign is ended and a new one is approved.
+Every trading path checks the same pin: an edited build buys nothing, posts no maker quote and
+cancels resting ones, while settlement and valuation keep running. Only LLM strategies pay for
+forecasts; a favorite-only or maker-only campaign reserves no provider budget and needs no ADC.
 Signals trade only when the run's research quality meets the mandate floor. Settlement and
 valuation keep running after a campaign ends, halts, or expires until every position settles.
+`report-pnl` prints markout drift with 95% Student t intervals ("insufficient data" below 10
+runs) for campaigns with an LLM strategy. All Kalshi requests of one process share
+`kalshi.requests_per_second` (default 2), and a 429 pauses every loop.
 The universe scan is checked by an opt-in live contract test:
 `ORACLE_LIVE_KALSHI=1 uv run pytest tests/test_kalshi_live_contract.py`.
 
@@ -86,6 +92,8 @@ workspace.
 Installed wheels include the default configuration, prompts, and verified compiled frontend
 assets. `oracle supervisor` never installs Node packages or builds code at runtime. In a source
 checkout, run `cd web && npm ci && npm run build` after cloning or changing the client.
+`npm run build` stamps `web/dist/.oracle-build.json` with a hash of the client sources, and the
+supervisor will not start on a build older than its sources.
 
 The cockpit provides:
 

@@ -53,7 +53,10 @@ uv run oracle campaign report-pnl | end
   live markets and reading orderbook keys Kalshi no longer sends.
 - The quarantine must never strip text before matching. A "boilerplate" strip once let
   "Kalshi traders give 62% chance" reach the blind forecasters. Disclaimers are removed only from
-  a market's own rules via `market/compiler.strip_rules_boilerplate`.
+  a market's own rules via `market/compiler.strip_rules_boilerplate`. It matches the raw text and
+  an NFKC-folded copy (format characters dropped, spaced single letters joined); a hit in either
+  is a leak, so folding only adds catches (fullwidth digits, "K a l s h i", "62 pct", "62/100",
+  ".62").
 - The Gemini call ceiling is `preflight.forecast_gemini_call_ceiling(profile)`: 2 research calls,
   triage plus one re-ask, then per agent 1 call and 1 re-ask per enabled forecast output (blind,
   blind revision, market-aware) plus 1 critique (no re-ask). Full is 2 + 2 + 7 per agent; lean is
@@ -67,18 +70,37 @@ uv run oracle campaign report-pnl | end
   research. A reject fails the run with `TriageRejectedError`; the supervisor cancels the job with
   a labeled `last_error`, no retry. A reject is charged only its triage call, frees its daily
   forecast slot, and counts against `max_daily_triage_calls` (default 3x the forecast cap) so
-  triage cannot spin. Rule-risk flags scale the market cap by
+  triage cannot spin. Usage charges every dispatched HTTP request of a call, so the printed
+  per-reject bound is triage plus re-ask times `max_retries + 1` requests, and dispatch stops for
+  the UTC day (critical `campaign_triage_spend_ceiling` alert) before one more worst-case reject
+  could pass the printed daily figure (`per-reject bound x triage cap`). Rule-risk flags scale the market cap by
   `forecast_policy.rule_risk_cap_multiplier_bps` (5% to 1%) and are recorded per job and position.
 - Markouts (`services/campaign_markouts.py`) record the mid at -7d, -24h, +1h, +6h, +24h and the
-  trade cutoff of every completed campaign run from public candlesticks; `report-pnl` prints the
-  drift toward the blind forecast with 95% intervals. That drift is the go/kill signal.
+  trade cutoff of every completed campaign run from public candlesticks, 0.5s apart. A failed
+  fetch is an append-only `forecast_markout_attempts` row plus a `markout_fetch_failed` alert and
+  never stalls the other targets; after 5 failures the horizon is abandoned (critical
+  `markout_abandoned`). The reveal mid uses `candles.candle_mid` like every horizon, so a reveal
+  that is one-sided or wider than 10c is excluded from drift and counted, and zero disagreement
+  is compared in integer price units. `report-pnl` prints the drift toward the blind forecast with
+  95% Student t intervals, or "insufficient data (n=K)" below 10 runs, and only for campaigns
+  with an LLM strategy. That drift is the go/kill signal.
 - Settlement books only `finalized` results, paid from `settlement_value_dollars`.
 - Drawdown halts are per strategy portfolio. A global latch once froze both strategies forever.
 - Usage finalization never raises on overrun; it records, alerts, and closes the reservation.
   Raising wedged the supervisor on every later tick.
 - A mandate pins a fingerprint of all `src/oracle/**/*.py`, config, prompts and roster. Any code
   edit, reformat or `git pull` during a running campaign blocks all dispatch until the campaign
-  is ended and a new one approved. Land changes before `campaign start`.
+  is ended and a new one approved. Land changes before `campaign start`. Every trading path
+  (forecast trades, favorite scan buys, the maker tick) compares the build with
+  `mandate.trading_config_pin` (credentials excluded; legacy paid mandates compare like dispatch)
+  and on a mismatch buys and posts nothing, cancels every resting maker quote and raises a
+  critical `mandate_pin_mismatch`; settlement and valuation keep running.
+- Only LLM strategies pay for forecasts (`calls_providers` follows `uses_llm`). A favorite-only or
+  maker-only campaign gets a zero provider envelope, needs no ADC, schedules and dispatches no
+  forecast; a favorite-only campaign still scans and needs `favorite_markets_per_day`.
+- Every Kalshi REST request a process makes draws from one `venue/kalshi/budget`
+  (`kalshi.requests_per_second`, default 2) shared by all loops, including pagination; a 429
+  pauses every loop for its Retry-After. Recorded-payload tests build clients without a budget.
 - Strategy rules (blend weight, favorite band 0.85 to 0.95, entry band 0.30 to 0.95, entry spread
   cap 10c, recent-move threshold 10c) live in `mandate.strategy_rules` and bind the hash and
   approval token. Nested models list new None-default fields in their own
@@ -86,7 +108,9 @@ uv run oracle campaign report-pnl | end
   and risk only through the explicit `rule_based` path; never fake an edge for it. It also buys
   its own scan candidates (`services/favorite_scan.py`, up to `favorite_markets_per_day`, one per
   event) at zero provider cost without using forecast slots; picks live in `favorite_scan_signals`
-  because `alpha_signals.run_id` must reference a forecast run. Fields added to
+  because `alpha_signals.run_id` must reference a forecast run. It holds one bet per event
+  across both paths: a picked market or event is never scheduled for a forecast, and a forecast
+  on a held market or event materializes no baseline signal. Fields added to
   a stored hashed model must be listed in `HASH_OMITTED_WHEN_NONE` or legacy rows stop loading.
 - The entry band is enforced twice: at decision (`_banded_ladder`, `_intent_limit`) and again at
   paper fill (`PaperBroker.execute(entry_band=...)`). The intent limit only caps the top; without the
@@ -110,11 +134,12 @@ uv run oracle campaign report-pnl | end
   token, and is in `HASH_OMITTED_WHEN_NONE`. The OMS self-trade guard also runs in the taker path.
 - Equity marks append only on a new peak, a fallback-count change, or after 15 minutes of
   drift; risk always uses the true running peak, so a quiet portfolio's latest mark can be old.
+  Every cockpit surface shows the live drawdown; the trading system page dates the stored mark.
 - Migrations: append a new numbered `Migration` in `persistence/migrations.py` and never edit an
   applied one. History validation rejects gaps below the newest applied version; 29 holds the
   forecast validation tables. Migrations run in one explicit transaction. Add new tables rather
   than ALTER columns (29 forecast validation, 30 paper maker tape and quotes, 31 favorite scan
-  signals): custody compares each table's DDL with a fresh build, and SQLite appends
+  signals, 32 markout attempts): custody compares each table's DDL with a fresh build, and SQLite appends
   altered columns where a fresh build does not.
 - The authorized model is `gemini-3.8-flash`; `gemini-3.6-flash` stays only as historical rows.
   A served `modelVersion` other than the authorized model fails the call.
@@ -129,4 +154,9 @@ uv run oracle campaign report-pnl | end
 - SQLAlchemy 2.1 and mypy 2.4 are held back in uv.lock only, not pyproject (Row typing and `.tuples()` breakage);
   `@axe-core/playwright` is held at 4.12 (nav link names fail WCAG 2.5.3 on 4.14).
 - Firefox Playwright cannot start inside the Claude sandbox; run e2e on chromium and webkit there.
+- The supervisor refuses a `web/dist` whose `.oracle-build.json` stamp does not match the current
+  `web/src` plus `package-lock.json` (`runtime_assets.frontend_source_hash`, mirrored in
+  `web/scripts/stamp-build.mjs`); run `cd web && npm run build` after any client edit. A stale
+  dist once served a cockpit older than its client. Wheels have no `web/src` and rely on the
+  asset manifest.
 - No em dashes in code or text.

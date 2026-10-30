@@ -64,7 +64,7 @@ def validated_frontend_dist_dir() -> Path:
 
 
 def frontend_source_hash(web_root: Path) -> str:
-    """Digest of web/src and the lockfile; web/vite.config.ts computes the same one."""
+    """Digest of web/src and the lockfile; web/scripts/stamp-build.mjs computes the same one."""
     sources = [_FRONTEND_LOCKFILE] + [
         path.relative_to(web_root).as_posix()
         for path in (web_root / "src").rglob("*")
