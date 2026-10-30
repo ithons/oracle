@@ -14,6 +14,7 @@ from typing import Annotated
 import httpx
 import typer
 from sqlalchemy.engine import make_url
+from sqlalchemy.orm import Session
 
 from oracle.config import Settings, load_runtime_layout
 from oracle.core.time import utc_now
@@ -49,6 +50,7 @@ from oracle.services.campaign_reporting import (
     StrategyPnl,
     mandate_for_reporting,
     mandate_pnl,
+    strategy_uses_llm,
 )
 from oracle.services.campaign_supervisor import build_campaign_supervisor
 from oracle.services.maker_reporting import MakerStats, maker_stats
@@ -575,20 +577,29 @@ def report_pnl_command(
             summary = mandate_for_reporting(session, now=now, mandate_id=mandate)
             if summary is None:
                 raise typer.BadParameter("no campaign mandate exists")
-            strategies = mandate_pnl(session, summary)
-            drift = markout_drift(session, summary.id)
-            moves = recent_move_summary(session, summary.id)
-            maker = (
-                maker_stats(session, summary.id)
-                if StrategyId.MENTIONS_MAKER.value in summary.strategies
-                else None
-            )
+            report = campaign_pnl_text(session, summary, now=now)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     finally:
         engine.dispose()
-    typer.echo(render_pnl_report(summary, strategies, now=now, maker=maker))
-    typer.echo(render_validation_report(drift, moves))
+    typer.echo(report)
+
+
+def campaign_pnl_text(session: Session, summary: MandateSummary, *, now: datetime) -> str:
+    """The report-pnl text; forecast validation prints only when a strategy reads forecasts."""
+    maker = (
+        maker_stats(session, summary.id)
+        if StrategyId.MENTIONS_MAKER.value in summary.strategies
+        else None
+    )
+    report = render_pnl_report(summary, mandate_pnl(session, summary), now=now, maker=maker)
+    # Markout drift and the recent-move guard measure LLM forecasts; a rule-only campaign has none.
+    if not any(strategy_uses_llm(strategy) for strategy in summary.strategies):
+        return report
+    validation = render_validation_report(
+        markout_drift(session, summary.id), recent_move_summary(session, summary.id)
+    )
+    return f"{report}\n{validation}"
 
 
 @campaign_app.command("report-pilot", hidden=True)

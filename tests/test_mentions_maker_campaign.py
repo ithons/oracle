@@ -23,6 +23,7 @@ from oracle.services.campaign_mandates import (
     start_campaign,
     start_command,
 )
+from oracle.services.campaign_reporting import mandate_for_reporting
 from oracle.services.campaign_supervisor import CampaignSupervisor
 from oracle.services.universe import UniverseEngine
 from oracle.trading.portfolio import campaign_portfolio_id
@@ -368,3 +369,26 @@ async def test_the_maker_loop_runs_beside_the_scan_loop_and_stops_with_it() -> N
         await asyncio.sleep(0.01)
     await supervisor.stop()
     assert maker.ticks == 1
+
+
+@pytest.mark.parametrize(
+    ("strategies", "validated"),
+    [
+        ((StrategyId.MENTIONS_MAKER,), False),
+        ((StrategyId.BLIND_AGGREGATE, StrategyId.MENTIONS_MAKER), True),
+    ],
+    ids=["maker_only", "with_forecasts"],
+)
+def test_report_pnl_prints_forecast_validation_only_for_forecast_strategies(
+    strategies: tuple[StrategyId, ...], validated: bool
+) -> None:
+    factory = store()
+    start(factory, maker_mandate(_NOW, strategies=strategies))
+    with factory() as session:
+        summary = mandate_for_reporting(session, now=_NOW)
+        assert summary is not None
+        text = cli_main.campaign_pnl_text(session, summary, now=_NOW)
+
+    assert "Mentions maker" in text or "mentions_maker" in text
+    assert ("Markout drift" in text) is validated
+    assert ("Recent-move guard" in text) is validated
