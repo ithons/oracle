@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from typing import Protocol
@@ -19,10 +19,14 @@ from oracle.persistence.models import (
     AllocationPlanRow,
     AlphaSignalRow,
     ContractVersionRow,
+    DecisionRecentMoveRow,
+    ForecastTriageRow,
+    MarketRevealRow,
     OrderEventRow,
     OrderIntentRow,
     PortfolioEquityMarkRow,
     PositionRow,
+    PositionRuleRiskRow,
     ValuationRow,
 )
 from oracle.persistence.trading_repositories import (
@@ -35,6 +39,12 @@ from oracle.services.paper_execution import reject_interrupted_intent
 from oracle.trading.accounting import opening_balance_transaction
 from oracle.trading.allocation import AllocationCapacity, MarginalBlock, allocate_blocks
 from oracle.trading.paper import exact_orderbook
+from oracle.trading.recent_moves import (
+    LONGEST_MOVE_HORIZON,
+    MOVE_CANDLE_MINUTES,
+    RecentMoves,
+    measure_recent_moves,
+)
 from oracle.trading.risk import (
     PortfolioRiskState,
     RiskLineContext,
@@ -50,6 +60,7 @@ from oracle.trading.schemas import (
     OrderEventKind,
     OrderIntent,
     OutcomeSide,
+    RiskCaps,
     RiskDecision,
     RiskDisposition,
     StrategyId,
@@ -57,6 +68,7 @@ from oracle.trading.schemas import (
     TradingMode,
     hash_model,
 )
+from oracle.venue.kalshi.candles import parse_candles
 from oracle.venue.kalshi.fees import (
     FeePolicy,
     UnsupportedFeePolicyError,
@@ -77,6 +89,10 @@ class FeeMetadataClient(Protocol):
 class DecisionMarketClient(FeeMetadataClient, Protocol):
     async def get_orderbook_payload(
         self, ticker: str, *, depth: int | None = None
+    ) -> dict[str, JsonValue]: ...
+
+    async def get_candlesticks_payload(
+        self, ticker: str, *, start: datetime, end: datetime, period_minutes: int
     ) -> dict[str, JsonValue]: ...
 
 
@@ -102,8 +118,95 @@ class CampaignDecision:
     risk: RiskDecision
     intent: OrderIntent | None
     portfolio_id: str
-    # The broker re-applies the band at fill time; the book can move after the decision.
+    # The broker re-applies the band and spread at fill time; the book can move after the decision.
     rules: StrategyRules | None = None
+    rule_risk_flags: tuple[str, ...] = ()
+    market_cap_bps: int | None = None
+
+
+def run_rule_risk_flags(session: Session, run_id: str) -> tuple[str, ...]:
+    """The triage rule-risk flags of a forecast run; none when the run was not triaged."""
+    row = session.get(ForecastTriageRow, run_id)
+    return () if row is None else tuple(str(flag) for flag in row.rule_risk_flags)
+
+
+def effective_risk_caps(mandate: CampaignMandate, *, flagged: bool) -> RiskCaps:
+    caps = mandate.risk_caps
+    policy = mandate.forecast_policy
+    if policy is None or not flagged:
+        return caps
+    return caps.model_copy(
+        update={"max_market_exposure_bps": policy.market_cap_bps(caps, flagged=True)}
+    )
+
+
+def record_position_rule_risk(
+    session: Session, decision: CampaignDecision, *, now: datetime
+) -> None:
+    """Tie a flagged buy's rule risks to the position it opens or adds to."""
+    intent = decision.intent
+    if intent is None or not decision.rule_risk_flags or decision.market_cap_bps is None:
+        return
+    if session.get(PositionRuleRiskRow, intent.id) is not None:
+        return
+    session.add(
+        PositionRuleRiskRow(
+            order_intent_id=intent.id,
+            portfolio_id=decision.portfolio_id,
+            contract_version_id=intent.contract_version_id,
+            side=intent.side.value,
+            rule_risk_flags=list(decision.rule_risk_flags),
+            market_cap_bps=decision.market_cap_bps,
+            recorded_at=now,
+        )
+    )
+
+
+def _forecast_time(session: Session, signal: AlphaSignal) -> datetime:
+    """When the blind forecast was locked: the first price reveal of its run."""
+    revealed = session.scalar(
+        select(MarketRevealRow.revealed_at)
+        .where(MarketRevealRow.run_id == signal.run_id, MarketRevealRow.purpose == "forecast")
+        .order_by(MarketRevealRow.revealed_at)
+        .limit(1)
+    )
+    return revealed if revealed is not None else signal.created_at
+
+
+def _yes_quote(orderbook: dict[str, JsonValue]) -> tuple[int | None, int | None]:
+    yes_bids, no_bids = exact_orderbook(orderbook)
+    best_yes_bid = max((price for price, quantity in yes_bids if quantity > 0), default=None)
+    best_no_bid = max((price for price, quantity in no_bids if quantity > 0), default=None)
+    return best_yes_bid, (None if best_no_bid is None else 10_000 - best_no_bid)
+
+
+def _record_recent_moves(
+    session: Session,
+    *,
+    risk: RiskDecision,
+    signal: AlphaSignal,
+    forecast_at: datetime,
+    moves: RecentMoves,
+    threshold_units: int,
+    blocking_horizon: str | None,
+) -> None:
+    session.flush()
+    if session.get(DecisionRecentMoveRow, risk.id) is not None:
+        return
+    session.add(
+        DecisionRecentMoveRow(
+            risk_decision_id=risk.id,
+            signal_id=signal.id,
+            forecast_at=forecast_at,
+            observed_at=moves.observed_at,
+            move_1h_units=moves.moves_units.get("1h"),
+            move_3h_units=moves.moves_units.get("3h"),
+            move_6h_units=moves.moves_units.get("6h"),
+            threshold_units=threshold_units,
+            blocking_horizon=blocking_horizon,
+            blocked=blocking_horizon is not None,
+        )
+    )
 
 
 class CampaignDecisionService:
@@ -155,19 +258,40 @@ class CampaignDecisionService:
                     session, mandate.id, signal.strategy, contract.ticker
                 ),
             )
+            flags = run_rule_risk_flags(session, signal.run_id)
+            forecast_at = _forecast_time(session, signal)
+        rules = mandate.strategy_rules
         orderbook = await self._market_client.get_orderbook_payload(contract.ticker, depth=None)
         fee_multiplier = await self._taker_fee_multiplier(contract.event_ticker)
         raw_ladder = _ladder(signal, orderbook) if fee_multiplier is not None else ()
-        ladder, band_blocked = _banded_ladder(signal, raw_ladder, mandate.strategy_rules)
+        ladder, band_blocked = _banded_ladder(signal, raw_ladder, rules)
+        spread_blocked = rules is not None and not rules.spread_allowed(*_yes_quote(orderbook))
+        moves = await self._recent_moves(signal, contract.ticker, rules)
+        move_horizon = (
+            moves.blocking_horizon(
+                side=signal.side,
+                forecast_at=forecast_at,
+                threshold_units=rules.recent_move_threshold_units,
+            )
+            if moves is not None
+            and rules is not None
+            and rules.recent_move_threshold_units is not None
+            else None
+        )
+        if spread_blocked or move_horizon is not None:
+            ladder = ()
         context = replace(
             context,
             ladder=ladder,
             fee_multiplier=Decimal(1) if fee_multiplier is None else fee_multiplier,
             rule_based=signal.reason is not None,
             entry_band_blocked=band_blocked,
+            spread_blocked=spread_blocked,
+            recent_move_blocked=move_horizon is not None,
         )
+        caps = effective_risk_caps(mandate, flagged=bool(flags))
         blocks = _blocks(signal, context)
-        capacity = _capacity(mandate, state, context)
+        capacity = _capacity(mandate, state, context, caps)
         plan = allocate_blocks(
             mandate_id=mandate.id,
             strategy=signal.strategy,
@@ -179,7 +303,7 @@ class CampaignDecisionService:
             plan,
             contexts={signal.id: context},
             state=state,
-            caps=mandate.risk_caps,
+            caps=caps,
             decided_at=signal.created_at,
         )
         intent = _intent(mandate, signal, contract.ticker, plan, risk)
@@ -187,6 +311,16 @@ class CampaignDecisionService:
             repository = TradingDecisionRepository(session)
             repository.save_allocation(plan)
             repository.save_risk_decision(risk)
+            if moves is not None and rules is not None and rules.recent_move_threshold_units:
+                _record_recent_moves(
+                    session,
+                    risk=risk,
+                    signal=signal,
+                    forecast_at=forecast_at,
+                    moves=moves,
+                    threshold_units=rules.recent_move_threshold_units,
+                    blocking_horizon=move_horizon,
+                )
             if any(violation.code == "drawdown_halt" for violation in risk.violations):
                 _latch_portfolio_halt(
                     session,
@@ -196,7 +330,34 @@ class CampaignDecisionService:
                     risk=risk,
                     now=self._clock(),
                 )
-        return CampaignDecision(plan, risk, intent, portfolio_id, mandate.strategy_rules)
+        return CampaignDecision(
+            plan,
+            risk,
+            intent,
+            portfolio_id,
+            rules,
+            rule_risk_flags=flags,
+            market_cap_bps=(caps.max_market_exposure_bps),
+        )
+
+    async def _recent_moves(
+        self, signal: AlphaSignal, ticker: str, rules: StrategyRules | None
+    ) -> RecentMoves | None:
+        """Measure the recent moves an LLM buy is checked against; the baseline is exempt."""
+        if (
+            rules is None
+            or rules.recent_move_threshold_units is None
+            or not signal.strategy.uses_llm
+        ):
+            return None
+        now = self._clock()
+        payload = await self._market_client.get_candlesticks_payload(
+            ticker,
+            start=now - LONGEST_MOVE_HORIZON - timedelta(minutes=MOVE_CANDLE_MINUTES),
+            end=now,
+            period_minutes=MOVE_CANDLE_MINUTES,
+        )
+        return measure_recent_moves(parse_candles(payload, ticker), now=now)
 
     async def _taker_fee_multiplier(self, event_ticker: str) -> Decimal | None:
         try:
@@ -435,9 +596,9 @@ def _capacity(
     mandate: CampaignMandate,
     state: PortfolioRiskState,
     context: RiskLineContext,
+    caps: RiskCaps,
 ) -> AllocationCapacity:
     bankroll = mandate.bankroll_microdollars
-    caps = mandate.risk_caps
     market_cap = bankroll * caps.max_market_exposure_bps // 10_000
     event_cap = bankroll * caps.max_event_exposure_bps // 10_000
     category_cap = bankroll * caps.max_category_exposure_bps // 10_000

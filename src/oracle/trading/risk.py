@@ -32,6 +32,10 @@ class RiskLineContext:
     """A rule strategy claims no edge: its fees are a known cost, not an edge breach."""
     entry_band_blocked: bool = False
     """Every executable level, or the signal's own limit, lay outside the entry price band."""
+    spread_blocked: bool = False
+    """The YES book was one-sided or wider than the mandate's entry spread cap."""
+    recent_move_blocked: bool = False
+    """The buy fades a large recent move that began after its forecast."""
 
     def order_cost(self, quantity_units: int) -> int | None:
         """Principal plus net fees of crossing the ladder for `quantity_units` as one order."""
@@ -202,6 +206,18 @@ def evaluate_risk(
 
 
 def _empty_plan_violation(contexts: dict[str, RiskLineContext]) -> RiskViolation:
+    moved = sorted(context.ticker for context in contexts.values() if context.recent_move_blocked)
+    if moved:
+        return RiskViolation(
+            code="against_recent_move",
+            detail=f"{', '.join(moved)} buy fades a recent move its forecast never saw",
+        )
+    wide = sorted(context.ticker for context in contexts.values() if context.spread_blocked)
+    if wide:
+        return RiskViolation(
+            code="spread_too_wide",
+            detail=f"{', '.join(wide)} has no two-sided book inside the entry spread cap",
+        )
     blocked = sorted(context.ticker for context in contexts.values() if context.entry_band_blocked)
     if blocked:
         return RiskViolation(

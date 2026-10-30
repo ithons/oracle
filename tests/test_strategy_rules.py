@@ -109,12 +109,12 @@ def test_blended_signal_goes_through_the_normal_edge_gate() -> None:
 @pytest.mark.parametrize(
     ("yes_ask", "no_ask", "expected"),
     [
-        (8_000, 2_100, OutcomeSide.YES),
-        (9_700, 400, OutcomeSide.YES),
-        (2_100, 8_000, OutcomeSide.NO),
-        (7_999, 2_100, None),
-        (9_701, 400, None),
-        (8_500, 8_500, None),
+        (8_500, 1_600, OutcomeSide.YES),
+        (9_500, 600, OutcomeSide.YES),
+        (1_600, 8_500, OutcomeSide.NO),
+        (8_499, 1_600, None),
+        (9_501, 600, None),
+        (9_000, 9_000, None),
         (5_000, 5_100, None),
     ],
 )
@@ -201,7 +201,7 @@ def test_strategy_rules_reject_inconsistent_bands(changes: dict[str, int], messa
 
 
 @pytest.mark.parametrize(
-    ("level", "allowed"), [(999, False), (1_000, True), (9_900, True), (9_901, False)]
+    ("level", "allowed"), [(2_999, False), (3_000, True), (9_500, True), (9_501, False)]
 )
 def test_entry_band_boundaries_on_the_decision_ladder(level: int, allowed: bool) -> None:
     signal = _edge_signal(limit=level)
@@ -215,10 +215,10 @@ def test_entry_band_boundaries_on_the_decision_ladder(level: int, allowed: bool)
 def test_entry_band_keeps_in_band_levels_and_clamps_the_intent_limit() -> None:
     signal = _edge_signal(limit=9_950)
 
-    ladder, blocked = _banded_ladder(signal, ((9_800, 50), (9_950, 50)), _RULES)
+    ladder, blocked = _banded_ladder(signal, ((9_400, 50), (9_950, 50)), _RULES)
 
-    assert (ladder, blocked) == (((9_800, 50),), False)
-    assert _intent_limit(signal, _RULES) == 9_900
+    assert (ladder, blocked) == (((9_400, 50),), False)
+    assert _intent_limit(signal, _RULES) == 9_500
     assert _intent_limit(signal, None) == 9_950
     assert _banded_ladder(signal, ((9_950, 50),), None) == (((9_950, 50),), False)
 
@@ -256,12 +256,12 @@ def test_risk_labels_an_entry_band_rejection_distinctly() -> None:
 
 
 def test_favorite_ladder_drops_levels_outside_its_own_band() -> None:
-    signal = _favorite(8_000, 2_100)
+    signal = _favorite(8_500, 1_600)
     assert signal is not None
 
-    ladder, blocked = _banded_ladder(signal, ((7_900, 10), (8_000, 10)), _RULES)
+    ladder, blocked = _banded_ladder(signal, ((8_400, 10), (8_500, 10)), _RULES)
 
-    assert (ladder, blocked) == (((8_000, 10),), False)
+    assert (ladder, blocked) == (((8_500, 10),), False)
 
 
 def test_rule_based_lines_pass_without_an_edge_and_edge_lines_do_not() -> None:
@@ -353,7 +353,7 @@ def test_universe_skips_markets_with_no_side_inside_the_entry_band() -> None:
     unquoted.pop("yes_ask_dollars")
     unquoted.pop("yes_bid_dollars")
     longshot = _market("KX-LONGSHOT", category="Economics", volume=100)
-    longshot.update(yes_ask_dollars="0.0400", yes_bid_dollars="0.0300")
+    longshot.update(yes_ask_dollars="0.0600", yes_bid_dollars="0.0500")
 
     for payload in (wide, unquoted):
         market = parse_kalshi_market(payload)
@@ -362,7 +362,7 @@ def test_universe_skips_markets_with_no_side_inside_the_entry_band() -> None:
         assert excluded.reason is UniverseReason.OUTSIDE_ENTRY_BAND
         # Mandates approved before strategy rules keep the unbanded universe.
         assert assess_market(market, now=_NOW, rules=UniverseRules()).included
-    # The NO side of a 4-cent YES asks 0.97, which is inside the band.
+    # The NO side of a 6-cent YES asks 0.95, the top of the band.
     assert buyable_sides(parse_kalshi_market(longshot), _RULES) == ("no",)
 
 

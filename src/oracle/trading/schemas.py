@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from enum import StrEnum
 from fractions import Fraction
@@ -18,6 +19,7 @@ from oracle.core.units import (
     QuantityUnits,
     principal_microdollars,
 )
+from oracle.forecasting.profile import ForecastProfile
 
 BasisPoints = Annotated[int, Field(ge=0, le=10_000)]
 PositiveVersion = Annotated[int, Field(ge=1)]
@@ -203,17 +205,34 @@ class UniverseRules(OracleModel):
         return self
 
 
+DEFAULT_MAX_ENTRY_SPREAD_UNITS = 1_000
+DEFAULT_RECENT_MOVE_THRESHOLD_UNITS = 1_000
+
+
 class StrategyRules(OracleModel):
     """Strategy parameters a mandate binds; prices are 1e-4 USD units."""
+
+    # Rules approved before these checks existed hash without the keys and skip the check.
+    HASH_OMITTED_WHEN_NONE: ClassVar[frozenset[str]] = frozenset(
+        {"max_entry_spread_units", "recent_move_threshold_units"}
+    )
 
     # Published LLM forecasters do best at about 1/3 LLM, 2/3 market in log-odds.
     blend_llm_weight_numerator: int = Field(default=1, ge=0, le=10_000)
     blend_llm_weight_denominator: int = Field(default=3, ge=1, le=10_000)
-    favorite_min_price_units: PriceUnits = 8_000
-    favorite_max_price_units: PriceUnits = 9_700
-    # Taker buys under 10 cents lose most of their stake to the favorite-longshot bias.
-    min_entry_price_units: PriceUnits = 1_000
-    max_entry_price_units: PriceUnits = 9_900
+    # 4,644 settled markets: favorites asking 85 to 95 cents came closest to fair.
+    favorite_min_price_units: PriceUnits = 8_500
+    favorite_max_price_units: PriceUnits = 9_500
+    # Taker buys under 30 cents lost 10 to 79% of stake to the favorite-longshot bias, and at
+    # 99 cents plus the fee one contract costs a dollar, so it can never win.
+    min_entry_price_units: PriceUnits = 3_000
+    max_entry_price_units: PriceUnits = 9_500
+    # Every taker entry needs a two-sided book with a YES spread at most this wide; asks of
+    # 98 cents over a 1 cent bid won only 52% of the time.
+    max_entry_spread_units: PriceUnits | None = None
+    # LLM buys against a move at least this large that the forecast never saw are refused:
+    # blind fades of 10 cent moves over 1 to 6 hours lost 18 to 25% per trade.
+    recent_move_threshold_units: PriceUnits | None = None
 
     @model_validator(mode="after")
     def ordered(self) -> StrategyRules:
@@ -237,7 +256,21 @@ class StrategyRules(OracleModel):
             <= self.max_entry_price_units
         ):
             raise ValueError("favorite price band must lie inside the entry price band")
+        if self.max_entry_spread_units is not None and self.max_entry_spread_units <= 0:
+            raise ValueError("maximum entry spread must be positive")
+        if self.recent_move_threshold_units is not None and self.recent_move_threshold_units <= 0:
+            raise ValueError("recent move threshold must be positive")
         return self
+
+    @classmethod
+    def current(cls, **overrides: int | None) -> StrategyRules:
+        """The rules a new mandate gets: every check on, at its default."""
+        values: dict[str, int | None] = {
+            "max_entry_spread_units": DEFAULT_MAX_ENTRY_SPREAD_UNITS,
+            "recent_move_threshold_units": DEFAULT_RECENT_MOVE_THRESHOLD_UNITS,
+            **overrides,
+        }
+        return cls.model_validate(values)
 
     @property
     def blend_llm_weight(self) -> Fraction:
@@ -248,6 +281,66 @@ class StrategyRules(OracleModel):
 
     def favorite_price_allowed(self, price_units: int) -> bool:
         return self.favorite_min_price_units <= price_units <= self.favorite_max_price_units
+
+    def spread_allowed(self, yes_bid_units: int | None, yes_ask_units: int | None) -> bool:
+        """A two-sided YES book no wider than the cap; always true when no cap is bound."""
+        if self.max_entry_spread_units is None:
+            return True
+        return two_sided_spread_allowed(yes_bid_units, yes_ask_units, self.max_entry_spread_units)
+
+
+def two_sided_spread_allowed(
+    yes_bid_units: int | None, yes_ask_units: int | None, max_spread_units: int
+) -> bool:
+    if yes_bid_units is None or yes_ask_units is None:
+        return False
+    if not 0 < yes_bid_units <= yes_ask_units < 10_000:
+        return False
+    return yes_ask_units - yes_bid_units <= max_spread_units
+
+
+class SelectorRules(OracleModel):
+    """Inputs of the scan-time expected-PnL-per-forecast-dollar score (trading/selection.py)."""
+
+    min_yes_mid_units: PriceUnits = 1_500
+    max_yes_mid_units: PriceUnits = 8_500
+    # Prior SD of (blind forecast - market) and the share of it that is real edge; to be
+    # replaced by the fitted values once markouts and settlements accumulate.
+    disagreement_sd_units: PriceUnits = 1_000
+    real_edge_share_bps: BasisPoints = 1_500
+    preferred_horizon_seconds: int = Field(default=259_200, ge=0)
+    short_horizon_edge_bps: BasisPoints = 5_000
+    # Mentions belong to the maker strategy; 15-minute crypto/FX and first-half markets
+    # resolve before any research can matter.
+    exclude_series_patterns: tuple[str, ...] = (
+        "MENTION",
+        r"15M(TEST)?$",
+        r"1H(BTTS|SPREAD|TOTAL|SCORE|TEAMTOTAL|FT|WINNER)?$",
+    )
+
+    @model_validator(mode="after")
+    def ordered(self) -> SelectorRules:
+        if not 0 < self.min_yes_mid_units < self.max_yes_mid_units < 10_000:
+            raise ValueError("selector price range must satisfy 0 < min < max < 1")
+        for pattern in self.exclude_series_patterns:
+            re.compile(pattern)
+        return self
+
+
+class ForecastPolicy(OracleModel):
+    """Forecast-spend parameters a mandate binds: profile, triage, selection, exploration."""
+
+    profile: ForecastProfile = Field(default_factory=ForecastProfile)
+    # Share of each day's forecast slots drawn uniformly from eligible markets.
+    exploration_share_bps: BasisPoints = 2_000
+    # Triage rule-risk flags scale the per-market cap: 5% x 20% = 1% of bankroll.
+    rule_risk_cap_multiplier_bps: BasisPoints = 2_000
+    selector: SelectorRules = Field(default_factory=SelectorRules)
+
+    def market_cap_bps(self, caps: RiskCaps, *, flagged: bool) -> int:
+        if not flagged:
+            return caps.max_market_exposure_bps
+        return caps.max_market_exposure_bps * self.rule_risk_cap_multiplier_bps // 10_000
 
 
 class ProviderLimits(OracleModel):
@@ -273,7 +366,9 @@ class ProviderLimits(OracleModel):
 
 class CampaignMandate(OracleModel):
     # Mandates approved before strategy rules existed hash without the key.
-    HASH_OMITTED_WHEN_NONE: ClassVar[frozenset[str]] = frozenset({"strategy_rules"})
+    HASH_OMITTED_WHEN_NONE: ClassVar[frozenset[str]] = frozenset(
+        {"strategy_rules", "forecast_policy"}
+    )
 
     id: str = Field(min_length=1, max_length=64)
     version: PositiveVersion
@@ -287,6 +382,7 @@ class CampaignMandate(OracleModel):
     universe_rules: UniverseRules = UniverseRules()
     min_research_quality: ResearchQualityFloor = ResearchQualityFloor.PASS
     strategy_rules: StrategyRules | None = None
+    forecast_policy: ForecastPolicy | None = None
     forecast_config_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     rate_card_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     mandate_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -667,10 +763,20 @@ class TradingAlert(OracleModel):
 def hash_model(model: OracleModel, hash_field: str) -> str:
     payload = model.model_dump(mode="json")
     payload.pop(hash_field)
+    _omit_unset(model, payload)
+    return sha256_json(payload)
+
+
+def _omit_unset(model: OracleModel, payload: dict[str, JsonValue]) -> None:
+    """Drop declared None fields at every depth, so legacy stored records keep their hash."""
     for name in getattr(type(model), "HASH_OMITTED_WHEN_NONE", frozenset()):
         if payload.get(name, False) is None:
             del payload[name]
-    return sha256_json(payload)
+    for name in type(model).model_fields:
+        child = getattr(model, name, None)
+        nested = payload.get(name)
+        if isinstance(child, OracleModel) and isinstance(nested, dict):
+            _omit_unset(child, nested)
 
 
 def contract_content_hash(contract: ContractVersion) -> str:

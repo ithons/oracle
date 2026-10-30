@@ -359,7 +359,14 @@ async def test_a_favorite_book_that_falls_after_the_decision_never_fills_under_i
 
 def _banded_mandate() -> CampaignMandate:
     legacy = _mandate(max_daily_forecasts=1, max_forecasts=1)
-    draft = legacy.model_copy(update={"strategy_rules": StrategyRules(), "mandate_hash": "0" * 64})
+    # The pre-backtest bands keep these fill-time mechanics on the recorded book's levels.
+    rules = StrategyRules(
+        favorite_min_price_units=8_000,
+        favorite_max_price_units=9_700,
+        min_entry_price_units=1_000,
+        max_entry_price_units=9_900,
+    )
+    draft = legacy.model_copy(update={"strategy_rules": rules, "mandate_hash": "0" * 64})
     return CampaignMandate.model_validate(
         {**draft.model_dump(), "mandate_hash": hash_model(draft, "mandate_hash")}
     )

@@ -52,6 +52,28 @@ class ProviderBudgetEnvelope:
         )
 
 
+def mandate_forecast_envelope(mandate: CampaignMandate) -> ProviderBudgetEnvelope:
+    """The per-forecast envelope a mandate's totals were multiplied from."""
+    limits = mandate.provider_limits
+    count = limits.max_forecasts
+    if count <= 0:
+        raise ValueError("mandate authorizes no forecasts")
+    totals = (
+        limits.max_forecasts,
+        limits.max_gemini_calls,
+        limits.max_provider_attempts,
+        limits.max_firecrawl_searches,
+        limits.max_firecrawl_scrapes,
+        limits.max_firecrawl_credits,
+        limits.max_input_tokens,
+        limits.max_output_tokens,
+        limits.max_cost_microdollars,
+    )
+    if any(total % count for total in totals):
+        raise ValueError("mandate provider limits are not a whole per-forecast envelope")
+    return ProviderBudgetEnvelope(*(total // count for total in totals))
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderBudgetFinalization:
     reservation_id: str

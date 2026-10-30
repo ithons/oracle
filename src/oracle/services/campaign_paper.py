@@ -109,6 +109,7 @@ def _entry_band(decision: CampaignDecision) -> EntryBand | None:
         return None
     # The favorite band lies inside the entry band, so it alone bounds the baseline's fills.
     intent = decision.intent
+    spread = rules.max_entry_spread_units
     if intent is not None and intent.strategy is StrategyId.FAVORITE_BASELINE:
-        return EntryBand(rules.favorite_min_price_units, rules.favorite_max_price_units)
-    return EntryBand(rules.min_entry_price_units, rules.max_entry_price_units)
+        return EntryBand(rules.favorite_min_price_units, rules.favorite_max_price_units, spread)
+    return EntryBand(rules.min_entry_price_units, rules.max_entry_price_units, spread)

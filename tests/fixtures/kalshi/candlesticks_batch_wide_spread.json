@@ -1,0 +1,89 @@
+{
+ "markets": [
+  {
+   "market_ticker": "KXBILLBOARDRUNNERUPSONG-26SEP05-BOS",
+   "candlesticks": [
+    {
+     "end_period_ts": 1787288400,
+     "open_interest_fp": "241.31",
+     "price": {
+      "previous_dollars": "0.3500"
+     },
+     "volume_fp": "0.00",
+     "yes_ask": {
+      "close_dollars": "0.8500",
+      "high_dollars": "0.8500",
+      "low_dollars": "0.8400",
+      "open_dollars": "0.8500"
+     },
+     "yes_bid": {
+      "close_dollars": "0.5500",
+      "high_dollars": "0.5600",
+      "low_dollars": "0.3500",
+      "open_dollars": "0.5100"
+     }
+    },
+    {
+     "end_period_ts": 1787292000,
+     "open_interest_fp": "241.31",
+     "price": {
+      "previous_dollars": "0.3500"
+     },
+     "volume_fp": "0.00",
+     "yes_ask": {
+      "close_dollars": "0.8400",
+      "high_dollars": "0.8500",
+      "low_dollars": "0.8400",
+      "open_dollars": "0.8500"
+     },
+     "yes_bid": {
+      "close_dollars": "0.5600",
+      "high_dollars": "0.5600",
+      "low_dollars": "0.5500",
+      "open_dollars": "0.5500"
+     }
+    },
+    {
+     "end_period_ts": 1787295600,
+     "open_interest_fp": "241.31",
+     "price": {
+      "previous_dollars": "0.3500"
+     },
+     "volume_fp": "0.00",
+     "yes_ask": {
+      "close_dollars": "0.8400",
+      "high_dollars": "0.8500",
+      "low_dollars": "0.8400",
+      "open_dollars": "0.8400"
+     },
+     "yes_bid": {
+      "close_dollars": "0.5600",
+      "high_dollars": "0.5600",
+      "low_dollars": "0.5500",
+      "open_dollars": "0.5600"
+     }
+    },
+    {
+     "end_period_ts": 1787299200,
+     "open_interest_fp": "241.31",
+     "price": {
+      "previous_dollars": "0.3500"
+     },
+     "volume_fp": "0.00",
+     "yes_ask": {
+      "close_dollars": "0.8500",
+      "high_dollars": "0.8500",
+      "low_dollars": "0.8400",
+      "open_dollars": "0.8400"
+     },
+     "yes_bid": {
+      "close_dollars": "0.5500",
+      "high_dollars": "0.5600",
+      "low_dollars": "0.5500",
+      "open_dollars": "0.5600"
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -242,6 +242,26 @@ class KalshiClient:
             params["depth"] = depth
         return await self._get_json(f"/markets/{ticker}/orderbook", params=params)
 
+    async def get_candlesticks_payload(
+        self,
+        ticker: str,
+        *,
+        start: datetime,
+        end: datetime,
+        period_minutes: int,
+    ) -> dict[str, JsonValue]:
+        """Batch-endpoint candles for one market, with the candle in force at ``start``."""
+        return await self._get_json(
+            "/markets/candlesticks",
+            params={
+                "market_tickers": ticker,
+                "start_ts": int(start.timestamp()),
+                "end_ts": int(end.timestamp()),
+                "period_interval": period_minutes,
+                "include_latest_before_start": "true",
+            },
+        )
+
     async def get_orderbook_hash(self, ticker: str) -> str:
         payload = await self.get_orderbook_payload(ticker)
         return sha256_json(cast(JsonValue, payload))

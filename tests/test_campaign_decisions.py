@@ -65,6 +65,11 @@ class _BookClient:
     async def get_exchange_status_payload(self) -> dict[str, JsonValue]:
         return self.exchange_status
 
+    async def get_candlesticks_payload(
+        self, ticker: str, *, start: datetime, end: datetime, period_minutes: int
+    ) -> dict[str, JsonValue]:
+        raise AssertionError("mandates without a recent-move threshold never read candles")
+
     async def get_live_market_payload(self, ticker: str) -> dict[str, JsonValue]:
         assert ticker == "KX-DECIDE"
         return {"market": self.market}

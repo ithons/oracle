@@ -104,6 +104,7 @@ class QualityBreakdown:
 
 RISK_VIOLATION_LABELS = {
     "active_order_exists": "Already ordered on this market",
+    "against_recent_move": "Bought against a recent move the forecast never saw",
     "drawdown_halt": "Drawdown halt",
     "emergency_stop": "Emergency stop",
     "empty_allocation": "No executable depth within the limit",
@@ -112,6 +113,7 @@ RISK_VIOLATION_LABELS = {
     "fees_exceed_edge": "Fees exceed edge",
     "missing_risk_context": "Missing risk context",
     "risk_halted": "Portfolio halted",
+    "spread_too_wide": "Book one-sided or spread too wide",
 }
 
 

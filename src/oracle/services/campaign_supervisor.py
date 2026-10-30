@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session, sessionmaker
 from oracle.config import Settings
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
-from oracle.forecasting.roster import parse_agent_roster
+from oracle.forecasting.profile import ForecastProfile
+from oracle.forecasting.roster import active_agents, parse_agent_roster, parse_forecast_profile
 from oracle.persistence.campaign_repositories import (
     CampaignMandateRepository,
     CampaignProviderBudgetRepository,
@@ -25,6 +26,8 @@ from oracle.persistence.models import (
     CampaignSupervisorStateRow,
     ContractVersionRow,
     ForecastJobRow,
+    ForecastJobRuleRiskRow,
+    ForecastTriageRow,
     OperationStatus,
     OrderEventRow,
     OrderIntentRow,
@@ -40,12 +43,17 @@ from oracle.persistence.trading_repositories import (
 from oracle.providers.rate_cards import gemini_flash_list_cost_microdollars
 from oracle.research.gathering import MAX_SCRAPE_REQUESTS_PER_RUN, MAX_SEARCH_REQUESTS_PER_RUN
 from oracle.runtime_assets import resolve_runtime_path
-from oracle.services.campaign_decisions import CampaignDecisionService
+from oracle.services.campaign_decisions import (
+    CampaignDecision,
+    CampaignDecisionService,
+    record_position_rule_risk,
+)
 from oracle.services.campaign_errors import (
     CampaignDispatchBlockedError,
     CampaignJobRejectedError,
     CampaignMandatePinError,
 )
+from oracle.services.campaign_markouts import CampaignMarkoutService
 from oracle.services.campaign_paper import CampaignPaperExecutor
 from oracle.services.campaign_settlement import CampaignSettlementService
 from oracle.services.campaign_usage import CampaignUsageFinalizer
@@ -92,6 +100,7 @@ class CampaignForecastDispatcher(Protocol):
         market: str,
         expected_config_fingerprint: str,
         idempotency_key: str,
+        profile: ForecastProfile | None = None,
     ) -> object:
         raise NotImplementedError
 
@@ -134,6 +143,7 @@ class CampaignSupervisor:
         usage_finalizer: CampaignUsageFinalizer | None = None,
         settlement_service: CampaignSettlementService | None = None,
         valuation_service: CampaignValuationService | None = None,
+        markout_service: CampaignMarkoutService | None = None,
     ) -> None:
         if scan_interval.total_seconds() <= 0:
             raise ValueError("campaign scan interval must be positive")
@@ -152,6 +162,7 @@ class CampaignSupervisor:
         self._usage_finalizer = usage_finalizer or CampaignUsageFinalizer(session_factory)
         self._settlement_service = settlement_service
         self._valuation_service = valuation_service
+        self._markout_service = markout_service
         self._step_failures = 0
 
     def set_dispatcher(self, dispatcher: CampaignForecastDispatcher) -> None:
@@ -182,6 +193,8 @@ class CampaignSupervisor:
             await self._step("settlement", self._settlement_service.poll)
         if self._valuation_service is not None:
             await self._step("valuation", self._valuation_service.poll)
+        if self._markout_service is not None:
+            await self._step("markouts", self._markout_service.poll)
         await self._step("reconcile", lambda: self._reconcile_all(now))
         authorized: list[CampaignMandate] = []
         await self._step("authority", lambda: self._load_authority(now, authorized))
@@ -365,6 +378,13 @@ class CampaignSupervisor:
         if job.status is OperationStatus.INTERRUPTED:
             self._fail_interrupted(job)
             return
+        verdict = self._record_triage(job, now)
+        if verdict is not None and not verdict.worth_forecasting:
+            # A triage skip is the cheap path working, not a failure: no retry, no alert.
+            self._set_job_status(job.job_id, "cancelled")
+            reason = verdict.payload.get("reason")
+            self._label_job(job.job_id, f"triage skipped the market: {reason}")
+            return
         if job.succeeded:
             try:
                 await self._trade_completed_job(job, now)
@@ -391,6 +411,32 @@ class CampaignSupervisor:
                 related_id=job.job_id,
                 dedupe_key=now.date().isoformat(),
             )
+
+    def _record_triage(self, job: _TerminalJob, now: datetime) -> ForecastTriageRow | None:
+        if job.run_id is None:
+            return None
+        with self._session_factory.begin() as session:
+            verdict = session.get(ForecastTriageRow, job.run_id)
+            if verdict is None:
+                return None
+            if session.get(ForecastJobRuleRiskRow, job.job_id) is None:
+                session.add(
+                    ForecastJobRuleRiskRow(
+                        job_id=job.job_id,
+                        run_id=job.run_id,
+                        worth_forecasting=verdict.worth_forecasting,
+                        rule_risk_flags=list(verdict.rule_risk_flags),
+                        recorded_at=now,
+                    )
+                )
+            session.expunge(verdict)
+        return verdict
+
+    def _label_job(self, job_id: str, detail: str) -> None:
+        with self._session_factory.begin() as session:
+            row = session.get(ForecastJobRow, job_id)
+            if row is not None:
+                row.last_error = detail[:2_000]
 
     def _paid_work_started(self, job: _TerminalJob) -> bool:
         if job.run_id is None:
@@ -517,12 +563,21 @@ class CampaignSupervisor:
                 decision = await self._decision_service.decide(mandate=mandate, signal_id=signal_id)
                 if decision is not None and self._paper_executor is not None:
                     await self._paper_executor.execute(decision)
+                    self._record_position_rule_risk(decision)
             except Exception as exc:
                 logger.exception("campaign signal %s failed", signal_id)
                 failures.append(exc)
         if failures:
             # Decisions skip signals that already ordered, so a retry is safe.
             raise failures[0]
+
+    def _record_position_rule_risk(self, decision: CampaignDecision) -> None:
+        if decision.intent is None or not decision.rule_risk_flags:
+            return
+        with self._session_factory.begin() as session:
+            if session.get(OrderIntentRow, decision.intent.id) is None:
+                return
+            record_position_rule_risk(session, decision, now=self._clock())
 
     def _settle_orphaned_jobs(self, now: datetime) -> None:
         """Handle jobs whose operation vanished or whose mandate lost authority."""
@@ -600,6 +655,11 @@ class CampaignSupervisor:
                     market=ticker,
                     expected_config_fingerprint=mandate.forecast_config_hash,
                     idempotency_key=job_idempotency_key(job_id, generation),
+                    profile=(
+                        mandate.forecast_policy.profile
+                        if mandate.forecast_policy is not None
+                        else None
+                    ),
                 )
             except OperationBusyError:
                 return
@@ -855,6 +915,10 @@ def build_campaign_supervisor(
         session_factory=session_factory,
         market_client=market_client,
     )
+    markouts = CampaignMarkoutService(
+        session_factory=session_factory,
+        market_client=market_client,
+    )
     return CampaignSupervisor(
         session_factory=session_factory,
         universe_engine=universe,
@@ -862,15 +926,20 @@ def build_campaign_supervisor(
         paper_executor=paper,
         settlement_service=settlements,
         valuation_service=valuations,
+        markout_service=markouts,
     )
 
 
-def maximum_forecast_envelope(settings: Settings) -> ProviderBudgetEnvelope:
+def maximum_forecast_envelope(
+    settings: Settings, profile: ForecastProfile | None = None
+) -> ProviderBudgetEnvelope:
+    """Worst-case spend of one forecast under ``profile`` (default: the roster file's)."""
     roster_path = resolve_runtime_path(settings.forecasting.agent_registry_path)
-    agents = parse_agent_roster(roster_path.read_bytes(), source=roster_path)
-    if not agents:
-        raise ValueError("a forecast needs at least one agent")
-    calls = forecast_gemini_call_ceiling(len(agents))
+    content = roster_path.read_bytes()
+    agents = parse_agent_roster(content, source=roster_path)
+    resolved = profile or parse_forecast_profile(content, source=roster_path)
+    active_agents(agents, resolved)
+    calls = forecast_gemini_call_ceiling(resolved)
     # Input is capped in UTF-8 bytes, and a token is never smaller than a byte.
     input_tokens = calls * settings.llm.max_input_bytes
     output_tokens = calls * settings.llm.max_output_tokens

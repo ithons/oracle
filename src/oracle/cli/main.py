@@ -18,6 +18,7 @@ from sqlalchemy.engine import make_url
 from oracle.config import Settings, load_runtime_layout
 from oracle.core.time import utc_now
 from oracle.core.units import microdollars_to_decimal_string, parse_price_units
+from oracle.forecasting.profile import ForecastProfile, ForecastStagePreset
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.session import (
     create_db_engine,
@@ -36,6 +37,7 @@ from oracle.services.campaign_mandates import (
     latest_mandate_id,
     start_campaign,
 )
+from oracle.services.campaign_markouts import MarkoutHorizon
 from oracle.services.campaign_reporting import (
     RISK_VIOLATION_LABELS,
     MandateSummary,
@@ -46,8 +48,15 @@ from oracle.services.campaign_reporting import (
 from oracle.services.campaign_supervisor import build_campaign_supervisor
 from oracle.services.readiness import ReadinessService
 from oracle.services.universe import UniverseFunnel, collect_universe, render_funnel_report
+from oracle.services.validation_reporting import (
+    MarkoutDrift,
+    RecentMoveSummary,
+    markout_drift,
+    recent_move_summary,
+)
 from oracle.trading.schemas import (
     ALL_STRATEGIES,
+    ForecastPolicy,
     ResearchQualityFloor,
     StrategyId,
     StrategyRules,
@@ -219,7 +228,7 @@ async def _dry_run_funnel(
         settings.kalshi.base_url,
         timeout_seconds=settings.kalshi.timeout_seconds,
     ) as client:
-        return await collect_universe(client, rules, now=now, entry_rules=StrategyRules())
+        return await collect_universe(client, rules, now=now, entry_rules=StrategyRules.current())
 
 
 def _seconds(hours: float | None, default: int) -> int:
@@ -278,6 +287,39 @@ MinEntryOption = Annotated[
 MaxEntryOption = Annotated[
     str | None, typer.Option("--max-entry-price", help="Highest price any strategy buys, USD.")
 ]
+MaxSpreadOption = Annotated[
+    str | None,
+    typer.Option("--max-entry-spread", help="Widest YES spread any taker entry accepts, USD."),
+]
+MoveThresholdOption = Annotated[
+    str | None,
+    typer.Option(
+        "--recent-move-threshold",
+        help="Smallest 1-6h move, USD, an LLM buy may not fade unless forecast after it.",
+    ),
+]
+AgentCountOption = Annotated[
+    int | None,
+    typer.Option("--agent-count", min=1, help="Forecasters per run; defaults to agents.toml."),
+]
+StagesOption = Annotated[
+    ForecastStagePreset | None,
+    typer.Option(
+        "--forecast-stages",
+        case_sensitive=False,
+        help="full, or lean (skips critique, blind revision and market-aware revision).",
+    ),
+]
+NoTriageOption = Annotated[
+    bool, typer.Option("--no-triage", help="Skip the one-call triage before each forecast.")
+]
+ExplorationOption = Annotated[
+    str | None,
+    typer.Option(
+        "--exploration-share",
+        help="Share of daily forecast slots picked at random among eligible markets, e.g. 0.2.",
+    ),
+]
 
 
 @campaign_app.command("report")
@@ -299,6 +341,12 @@ def report_campaign(
     favorite_max_price: FavoriteMaxOption = None,
     min_entry_price: MinEntryOption = None,
     max_entry_price: MaxEntryOption = None,
+    max_entry_spread: MaxSpreadOption = None,
+    recent_move_threshold: MoveThresholdOption = None,
+    agent_count: AgentCountOption = None,
+    forecast_stages: StagesOption = None,
+    no_triage: NoTriageOption = False,
+    exploration_share: ExplorationOption = None,
     workspace: WorkspaceOption = None,
 ) -> None:
     """Print a paper campaign mandate, its expected cost and ceiling, and an approval token."""
@@ -323,7 +371,10 @@ def report_campaign(
             favorite_max_price,
             min_entry_price,
             max_entry_price,
+            max_entry_spread,
+            recent_move_threshold,
         ),
+        _forecast_policy(agent_count, forecast_stages, no_triage, exploration_share),
     )
     _print_campaign_report(terms, workspace)
 
@@ -348,6 +399,12 @@ def start_campaign_command(
     favorite_max_price: FavoriteMaxOption = None,
     min_entry_price: MinEntryOption = None,
     max_entry_price: MaxEntryOption = None,
+    max_entry_spread: MaxSpreadOption = None,
+    recent_move_threshold: MoveThresholdOption = None,
+    agent_count: AgentCountOption = None,
+    forecast_stages: StagesOption = None,
+    no_triage: NoTriageOption = False,
+    exploration_share: ExplorationOption = None,
     workspace: WorkspaceOption = None,
 ) -> None:
     """Start the approved paper campaign; the flags must match the report exactly."""
@@ -372,7 +429,10 @@ def start_campaign_command(
             favorite_max_price,
             min_entry_price,
             max_entry_price,
+            max_entry_spread,
+            recent_move_threshold,
         ),
+        _forecast_policy(agent_count, forecast_stages, no_triage, exploration_share),
     )
     _start_campaign(terms, approve, workspace)
 
@@ -417,11 +477,14 @@ def report_pnl_command(
             if summary is None:
                 raise typer.BadParameter("no campaign mandate exists")
             strategies = mandate_pnl(session, summary)
+            drift = markout_drift(session, summary.id)
+            moves = recent_move_summary(session, summary.id)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     finally:
         engine.dispose()
     typer.echo(render_pnl_report(summary, strategies, now=now))
+    typer.echo(render_validation_report(drift, moves))
 
 
 @campaign_app.command("report-pilot", hidden=True)
@@ -489,6 +552,7 @@ def _campaign_terms(
     rules: UniverseRules,
     strategies: tuple[StrategyId, ...] = ALL_STRATEGIES,
     strategy_rules: StrategyRules | None = None,
+    forecast_policy: ForecastPolicy | None = None,
 ) -> CampaignTerms:
     try:
         return CampaignTerms(
@@ -498,7 +562,8 @@ def _campaign_terms(
             min_research_quality=min_research_quality,
             universe_rules=rules,
             strategies=strategies,
-            strategy_rules=strategy_rules or StrategyRules(),
+            strategy_rules=strategy_rules or StrategyRules.current(),
+            forecast_policy=forecast_policy,
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -510,8 +575,10 @@ def _strategy_rules(
     favorite_max_price: str | None,
     min_entry_price: str | None,
     max_entry_price: str | None,
+    max_entry_spread: str | None = None,
+    recent_move_threshold: str | None = None,
 ) -> StrategyRules:
-    defaults = StrategyRules()
+    defaults = StrategyRules.current()
     weight = _blend_weight(blend_llm_weight) if blend_llm_weight is not None else None
     try:
         return StrategyRules(
@@ -529,9 +596,54 @@ def _strategy_rules(
             ),
             min_entry_price_units=_price_units(min_entry_price, defaults.min_entry_price_units),
             max_entry_price_units=_price_units(max_entry_price, defaults.max_entry_price_units),
+            max_entry_spread_units=_optional_price_units(
+                max_entry_spread, defaults.max_entry_spread_units
+            ),
+            recent_move_threshold_units=_optional_price_units(
+                recent_move_threshold, defaults.recent_move_threshold_units
+            ),
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+def _optional_price_units(value: str | None, default: int | None) -> int | None:
+    return default if value is None else _price_units(value, 0)
+
+
+def _forecast_policy(
+    agent_count: int | None,
+    stages: ForecastStagePreset | None,
+    no_triage: bool,
+    exploration_share: str | None,
+) -> ForecastPolicy | None:
+    """None keeps the roster file's profile; any flag binds an explicit policy."""
+    if agent_count is None and stages is None and not no_triage and exploration_share is None:
+        return None
+    defaults = ForecastProfile()
+    try:
+        profile = ForecastProfile.preset(
+            stages or ForecastStagePreset.FULL,
+            agent_count=agent_count or defaults.agent_count,
+            triage=not no_triage,
+        )
+        share = ForecastPolicy().exploration_share_bps
+        if exploration_share is not None:
+            share = _share_bps(exploration_share)
+        return ForecastPolicy(profile=profile, exploration_share_bps=share)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+def _share_bps(value: str) -> int:
+    try:
+        share = Decimal(value.strip())
+    except InvalidOperation as exc:
+        raise typer.BadParameter(f"invalid share {value!r}; use 0.2") from exc
+    scaled = share * 10_000
+    if not 0 <= share <= 1 or scaled != scaled.to_integral_value():
+        raise typer.BadParameter("share must be within [0, 1] with at most 4 decimals")
+    return int(scaled)
 
 
 def _blend_weight(value: str) -> Fraction:
@@ -634,6 +746,39 @@ def render_pnl_report(
                 f"{_money(quality.unrealized_microdollars):>12}  fees "
                 f"{_money(quality.fees_microdollars):>10}"
             )
+    return "\n".join(lines)
+
+
+_MARKOUT_LABELS = {
+    MarkoutHorizon.POST_1H: "+1h",
+    MarkoutHorizon.POST_6H: "+6h",
+    MarkoutHorizon.POST_24H: "+24h",
+    MarkoutHorizon.CUTOFF: "cutoff",
+}
+
+
+def render_validation_report(drift: tuple[MarkoutDrift, ...], moves: RecentMoveSummary) -> str:
+    """Markout drift toward the blind forecast, in cents, with 95% intervals of the mean."""
+    lines = [
+        "",
+        "Markout drift toward the blind forecast (cents, signed by its disagreement with the "
+        "reveal mid; 95% interval of the mean). Above zero is the go signal:",
+    ]
+    for item in drift:
+        label = f"  {item.selection:<11} {_MARKOUT_LABELS[item.horizon]:<7}"
+        interval = item.interval
+        if interval is None:
+            lines.append(f"{label} no markouts yet")
+            continue
+        lines.append(
+            f"{label} n={interval.count:<4} mean {interval.mean / 100:+.2f}  "
+            f"[{interval.lower / 100:+.2f}, {interval.upper / 100:+.2f}]"
+        )
+    horizons = ", ".join(f"{horizon} {count}" for horizon, count in moves.blocked_by_horizon)
+    lines.append(
+        f"Recent-move guard: {moves.checked} LLM buys checked, {moves.blocked} refused "
+        f"as against_recent_move" + (f" ({horizons})" if horizons else "") + "."
+    )
     return "\n".join(lines)
 
 

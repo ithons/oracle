@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import re
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from typing import Any, Protocol, TypeVar, cast
 
 from sqlalchemy.orm import Session, sessionmaker
@@ -16,12 +18,16 @@ from oracle.persistence.campaign_repositories import (
     CampaignBudgetExceededError,
     CampaignProviderBudgetRepository,
     ProviderBudgetEnvelope,
+    mandate_forecast_envelope,
 )
+from oracle.persistence.models import ForecastJobSelectionRow
 from oracle.persistence.universe_repositories import (
     PersistedUniverseDecision,
     UniverseRepository,
 )
+from oracle.services.preflight import expected_cost_per_forecast_microdollars
 from oracle.trading.schemas import CampaignMandate, StrategyRules, UniverseRules
+from oracle.trading.selection import SelectionContext
 from oracle.trading.universe import (
     RankedCandidate,
     UniverseAssessment,
@@ -226,6 +232,7 @@ async def collect_universe(
     horizon_cache: EventHorizonCache | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     entry_rules: StrategyRules | None = None,
+    selection: SelectionContext | None = None,
 ) -> UniverseFunnel:
     """Rank eligible open markets without touching the database or providers."""
     _require_aware(now)
@@ -243,7 +250,7 @@ async def collect_universe(
             builder.events["not_expanded"] += len(expand) - start
             break
         batch = expand[start : start + EXPANSION_BATCH_SIZE]
-        await _expand_batch(source, rules, builder, batch, cache, now, entry_rules)
+        await _expand_batch(source, rules, builder, batch, cache, now, entry_rules, selection)
         await asyncio.sleep(_EXPANSION_PAUSE_SECONDS)
     ranked = sorted(
         builder.candidates,
@@ -323,6 +330,7 @@ async def _expand_batch(
     cache: EventHorizonCache,
     now: datetime,
     entry_rules: StrategyRules | None,
+    selection: SelectionContext | None,
 ) -> None:
     payload = await source.get_events_payload(
         tickers=tuple(batch),
@@ -340,7 +348,7 @@ async def _expand_batch(
         ticker = _text(event.get("event_ticker"))
         if ticker is not None:
             seen.add(ticker)
-        await _assess_event(source, rules, builder, event, cache, now, entry_rules)
+        await _assess_event(source, rules, builder, event, cache, now, entry_rules, selection)
     builder.events["expanded"] += len(seen)
     builder.events["missing_from_expansion"] += len(set(batch) - seen)
 
@@ -353,6 +361,7 @@ async def _assess_event(
     cache: EventHorizonCache,
     now: datetime,
     entry_rules: StrategyRules | None,
+    selection: SelectionContext | None,
 ) -> None:
     metadata = source.remember_event(event)
     series = await source.series_for_event(metadata)
@@ -371,7 +380,9 @@ async def _assess_event(
         horizon = horizon_time(market)
         if market.status is MarketStatus.ACTIVE and horizon is not None:
             earliest = horizon if earliest is None else min(earliest, horizon)
-        assessment = assess_market(market, now=now, rules=rules, entry_rules=entry_rules)
+        assessment = assess_market(
+            market, now=now, rules=rules, entry_rules=entry_rules, selection=selection
+        )
         builder.markets[assessment.reason.value] += 1
         if assessment.included:
             contract = build_contract_version(market, observed_at=now)
@@ -491,6 +502,7 @@ class UniverseEngine:
                 horizon_cache=self._horizon_cache,
                 is_cancelled=is_cancelled,
                 entry_rules=mandate.strategy_rules,
+                selection=mandate_selection_context(mandate),
             )
         except Exception:
             await self._run_blocking(lambda: self._fail_scan(scan_id, now=now))
@@ -554,17 +566,29 @@ class UniverseEngine:
                 and candidate.market.ticker not in taken_tickers
             )
             limit = min(rules.max_daily_forecasts, mandate.provider_limits.max_daily_forecasts)
-            selected = (
+            slots = (
                 ()
                 if cancelled
-                else select_diverse_candidates(fresh, limit=limit, taken_events=taken_events)
+                else select_with_exploration(
+                    fresh,
+                    limit=limit,
+                    taken_events=taken_events,
+                    share_bps=(
+                        mandate.forecast_policy.exploration_share_bps
+                        if mandate.forecast_policy is not None
+                        else 0
+                    ),
+                    seed=exploration_seed(mandate.id, scan_id),
+                )
             )
+            selected = tuple(slot.candidate for slot in slots)
             scheduled = self._schedule(
                 session,
                 mandate,
                 scan_id=scan_id,
                 now=now,
-                selected=selected,
+                slots=slots,
+                eligible_count=len(fresh),
             )
             outcome = FunnelOutcome(
                 scheduled=selected[: len(scheduled)],
@@ -587,12 +611,14 @@ class UniverseEngine:
         *,
         scan_id: str,
         now: datetime,
-        selected: tuple[RankedCandidate, ...],
+        slots: tuple[SelectionSlot, ...],
+        eligible_count: int,
     ) -> tuple[str, ...]:
         repository = UniverseRepository(session)
         budget_repository = CampaignProviderBudgetRepository(session)
         scheduled: list[str] = []
-        for rank, candidate in enumerate(selected, start=1):
+        for rank, slot in enumerate(slots, start=1):
+            candidate = slot.candidate
             job_digest = sha256_json({"mandate": mandate.id, "contract": candidate.contract.id})
             job_id = f"job_{job_digest[:32]}"
             try:
@@ -600,7 +626,11 @@ class UniverseEngine:
                     reservation_id=f"budget_{sha256_json({'job': job_id})[:32]}",
                     mandate=mandate,
                     job_id=job_id,
-                    envelope=self._per_forecast_budget,
+                    envelope=(
+                        mandate_forecast_envelope(mandate)
+                        if mandate.forecast_policy is not None
+                        else self._per_forecast_budget
+                    ),
                     now=now,
                 )
             except CampaignBudgetExceededError:
@@ -636,8 +666,100 @@ class UniverseEngine:
                 rank=rank,
                 trade_cutoff_at=trade_cutoff(candidate.market),
             )
+            if mandate.forecast_policy is not None:
+                session.add(
+                    ForecastJobSelectionRow(
+                        job_id=job_id,
+                        mandate_id=mandate.id,
+                        selection_mode=slot.mode.value,
+                        selection_seed=exploration_seed(mandate.id, scan_id),
+                        eligible_count=eligible_count,
+                        selected_at=now,
+                    )
+                )
+                session.flush()
             scheduled.append(job_id)
         return tuple(scheduled)
+
+
+class SelectionMode(StrEnum):
+    RANKED = "ranked"
+    EXPLORATION = "exploration"
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionSlot:
+    candidate: RankedCandidate
+    mode: SelectionMode
+
+
+def exploration_seed(mandate_id: str, scan_id: str) -> str:
+    return sha256_json({"mandate": mandate_id, "scan": scan_id, "purpose": "exploration"})
+
+
+def select_with_exploration(
+    candidates: tuple[RankedCandidate, ...],
+    *,
+    limit: int,
+    taken_events: frozenset[str],
+    share_bps: int,
+    seed: str,
+) -> tuple[SelectionSlot, ...]:
+    """Fill ``limit`` slots: a share drawn uniformly from eligible markets, the rest ranked.
+
+    The uniform draw keeps the one-market-per-event rule but ignores the score, so the runs it
+    produces measure what the ranked selector costs or gains. Exploration slots are spread
+    evenly through the order, so a budget that runs out partway keeps the share.
+    """
+    explore_count = limit * share_bps // 10_000
+    pool = [
+        candidate
+        for candidate in candidates
+        if candidate.assessment.included and candidate.market.event_ticker not in taken_events
+    ]
+    rng = random.Random(seed)
+    rng.shuffle(pool)
+    explored: list[RankedCandidate] = []
+    events = set(taken_events)
+    for candidate in pool:
+        if len(explored) == explore_count:
+            break
+        event = candidate.market.event_ticker
+        if event is not None and event in events:
+            continue
+        explored.append(candidate)
+        if event is not None:
+            events.add(event)
+    ranked = select_diverse_candidates(
+        tuple(candidate for candidate in candidates if candidate not in explored),
+        limit=limit - len(explored),
+        taken_events=frozenset(events),
+    )
+    total = len(explored) + len(ranked)
+    positions = {(2 * index + 1) * total // (2 * len(explored)) for index in range(len(explored))}
+    explore_iter = iter(explored)
+    ranked_iter = iter(ranked)
+    slots = [
+        SelectionSlot(next(explore_iter), SelectionMode.EXPLORATION)
+        if position in positions
+        else SelectionSlot(next(ranked_iter), SelectionMode.RANKED)
+        for position in range(total)
+    ]
+    return tuple(slots)
+
+
+def mandate_selection_context(mandate: CampaignMandate) -> SelectionContext | None:
+    """The expected-PnL ranking a mandate binds; legacy mandates keep the old score."""
+    policy = mandate.forecast_policy
+    if policy is None:
+        return None
+    return SelectionContext(
+        selector=policy.selector,
+        market_cap_microdollars=(
+            mandate.bankroll_microdollars * mandate.risk_caps.max_market_exposure_bps // 10_000
+        ),
+        forecast_cost_microdollars=expected_cost_per_forecast_microdollars(policy.profile),
+    )
 
 
 def _default_runner(session_factory: sessionmaker[Session]) -> BlockingRunner[Any]:

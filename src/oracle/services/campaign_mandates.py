@@ -12,6 +12,7 @@ import shlex
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
+from fractions import Fraction
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -19,6 +20,8 @@ from sqlalchemy.orm import Session, sessionmaker
 from oracle.config import GEMINI_MODEL, Settings
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
+from oracle.forecasting.profile import ForecastProfile
+from oracle.forecasting.roster import parse_forecast_profile
 from oracle.orchestration.workflow import RunExecutionMode
 from oracle.persistence.campaign_repositories import (
     CampaignMandateRepository,
@@ -42,8 +45,10 @@ from oracle.providers.rate_cards import (
     build_rate_card,
     gemini_flash_rate_card,
 )
+from oracle.runtime_assets import resolve_runtime_path
 from oracle.runtime_inputs import capture_runtime_inputs
 from oracle.services.campaign_supervisor import maximum_forecast_envelope
+from oracle.services.preflight import expected_cost_per_forecast_microdollars
 from oracle.services.readiness import ReadinessService
 from oracle.trading.accounting import opening_balance_transaction
 from oracle.trading.portfolio import campaign_portfolio_id
@@ -52,6 +57,7 @@ from oracle.trading.schemas import (
     AccountEnvironment,
     CampaignMandate,
     ForecastMode,
+    ForecastPolicy,
     OperatingModes,
     ProviderLimits,
     ResearchQualityFloor,
@@ -64,9 +70,6 @@ from oracle.trading.schemas import (
 )
 
 FIRECRAWL_PROMOTIONAL_SOURCE = "https://www.firecrawl.dev/pricing"
-# Measured on gemini-3.8-flash paid runs at list (standard) rates; the ceiling
-# below is the enforced bound, this is only the planning estimate.
-MEASURED_GROSS_COST_PER_FORECAST_MICRODOLLARS = 720_000
 MAX_FORECASTS_PER_DAY = 96
 MAX_CAMPAIGN_DAYS = 90
 STRATEGY_LABELS = {
@@ -86,7 +89,9 @@ class CampaignTerms:
     universe_rules: UniverseRules = field(default_factory=UniverseRules)
     risk_caps: RiskCaps = field(default_factory=RiskCaps)
     strategies: tuple[StrategyId, ...] = ALL_STRATEGIES
-    strategy_rules: StrategyRules = field(default_factory=StrategyRules)
+    strategy_rules: StrategyRules = field(default_factory=StrategyRules.current)
+    # None takes the roster file's profile and the policy defaults at report time.
+    forecast_policy: ForecastPolicy | None = None
 
     def __post_init__(self) -> None:
         if not self.strategies or len(set(self.strategies)) != len(self.strategies):
@@ -112,7 +117,12 @@ class CampaignTerms:
             update={"max_daily_forecasts": self.forecasts_per_day}
         )
 
-    def as_json(self) -> dict[str, JsonValue]:
+    def resolved_policy(self, settings: Settings) -> ForecastPolicy:
+        if self.forecast_policy is not None:
+            return self.forecast_policy
+        return ForecastPolicy(profile=configured_forecast_profile(settings))
+
+    def as_json(self, policy: ForecastPolicy) -> dict[str, JsonValue]:
         return {
             "forecasts_per_day": self.forecasts_per_day,
             "days": self.days,
@@ -122,6 +132,7 @@ class CampaignTerms:
             "min_research_quality": self.min_research_quality.value,
             "universe_rules": self.mandate_universe_rules().model_dump(mode="json"),
             "risk_caps": self.risk_caps.model_dump(mode="json"),
+            "forecast_policy": policy.model_dump(mode="json"),
         }
 
 
@@ -134,6 +145,7 @@ class CampaignProposal:
     config_pin: str
     approval_token: str
     envelope: ProviderBudgetEnvelope
+    policy: ForecastPolicy
     expected_gross_microdollars: int
     expected_net_microdollars: int
     ceiling_microdollars: int
@@ -150,12 +162,14 @@ def build_campaign_proposal(
 ) -> CampaignProposal:
     """Price a campaign; ``previous_mandate_id`` is the latest mandate already started."""
     _require_aware(now)
+    policy = terms.resolved_policy(settings)
+    _require_profile_supports(terms.strategies, policy.profile)
     config_pin = _credential_free_pin(settings)
-    envelope = maximum_forecast_envelope(settings)
+    envelope = maximum_forecast_envelope(settings, policy.profile)
     model_card = gemini_flash_rate_card(model=GEMINI_MODEL, captured_at=now)
     payload: dict[str, JsonValue] = {
         "kind": "oracle.paper-campaign.v1",
-        "terms": terms.as_json(),
+        "terms": terms.as_json(policy),
         "config_pin": config_pin,
         "per_forecast_envelope": list(envelope.as_tuple()),
         "model": GEMINI_MODEL,
@@ -165,8 +179,9 @@ def build_campaign_proposal(
         "previous_mandate_id": previous_mandate_id,
     }
     approval_token = sha256_json(payload)
-    expected_gross = MEASURED_GROSS_COST_PER_FORECAST_MICRODOLLARS * terms.total_forecasts
-    expected_net = _expected_net(terms, model_card, now=now)
+    per_forecast = expected_cost_per_forecast_microdollars(policy.profile)
+    expected_gross = per_forecast * terms.total_forecasts
+    expected_net = _expected_net(terms, model_card, per_forecast, now=now)
     ceiling = envelope.cost_microdollars * terms.total_forecasts
     daily_ceiling = envelope.cost_microdollars * terms.forecasts_per_day
     return CampaignProposal(
@@ -174,12 +189,15 @@ def build_campaign_proposal(
         config_pin=config_pin,
         approval_token=approval_token,
         envelope=envelope,
+        policy=policy,
         expected_gross_microdollars=expected_gross,
         expected_net_microdollars=expected_net,
         ceiling_microdollars=ceiling,
         daily_ceiling_microdollars=daily_ceiling,
         report=_report(
             terms=terms,
+            policy=policy,
+            per_forecast=per_forecast,
             envelope=envelope,
             config_pin=config_pin,
             approval_token=approval_token,
@@ -217,6 +235,7 @@ def start_campaign(
     firecrawl_card = _firecrawl_card(now)
     mandate = _mandate(
         terms,
+        policy=proposal.policy,
         envelope=proposal.envelope,
         forecast_pin=forecast_pin,
         rate_card_hash=sha256_json(
@@ -308,6 +327,7 @@ def _credential_free_pin(settings: Settings) -> str:
 def _mandate(
     terms: CampaignTerms,
     *,
+    policy: ForecastPolicy,
     envelope: ProviderBudgetEnvelope,
     forecast_pin: str,
     rate_card_hash: str,
@@ -322,6 +342,7 @@ def _mandate(
         bankroll_microdollars=terms.bankroll_per_strategy_microdollars,
         strategies=terms.strategies,
         strategy_rules=terms.strategy_rules,
+        forecast_policy=policy,
         provider_limits=provider_limits(
             envelope,
             total_forecasts=terms.total_forecasts,
@@ -406,8 +427,25 @@ def _rate_terms(card: ProviderRateCard) -> JsonValue:
     }
 
 
-def _expected_net(terms: CampaignTerms, card: ProviderRateCard, *, now: datetime) -> int:
-    per_day = MEASURED_GROSS_COST_PER_FORECAST_MICRODOLLARS * terms.forecasts_per_day
+def configured_forecast_profile(settings: Settings) -> ForecastProfile:
+    roster_path = resolve_runtime_path(settings.forecasting.agent_registry_path)
+    return parse_forecast_profile(roster_path.read_bytes(), source=roster_path)
+
+
+def _require_profile_supports(strategies: tuple[StrategyId, ...], profile: ForecastProfile) -> None:
+    # Without the market-aware stage its aggregate is the blind one carried forward, so a
+    # price-aware portfolio would silently duplicate the blind portfolio.
+    if StrategyId.PRICE_AWARE_AGGREGATE in strategies and not profile.market_aware_revision:
+        raise ValueError(
+            "the price-aware strategy needs the market-aware revision stage; drop "
+            "--strategy price_aware_aggregate or use --forecast-stages full"
+        )
+
+
+def _expected_net(
+    terms: CampaignTerms, card: ProviderRateCard, per_forecast: int, *, now: datetime
+) -> int:
+    per_day = per_forecast * terms.forecasts_per_day
     total = 0
     for day in range(terms.days):
         credit = card.credit_basis_points_at(now + timedelta(days=day))
@@ -418,6 +456,8 @@ def _expected_net(terms: CampaignTerms, card: ProviderRateCard, *, now: datetime
 def _report(
     *,
     terms: CampaignTerms,
+    policy: ForecastPolicy,
+    per_forecast: int,
     envelope: ProviderBudgetEnvelope,
     config_pin: str,
     approval_token: str,
@@ -447,14 +487,16 @@ def _report(
         f"Schedule: at most {terms.forecasts_per_day} forecasts per UTC day and "
         f"{terms.total_forecasts} in total; one dispatch at a time.",
         f"Research quality admitted to trading: {quality}.",
-        "Risk per portfolio: 5% per market, 10% per event, 20% per category, 50% total "
-        "open exposure, and a durable halt at 10% drawdown. Hold to settlement.",
+        f"Forecasting: {policy.profile.label()}; "
+        f"{policy.exploration_share_bps / 100:g}% of daily slots chosen at random among "
+        "eligible markets, the rest by expected PnL per forecast dollar.",
+        _risk_line(terms.risk_caps, policy),
         "Settlement: finalized exchange results only. Settlement and valuation keep "
         "running after the campaign ends until every position settles.",
         "",
         f"Expected provider cost: ${_dollars(expected_gross)} gross at standard rates "
-        f"(~${_dollars(MEASURED_GROSS_COST_PER_FORECAST_MICRODOLLARS)} per forecast "
-        f"measured), ~${_dollars(expected_net)} net while the 50% credit applies.",
+        f"(~${_dollars(per_forecast)} per forecast, scaled from the measured run), "
+        f"~${_dollars(expected_net)} net while the 50% credit applies.",
         f"Hard ceiling: ${_dollars(ceiling)} Gemini cost "
         f"(${_dollars(daily_ceiling)} per day), {envelope.gemini_calls} calls and "
         f"{envelope.provider_attempts} HTTP attempts per forecast, "
@@ -474,12 +516,38 @@ def _report(
     return "\n".join(lines) + "\n"
 
 
+def _risk_line(caps: RiskCaps, policy: ForecastPolicy) -> str:
+    def pct(bps: int) -> str:
+        return f"{bps / 100:g}%"
+
+    flagged = policy.market_cap_bps(caps, flagged=True)
+    return (
+        f"Risk per portfolio: {pct(caps.max_market_exposure_bps)} per market "
+        f"({pct(flagged)} when triage flags a rule risk), "
+        f"{pct(caps.max_event_exposure_bps)} per event, "
+        f"{pct(caps.max_category_exposure_bps)} per category, "
+        f"{pct(caps.max_total_open_exposure_bps)} total open exposure, and a durable halt at "
+        f"{pct(caps.max_drawdown_bps)} drawdown. Hold to settlement."
+    )
+
+
 def _strategy_lines(terms: CampaignTerms) -> tuple[str, ...]:
     rules = terms.strategy_rules
     lines = [
         f"Entry band: no strategy buys a contract priced below "
         f"${_price(rules.min_entry_price_units)} or above ${_price(rules.max_entry_price_units)}.",
     ]
+    if rules.max_entry_spread_units is not None:
+        lines.append(
+            "Spread: every taker entry needs a two-sided book with a YES spread of at most "
+            f"${_price(rules.max_entry_spread_units)}, checked at decision and at fill."
+        )
+    if rules.recent_move_threshold_units is not None:
+        lines.append(
+            "Recent moves: LLM strategies never buy against a move of "
+            f"${_price(rules.recent_move_threshold_units)} or more over the last 1, 3 or 6 "
+            "hours that began after the forecast."
+        )
     if StrategyId.MARKET_BLEND in terms.strategies:
         weight = rules.blend_llm_weight
         lines.append(
@@ -560,9 +628,35 @@ def _strategy_flags(terms: CampaignTerms, defaults: CampaignTerms) -> list[str]:
         ),
         ("--min-entry-price", rules.min_entry_price_units, default_rules.min_entry_price_units),
         ("--max-entry-price", rules.max_entry_price_units, default_rules.max_entry_price_units),
+        ("--max-entry-spread", rules.max_entry_spread_units, default_rules.max_entry_spread_units),
+        (
+            "--recent-move-threshold",
+            rules.recent_move_threshold_units,
+            default_rules.recent_move_threshold_units,
+        ),
     ):
-        if value != default:
+        if value != default and value is not None:
             flags.append(f"{flag} {_price(value)}")
+    flags.extend(_policy_flags(terms.forecast_policy))
+    return flags
+
+
+def _policy_flags(policy: ForecastPolicy | None) -> list[str]:
+    if policy is None:
+        return []
+    profile = policy.profile
+    preset = profile.stage_preset
+    if preset is None:
+        raise ValueError("a campaign profile must skip both debate and market-aware or neither")
+    flags = [f"--agent-count {profile.agent_count}", f"--forecast-stages {preset.value}"]
+    if not profile.triage:
+        flags.append("--no-triage")
+    defaults = ForecastPolicy()
+    if policy.exploration_share_bps != defaults.exploration_share_bps:
+        share = Fraction(policy.exploration_share_bps, 10_000)
+        flags.append(
+            f"--exploration-share {format(Decimal(share.numerator) / share.denominator, 'f')}"
+        )
     return flags
 
 

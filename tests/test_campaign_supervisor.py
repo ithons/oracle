@@ -14,6 +14,7 @@ from sqlalchemy.pool import StaticPool
 
 from oracle.api.trading_routes import trading_system_payload
 from oracle.core.types import JsonValue
+from oracle.forecasting.profile import ForecastProfile, ForecastStagePreset
 from oracle.persistence.campaign_repositories import (
     CampaignMandateRepository,
     CampaignProviderBudgetRepository,
@@ -115,8 +116,9 @@ class _FakeDispatcher:
         market: str,
         expected_config_fingerprint: str,
         idempotency_key: str,
+        profile: object = None,
     ) -> object:
-        del expected_config_fingerprint, job_id
+        del expected_config_fingerprint, job_id, profile
         pending = self.errors.get(market)
         if pending:
             raise pending.pop(0)
@@ -946,14 +948,18 @@ def test_maximum_forecast_envelope_follows_the_roster_and_re_asks(tmp_path: Path
 
     envelope = maximum_forecast_envelope(settings)
 
-    # 2 research calls plus, per agent, 4 calls and 3 possible forecast re-asks.
-    assert forecast_gemini_call_ceiling(6) == 44
-    assert envelope.gemini_calls == forecast_gemini_call_ceiling(6)
-    assert envelope.provider_attempts == 44 * (settings.llm.max_retries + 1)
+    # The default profile: 2 research calls, triage and its re-ask, then per agent 4 calls
+    # and 3 possible forecast re-asks for each of 3 agents.
+    assert forecast_gemini_call_ceiling(ForecastProfile()) == 2 + 2 + 7 * 3 == 25
+    assert envelope.gemini_calls == 25
+    assert envelope.provider_attempts == 25 * (settings.llm.max_retries + 1)
     assert envelope.firecrawl_credits == 14
-    assert envelope.input_tokens == 44 * settings.llm.max_input_bytes
-    assert envelope.output_tokens == 44 * settings.llm.max_output_tokens
-    assert envelope.cost_microdollars == 24_013_440
+    assert envelope.input_tokens == 25 * settings.llm.max_input_bytes
+    assert envelope.output_tokens == 25 * settings.llm.max_output_tokens
+    assert envelope.cost_microdollars == 13_644_000
+    lean = maximum_forecast_envelope(settings, ForecastProfile.preset(ForecastStagePreset.LEAN))
+    assert lean.gemini_calls == 2 + 2 + 2 * 3 == 10
+    assert lean.cost_microdollars == 5_457_600
 
 
 def _ticker_by_job(factory: sessionmaker[Session]) -> dict[str, str]:

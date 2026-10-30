@@ -37,6 +37,8 @@ class RecordedKalshi:
         self.series = load_fixture("series_nba_game.json")
         self.orderbook = load_fixture("orderbook_nba_game.json")
         self.exchange_status = load_fixture("exchange_status.json")
+        # A recorded batch candlestick response, served for whichever ticker is asked for.
+        self.candles: dict[str, JsonValue] | None = None
 
     @property
     def transport(self) -> httpx.MockTransport:
@@ -47,6 +49,8 @@ class RecordedKalshi:
         path = request.url.path.removeprefix("/trade-api/v2")
         if path == "/events":
             return httpx.Response(200, json=self._events_response(request))
+        if path == "/markets/candlesticks" and self.candles is not None:
+            return httpx.Response(200, json=self._candles_response(request))
         routes: dict[str, dict[str, JsonValue]] = {
             f"/markets/{self._market['ticker']}": {"market": self._market},
             f"/markets/{self._market['ticker']}/orderbook": self.orderbook,
@@ -79,6 +83,13 @@ class RecordedKalshi:
             if nested:
                 kept.append({**event, "markets": cast(JsonValue, nested)})
         self._events = kept
+
+    def _candles_response(self, request: httpx.Request) -> dict[str, JsonValue]:
+        assert self.candles is not None
+        markets = self.candles["markets"]
+        assert isinstance(markets, list) and isinstance(markets[0], dict)
+        ticker = request.url.params["market_tickers"]
+        return {"markets": [{**markets[0], "market_ticker": ticker}]}
 
     def _events_response(self, request: httpx.Request) -> dict[str, JsonValue]:
         tickers = request.url.params.get("tickers")

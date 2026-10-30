@@ -8,6 +8,13 @@ from typing import cast
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
 from oracle.trading.schemas import ContractVersion, StrategyRules, UniverseRules
+from oracle.trading.selection import (
+    SelectionContext,
+    expected_pnl_per_forecast_dollar,
+    market_quote,
+    score_bps,
+    series_excluded,
+)
 from oracle.venue.kalshi.schemas import KalshiMarket, MarketStatus
 
 
@@ -27,6 +34,8 @@ class UniverseReason(StrEnum):
     EXCLUDED_CATEGORY = "excluded_category"
     EXCLUDED_SERIES = "excluded_series"
     OUTSIDE_ENTRY_BAND = "outside_entry_band"
+    SPREAD_TOO_WIDE = "spread_too_wide"
+    OUTSIDE_SELECTOR_PRICE = "outside_selector_price"
     INVALID_PAYLOAD = "invalid_payload"
 
 
@@ -130,9 +139,12 @@ def assess_market(
     now: datetime,
     rules: UniverseRules,
     entry_rules: StrategyRules | None = None,
+    selection: SelectionContext | None = None,
 ) -> UniverseAssessment:
     """Eligibility and rank; ``entry_rules`` drops markets no strategy may buy either side of.
 
+    With a ``selection`` context the rank is expected PnL per forecast dollar
+    (trading/selection.py); mandates approved before it keep the legacy score.
     Prices are read here only to choose what to forecast, before any blind phase exists.
     """
     _require_aware(now)
@@ -171,7 +183,38 @@ def assess_market(
             UniverseReason.OUTSIDE_ENTRY_BAND,
             "neither side has an ask inside the entry price band",
         )
-    return _metadata_assessment(market, seconds=seconds, max_seconds=rules.max_close_seconds)
+    if entry_rules is not None and not entry_rules.spread_allowed(*_yes_quote_units(market)):
+        return _excluded(
+            UniverseReason.SPREAD_TOO_WIDE,
+            "the YES book is one-sided or wider than the entry spread cap",
+        )
+    if selection is not None:
+        excluded = _selector_exclusion(market, selection)
+        if excluded is not None:
+            return excluded
+    return _metadata_assessment(
+        market, seconds=seconds, max_seconds=rules.max_close_seconds, selection=selection
+    )
+
+
+def _selector_exclusion(
+    market: KalshiMarket, selection: SelectionContext
+) -> UniverseAssessment | None:
+    selector = selection.selector
+    if series_excluded(market.series_ticker, selector):
+        return _excluded(
+            UniverseReason.EXCLUDED_SERIES,
+            "series is owned by another strategy or resolves before research can matter",
+        )
+    quote = market_quote(market)
+    if quote is None or not (
+        selector.min_yes_mid_units <= quote.mid_units <= selector.max_yes_mid_units
+    ):
+        return _excluded(
+            UniverseReason.OUTSIDE_SELECTOR_PRICE,
+            "the YES midpoint lies outside the selector price range",
+        )
+    return None
 
 
 def _metadata_assessment(
@@ -179,6 +222,7 @@ def _metadata_assessment(
     *,
     seconds: float,
     max_seconds: int,
+    selection: SelectionContext | None = None,
 ) -> UniverseAssessment:
     if not market.event_ticker:
         return _excluded(UniverseReason.MISSING_EVENT, "contract has no event grouping")
@@ -196,7 +240,13 @@ def _metadata_assessment(
             UniverseReason.AMBIGUOUS_EARLY_CLOSE,
             "early close is allowed without a stated condition",
         )
-    score = _forecastability_score(market, seconds=seconds, max_seconds=max_seconds)
+    quote = market_quote(market) if selection is not None else None
+    if selection is not None and quote is not None:
+        score = score_bps(
+            expected_pnl_per_forecast_dollar(quote, seconds_to_horizon=seconds, context=selection)
+        )
+    else:
+        score = _forecastability_score(market, seconds=seconds, max_seconds=max_seconds)
     return UniverseAssessment(True, UniverseReason.INCLUDED, "eligible binary contract", score)
 
 
@@ -207,6 +257,16 @@ def buyable_sides(market: KalshiMarket, rules: StrategyRules) -> tuple[str, ...]
         side
         for side, ask in (("yes", yes_ask), ("no", no_ask))
         if ask is not None and rules.entry_price_allowed(ask)
+    )
+
+
+def _yes_quote_units(market: KalshiMarket) -> tuple[int | None, int | None]:
+    snapshot = market.price_snapshot
+    if snapshot is None:
+        return None, None
+    return (
+        None if snapshot.yes_bid is None else round(snapshot.yes_bid * 10_000),
+        None if snapshot.yes_ask is None else round(snapshot.yes_ask * 10_000),
     )
 
 

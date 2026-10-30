@@ -18,6 +18,7 @@ from oracle.trading.schemas import (
     OrderIntent,
     OutcomeSide,
     hash_model,
+    two_sided_spread_allowed,
 )
 from oracle.trading.universe import build_contract_version, trade_cutoff
 from oracle.venue.kalshi.fees import (
@@ -66,6 +67,9 @@ class PaperExecutionResult:
     label: str = "simulated book-cross fills"
 
 
+_Levels = tuple[tuple[int, int], ...]
+
+
 class PaperOrderRejectedError(RuntimeError):
     pass
 
@@ -76,6 +80,8 @@ class EntryBand:
 
     min_price_units: int
     max_price_units: int
+    # A taker entry also needs a two-sided YES book no wider than this; None skips the check.
+    max_spread_units: int | None = None
 
     def __post_init__(self) -> None:
         if not 0 < self.min_price_units <= self.max_price_units < 10_000:
@@ -83,6 +89,14 @@ class EntryBand:
 
     def allows(self, price_units: int) -> bool:
         return self.min_price_units <= price_units <= self.max_price_units
+
+    def allows_book(self, yes_bids: _Levels, no_bids: _Levels) -> bool:
+        if self.max_spread_units is None:
+            return True
+        best_yes_bid = max((price for price, quantity in yes_bids if quantity > 0), default=None)
+        best_no_bid = max((price for price, quantity in no_bids if quantity > 0), default=None)
+        yes_ask = None if best_no_bid is None else 10_000 - best_no_bid
+        return two_sided_spread_allowed(best_yes_bid, yes_ask, self.max_spread_units)
 
 
 class PaperBroker:
@@ -224,6 +238,9 @@ def cross_orderbook(
     entry_band: EntryBand | None = None,
 ) -> tuple[tuple[int, int], ...]:
     yes_bids, no_bids = exact_orderbook(payload)
+    # A book that widened after the decision must not fill at all.
+    if entry_band is not None and not entry_band.allows_book(yes_bids, no_bids):
+        return ()
     opposing = no_bids if intent.side is OutcomeSide.YES else yes_bids
     levels = sorted(opposing, reverse=True)
     remaining = intent.quantity_units

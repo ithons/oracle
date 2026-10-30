@@ -57,3 +57,29 @@ def event_clustered_roi_interval(
 def _percentile(sorted_values: Sequence[int], percentile: int) -> int:
     index = (len(sorted_values) - 1) * percentile // 100
     return sorted_values[index]
+
+
+# Two-sided 95% normal interval; markout drifts are bounded, so the mean is near normal fast.
+_Z_95 = 1.959964
+
+
+@dataclass(frozen=True, slots=True)
+class MeanInterval:
+    """Sample mean with a 95% normal-approximation interval of the mean."""
+
+    count: int
+    mean: float
+    lower: float
+    upper: float
+
+
+def mean_interval(values: Sequence[float]) -> MeanInterval | None:
+    if not values:
+        return None
+    count = len(values)
+    mean = sum(values) / count
+    if count == 1:
+        return MeanInterval(count, mean, mean, mean)
+    variance = sum((value - mean) ** 2 for value in values) / (count - 1)
+    half_width = _Z_95 * (variance / count) ** 0.5
+    return MeanInterval(count, mean, mean - half_width, mean + half_width)

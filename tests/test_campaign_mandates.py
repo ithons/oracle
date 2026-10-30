@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 from oracle.cli import main as cli_main
 from oracle.cli.main import render_pnl_report
 from oracle.config import Settings
+from oracle.forecasting.profile import ForecastProfile, ForecastStagePreset
 from oracle.persistence.campaign_repositories import CampaignMandateRepository
 from oracle.persistence.models import CampaignMandateRow, ProviderRateCardRow
 from oracle.persistence.session import create_schema, create_session_factory
@@ -37,6 +38,7 @@ from oracle.trading.portfolio import campaign_portfolio_id
 from oracle.trading.schemas import (
     ALL_STRATEGIES,
     CampaignMandate,
+    ForecastPolicy,
     LedgerAccount,
     ResearchQualityFloor,
     StrategyId,
@@ -81,13 +83,16 @@ def test_default_report_prices_ten_forecasts_a_day_for_two_weeks(tmp_path: Path)
     envelope = maximum_forecast_envelope(settings)
 
     assert proposal.terms.total_forecasts == 140
-    assert proposal.expected_gross_microdollars == 100_800_000
-    assert proposal.expected_net_microdollars == 50_400_000
+    # 3 agents, full stages and triage: 15 calls at the measured 273k/68k tokens per 26 calls.
+    assert proposal.expected_gross_microdollars == 530_475 * 140 == 74_266_500
+    assert proposal.expected_net_microdollars == 37_133_250
     assert proposal.ceiling_microdollars == envelope.cost_microdollars * 140
     assert proposal.daily_ceiling_microdollars == envelope.cost_microdollars * 10
     assert "10 forecasts/day for 14 days" in proposal.report
-    assert "$100.80 gross" in proposal.report
-    assert "~$50.40 net" in proposal.report
+    assert "$74.27 gross" in proposal.report
+    assert "~$37.13 net" in proposal.report
+    assert "Forecasting: 3 agents, full, triage" in proposal.report
+    assert "5% per market (1% when triage flags a rule risk)" in proposal.report
     assert f"Approval token: {proposal.approval_token}" in proposal.report
 
 
@@ -99,8 +104,8 @@ def test_expected_net_stops_crediting_after_the_promotion_ends(tmp_path: Path) -
         now=datetime(2026, 12, 31, 12, tzinfo=UTC),
     )
 
-    assert late.expected_gross_microdollars == 1_440_000
-    assert late.expected_net_microdollars == 360_000 + 720_000
+    assert late.expected_gross_microdollars == 1_060_950
+    assert late.expected_net_microdollars == 265_238 + 530_475
 
 
 def test_approval_token_binds_every_parameter_but_not_the_clock(tmp_path: Path) -> None:
@@ -309,11 +314,12 @@ def test_default_terms_fund_all_four_strategies_under_bound_rules(tmp_path: Path
     proposal = build_campaign_proposal(_campaign_settings(tmp_path), CampaignTerms(), now=_NOW)
 
     assert proposal.terms.strategies == ALL_STRATEGIES
-    assert proposal.terms.strategy_rules == StrategyRules()
+    assert proposal.terms.strategy_rules == StrategyRules.current()
     assert "Funds: 4 isolated simulated portfolios" in proposal.report
-    assert "below $0.1 or above $0.99" in proposal.report
+    assert "below $0.3 or above $0.95" in proposal.report
+    assert "YES spread of at most $0.1" in proposal.report
     assert "Market blend: 1/3 blind aggregate and 2/3 market midpoint" in proposal.report
-    assert "buys the one side asking $0.8 to $0.97" in proposal.report
+    assert "buys the one side asking $0.85 to $0.95" in proposal.report
 
 
 def test_approval_token_binds_strategies_and_strategy_rules(tmp_path: Path) -> None:
@@ -327,10 +333,21 @@ def test_approval_token_binds_strategies_and_strategy_rules(tmp_path: Path) -> N
                 blend_llm_weight_numerator=1, blend_llm_weight_denominator=4
             ),
         ),
-        replace(base, strategy_rules=StrategyRules(favorite_min_price_units=8_500)),
-        replace(base, strategy_rules=StrategyRules(favorite_max_price_units=9_500)),
-        replace(base, strategy_rules=StrategyRules(min_entry_price_units=1_500)),
-        replace(base, strategy_rules=StrategyRules(max_entry_price_units=9_800)),
+        replace(base, strategy_rules=StrategyRules.current(favorite_min_price_units=8_600)),
+        replace(base, strategy_rules=StrategyRules.current(favorite_max_price_units=9_400)),
+        replace(base, strategy_rules=StrategyRules.current(min_entry_price_units=3_500)),
+        replace(base, strategy_rules=StrategyRules.current(max_entry_price_units=9_600)),
+        replace(base, strategy_rules=StrategyRules.current(max_entry_spread_units=500)),
+        replace(base, strategy_rules=StrategyRules.current(recent_move_threshold_units=1_500)),
+        replace(
+            base,
+            forecast_policy=ForecastPolicy(
+                profile=ForecastProfile.preset(ForecastStagePreset.LEAN)
+            ),
+            strategies=(StrategyId.BLIND_AGGREGATE, StrategyId.MARKET_BLEND),
+        ),
+        replace(base, forecast_policy=ForecastPolicy(exploration_share_bps=1_000)),
+        replace(base, forecast_policy=ForecastPolicy(profile=ForecastProfile(agent_count=4))),
     )
 
     token = build_campaign_proposal(settings, base, now=_NOW).approval_token
@@ -396,13 +413,24 @@ def test_cli_strategy_flags_round_trip_through_the_start_command(
         "--blend-llm-weight",
         "0.25",
         "--favorite-min-price",
-        "0.85",
+        "0.86",
         "--favorite-max-price",
-        "0.95",
+        "0.94",
         "--min-entry-price",
         "0.12",
         "--max-entry-price",
         "0.98",
+        "--max-entry-spread",
+        "0.05",
+        "--recent-move-threshold",
+        "0.15",
+        "--agent-count",
+        "4",
+        "--forecast-stages",
+        "lean",
+        "--no-triage",
+        "--exploration-share",
+        "0.1",
     ]
 
     result = CliRunner().invoke(cli_main.app, ["campaign", "report", *flags])
@@ -410,19 +438,26 @@ def test_cli_strategy_flags_round_trip_through_the_start_command(
     assert result.exit_code == 0, result.output
     terms = reported[0]
     assert terms.strategies == (StrategyId.MARKET_BLEND, StrategyId.FAVORITE_BASELINE)
-    assert terms.strategy_rules == StrategyRules(
+    assert terms.strategy_rules == StrategyRules.current(
         blend_llm_weight_numerator=1,
         blend_llm_weight_denominator=4,
-        favorite_min_price_units=8_500,
-        favorite_max_price_units=9_500,
+        favorite_min_price_units=8_600,
+        favorite_max_price_units=9_400,
         min_entry_price_units=1_200,
         max_entry_price_units=9_800,
+        max_entry_spread_units=500,
+        recent_move_threshold_units=1_500,
+    )
+    assert terms.forecast_policy == ForecastPolicy(
+        profile=ForecastProfile.preset(ForecastStagePreset.LEAN, agent_count=4, triage=False),
+        exploration_share_bps=1_000,
     )
     command = start_command(terms, "token")
     assert command.endswith(
         "--strategy market_blend --strategy favorite_baseline --blend-llm-weight 1/4 "
-        "--favorite-min-price 0.85 --favorite-max-price 0.95 --min-entry-price 0.12 "
-        "--max-entry-price 0.98"
+        "--favorite-min-price 0.86 --favorite-max-price 0.94 --min-entry-price 0.12 "
+        "--max-entry-price 0.98 --max-entry-spread 0.05 --recent-move-threshold 0.15 "
+        "--agent-count 4 --forecast-stages lean --no-triage --exploration-share 0.1"
     )
     replay = CliRunner().invoke(cli_main.app, shlex.split(command)[1:])
     assert replay.exit_code == 0, replay.output
