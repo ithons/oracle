@@ -22,15 +22,22 @@ from oracle.persistence.models import (
     ForecastTriageRow,
     ProviderAttemptReceiptRow,
     ProviderAttemptRow,
+    ProviderBudgetFinalizationRow,
     ResearchQualityReportRow,
+    TradingAlertRow,
 )
 from oracle.persistence.rate_cards import ProviderRateCardRepository
 from oracle.persistence.repositories import ConfigSnapshotRepository, OperationRepository
 from oracle.providers.rate_cards import gemini_flash_list_cost_microdollars
 from oracle.services import campaign_usage
 from oracle.services.campaign_decisions import CampaignDecisionService
+from oracle.services.campaign_mandates import CampaignTerms, _dollars, _triage_lines
 from oracle.services.campaign_settlement import CampaignSettlementService
-from oracle.services.campaign_supervisor import CampaignSupervisor
+from oracle.services.campaign_supervisor import (
+    CampaignSupervisor,
+    daily_triage_spend_ceiling_microdollars,
+    triage_cost_ceiling_microdollars,
+)
 from oracle.services.campaign_usage import CampaignUsageFinalizer
 from oracle.services.campaign_valuation import CampaignValuationService
 from oracle.services.signal_materialization import CampaignSignalMaterializer
@@ -309,3 +316,65 @@ def test_policies_stored_before_the_triage_cap_keep_their_hash() -> None:
     assert reloaded.forecast_policy.daily_triage_cap(10) == 30
     bound = legacy.model_copy(update={"forecast_policy": ForecastPolicy(max_daily_triage_calls=30)})
     assert hash_model(bound, "mandate_hash") != sealed.mandate_hash
+
+
+def test_the_printed_reject_bound_counts_every_http_retry() -> None:
+    envelope = _FORECAST_BUDGET
+    requests_per_call = envelope.provider_attempts // envelope.gemini_calls
+    assert requests_per_call == 3
+    # Triage and its re-ask, each billed for every dispatched request at the per-call cap.
+    requests = 2 * requests_per_call
+    expected = gemini_flash_list_cost_microdollars(
+        input_tokens=requests * (envelope.input_tokens // envelope.gemini_calls),
+        output_tokens=requests * (envelope.output_tokens // envelope.gemini_calls),
+    )
+
+    assert triage_cost_ceiling_microdollars(envelope) == expected
+    assert daily_triage_spend_ceiling_microdollars(envelope, 4) == 4 * expected
+    terms = CampaignTerms(forecasts_per_day=2)
+    (line,) = _triage_lines(terms, ForecastPolicy(), envelope)
+    assert f"${_dollars(expected)} with its re-ask and every HTTP retry" in line
+    assert f"could pass ${_dollars(6 * expected)}" in line
+
+
+@pytest.mark.asyncio
+async def test_rejects_charged_past_their_bound_stop_dispatch_at_the_printed_ceiling(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    campaign = _Campaign(monkeypatch, ForecastPolicy(max_daily_triage_calls=4))
+    for _ in range(10):
+        before = len(campaign.dispatcher.submitted)
+        await campaign.tick()
+        if len(campaign.dispatcher.submitted) > before:
+            run_id = campaign.finish(rejected=True)
+            # Three unanswered calls of three requests each: 1.5x the per-reject bound.
+            campaign.attempts[run_id] = tuple(_unanswered(campaign.now) for _ in range(3))
+
+    ceiling = daily_triage_spend_ceiling_microdollars(_FORECAST_BUDGET, 4)
+    per_reject = triage_cost_ceiling_microdollars(_FORECAST_BUDGET)
+    dispatched = len(campaign.dispatcher.submitted)
+    with campaign.factory() as session:
+        charges = {
+            int(row.cost_microdollars)
+            for row in session.scalars(select(ProviderBudgetFinalizationRow))
+            if row.forecast_count == 0 and row.cost_microdollars > 0
+        }
+        alert = session.scalars(
+            select(TradingAlertRow).where(TradingAlertRow.code == "campaign_triage_spend_ceiling")
+        ).one()
+    (charge,) = charges
+    assert charge > per_reject
+    # The triage cap alone would allow four; each dispatch left room for one worst-case reject.
+    assert 1 <= dispatched < 4
+    assert (dispatched - 1) * charge + per_reject <= ceiling < dispatched * charge + per_reject
+    assert alert.severity == "critical"
+
+
+def _unanswered(now: datetime) -> tuple[ProviderAttemptRow, ProviderAttemptReceiptRow]:
+    attempt = ProviderAttemptRow(
+        provider="vertex",
+        provider_operation="generate_content",
+        authorized_request_limit=3,
+        started_at=now,
+    )
+    return attempt, _vertex_receipt(finished_at=now, requests=(0, 3), tokens=None)

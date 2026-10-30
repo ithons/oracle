@@ -43,15 +43,16 @@ from oracle.providers.rate_cards import (
     ProviderRateCard,
     ProviderRateUnit,
     build_rate_card,
-    gemini_flash_list_cost_microdollars,
     gemini_flash_rate_card,
 )
 from oracle.runtime_assets import resolve_runtime_path
 from oracle.runtime_inputs import capture_runtime_inputs
-from oracle.services.campaign_supervisor import maximum_forecast_envelope
+from oracle.services.campaign_supervisor import (
+    daily_triage_spend_ceiling_microdollars,
+    maximum_forecast_envelope,
+    triage_cost_ceiling_microdollars,
+)
 from oracle.services.preflight import (
-    REASKS_PER_FORECAST_OUTPUT,
-    TRIAGE_GEMINI_CALLS_PER_FORECAST,
     expected_cost_per_forecast_microdollars,
 )
 from oracle.services.readiness import ReadinessService
@@ -566,17 +567,6 @@ def _report(
     return "\n".join(lines) + "\n"
 
 
-def triage_cost_ceiling_microdollars(envelope: ProviderBudgetEnvelope) -> int:
-    """Worst-case cost of a rejected run: the triage call and its re-ask at the per-call cap."""
-    if envelope.gemini_calls == 0:
-        return 0
-    calls = TRIAGE_GEMINI_CALLS_PER_FORECAST * (1 + REASKS_PER_FORECAST_OUTPUT)
-    return gemini_flash_list_cost_microdollars(
-        input_tokens=calls * (envelope.input_tokens // envelope.gemini_calls),
-        output_tokens=calls * (envelope.output_tokens // envelope.gemini_calls),
-    )
-
-
 def _triage_lines(
     terms: CampaignTerms, policy: ForecastPolicy, envelope: ProviderBudgetEnvelope
 ) -> tuple[str, ...]:
@@ -584,12 +574,12 @@ def _triage_lines(
         return ()
     cap = policy.daily_triage_cap(terms.forecasts_per_day)
     per_reject = triage_cost_ceiling_microdollars(envelope)
-    rejects = max(0, cap - terms.forecasts_per_day)
     return (
         "Triage: a market the triage call rejects frees its forecast slot for another "
         f"candidate the same day and is charged only that call (at most ${_dollars(per_reject)} "
-        f"with its re-ask), outside the forecast ceiling below. At most {cap} triages per UTC "
-        f"day, so rejected markets cost at most ${_dollars(per_reject * rejects)} per day.",
+        "with its re-ask and every HTTP retry), outside the forecast ceiling below. At most "
+        f"{cap} triages per UTC day, and dispatch stops for the day before rejected markets "
+        f"could pass ${_dollars(daily_triage_spend_ceiling_microdollars(envelope, cap))}.",
     )
 
 

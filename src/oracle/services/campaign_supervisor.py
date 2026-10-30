@@ -21,6 +21,7 @@ from oracle.persistence.campaign_repositories import (
     CampaignProviderBudgetRepository,
     ProviderBudgetEnvelope,
     campaign_job_idempotency_key,
+    mandate_forecast_envelope,
 )
 from oracle.persistence.models import (
     CampaignSupervisorStateRow,
@@ -32,6 +33,7 @@ from oracle.persistence.models import (
     OrderEventRow,
     OrderIntentRow,
     ProviderAttemptRow,
+    ProviderBudgetFinalizationRow,
     ResearchQualityReportRow,
 )
 from oracle.persistence.repositories import OperationRepository
@@ -64,6 +66,8 @@ from oracle.services.mentions_maker import MentionsMakerService
 from oracle.services.paper_execution import reject_interrupted_intent
 from oracle.services.preflight import (
     FIRECRAWL_CREDIT_CEILING,
+    REASKS_PER_FORECAST_OUTPUT,
+    TRIAGE_GEMINI_CALLS_PER_FORECAST,
     forecast_gemini_call_ceiling,
 )
 from oracle.services.signal_materialization import CampaignSignalMaterializer
@@ -796,7 +800,52 @@ class CampaignSupervisor:
         if int(dispatched) >= triage_cap:
             logger.info("campaign %s reached %d triages for this UTC day", mandate.id, triage_cap)
             return True
-        return False
+        return self._triage_spend_reached(mandate, day_start, triage_cap)
+
+    def _triage_spend_reached(
+        self, mandate: CampaignMandate, day_start: datetime, triage_cap: int
+    ) -> bool:
+        """Whether one more reject could carry today's triage spend past the printed ceiling.
+
+        The report prints this ceiling, so it holds even when a reject is charged more than
+        the per-reject bound; one dispatch runs at a time, so the next is the only one open.
+        """
+        per_reject = triage_cost_ceiling_microdollars(mandate_forecast_envelope(mandate))
+        ceiling = per_reject * triage_cap
+        with self._session_factory() as session:
+            spent = int(
+                session.scalar(
+                    select(
+                        func.coalesce(func.sum(ProviderBudgetFinalizationRow.cost_microdollars), 0)
+                    )
+                    .select_from(ForecastJobRow)
+                    .join(
+                        ProviderBudgetFinalizationRow,
+                        ProviderBudgetFinalizationRow.reservation_id
+                        == ForecastJobRow.provider_reservation_id,
+                    )
+                    .where(
+                        ForecastJobRow.mandate_id == mandate.id,
+                        ForecastJobRow.dispatched_at >= day_start,
+                        ProviderBudgetFinalizationRow.forecast_count == 0,
+                    )
+                )
+                or 0
+            )
+        if spent + per_reject <= ceiling:
+            return False
+        self._alert(
+            code="campaign_triage_spend_ceiling",
+            severity=AlertSeverity.CRITICAL,
+            detail=(
+                f"triage rejects spent {spent} microdollars today; one more could pass the "
+                f"{ceiling} microdollar daily triage ceiling, so dispatch waits for the next day"
+            ),
+            related_type="campaign_mandate",
+            related_id=mandate.id,
+            dedupe_key=day_start.date().isoformat(),
+        )
+        return True
 
     def _mark_dispatched(self, job_id: str) -> None:
         with self._session_factory.begin() as session:
@@ -1053,6 +1102,27 @@ def maximum_forecast_envelope(
             output_tokens=output_tokens,
         ),
     )
+
+
+def triage_cost_ceiling_microdollars(envelope: ProviderBudgetEnvelope) -> int:
+    """Worst-case charge of a rejected run: triage and its re-ask, each HTTP retry billed.
+
+    Usage finalization charges every dispatched request of an unanswered or uncounted call
+    at the per-call maximum, so the bound counts requests (calls x attempts per call).
+    """
+    if envelope.gemini_calls == 0:
+        return 0
+    calls = TRIAGE_GEMINI_CALLS_PER_FORECAST * (1 + REASKS_PER_FORECAST_OUTPUT)
+    requests = calls * (envelope.provider_attempts // envelope.gemini_calls)
+    return gemini_flash_list_cost_microdollars(
+        input_tokens=requests * (envelope.input_tokens // envelope.gemini_calls),
+        output_tokens=requests * (envelope.output_tokens // envelope.gemini_calls),
+    )
+
+
+def daily_triage_spend_ceiling_microdollars(envelope: ProviderBudgetEnvelope, cap: int) -> int:
+    """The most rejected markets may cost in one UTC day; dispatch enforces it."""
+    return triage_cost_ceiling_microdollars(envelope) * cap
 
 
 def job_idempotency_key(job_id: str, generation: int = 0) -> str:
