@@ -365,7 +365,9 @@ class MakerRules(OracleModel):
     max_order_quantity_units: int = Field(default=1_000, ge=100, le=1_000_000)
     # Words of one event are correlated, so one event is capped below the mandate event cap.
     max_event_exposure_bps: BasisPoints = 300
-    max_quoted_markets: int = Field(default=40, ge=1, le=500)
+    # Each quoted market costs a book and a tape request per poll: 25 markets at two
+    # requests a second is about 25 seconds of a 60-second poll.
+    max_quoted_markets: int = Field(default=25, ge=1, le=500)
     poll_interval_seconds: int = Field(default=60, ge=10, le=900)
     kill_min_contracts: int = Field(default=300, ge=1)
     kill_min_events: int = Field(default=30, ge=1)

@@ -8,13 +8,13 @@ import pytest
 from sqlalchemy import func, select
 
 from oracle.marketdata.book import BookSnapshot
-from oracle.marketdata.mentions import EventSchedule
+from oracle.marketdata.mentions import EventSchedule, parse_mention_event
 from oracle.oms.resting import OrderState, RestingOrder, open_orders, outstanding_reservation
 from oracle.persistence.campaign_repositories import CampaignMandateRepository
 from oracle.persistence.models import OrderEventRow, OrderIntentRow, TradingAlertRow
 from oracle.persistence.trading_repositories import PortfolioRiskHaltRepository
 from oracle.services.campaign_settlement import CampaignSettlementService
-from oracle.services.mentions_maker import maker_risk_caps
+from oracle.services.mentions_maker import maker_risk_caps, quotable_schedule
 from oracle.strategies.mentions_maker import (
     FillOutcomes,
     MentionsMakerStrategy,
@@ -329,3 +329,20 @@ async def test_a_missing_tape_pulls_the_quote_instead_of_guessing_fills() -> Non
         ).first()
     assert detail == "tape_unavailable"
     assert alert is not None
+
+
+def test_a_market_occurring_before_its_milestone_leaves_before_its_own_occurrence() -> None:
+    event = parse_mention_event(load("event_mention_vance_town_hall.json"))
+    market = next(item for item in event.markets if item["ticker"] == ticker("2028"))
+    rules = MakerRules()
+    recorded = quotable_schedule(market, rules, SCHEDULE)
+    # Recorded mention markets occur two weeks after the speech: the milestone binds.
+    assert recorded is not None and recorded.starts_at == EVENT_STARTS_AT
+    early = {**market, "occurrence_datetime": "2026-10-29T23:30:00Z"}
+    moved = quotable_schedule(early, rules, SCHEDULE)
+    assert moved is not None
+    assert moved.starts_at == datetime(2026, 10, 29, 23, 30, tzinfo=UTC)
+    assert must_be_gone(
+        moved.starts_at, now=datetime(2026, 10, 29, 23, 19, tzinfo=UTC), rules=rules
+    )
+    assert quotable_schedule({**market, "status": "closed"}, rules, SCHEDULE) is None

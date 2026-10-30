@@ -417,9 +417,10 @@ class MentionsMakerService:
                 continue
             for market in event.markets:
                 ticker = str(market.get("ticker"))
-                if not _quotable_snapshot(market, rules, now, schedule):
+                effective = quotable_schedule(market, rules, schedule)
+                if effective is None or must_be_gone(effective.starts_at, now=now, rules=rules):
                     continue
-                ranked.append((ticker in resting, _volume_units(market), ticker, market, schedule))
+                ranked.append((ticker in resting, _volume_units(market), ticker, market, effective))
         ranked.sort(key=lambda item: (not item[0], -item[1], item[2]))
         candidates: list[QuoteCandidate] = []
         for _, _, ticker, market, schedule in ranked[: rules.max_quoted_markets]:
@@ -789,23 +790,32 @@ def _capacity(
     )
 
 
-def _quotable_snapshot(
-    market: dict[str, JsonValue], rules: MakerRules, now: datetime, schedule: EventSchedule
-) -> bool:
-    """A cheap prefilter on the nested event snapshot before any book is fetched."""
+def quotable_schedule(
+    market: dict[str, JsonValue], rules: MakerRules, schedule: EventSchedule
+) -> EventSchedule | None:
+    """The market's own schedule if its nested snapshot is worth a book request.
+
+    Quotes leave before the earlier of the milestone start and the market's own occurrence
+    or close, so a market that resolves before its speech is never rested through.
+    """
     try:
         parsed = parse_kalshi_market(cast(dict[str, Any], market))
         bid = parse_price_units(str(market.get("yes_bid_dollars")))
         ask = parse_price_units(str(market.get("yes_ask_dollars")))
     except (ValueError, TypeError):
-        return False
+        return None
     if parsed.status is not MarketStatus.ACTIVE or parsed.market_type != "binary":
-        return False
-    if parsed.close_time is None or parsed.close_time <= cancel_cutoff(schedule.starts_at, rules):
-        return False
-    if not 0 < bid < ask < PRICE_SCALE:
-        return False
-    return rules.min_yes_mid_units <= (bid + ask) // 2 <= rules.max_yes_mid_units
+        return None
+    if parsed.close_time is None or not 0 < bid < ask < PRICE_SCALE:
+        return None
+    if not rules.min_yes_mid_units <= (bid + ask) // 2 <= rules.max_yes_mid_units:
+        return None
+    starts = min(
+        value
+        for value in (schedule.starts_at, parsed.occurrence_datetime, parsed.close_time)
+        if value is not None
+    )
+    return replace(schedule, starts_at=starts)
 
 
 def _volume_units(market: dict[str, JsonValue]) -> int:

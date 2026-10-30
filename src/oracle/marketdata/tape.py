@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Protocol
 
@@ -96,7 +96,8 @@ class TradeTapeRepository:
         for trade in prints:
             existing = self._session.get(MarketTradePrintRow, trade.trade_id)
             if existing is not None:
-                if existing.payload_hash != trade.payload_hash:
+                # Fields, not the raw hash: a field Kalshi adds later is not a changed trade.
+                if _print(existing) != replace(trade, payload_hash=existing.payload_hash):
                     raise ValueError(f"trade {trade.trade_id} changed after it was recorded")
                 continue
             self._session.add(

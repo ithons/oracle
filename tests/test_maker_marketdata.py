@@ -104,6 +104,14 @@ def test_trade_prints_persist_once_and_a_changed_print_is_an_error() -> None:
         assert tape.latest_time(ticker("2028")) == prints[0].created_time
         later = tape.prints_after(ticker("2028"), datetime(2026, 10, 29, 23, 37, tzinfo=UTC))
         assert [item.trade_id for item in later][-1] == prints[0].trade_id
+    extended = {**_first_trade(), "new_field": "added by Kalshi later"}
+    with factory.begin() as session:
+        assert (
+            TradeTapeRepository(session).record(
+                (parse_trade_print(extended),), observed_at=observed
+            )
+            == 0
+        )
     altered = dict(_first_trade())
     altered["count_fp"] = "4.00"
     with factory.begin() as session, pytest.raises(ValueError, match="changed"):
