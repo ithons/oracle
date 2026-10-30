@@ -65,7 +65,9 @@ uv run oracle campaign report-pnl | end
   profile without market-aware cannot fund the price-aware strategy.
 - Triage is one blind call (`prompts/triage.md`, `forecasting/triage_engine.py`) run before
   research. A reject fails the run with `TriageRejectedError`; the supervisor cancels the job with
-  a labeled `last_error`, no retry. Rule-risk flags scale the market cap by
+  a labeled `last_error`, no retry. A reject is charged only its triage call, frees its daily
+  forecast slot, and counts against `max_daily_triage_calls` (default 3x the forecast cap) so
+  triage cannot spin. Rule-risk flags scale the market cap by
   `forecast_policy.rule_risk_cap_multiplier_bps` (5% to 1%) and are recorded per job and position.
 - Markouts (`services/campaign_markouts.py`) record the mid at -7d, -24h, +1h, +6h, +24h and the
   trade cutoff of every completed campaign run from public candlesticks; `report-pnl` prints the
@@ -81,7 +83,10 @@ uv run oracle campaign report-pnl | end
   cap 10c, recent-move threshold 10c) live in `mandate.strategy_rules` and bind the hash and
   approval token. Nested models list new None-default fields in their own
   `HASH_OMITTED_WHEN_NONE`; `hash_model` drops them at every depth. The favorite baseline claims no edge and passes allocation
-  and risk only through the explicit `rule_based` path; never fake an edge for it. Fields added to
+  and risk only through the explicit `rule_based` path; never fake an edge for it. It also buys
+  its own scan candidates (`services/favorite_scan.py`, up to `favorite_markets_per_day`, one per
+  event) at zero provider cost without using forecast slots; picks live in `favorite_scan_signals`
+  because `alpha_signals.run_id` must reference a forecast run. Fields added to
   a stored hashed model must be listed in `HASH_OMITTED_WHEN_NONE` or legacy rows stop loading.
 - The entry band is enforced twice: at decision (`_banded_ladder`, `_intent_limit`) and again at
   paper fill (`PaperBroker.execute(entry_band=...)`). The intent limit only caps the top; without the
@@ -103,10 +108,13 @@ uv run oracle campaign report-pnl | end
   quoted. Paper maker fills are an upper bound: only prints strictly through the quote, after
   post time plus one poll, before the pre-event cutoff. `maker_rules` binds the mandate hash and
   token, and is in `HASH_OMITTED_WHEN_NONE`. The OMS self-trade guard also runs in the taker path.
+- Equity marks append only on a new peak, a fallback-count change, or after 15 minutes of
+  drift; risk always uses the true running peak, so a quiet portfolio's latest mark can be old.
 - Migrations: append a new numbered `Migration` in `persistence/migrations.py` and never edit an
   applied one. History validation rejects gaps below the newest applied version; 29 holds the
   forecast validation tables. Migrations run in one explicit transaction. Add new tables rather
-  than ALTER columns: custody compares each table's DDL with a fresh build, and SQLite appends
+  than ALTER columns (29 forecast validation, 30 paper maker tape and quotes, 31 favorite scan
+  signals): custody compares each table's DDL with a fresh build, and SQLite appends
   altered columns where a fresh build does not.
 - The authorized model is `gemini-3.8-flash`; `gemini-3.6-flash` stays only as historical rows.
   A served `modelVersion` other than the authorized model fails the call.
