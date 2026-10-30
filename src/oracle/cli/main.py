@@ -17,7 +17,12 @@ from sqlalchemy.engine import make_url
 
 from oracle.config import Settings, load_runtime_layout
 from oracle.core.time import utc_now
-from oracle.core.units import microdollars_to_decimal_string, parse_price_units
+from oracle.core.units import (
+    microdollars_to_decimal_string,
+    parse_price_units,
+    price_to_decimal_string,
+    quantity_to_decimal_string,
+)
 from oracle.forecasting.profile import ForecastProfile, ForecastStagePreset
 from oracle.persistence.migrations import MIGRATIONS, current_schema_version
 from oracle.persistence.session import (
@@ -46,6 +51,7 @@ from oracle.services.campaign_reporting import (
     mandate_pnl,
 )
 from oracle.services.campaign_supervisor import build_campaign_supervisor
+from oracle.services.maker_reporting import MakerStats, maker_stats
 from oracle.services.readiness import ReadinessService
 from oracle.services.universe import UniverseFunnel, collect_universe, render_funnel_report
 from oracle.services.validation_reporting import (
@@ -57,6 +63,7 @@ from oracle.services.validation_reporting import (
 from oracle.trading.schemas import (
     ALL_STRATEGIES,
     ForecastPolicy,
+    MakerRules,
     ResearchQualityFloor,
     StrategyId,
     StrategyRules,
@@ -268,7 +275,10 @@ StrategyOption = Annotated[
     typer.Option(
         "--strategy",
         case_sensitive=False,
-        help="Strategy portfolio to fund; repeat for several. Defaults to all four.",
+        help=(
+            "Strategy portfolio to fund; repeat for several. Defaults to the four forecast "
+            "strategies; mentions_maker is opt-in."
+        ),
     ),
 ]
 BlendWeightOption = Annotated[
@@ -320,6 +330,36 @@ ExplorationOption = Annotated[
         help="Share of daily forecast slots picked at random among eligible markets, e.g. 0.2.",
     ),
 ]
+MakerShrinkOption = Annotated[
+    str | None,
+    typer.Option("--maker-fair-shrink", help="Mentions maker fair value below mid, USD."),
+]
+MakerEdgeOption = Annotated[
+    str | None,
+    typer.Option("--maker-min-edge", help="Mentions maker minimum edge over fair, USD."),
+]
+MakerLeadOption = Annotated[
+    int | None,
+    typer.Option(
+        "--maker-cancel-lead-minutes", min=1, help="Minutes before an event every quote leaves."
+    ),
+]
+MakerEventCapOption = Annotated[
+    int | None,
+    typer.Option(
+        "--maker-event-cap-bps", min=1, max=10_000, help="Mentions maker cap per event, bps."
+    ),
+]
+MakerKillContractsOption = Annotated[
+    int | None, typer.Option("--maker-kill-min-contracts", min=1, help="Kill rule sample size.")
+]
+MakerKillEventsOption = Annotated[
+    int | None, typer.Option("--maker-kill-min-events", min=1, help="Kill rule event count.")
+]
+MakerKillMarginOption = Annotated[
+    str | None,
+    typer.Option("--maker-kill-margin", help="Kill when YES rate >= fill price less this, USD."),
+]
 
 
 @campaign_app.command("report")
@@ -347,6 +387,13 @@ def report_campaign(
     forecast_stages: StagesOption = None,
     no_triage: NoTriageOption = False,
     exploration_share: ExplorationOption = None,
+    maker_fair_shrink: MakerShrinkOption = None,
+    maker_min_edge: MakerEdgeOption = None,
+    maker_cancel_lead_minutes: MakerLeadOption = None,
+    maker_event_cap_bps: MakerEventCapOption = None,
+    maker_kill_min_contracts: MakerKillContractsOption = None,
+    maker_kill_min_events: MakerKillEventsOption = None,
+    maker_kill_margin: MakerKillMarginOption = None,
     workspace: WorkspaceOption = None,
 ) -> None:
     """Print a paper campaign mandate, its expected cost and ceiling, and an approval token."""
@@ -375,6 +422,15 @@ def report_campaign(
             recent_move_threshold,
         ),
         _forecast_policy(agent_count, forecast_stages, no_triage, exploration_share),
+        _maker_rules(
+            maker_fair_shrink,
+            maker_min_edge,
+            maker_cancel_lead_minutes,
+            maker_event_cap_bps,
+            maker_kill_min_contracts,
+            maker_kill_min_events,
+            maker_kill_margin,
+        ),
     )
     _print_campaign_report(terms, workspace)
 
@@ -405,6 +461,13 @@ def start_campaign_command(
     forecast_stages: StagesOption = None,
     no_triage: NoTriageOption = False,
     exploration_share: ExplorationOption = None,
+    maker_fair_shrink: MakerShrinkOption = None,
+    maker_min_edge: MakerEdgeOption = None,
+    maker_cancel_lead_minutes: MakerLeadOption = None,
+    maker_event_cap_bps: MakerEventCapOption = None,
+    maker_kill_min_contracts: MakerKillContractsOption = None,
+    maker_kill_min_events: MakerKillEventsOption = None,
+    maker_kill_margin: MakerKillMarginOption = None,
     workspace: WorkspaceOption = None,
 ) -> None:
     """Start the approved paper campaign; the flags must match the report exactly."""
@@ -433,6 +496,15 @@ def start_campaign_command(
             recent_move_threshold,
         ),
         _forecast_policy(agent_count, forecast_stages, no_triage, exploration_share),
+        _maker_rules(
+            maker_fair_shrink,
+            maker_min_edge,
+            maker_cancel_lead_minutes,
+            maker_event_cap_bps,
+            maker_kill_min_contracts,
+            maker_kill_min_events,
+            maker_kill_margin,
+        ),
     )
     _start_campaign(terms, approve, workspace)
 
@@ -479,11 +551,16 @@ def report_pnl_command(
             strategies = mandate_pnl(session, summary)
             drift = markout_drift(session, summary.id)
             moves = recent_move_summary(session, summary.id)
+            maker = (
+                maker_stats(session, summary.id)
+                if StrategyId.MENTIONS_MAKER.value in summary.strategies
+                else None
+            )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     finally:
         engine.dispose()
-    typer.echo(render_pnl_report(summary, strategies, now=now))
+    typer.echo(render_pnl_report(summary, strategies, now=now, maker=maker))
     typer.echo(render_validation_report(drift, moves))
 
 
@@ -553,6 +630,7 @@ def _campaign_terms(
     strategies: tuple[StrategyId, ...] = ALL_STRATEGIES,
     strategy_rules: StrategyRules | None = None,
     forecast_policy: ForecastPolicy | None = None,
+    maker_rules: MakerRules | None = None,
 ) -> CampaignTerms:
     try:
         return CampaignTerms(
@@ -564,6 +642,7 @@ def _campaign_terms(
             strategies=strategies,
             strategy_rules=strategy_rules or StrategyRules.current(),
             forecast_policy=forecast_policy,
+            maker_rules=maker_rules or MakerRules(),
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -631,6 +710,30 @@ def _forecast_policy(
         if exploration_share is not None:
             share = _share_bps(exploration_share)
         return ForecastPolicy(profile=profile, exploration_share_bps=share)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+def _maker_rules(
+    fair_shrink: str | None,
+    min_edge: str | None,
+    cancel_lead_minutes: int | None,
+    event_cap_bps: int | None,
+    kill_min_contracts: int | None,
+    kill_min_events: int | None,
+    kill_margin: str | None,
+) -> MakerRules:
+    defaults = MakerRules()
+    try:
+        return MakerRules(
+            fair_shrink_units=_price_units(fair_shrink, defaults.fair_shrink_units),
+            min_edge_units=_price_units(min_edge, defaults.min_edge_units),
+            cancel_lead_minutes=cancel_lead_minutes or defaults.cancel_lead_minutes,
+            max_event_exposure_bps=event_cap_bps or defaults.max_event_exposure_bps,
+            kill_min_contracts=kill_min_contracts or defaults.kill_min_contracts,
+            kill_min_events=kill_min_events or defaults.kill_min_events,
+            kill_margin_units=_price_units(kill_margin, defaults.kill_margin_units),
+        )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -705,6 +808,7 @@ def render_pnl_report(
     strategies: tuple[StrategyPnl, ...],
     *,
     now: datetime,
+    maker: MakerStats | None = None,
 ) -> str:
     state = (
         "active"
@@ -746,6 +850,8 @@ def render_pnl_report(
                 f"{_money(quality.unrealized_microdollars):>12}  fees "
                 f"{_money(quality.fees_microdollars):>10}"
             )
+    if maker is not None:
+        lines.extend(("", *render_maker_stats(maker)))
     return "\n".join(lines)
 
 
@@ -780,6 +886,38 @@ def render_validation_report(drift: tuple[MarkoutDrift, ...], moves: RecentMoveS
         f"as against_recent_move" + (f" ({horizons})" if horizons else "") + "."
     )
     return "\n".join(lines)
+
+
+def render_maker_stats(stats: MakerStats) -> tuple[str, ...]:
+    outcomes = stats.outcomes
+    return (
+        "mentions_maker fills (paper upper bound: only prints strictly through the quote fill):",
+        f"  Quotes rested {stats.posted_orders} ({_units(stats.posted_units)} contracts); "
+        f"refused post-only or self-trade {stats.rejected_posts}; resting now "
+        f"{stats.resting_orders}; cancelled {stats.cancelled_orders}",
+        f"  Fills {stats.fills} on {stats.orders_with_fills} quotes in {stats.filled_events} "
+        f"events: {_units(stats.filled_units)} contracts; fill rate "
+        f"{_bps(stats.order_fill_rate_bps)} of quotes, {_bps(stats.unit_fill_rate_bps)} of "
+        "contracts",
+        f"  Average fill YES price {_price_text(stats.average_fill_yes_price_units)}; maker fees "
+        f"paid {_money(stats.maker_fees_microdollars)}",
+        f"  Settled fills {_units(outcomes.settled_units)} contracts in "
+        f"{outcomes.settled_events} events: fill-conditional YES rate "
+        f"{_price_text(outcomes.yes_rate_units)} vs average fill YES price "
+        f"{_price_text(outcomes.average_yes_price_units)} (kill criterion)",
+    )
+
+
+def _units(quantity_units: int) -> str:
+    return quantity_to_decimal_string(quantity_units)
+
+
+def _bps(value: int | None) -> str:
+    return "n/a" if value is None else f"{value / 100:.2f}%"
+
+
+def _price_text(value: int | None) -> str:
+    return "n/a" if value is None else price_to_decimal_string(value)
 
 
 def _provider_note(strategies: tuple[StrategyPnl, ...]) -> str:

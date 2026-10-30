@@ -59,6 +59,7 @@ from oracle.services.campaign_settlement import CampaignSettlementService
 from oracle.services.campaign_usage import CampaignUsageFinalizer
 from oracle.services.campaign_valuation import CampaignValuationService
 from oracle.services.execution import OperationBusyError
+from oracle.services.mentions_maker import MentionsMakerService
 from oracle.services.paper_execution import reject_interrupted_intent
 from oracle.services.preflight import (
     FIRECRAWL_CREDIT_CEILING,
@@ -90,6 +91,10 @@ INTERRUPTED_INTENT_AGE = timedelta(minutes=10)
 # A forecast takes minutes; a market this close to closing is no longer worth one.
 MIN_DISPATCH_LEAD = timedelta(hours=1)
 STALE_SCHEDULED_JOB_AGE = timedelta(hours=24)
+
+
+class MakerLoop(Protocol):
+    async def run_once(self) -> object: ...
 
 
 class CampaignForecastDispatcher(Protocol):
@@ -144,9 +149,13 @@ class CampaignSupervisor:
         settlement_service: CampaignSettlementService | None = None,
         valuation_service: CampaignValuationService | None = None,
         markout_service: CampaignMarkoutService | None = None,
+        maker_service: MakerLoop | None = None,
+        maker_interval: timedelta = timedelta(seconds=60),
     ) -> None:
         if scan_interval.total_seconds() <= 0:
             raise ValueError("campaign scan interval must be positive")
+        if maker_interval.total_seconds() <= 0:
+            raise ValueError("maker loop interval must be positive")
         self._session_factory = session_factory
         self._universe_engine = universe_engine
         self._clock = clock
@@ -163,6 +172,9 @@ class CampaignSupervisor:
         self._settlement_service = settlement_service
         self._valuation_service = valuation_service
         self._markout_service = markout_service
+        self._maker_service = maker_service
+        self._maker_interval = maker_interval
+        self._maker_task: asyncio.Task[None] | None = None
         self._step_failures = 0
 
     def set_dispatcher(self, dispatcher: CampaignForecastDispatcher) -> None:
@@ -175,15 +187,43 @@ class CampaignSupervisor:
             return
         self._stop.clear()
         self._task = asyncio.create_task(self._run(), name="oracle-campaign-supervisor")
+        if self._maker_service is not None:
+            # The maker quotes on its own minute cadence, never waiting on the 15-minute scan.
+            self._maker_task = asyncio.create_task(self._run_maker(), name="oracle-mentions-maker")
 
     async def stop(self) -> None:
-        task = self._task
-        if task is None:
+        tasks = tuple(task for task in (self._task, self._maker_task) if task is not None)
+        if not tasks:
             return
         self._stop.set()
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         self._task = None
+        self._maker_task = None
+
+    async def run_maker_once(self) -> bool:
+        """Run one maker tick; False when it failed, which is alerted and never raised."""
+        service = self._maker_service
+        if service is None or self._stop.is_set():
+            return True
+        try:
+            await service.run_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("mentions maker tick failed")
+            now = self._clock()
+            self._alert(
+                code="supervisor_maker_failed",
+                severity=AlertSeverity.WARNING,
+                detail=f"{type(exc).__name__}: {exc}",
+                related_type="supervisor_step",
+                related_id="maker",
+                dedupe_key=f"{now.date().isoformat()}:{type(exc).__name__}",
+            )
+            return False
+        return True
 
     async def run_once(self) -> int:
         """Run one tick and return how many steps failed."""
@@ -204,6 +244,9 @@ class CampaignSupervisor:
         return self._step_failures
 
     async def _advance_campaign(self, mandate: CampaignMandate, now: datetime) -> None:
+        if not mandate.forecast_strategies:
+            # A maker-only campaign reads books; it never scans for or pays for a forecast.
+            return
         await self._step("expire", lambda: self._expire_stale_jobs(mandate, now))
         await self._step("dispatch", lambda: self._dispatch(mandate))
         if not self._stop.is_set():
@@ -552,7 +595,7 @@ class CampaignSupervisor:
             job_id=job.job_id,
             idempotency_key=job.idempotency_key,
             min_research_quality=mandate.min_research_quality,
-            strategies=mandate.strategies,
+            strategies=mandate.forecast_strategies,
             rules=mandate.strategy_rules,
         )
         if self._decision_service is None:
@@ -861,6 +904,15 @@ class CampaignSupervisor:
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._stop.wait(), timeout=max(1.0, remaining))
 
+    async def _run_maker(self) -> None:
+        loop = asyncio.get_running_loop()
+        while not self._stop.is_set():
+            started = loop.time()
+            await self.run_maker_once()
+            remaining = self._maker_interval.total_seconds() - (loop.time() - started)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=max(1.0, remaining))
+
 
 def _trading_enabled(runtime: TradingRuntimeState) -> bool:
     # A drawdown halt is per portfolio and enforced by risk; only an emergency stop is global.
@@ -919,6 +971,7 @@ def build_campaign_supervisor(
         session_factory=session_factory,
         market_client=market_client,
     )
+    maker = MentionsMakerService(session_factory=session_factory, market_client=market_client)
     return CampaignSupervisor(
         session_factory=session_factory,
         universe_engine=universe,
@@ -927,6 +980,7 @@ def build_campaign_supervisor(
         settlement_service=settlements,
         valuation_service=valuations,
         markout_service=markouts,
+        maker_service=maker,
     )
 
 

@@ -58,6 +58,7 @@ from oracle.trading.schemas import (
     CampaignMandate,
     ForecastMode,
     ForecastPolicy,
+    MakerRules,
     OperatingModes,
     ProviderLimits,
     ResearchQualityFloor,
@@ -77,6 +78,7 @@ STRATEGY_LABELS = {
     StrategyId.PRICE_AWARE_AGGREGATE: "price-aware aggregate",
     StrategyId.MARKET_BLEND: "market blend",
     StrategyId.FAVORITE_BASELINE: "favorite baseline",
+    StrategyId.MENTIONS_MAKER: "mentions maker",
 }
 
 
@@ -92,6 +94,7 @@ class CampaignTerms:
     strategy_rules: StrategyRules = field(default_factory=StrategyRules.current)
     # None takes the roster file's profile and the policy defaults at report time.
     forecast_policy: ForecastPolicy | None = None
+    maker_rules: MakerRules = field(default_factory=MakerRules)
 
     def __post_init__(self) -> None:
         if not self.strategies or len(set(self.strategies)) != len(self.strategies):
@@ -112,6 +115,13 @@ class CampaignTerms:
     def duration(self) -> timedelta:
         return timedelta(days=self.days)
 
+    @property
+    def makes_markets(self) -> bool:
+        return StrategyId.MENTIONS_MAKER in self.strategies
+
+    def mandate_maker_rules(self) -> MakerRules | None:
+        return self.maker_rules if self.makes_markets else None
+
     def mandate_universe_rules(self) -> UniverseRules:
         return self.universe_rules.model_copy(
             update={"max_daily_forecasts": self.forecasts_per_day}
@@ -123,7 +133,7 @@ class CampaignTerms:
         return ForecastPolicy(profile=configured_forecast_profile(settings))
 
     def as_json(self, policy: ForecastPolicy) -> dict[str, JsonValue]:
-        return {
+        terms: dict[str, JsonValue] = {
             "forecasts_per_day": self.forecasts_per_day,
             "days": self.days,
             "bankroll_microdollars_per_strategy": self.bankroll_per_strategy_microdollars,
@@ -134,6 +144,11 @@ class CampaignTerms:
             "risk_caps": self.risk_caps.model_dump(mode="json"),
             "forecast_policy": policy.model_dump(mode="json"),
         }
+        # Present only for maker campaigns, so every earlier campaign keeps its token.
+        maker_rules = self.mandate_maker_rules()
+        if maker_rules is not None:
+            terms["maker_rules"] = maker_rules.model_dump(mode="json")
+        return terms
 
 
 PILOT_TERMS = CampaignTerms(forecasts_per_day=2, days=1)
@@ -343,6 +358,7 @@ def _mandate(
         strategies=terms.strategies,
         strategy_rules=terms.strategy_rules,
         forecast_policy=policy,
+        maker_rules=terms.mandate_maker_rules(),
         provider_limits=provider_limits(
             envelope,
             total_forecasts=terms.total_forecasts,
@@ -561,6 +577,20 @@ def _strategy_lines(terms: CampaignTerms) -> tuple[str, ...]:
             f"${_price(rules.favorite_max_price_units)} on every forecast market, sized by the "
             "same risk caps. Provider cost is shared, not caused by it."
         )
+    maker = terms.mandate_maker_rules()
+    if maker is not None:
+        lines.append(
+            "Mentions maker: no LLM input; rests NO bids on mention markets at least "
+            f"${_price(maker.min_edge_units)} better than mid less "
+            f"${_price(maker.fair_shrink_units)}, at most one tick inside the spread, "
+            f"{maker.max_event_exposure_bps / 100:g}% of bankroll per event, polled every "
+            f"{maker.poll_interval_seconds}s; every quote is cancelled "
+            f"{maker.cancel_lead_minutes} minutes before the event starts. Paper fills come "
+            "only from prints strictly through the quote (an upper bound). It halts when the "
+            f"fill-conditional YES rate reaches the average fill price less "
+            f"${_price(maker.kill_margin_units)} after {maker.kill_min_contracts} contracts "
+            f"across {maker.kill_min_events} events."
+        )
     return tuple(lines)
 
 
@@ -638,7 +668,7 @@ def _strategy_flags(terms: CampaignTerms, defaults: CampaignTerms) -> list[str]:
         if value != default and value is not None:
             flags.append(f"{flag} {_price(value)}")
     flags.extend(_policy_flags(terms.forecast_policy))
-    return flags
+    return flags + _maker_flags(terms, defaults)
 
 
 def _policy_flags(policy: ForecastPolicy | None) -> list[str]:
@@ -657,6 +687,45 @@ def _policy_flags(policy: ForecastPolicy | None) -> list[str]:
         flags.append(
             f"--exploration-share {format(Decimal(share.numerator) / share.denominator, 'f')}"
         )
+    return flags
+
+
+def _maker_flags(terms: CampaignTerms, defaults: CampaignTerms) -> list[str]:
+    maker = terms.mandate_maker_rules()
+    if maker is None:
+        return []
+    default = defaults.maker_rules
+    flags = [
+        f"{flag} {_price(value)}"
+        for flag, value, standard in (
+            ("--maker-fair-shrink", maker.fair_shrink_units, default.fair_shrink_units),
+            ("--maker-min-edge", maker.min_edge_units, default.min_edge_units),
+            ("--maker-kill-margin", maker.kill_margin_units, default.kill_margin_units),
+        )
+        if value != standard
+    ]
+    flags.extend(
+        f"{flag} {value}"
+        for flag, value, standard in (
+            (
+                "--maker-cancel-lead-minutes",
+                maker.cancel_lead_minutes,
+                default.cancel_lead_minutes,
+            ),
+            (
+                "--maker-event-cap-bps",
+                maker.max_event_exposure_bps,
+                default.max_event_exposure_bps,
+            ),
+            (
+                "--maker-kill-min-contracts",
+                maker.kill_min_contracts,
+                default.kill_min_contracts,
+            ),
+            ("--maker-kill-min-events", maker.kill_min_events, default.kill_min_events),
+        )
+        if value != standard
+    )
     return flags
 
 
