@@ -59,6 +59,7 @@ def build_run_config_snapshot(
         "execution_mode": execution_mode.value,
         "prompts": [_prompt_manifest(prompt) for prompt in inputs.prompt_sources],
         "agent_roster": _agent_roster_manifest(inputs),
+        "forecast_profile": inputs.profile.model_dump(mode="json"),
         "tool_registry": _file_manifest(inputs.tool_registry_source),
         "recommendation_policy": _recommendation_policy_manifest(settings),
         "implementation": _implementation_manifest(implementation_root),

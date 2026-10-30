@@ -11,7 +11,9 @@ from oracle.aggregation.schemas import AggregationResult
 from oracle.core.time import utc_now
 from oracle.core.types import ForecastPhase, JsonValue, OracleModel
 from oracle.evidence.schemas import EvidenceGraph
-from oracle.forecasting.schemas import Critique, ForecastEstimate
+from oracle.forecasting.profile import ForecastProfile
+from oracle.forecasting.schemas import Critique, ForecastEstimate, carry_forward_forecasts
+from oracle.forecasting.triage import TriageRejectedError, TriageVerdict
 from oracle.llm.provider import LLMCallRecord, LLMTraceProvider
 from oracle.market.compiler import MarketCompiler
 from oracle.market.live_client import RecommendationMarketRefresher
@@ -99,6 +101,15 @@ class ForecastingEngine(Protocol):
         raise NotImplementedError
 
 
+class TriageEngine(Protocol):
+    async def triage(self, question: ForecastQuestion) -> TriageVerdict:
+        raise NotImplementedError
+
+
+# Runs built without a profile keep the original full pipeline and skip triage.
+_UNPROFILED = ForecastProfile(triage=False)
+
+
 class RunExecutionMode(StrEnum):
     UNSPECIFIED = "unspecified"
     LIVE = "live"
@@ -121,6 +132,7 @@ def _enforces_live_research_quality(mode: RunExecutionMode) -> bool:
 class ForecastRunCheckpoint(OracleModel):
     execution_mode: RunExecutionMode = RunExecutionMode.UNSPECIFIED
     question: ForecastQuestion | None = None
+    triage: TriageVerdict | None = None
     research_plan: ResearchPlan | None = None
     evidence: EvidenceGraph | None = None
     research_quality: ResearchQualityReport | None = None
@@ -139,6 +151,7 @@ class ForecastRunCheckpoint(OracleModel):
 class ForecastRunResult(OracleModel):
     execution_mode: RunExecutionMode = RunExecutionMode.UNSPECIFIED
     question: ForecastQuestion
+    triage: TriageVerdict | None = None
     research_plan: ResearchPlan
     evidence: EvidenceGraph
     research_quality: ResearchQualityReport
@@ -175,7 +188,13 @@ class OracleWorkflow:
         execution_mode: RunExecutionMode = RunExecutionMode.UNSPECIFIED,
         research_quality_evaluator: ResearchQualityEvaluator | None = None,
         question_validator: Callable[[ForecastQuestion], None] | None = None,
+        profile: ForecastProfile | None = None,
+        triage_engine: TriageEngine | None = None,
     ) -> None:
+        self._profile = profile or _UNPROFILED
+        if self._profile.triage and triage_engine is None:
+            raise ValueError("a triaged forecast profile needs a triage engine")
+        self._triage_engine = triage_engine
         self._market_client = market_client
         self._research_engine = research_engine
         self._forecasting_engine = forecasting_engine
@@ -244,6 +263,7 @@ class OracleWorkflow:
                 lambda: question_validator(question),
             )
         self._update_checkpoint(question=question)
+        triage = await self._triage(question)
         research_plan = await self._run_async_stage(
             "research_planning",
             ticker,
@@ -275,15 +295,13 @@ class OracleWorkflow:
         critiques = await self._run_async_stage(
             "peer_critique",
             ticker,
-            lambda: self._forecasting_engine.critiques(question, evidence, blind_forecasts),
+            lambda: self._critiques(question, evidence, blind_forecasts),
         )
         self._update_checkpoint(critiques=critiques)
         blind_revisions = await self._run_async_stage(
             "blind_revision",
             ticker,
-            lambda: self._forecasting_engine.blind_revisions(
-                question, evidence, blind_forecasts, critiques
-            ),
+            lambda: self._blind_revisions(question, evidence, blind_forecasts, critiques),
         )
         self._update_checkpoint(blind_revisions=blind_revisions)
         raw_aggregation = self._run_sync_stage(
@@ -305,8 +323,8 @@ class OracleWorkflow:
         market_aware = await self._run_async_stage(
             "market_aware_revision",
             ticker,
-            lambda: self._forecasting_engine.market_aware_revisions(
-                question, evidence, raw_aggregation, reveal
+            lambda: self._market_aware(
+                question, evidence, raw_aggregation, reveal, blind_revisions
             ),
         )
         self._update_checkpoint(market_aware_revisions=market_aware)
@@ -351,6 +369,7 @@ class OracleWorkflow:
         return ForecastRunResult(
             execution_mode=self._execution_mode,
             question=question,
+            triage=triage,
             research_plan=research_plan,
             evidence=evidence,
             research_quality=research_quality,
@@ -366,6 +385,56 @@ class OracleWorkflow:
             recommendation=final_recommendation,
             stage_events=tuple(self._stage_events),
             llm_calls=self.llm_calls,
+        )
+
+    async def _triage(self, question: ForecastQuestion) -> TriageVerdict | None:
+        engine = self._triage_engine
+        if not self._profile.triage or engine is None:
+            return None
+        verdict = await self._run_async_stage(
+            "triage", question.market_ticker, lambda: engine.triage(question)
+        )
+        self._update_checkpoint(triage=verdict)
+        if not verdict.worth_forecasting:
+            raise TriageRejectedError(verdict)
+        return verdict
+
+    async def _critiques(
+        self,
+        question: ForecastQuestion,
+        evidence: EvidenceGraph,
+        forecasts: tuple[ForecastEstimate, ...],
+    ) -> tuple[Critique, ...]:
+        if not self._profile.debate:
+            return ()
+        return await self._forecasting_engine.critiques(question, evidence, forecasts)
+
+    async def _blind_revisions(
+        self,
+        question: ForecastQuestion,
+        evidence: EvidenceGraph,
+        forecasts: tuple[ForecastEstimate, ...],
+        critiques: tuple[Critique, ...],
+    ) -> tuple[ForecastEstimate, ...]:
+        if not self._profile.debate:
+            return carry_forward_forecasts(forecasts, ForecastPhase.BLIND_REVISION)
+        return await self._forecasting_engine.blind_revisions(
+            question, evidence, forecasts, critiques
+        )
+
+    async def _market_aware(
+        self,
+        question: ForecastQuestion,
+        evidence: EvidenceGraph,
+        raw_aggregation: AggregationResult,
+        reveal: MarketReveal,
+        blind_revisions: tuple[ForecastEstimate, ...],
+    ) -> tuple[ForecastEstimate, ...]:
+        if not self._profile.market_aware_revision:
+            # The price-aware stage is skipped: the locked blind forecasts stand unchanged.
+            return carry_forward_forecasts(blind_revisions, ForecastPhase.MARKET_AWARE)
+        return await self._forecasting_engine.market_aware_revisions(
+            question, evidence, raw_aggregation, reveal
         )
 
     def _evaluate_research_quality(

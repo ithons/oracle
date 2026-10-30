@@ -13,6 +13,8 @@ from oracle.config import GEMINI_MODEL, GEMINI_THINKING_LEVEL, Settings
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, RunStatus
+from oracle.forecasting.profile import ForecastProfile
+from oracle.forecasting.triage_engine import StructuredLLMTriageEngine
 from oracle.llm.provider import StructuredLLMClient
 from oracle.market.live_client import LiveKalshiMarketClient
 from oracle.observability.telemetry import TelemetrySink
@@ -99,6 +101,8 @@ class ForecastRequest:
 class ValidatedPaidOperation:
     question_validator: Callable[[ForecastQuestion], None]
     authorization_fingerprint: str
+    profile: ForecastProfile | None = None
+    """The authorized profile; None means the roster file's own profile."""
 
     def __call__(self, question: ForecastQuestion) -> None:
         self.question_validator(question)
@@ -165,6 +169,7 @@ class ForecastService:
         runtime_inputs = capture_runtime_inputs(
             self._settings,
             bind_vertex_credentials=True,
+            profile=paid_authorization.profile,
         )
         captured_blockers = paid_runtime_input_blockers(
             self._settings,
@@ -247,10 +252,15 @@ class ForecastService:
                 llm_trace_provider=trace_provider(llm_client),
                 execution_mode=execution_mode,
                 question_validator=question_validator,
+                profile=runtime_inputs.profile,
+                triage_engine=StructuredLLMTriageEngine(
+                    client=llm_client, prompts=runtime_inputs.prompts
+                ),
             )
             current_runtime_inputs = capture_runtime_inputs(
                 self._settings,
                 bind_vertex_credentials=True,
+                profile=paid_authorization.profile,
             )
             current_config_hash = build_config_hash(
                 build_run_config_snapshot(
@@ -400,12 +410,13 @@ class ForecastService:
             return ValidatedPaidOperation(
                 question_validator=_forecast_question_validator(preflight),
                 authorization_fingerprint=authorization_fingerprint,
+                profile=preflight.forecast_profile,
             )
         if execution_mode is RunExecutionMode.EXPERIMENT:
             expected_run_id = _experiment_run_id(request.operation_id, market_ticker)
             if requested_run_id != expected_run_id:
                 raise ForecastRequestError("experiment run ID does not match its authorized market")
-            contract_fingerprint = _validate_experiment_operation_authorization(
+            contract_fingerprint, agent_count = _validate_experiment_operation_authorization(
                 operation_kind=operation.kind,
                 operation_request=operation_request,
                 market_ticker=market_ticker,
@@ -414,6 +425,8 @@ class ForecastService:
             return ValidatedPaidOperation(
                 question_validator=_experiment_question_validator(contract_fingerprint),
                 authorization_fingerprint=authorization_fingerprint,
+                # Experiments authorize the full pipeline without triage by roster size.
+                profile=ForecastProfile(agent_count=agent_count, triage=False),
             )
         raise ForecastRequestError("paid provider work has an invalid execution mode")
 
@@ -551,7 +564,7 @@ def _validate_experiment_operation_authorization(
     operation_request: dict[str, JsonValue],
     market_ticker: str,
     expected_config_fingerprint: str | None,
-) -> str:
+) -> tuple[str, int]:
     if operation_kind is not OperationKind.EXPERIMENT:
         raise ForecastRequestError("browser operation is not an experiment authorization")
     catalog_id = _required_operation_string(operation_request, "catalog_id")
@@ -668,7 +681,7 @@ def _validate_experiment_operation_authorization(
     ):
         raise ForecastRequestError("experiment browser authorization no longer matches")
     market_index = tickers.index(market_ticker)
-    return contract_fingerprints[market_index]
+    return contract_fingerprints[market_index], agent_count
 
 
 def _forecast_question_validator(

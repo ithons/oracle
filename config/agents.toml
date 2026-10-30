@@ -1,8 +1,33 @@
+# Agents run in file order: a profile with agent_count N uses the first N.
+# The first three cover the largest error sources at a third of the cost of six:
+# base rates anchor calibration, the rules analyst catches settlement-rule traps,
+# and the integrator carries the highest weight.
+
+[profile]
+agent_count = 3
+# Peer critique and blind revision; false skips both (the lean profile).
+debate = true
+market_aware_revision = true
+# One cheap blind call that can skip the full pipeline and flags rule risks.
+triage = true
+
 [[agents]]
 id = "base_rate"
 name = "Base-rate forecaster"
 role = "base_rate"
 weight = 1.1
+
+[[agents]]
+id = "rules_analyst"
+name = "Resolution rules analyst"
+role = "rules_analyst"
+weight = 1.05
+
+[[agents]]
+id = "integrator"
+name = "Integrator"
+role = "integrator"
+weight = 1.15
 
 [[agents]]
 id = "domain_modeler"
@@ -17,19 +42,7 @@ role = "current_events"
 weight = 1.0
 
 [[agents]]
-id = "rules_analyst"
-name = "Resolution rules analyst"
-role = "rules_analyst"
-weight = 1.05
-
-[[agents]]
 id = "skeptic"
 name = "Skeptical forecaster"
 role = "skeptic"
 weight = 0.95
-
-[[agents]]
-id = "integrator"
-name = "Integrator"
-role = "integrator"
-weight = 1.15

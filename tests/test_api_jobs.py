@@ -389,8 +389,8 @@ class _FailingForecastPreflightService:
     def __init__(self, error: Exception) -> None:
         self.error = error
 
-    async def inspect(self, market_input: str) -> ForecastPreflight:
-        del market_input
+    async def inspect(self, market_input: str, *, profile: object = None) -> ForecastPreflight:
+        del market_input, profile
         raise self.error
 
 
@@ -1275,7 +1275,8 @@ class _StaticForecastPreflightService:
         self.current = preflight
         self.calls: list[str] = []
 
-    async def inspect(self, market_input: str) -> ForecastPreflight:
+    async def inspect(self, market_input: str, *, profile: object = None) -> ForecastPreflight:
+        del profile
         self.calls.append(market_input)
         return self.current
 

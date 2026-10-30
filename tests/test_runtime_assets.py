@@ -56,6 +56,7 @@ def test_installed_resources_supply_all_default_runtime_inputs(
         "evidence_extract",
         "market_aware_revision",
         "research_plan",
+        "triage",
     }
 
 

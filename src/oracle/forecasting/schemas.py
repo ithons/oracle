@@ -131,3 +131,33 @@ DEFAULT_AGENT_ROSTER = (
     AgentSpec(agent_id="skeptic", name="Skeptical forecaster", role=AgentRole.SKEPTIC, weight=0.95),
     AgentSpec(agent_id="integrator", name="Integrator", role=AgentRole.INTEGRATOR, weight=1.15),
 )
+
+
+def carry_forward_forecasts(
+    forecasts: tuple[ForecastEstimate, ...],
+    phase: ForecastPhase,
+) -> tuple[ForecastEstimate, ...]:
+    """Stand in for a skipped stage with deterministic copies of the previous phase.
+
+    Every phase keeps one locked forecast per agent, so aggregation, signals and
+    evaluation read a lean run exactly as they read a full one; the generation mode
+    marks the copies so no evaluation mistakes them for a fresh model output.
+    """
+    note = f"Carried forward unchanged: this forecast profile skips the {phase.value} stage."
+    return tuple(
+        forecast.model_copy(
+            update={
+                "forecast_id": _carried_forecast_id(forecast.forecast_id, phase),
+                "phase": phase,
+                "reasoning_summary": f"{forecast.reasoning_summary} {note}",
+                "generation_mode": GenerationMode.DETERMINISTIC,
+                "llm_call_sequence": None,
+                "locked": True,
+            }
+        )
+        for forecast in forecasts
+    )
+
+
+def _carried_forecast_id(source_id: str, phase: ForecastPhase) -> str:
+    return f"forecast_{sha256_text(f'{source_id}:{phase.value}')[:24]}"

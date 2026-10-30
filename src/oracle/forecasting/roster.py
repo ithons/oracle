@@ -3,6 +3,9 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
+from pydantic import ValidationError
+
+from oracle.forecasting.profile import ForecastProfile
 from oracle.forecasting.schemas import AgentSpec
 
 
@@ -15,10 +18,8 @@ def load_agent_roster(path: Path) -> tuple[AgentSpec, ...]:
 
 
 def parse_agent_roster(content: bytes, *, source: Path) -> tuple[AgentSpec, ...]:
-    try:
-        raw = tomllib.loads(content.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise AgentRosterError(f"invalid agent config: {source}") from exc
+    """Every rostered agent in priority order; a profile runs the first ``agent_count``."""
+    raw = _load(content, source)
     raw_agents = raw.get("agents")
     if not isinstance(raw_agents, list):
         raise AgentRosterError(f"agent config must contain [[agents]] entries: {source}")
@@ -27,6 +28,39 @@ def parse_agent_roster(content: bytes, *, source: Path) -> tuple[AgentSpec, ...]
         raise AgentRosterError(f"agent config must contain at least one agent: {source}")
     _assert_unique_agent_ids(agents)
     return agents
+
+
+def parse_forecast_profile(content: bytes, *, source: Path) -> ForecastProfile:
+    """The roster file's default profile.
+
+    A file without a [profile] table predates profiles and keeps the original pipeline:
+    every rostered agent, every stage, no triage.
+    """
+    raw = _load(content, source).get("profile")
+    if raw is None:
+        agents = parse_agent_roster(content, source=source)
+        return ForecastProfile(agent_count=len(agents), triage=False)
+    if not isinstance(raw, dict):
+        raise AgentRosterError(f"agent config [profile] must be a table: {source}")
+    try:
+        return ForecastProfile.model_validate(raw)
+    except ValidationError as exc:
+        raise AgentRosterError(f"invalid agent config [profile]: {source}: {exc}") from exc
+
+
+def active_agents(agents: tuple[AgentSpec, ...], profile: ForecastProfile) -> tuple[AgentSpec, ...]:
+    if profile.agent_count > len(agents):
+        raise AgentRosterError(
+            f"profile asks for {profile.agent_count} agents but the roster has {len(agents)}"
+        )
+    return agents[: profile.agent_count]
+
+
+def _load(content: bytes, source: Path) -> dict[str, object]:
+    try:
+        return tomllib.loads(content.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise AgentRosterError(f"invalid agent config: {source}") from exc
 
 
 def _agent_payload(raw_agent: object) -> dict[str, object]:

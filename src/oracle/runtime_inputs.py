@@ -6,7 +6,8 @@ from pathlib import Path
 
 from oracle.config import Settings
 from oracle.core.hashing import sha256_bytes
-from oracle.forecasting.roster import parse_agent_roster
+from oracle.forecasting.profile import ForecastProfile
+from oracle.forecasting.roster import active_agents, parse_agent_roster, parse_forecast_profile
 from oracle.forecasting.schemas import AgentSpec
 from oracle.llm.gemini import (
     ADCCredentialBinding,
@@ -50,6 +51,8 @@ class RuntimeProviderRouting:
 @dataclass(frozen=True, slots=True)
 class RuntimeInputs:
     agents: tuple[AgentSpec, ...]
+    """The agents this run executes: the first ``profile.agent_count`` of the roster."""
+    profile: ForecastProfile
     agent_roster_source: RuntimeSource
     prompts: PromptRegistry
     prompt_sources: tuple[RuntimePromptSource, ...]
@@ -63,15 +66,18 @@ def capture_runtime_inputs(
     *,
     prompt_dir: Path | None = None,
     bind_vertex_credentials: bool = False,
+    profile: ForecastProfile | None = None,
 ) -> RuntimeInputs:
+    """Capture inputs for ``profile``, or the roster file's own profile when omitted."""
     vertex_project = vertex_project_from_settings(settings.llm)
     vertex_location = vertex_location_from_settings(settings.llm)
     vertex_quota_project = vertex_quota_project_from_settings(settings.llm)
     roster_source = _read_source(resolve_runtime_path(settings.forecasting.agent_registry_path))
-    agents = parse_agent_roster(
-        roster_source.content,
-        source=roster_source.path,
+    roster = parse_agent_roster(roster_source.content, source=roster_source.path)
+    resolved_profile = profile or parse_forecast_profile(
+        roster_source.content, source=roster_source.path
     )
+    agents = active_agents(roster, resolved_profile)
     resolved_prompt_dir = resolve_runtime_path(prompt_dir or settings.forecasting.prompt_dir)
     prompt_sources = tuple(
         _read_prompt_source(path) for path in sorted(resolved_prompt_dir.glob("*.md"))
@@ -86,6 +92,7 @@ def capture_runtime_inputs(
             vertex_adc_error = str(exc)
     return RuntimeInputs(
         agents=agents,
+        profile=resolved_profile,
         agent_roster_source=roster_source,
         prompts=PromptRegistry(tuple(item.template for item in prompt_sources)),
         prompt_sources=prompt_sources,

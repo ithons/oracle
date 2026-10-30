@@ -52,6 +52,7 @@ from oracle.evaluation.service import (
 )
 from oracle.evidence.schemas import EvidenceGraph, ResearchCoverage, ResearchTaskStatus
 from oracle.forecasting.schemas import Critique, ForecastEstimate, GenerationMode
+from oracle.forecasting.triage import TriageVerdict
 from oracle.llm.provider import LLMCallRecord
 from oracle.market.ingestion import MarketIngestionResult
 from oracle.observability.telemetry import StageTelemetryEvent
@@ -75,6 +76,7 @@ from oracle.persistence.models import (
     EvidenceEdgeRow,
     ForecastRow,
     ForecastRunRow,
+    ForecastTriageRow,
     LLMCallRow,
     MarketRevealRow,
     MarketRow,
@@ -1694,6 +1696,8 @@ class ForecastRunRepository:
             run.market_ticker = question.market_ticker
             self._session.flush()
 
+        if checkpoint.triage is not None:
+            self._save_triage(run_id, checkpoint.triage)
         if checkpoint.research_plan is not None:
             coverage = (
                 checkpoint.evidence.research_coverage if checkpoint.evidence is not None else None
@@ -1741,6 +1745,19 @@ class ForecastRunRepository:
                 domain=question.category,
                 decided_at=reveal.revealed_at,
             )
+
+    def _save_triage(self, run_id: str, verdict: TriageVerdict) -> None:
+        self._session.add(
+            ForecastTriageRow(
+                run_id=run_id,
+                worth_forecasting=verdict.worth_forecasting,
+                rule_risk_flags=[flag.value for flag in verdict.rule_risk_flags],
+                llm_call_sequence=verdict.llm_call_sequence,
+                payload=_json_object(verdict.model_dump(mode="json")),
+                created_at=utc_now(),
+            )
+        )
+        self._session.flush()
 
     def _save_research_plan(
         self,
@@ -4471,6 +4488,7 @@ def _checkpoint_from_result(result: ForecastRunResult) -> ForecastRunCheckpoint:
     return ForecastRunCheckpoint(
         execution_mode=result.execution_mode,
         question=result.question,
+        triage=result.triage,
         research_plan=result.research_plan,
         evidence=result.evidence,
         research_quality=result.research_quality,
@@ -4497,6 +4515,8 @@ def _checkpoint_output_hashes(
     outputs: dict[str, object] = {}
     if checkpoint.question is not None:
         outputs["question_compilation"] = checkpoint.question.model_dump(mode="json")
+    if checkpoint.triage is not None:
+        outputs["triage"] = checkpoint.triage.model_dump(mode="json")
     if checkpoint.research_plan is not None:
         outputs["research_planning"] = checkpoint.research_plan.model_dump(mode="json")
     if checkpoint.evidence is not None:

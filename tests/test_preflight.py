@@ -15,6 +15,7 @@ from oracle.api.security import BrowserSecurity
 from oracle.config import DatabaseSettings, Settings, StorageSettings, load_settings
 from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
+from oracle.forecasting.profile import ForecastProfile
 from oracle.llm.gemini import ADCCredentialBinding
 from oracle.market.ingestion import MarketIngestionService
 from oracle.persistence.blob_store import BlobStore
@@ -50,16 +51,18 @@ async def test_preflight_reads_one_market_without_exposing_prices(
     assert result.provider == "vertex"
     assert result.config_fingerprint is not None
     assert result.authorization_fingerprint is not None
-    assert result.agent_count == 6
+    # The roster file's profile: 3 agents, full stages, triage.
+    assert result.agent_count == 3
+    assert result.forecast_profile == ForecastProfile()
     assert result.agent_roster_fingerprint is not None
     assert result.max_retries == 2
-    assert result.gemini_call_ceiling == 44
-    assert result.gemini_provider_request_ceiling == 132
+    assert result.gemini_call_ceiling == 25
+    assert result.gemini_provider_request_ceiling == 75
     assert result.firecrawl_search_request_ceiling == 4
     assert result.firecrawl_scrape_request_ceiling == 6
     assert result.firecrawl_credit_ceiling == 14
-    assert "44 Gemini logical generation calls" in result.confirmation_text
-    assert "132 provider HTTP attempts" in result.confirmation_text
+    assert "25 Gemini logical generation calls" in result.confirmation_text
+    assert "75 provider HTTP attempts" in result.confirmation_text
     assert "14 Firecrawl credits" in result.confirmation_text
     assert not {"price_snapshot", "yes_bid", "yes_ask", "no_bid", "no_ask"} & payload.keys()
     assert "0.73" not in result.model_dump_json()
@@ -135,7 +138,7 @@ async def test_preflight_blocks_a_non_active_market(
 
     assert not result.ready
     assert result.authorization_fingerprint is None
-    assert result.gemini_call_ceiling == 44
+    assert result.gemini_call_ceiling == 25
     assert "current status is closed" in result.blockers[0]
     assert "0.73" not in result.model_dump_json()
 

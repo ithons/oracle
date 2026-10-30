@@ -16,6 +16,7 @@ from oracle.config import Settings
 from oracle.core.hashing import sha256_json
 from oracle.core.time import utc_now
 from oracle.core.types import JsonValue, StageStatus
+from oracle.forecasting.profile import ForecastProfile
 from oracle.observability.provider_receipts import build_crash_recovery_receipt
 from oracle.observability.telemetry import StageTelemetryEvent, TelemetrySink
 from oracle.persistence.manifest import current_mandate_fingerprint
@@ -61,7 +62,9 @@ class OperationManagerClosedError(RuntimeError):
 
 
 class ForecastPreflightInspector(Protocol):
-    async def inspect(self, market_input: str) -> ForecastPreflight:
+    async def inspect(
+        self, market_input: str, *, profile: ForecastProfile | None = None
+    ) -> ForecastPreflight:
         raise NotImplementedError
 
 
@@ -247,6 +250,7 @@ class ForecastOperationManager:
         market: str,
         expected_config_fingerprint: str,
         idempotency_key: str,
+        profile: ForecastProfile | None = None,
     ) -> OperationRecord:
         """Dispatch one campaign job with a single preflight, off the event loop.
 
@@ -283,7 +287,7 @@ class ForecastOperationManager:
             raise CampaignDispatchBlockedError(f"campaign mandate pin unavailable: {exc}") from exc
         if observed != expected_config_fingerprint:
             raise CampaignMandatePinError(expected=expected_config_fingerprint, observed=observed)
-        preflight = await self._campaign_preflight(market)
+        preflight = await self._campaign_preflight(market, profile)
         request = _forecast_request_from_preflight(
             preflight,
             expected_config_fingerprint=cast(str, preflight.config_fingerprint),
@@ -307,9 +311,11 @@ class ForecastOperationManager:
         self._wake.set()
         return operation
 
-    async def _campaign_preflight(self, market: str) -> ForecastPreflight:
+    async def _campaign_preflight(
+        self, market: str, profile: ForecastProfile | None
+    ) -> ForecastPreflight:
         try:
-            preflight = await self._forecast_preflight_service.inspect(market)
+            preflight = await self._forecast_preflight_service.inspect(market, profile=profile)
         except KalshiClientError as exc:
             if _transient_kalshi_error(exc):
                 # An exchange outage would fail every job alike; keep them all queued.
@@ -520,8 +526,9 @@ class ForecastOperationManager:
         expected_config_fingerprint: str,
         expected_authorization_fingerprint: str,
         expected_preflight_hash: str,
+        profile: ForecastProfile | None = None,
     ) -> ForecastPreflight:
-        preflight = await self._forecast_preflight_service.inspect(market)
+        preflight = await self._forecast_preflight_service.inspect(market, profile=profile)
         identifier = parse_market_identifier(market)
         if preflight.requested_market != market or preflight.market_ticker != identifier.ticker:
             raise OperationStateError("forecast preflight disagrees with the requested market")
@@ -674,6 +681,7 @@ class ForecastOperationManager:
                     operation.request,
                     "preflight_hash",
                 ),
+                profile=authorized_preflight.forecast_profile,
             )
             prepared = self._service.prepare(
                 ForecastRequest(

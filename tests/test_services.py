@@ -23,6 +23,7 @@ from oracle.config import (
     ToolSettings,
 )
 from oracle.core.types import ForecastPhase, JsonValue, VisibilityPhase
+from oracle.forecasting.profile import ForecastProfile
 from oracle.llm.provider import LLMCallRecord
 from oracle.observability.telemetry import InMemoryTelemetrySink, StageTelemetryEvent
 from oracle.orchestration.local import StaticMarketClient
@@ -972,9 +973,10 @@ def _stub_live_preparation(settings: Settings, monkeypatch: MonkeyPatch) -> str:
         runtime_settings: Settings,
         *,
         bind_vertex_credentials: bool = False,
+        profile: ForecastProfile | None = None,
     ) -> RuntimeInputs:
         del bind_vertex_credentials
-        return original_capture(runtime_settings, bind_vertex_credentials=False)
+        return original_capture(runtime_settings, bind_vertex_credentials=False, profile=profile)
 
     monkeypatch.setattr(
         forecasting_service,

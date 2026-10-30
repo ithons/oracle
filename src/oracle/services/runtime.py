@@ -32,6 +32,7 @@ _REQUIRED_PAID_PROMPTS = {
     "evidence_extract",
     "market_aware_revision",
     "research_plan",
+    "triage",
 }
 _REQUIRED_PAID_BLIND_TOOL_IDS = {
     "kalshi_market_metadata",
