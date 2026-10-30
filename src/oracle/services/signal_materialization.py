@@ -14,12 +14,15 @@ from oracle.market.live_client import UNSUPPORTED_FEE_TYPE
 from oracle.persistence.decision_repositories import TradingDecisionRepository
 from oracle.persistence.models import (
     AggregationRow,
+    AlphaSignalRow,
+    ContractVersionRow,
     ForecastJobRow,
     ForecastRunRow,
     MarketRevealRow,
     ResearchQualityReportRow,
 )
 from oracle.persistence.repositories import ConfigSnapshotRepository, OperationRepository
+from oracle.persistence.universe_repositories import UniverseRepository
 from oracle.recommendation.schemas import MarketReveal
 from oracle.research.quality import ResearchQualityStatus
 from oracle.trading.schemas import AlphaSignal, ResearchQualityFloor, StrategyId, StrategyRules
@@ -88,6 +91,10 @@ class CampaignSignalMaterializer:
             run_id = operation.run_id
             admitted = _research_quality_passed(session, run_id, min_research_quality)
             active = tuple(strategy for strategy in strategies if admitted or not strategy.uses_llm)
+            if StrategyId.FAVORITE_BASELINE in active and _favorite_held_elsewhere(
+                session, mandate_id=job.mandate_id, run_id=run_id, contract=job.contract_version_id
+            ):
+                active = tuple(s for s in active if s is not StrategyId.FAVORITE_BASELINE)
             if not active:
                 return ()
             quote = _decision_quote(
@@ -115,6 +122,39 @@ class CampaignSignalMaterializer:
                     repository.save_signal(signal)
                     signal_ids.append(signal.id)
             return tuple(signal_ids)
+
+
+def _favorite_held_elsewhere(
+    session: Session, *, mandate_id: str, run_id: str, contract: str
+) -> bool:
+    """Whether the baseline already bets on this market or its event through another signal.
+
+    The baseline makes one bet per event across its scan picks and its per-forecast buys;
+    a second would double the same outcome's exposure under a rule that claims no edge.
+    """
+    row = session.get(ContractVersionRow, contract)
+    if row is None:
+        raise ValueError(f"unknown contract version {contract!r}")
+    tickers, events = UniverseRepository(session).favorite_pick_keys(mandate_id)
+    if row.ticker in tickers or (row.event_ticker is not None and row.event_ticker in events):
+        logger.warning("Baseline signal withheld for run %s: a scan pick holds it", run_id)
+        return True
+    if row.event_ticker is None:
+        return False
+    held = session.scalar(
+        select(AlphaSignalRow.id)
+        .join(ContractVersionRow, ContractVersionRow.id == AlphaSignalRow.contract_version_id)
+        .where(
+            AlphaSignalRow.mandate_id == mandate_id,
+            AlphaSignalRow.strategy == StrategyId.FAVORITE_BASELINE.value,
+            AlphaSignalRow.run_id != run_id,
+            ContractVersionRow.event_ticker == row.event_ticker,
+        )
+        .limit(1)
+    )
+    if held is not None:
+        logger.warning("Baseline signal withheld for run %s: its event is already held", run_id)
+    return held is not None
 
 
 def _decision_quote(

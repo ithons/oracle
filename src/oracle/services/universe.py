@@ -609,7 +609,12 @@ class UniverseEngine:
         rules = mandate.universe_rules
         with self._session_factory.begin() as session:
             repository = UniverseRepository(session)
-            taken_contracts, taken_tickers, taken_events = repository.scheduled_keys(mandate.id)
+            taken_contracts, job_tickers, job_events = repository.scheduled_keys(mandate.id)
+            # A favorite scan pick already holds its market and event: a forecast there would
+            # give the baseline a second, per-forecast bet on the same outcome.
+            pick_tickers, pick_events = repository.favorite_pick_keys(mandate.id)
+            taken_tickers = job_tickers | pick_tickers
+            taken_events = job_events | pick_events
             fresh = tuple(
                 candidate
                 for candidate in funnel.candidates

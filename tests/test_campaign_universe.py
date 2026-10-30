@@ -19,6 +19,7 @@ from oracle.persistence.campaign_repositories import (
     ProviderBudgetEnvelope,
 )
 from oracle.persistence.models import (
+    FavoriteScanSignalRow,
     ForecastJobRow,
     ProviderBudgetFinalizationRow,
     ProviderBudgetReservationRow,
@@ -27,6 +28,7 @@ from oracle.persistence.models import (
     UniverseScanRow,
 )
 from oracle.persistence.session import create_db_engine, create_schema, create_session_factory
+from oracle.persistence.universe_repositories import UniverseRepository
 from oracle.services.campaign_usage import CampaignUsageFinalizer
 from oracle.services.universe import (
     FUNNEL_SAMPLE_LIMIT,
@@ -378,6 +380,65 @@ async def test_candidate_limit_applies_after_already_scheduled_contracts() -> No
     with factory() as session:
         decisions = session.scalars(select(UniverseObservationRow.ticker)).all()
     assert sorted(cast(list[str], decisions)) == ["KX-NEXT", "KX-TOP"]
+
+
+async def test_a_favorite_scan_pick_keeps_its_market_and_event_out_of_scheduling() -> None:
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    factory = create_session_factory(engine)
+    mandate = _mandate(max_daily_forecasts=3, max_forecasts=3)
+    with factory.begin() as session:
+        CampaignMandateRepository(session).save(mandate)
+    markets = (
+        _market("KX-PICKED", category="Economics", volume=2_000, event="EVENT-HELD"),
+        _market("KX-SIBLING", category="Economics", volume=1_500, event="EVENT-HELD"),
+        _market("KX-FREE", category="Economics", volume=100),
+    )
+    service = UniverseEngine(
+        session_factory=factory,
+        market_client=FakeUniverseClient(markets),
+        per_forecast_budget=_FORECAST_BUDGET,
+    )
+    funnel = await collect_universe(
+        FakeUniverseClient(markets), mandate.universe_rules, now=_NOW - timedelta(minutes=15)
+    )
+    picked = next(c for c in funnel.candidates if c.market.ticker == "KX-PICKED")
+    with factory.begin() as session:
+        repository = UniverseRepository(session)
+        repository.start_scan(
+            scan_id="scan_earlier",
+            mandate_id=mandate.id,
+            started_at=_NOW - timedelta(minutes=15),
+            min_close_time=_NOW,
+            max_close_time=_NOW + timedelta(days=30),
+        )
+        repository.save_contract(picked.contract)
+        session.add(
+            FavoriteScanSignalRow(
+                id="signal_scan_pick",
+                mandate_id=mandate.id,
+                scan_id="scan_earlier",
+                contract_version_id=picked.contract.id,
+                ticker="KX-PICKED",
+                event_ticker="EVENT-HELD",
+                side="yes",
+                limit_price_units=9_000,
+                fee_microdollars=0,
+                created_at=_NOW - timedelta(minutes=15),
+                signal_hash="a" * 64,
+                payload={},
+            )
+        )
+
+    result = await service.scan(mandate, now=_NOW)
+
+    with factory() as session:
+        tickers = session.scalars(
+            select(UniverseObservationRow.ticker).where(
+                UniverseObservationRow.scan_id == result.scan_id
+            )
+        ).all()
+    assert list(tickers) == ["KX-FREE"]
 
 
 def test_live_binary_market_is_eligible_and_horizon_uses_the_game_time() -> None:

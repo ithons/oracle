@@ -106,12 +106,9 @@ class FavoriteScanTrader:
         day = now.astimezone(UTC)
         day_start = datetime(day.year, day.month, day.day, tzinfo=UTC)
         with self._session_factory() as session:
-            _, job_tickers, job_events = UniverseRepository(session).scheduled_keys(mandate.id)
-            picks = session.execute(
-                select(FavoriteScanSignalRow.ticker, FavoriteScanSignalRow.event_ticker).where(
-                    FavoriteScanSignalRow.mandate_id == mandate.id
-                )
-            ).all()
+            repository = UniverseRepository(session)
+            _, job_tickers, job_events = repository.scheduled_keys(mandate.id)
+            pick_tickers, pick_events = repository.favorite_pick_keys(mandate.id)
             picked_today = session.scalar(
                 select(func.count())
                 .select_from(FavoriteScanSignalRow)
@@ -125,8 +122,8 @@ class FavoriteScanTrader:
             return ()
         # A forecast market already gets the baseline's per-forecast buy, and markets of one
         # event are near-duplicate bets, so neither is picked again.
-        taken_tickers = job_tickers | {str(ticker) for ticker, _ in picks}
-        taken_events = job_events | {str(event) for _, event in picks}
+        taken_tickers = job_tickers | pick_tickers
+        taken_events = job_events | pick_events
         fresh = tuple(
             candidate for candidate in candidates if candidate.market.ticker not in taken_tickers
         )

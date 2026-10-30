@@ -10,6 +10,7 @@ from oracle.core.hashing import sha256_json
 from oracle.core.types import JsonValue
 from oracle.persistence.models import (
     ContractVersionRow,
+    FavoriteScanSignalRow,
     ForecastJobRow,
     UniverseDecisionRow,
     UniverseObservationRow,
@@ -215,6 +216,18 @@ class UniverseRepository:
         ).all()
         return (
             frozenset(str(row.contract_version_id) for row in rows),
+            frozenset(str(row.ticker) for row in rows),
+            frozenset(str(row.event_ticker) for row in rows),
+        )
+
+    def favorite_pick_keys(self, mandate_id: str) -> tuple[frozenset[str], frozenset[str]]:
+        """Tickers and events the favorite baseline already holds through a scan pick."""
+        rows = self._session.execute(
+            select(FavoriteScanSignalRow.ticker, FavoriteScanSignalRow.event_ticker).where(
+                FavoriteScanSignalRow.mandate_id == mandate_id
+            )
+        ).all()
+        return (
             frozenset(str(row.ticker) for row in rows),
             frozenset(str(row.event_ticker) for row in rows),
         )

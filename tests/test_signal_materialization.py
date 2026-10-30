@@ -13,6 +13,7 @@ from oracle.persistence.campaign_repositories import (
 from oracle.persistence.models import (
     AggregationRow,
     AlphaSignalRow,
+    FavoriteScanSignalRow,
     ForecastJobRow,
     ForecastRunRow,
     MarketRevealRow,
@@ -190,6 +191,48 @@ async def test_new_strategies_refuse_to_materialize_without_rules() -> None:
         CampaignSignalMaterializer(factory).materialize(
             job_id=job_id, idempotency_key=idempotency_key, strategies=ALL_STRATEGIES
         )
+
+
+@pytest.mark.parametrize(
+    ("ticker", "event"),
+    [("KX-SIGNAL", "EVENT-KX-SIGNAL"), ("KX-SIBLING", "EVENT-KX-SIGNAL")],
+    ids=["same_market", "same_event"],
+)
+async def test_a_scan_pick_keeps_the_baseline_off_its_market_and_event(
+    ticker: str, event: str
+) -> None:
+    factory, job_id, idempotency_key = await _completed_campaign_run(quality_status="PASS")
+    with factory.begin() as session:
+        job = session.get(ForecastJobRow, job_id)
+        assert job is not None
+        session.add(
+            FavoriteScanSignalRow(
+                id="signal_scan_pick",
+                mandate_id=job.mandate_id,
+                scan_id=job.scan_id,
+                contract_version_id=job.contract_version_id,
+                ticker=ticker,
+                event_ticker=event,
+                side="no",
+                limit_price_units=6_000,
+                fee_microdollars=0,
+                created_at=_NOW,
+                signal_hash="f" * 64,
+                payload={},
+            )
+        )
+
+    signal_ids = CampaignSignalMaterializer(factory).materialize(
+        job_id=job_id,
+        idempotency_key=idempotency_key,
+        strategies=ALL_STRATEGIES,
+        rules=_BAND_RULES,
+    )
+
+    with factory() as session:
+        strategies = {row.strategy for row in session.scalars(select(AlphaSignalRow))}
+    assert len(signal_ids) == 3
+    assert strategies == {"blind_aggregate", "price_aware_aggregate", "market_blend"}
 
 
 async def _completed_campaign_run(
