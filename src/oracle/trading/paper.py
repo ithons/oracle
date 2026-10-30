@@ -108,6 +108,7 @@ class PaperBroker:
         risk_is_approved: Callable[[], bool],
         dispatch_delay_seconds: int = 2,
         exchange_status: ExchangeStatusClient | None = None,
+        self_trade_check: Callable[[OrderIntent], str | None] | None = None,
     ) -> None:
         if dispatch_delay_seconds < 0:
             raise ValueError("paper dispatch delay cannot be negative")
@@ -116,6 +117,7 @@ class PaperBroker:
         self._risk_is_approved = risk_is_approved
         self._dispatch_delay_seconds = dispatch_delay_seconds
         self._exchange_status = exchange_status
+        self._self_trade_check = self_trade_check
 
     async def execute(
         self,
@@ -144,6 +146,10 @@ class PaperBroker:
                 )
         if not self._risk_is_approved():
             raise PaperOrderRejectedError("risk approval changed during dispatch")
+        # The account must never trade with itself: a cross of its own resting order is refused.
+        conflict = self._self_trade_check(intent) if self._self_trade_check else None
+        if conflict is not None:
+            raise PaperOrderRejectedError(f"self-trade guard: {conflict}")
         payload = await self._market_client.get_orderbook_payload(intent.ticker, depth=None)
         orderbook_hash = sha256_json(cast(JsonValue, payload))
         crossed = cross_orderbook(intent, payload, entry_band=entry_band)

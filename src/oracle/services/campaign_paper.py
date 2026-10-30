@@ -8,6 +8,7 @@ from typing import Protocol
 from sqlalchemy.orm import Session, sessionmaker
 
 from oracle.core.time import utc_now
+from oracle.oms.resting import self_trade_conflict
 from oracle.persistence.models import ContractVersionRow, RiskDecisionRow
 from oracle.persistence.trading_repositories import TradingRuntimeRepository
 from oracle.services.campaign_decisions import (
@@ -24,7 +25,7 @@ from oracle.trading.paper import (
     PaperExecutionResult,
     PaperMarketClient,
 )
-from oracle.trading.schemas import RiskDisposition, StrategyId, TradingMode
+from oracle.trading.schemas import OrderIntent, RiskDisposition, StrategyId, TradingMode
 
 
 class CampaignPaperMarketClient(
@@ -73,6 +74,7 @@ class CampaignPaperExecutor:
             clock=self._clock,
             risk_is_approved=lambda: self._risk_is_approved(decision),
             exchange_status=self._market_client,
+            self_trade_check=self._self_trade_conflict,
         )
         service = PaperExecutionService(
             session_factory=self._session_factory,
@@ -87,6 +89,15 @@ class CampaignPaperExecutor:
             fee_multiplier=fee_policy.taker_multiplier,
             entry_band=_entry_band(decision),
         )
+
+    def _self_trade_conflict(self, intent: OrderIntent) -> str | None:
+        with self._session_factory() as session:
+            return self_trade_conflict(
+                session,
+                ticker=intent.ticker,
+                side=intent.side,
+                price_units=intent.limit_price_units,
+            )
 
     def _risk_is_approved(self, decision: CampaignDecision) -> bool:
         with self._session_factory() as session:
