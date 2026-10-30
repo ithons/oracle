@@ -108,6 +108,78 @@ def test_start_binds_maker_rules_into_the_mandate_hash_and_funds_the_portfolio(
     assert balances[LedgerAccount.CASH] == mandate.bankroll_microdollars
 
 
+_MAKER_ONLY = CampaignTerms(strategies=(StrategyId.MENTIONS_MAKER,))
+
+
+def _refuse_providers(monkeypatch: MonkeyPatch) -> None:
+    def blocked(_self: object) -> tuple[str, ...]:
+        return ("vertex: application default credentials are not configured",)
+
+    def unbound(_settings: object) -> str:
+        raise ValueError("Vertex credentials are unavailable: not bound")
+
+    monkeypatch.setattr(
+        "oracle.services.campaign_mandates.ReadinessService.paid_forecast_blockers", blocked
+    )
+    monkeypatch.setattr("oracle.services.campaign_mandates.current_mandate_fingerprint", unbound)
+
+
+def test_a_maker_only_report_prints_no_forecast_cost(tmp_path: Path) -> None:
+    proposal = build_campaign_proposal(_campaign_settings(tmp_path), _MAKER_ONLY, now=_NOW)
+
+    assert proposal.envelope.as_tuple() == (0,) * 9
+    assert proposal.expected_gross_microdollars == proposal.expected_net_microdollars == 0
+    assert proposal.ceiling_microdollars == proposal.daily_ceiling_microdollars == 0
+    assert "mentions maker only for 14 days" in proposal.report
+    assert "Provider cost: none." in proposal.report
+    for forecast_line in ("forecasts/day", "Expected provider cost", "Hard ceiling", "envelope"):
+        assert forecast_line not in proposal.report
+    assert "Mentions maker: no LLM input" in proposal.report
+
+
+def test_a_maker_only_campaign_starts_without_adc_and_reserves_nothing(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    settings = _campaign_settings(tmp_path)
+    factory = _memory_factory()
+    _refuse_providers(monkeypatch)
+    proposal = build_campaign_proposal(settings, _MAKER_ONLY, now=_NOW)
+
+    mandate = start_campaign(
+        settings=settings,
+        session_factory=factory,
+        terms=_MAKER_ONLY,
+        approval_token=proposal.approval_token,
+        now=_NOW,
+    )
+
+    assert mandate.forecast_strategies == ()
+    assert set(mandate.provider_limits.model_dump().values()) == {0}
+    assert mandate.forecast_config_hash == proposal.config_pin
+
+
+def test_any_forecast_strategy_keeps_the_adc_guard(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    settings = _campaign_settings(tmp_path)
+    _refuse_providers(monkeypatch)
+    for strategies in (
+        (StrategyId.FAVORITE_BASELINE, StrategyId.MENTIONS_MAKER),
+        (StrategyId.BLIND_AGGREGATE, StrategyId.MENTIONS_MAKER),
+    ):
+        terms = CampaignTerms(strategies=strategies)
+        proposal = build_campaign_proposal(settings, terms, now=_NOW)
+        assert "Hard ceiling" in proposal.report
+        with pytest.raises(ValueError, match="readiness is blocked"):
+            start_campaign(
+                settings=settings,
+                session_factory=_memory_factory(),
+                terms=terms,
+                approval_token=proposal.approval_token,
+                now=_NOW,
+            )
+
+
 def test_maker_rules_exist_exactly_when_the_maker_trades() -> None:
     mandate = maker_mandate(_NOW)
     without_rules = mandate.model_copy(update={"maker_rules": None})

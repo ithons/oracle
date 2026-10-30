@@ -116,6 +116,11 @@ class CampaignTerms:
         return timedelta(days=self.days)
 
     @property
+    def calls_providers(self) -> bool:
+        """Whether the campaign dispatches forecasts; a maker-only campaign reads only books."""
+        return any(strategy.trades_forecasts for strategy in self.strategies)
+
+    @property
     def makes_markets(self) -> bool:
         return StrategyId.MENTIONS_MAKER in self.strategies
 
@@ -152,6 +157,8 @@ class CampaignTerms:
 
 
 PILOT_TERMS = CampaignTerms(forecasts_per_day=2, days=1)
+# A campaign without forecast strategies reserves nothing and is authorized nothing.
+NO_PROVIDER_ENVELOPE = ProviderBudgetEnvelope(0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,7 +187,11 @@ def build_campaign_proposal(
     policy = terms.resolved_policy(settings)
     _require_profile_supports(terms.strategies, policy.profile)
     config_pin = _credential_free_pin(settings)
-    envelope = maximum_forecast_envelope(settings, policy.profile)
+    envelope = (
+        maximum_forecast_envelope(settings, policy.profile)
+        if terms.calls_providers
+        else NO_PROVIDER_ENVELOPE
+    )
     model_card = gemini_flash_rate_card(model=GEMINI_MODEL, captured_at=now)
     payload: dict[str, JsonValue] = {
         "kind": "oracle.paper-campaign.v1",
@@ -194,7 +205,9 @@ def build_campaign_proposal(
         "previous_mandate_id": previous_mandate_id,
     }
     approval_token = sha256_json(payload)
-    per_forecast = expected_cost_per_forecast_microdollars(policy.profile)
+    per_forecast = (
+        expected_cost_per_forecast_microdollars(policy.profile) if terms.calls_providers else 0
+    )
     expected_gross = per_forecast * terms.total_forecasts
     expected_net = _expected_net(terms, model_card, per_forecast, now=now)
     ceiling = envelope.cost_microdollars * terms.total_forecasts
@@ -241,11 +254,7 @@ def start_campaign(
             "latest campaign (a token starts one campaign only); run `oracle campaign report` "
             "with the same flags for a fresh token"
         )
-    blockers = ReadinessService(settings).paid_forecast_blockers()
-    if blockers:
-        raise ValueError(f"campaign readiness is blocked: {'; '.join(blockers)}")
-    # Binding Vertex credentials here proves ADC works before any money is reserved.
-    forecast_pin = current_mandate_fingerprint(settings)
+    forecast_pin = _forecast_pin(settings, terms, proposal)
     model_card = gemini_flash_rate_card(model=GEMINI_MODEL, captured_at=now)
     firecrawl_card = _firecrawl_card(now)
     mandate = _mandate(
@@ -279,6 +288,17 @@ def start_campaign(
             expected_version=runtime.version,
         )
     return mandate
+
+
+def _forecast_pin(settings: Settings, terms: CampaignTerms, proposal: CampaignProposal) -> str:
+    if not terms.calls_providers:
+        # No forecast is ever dispatched, so the pin is never compared with a bound one.
+        return proposal.config_pin
+    blockers = ReadinessService(settings).paid_forecast_blockers()
+    if blockers:
+        raise ValueError(f"campaign readiness is blocked: {'; '.join(blockers)}")
+    # Binding Vertex credentials here proves ADC works before any money is reserved.
+    return current_mandate_fingerprint(settings)
 
 
 def latest_mandate_id(session: Session) -> str | None:
@@ -482,6 +502,8 @@ def _report(
     ceiling: int,
     daily_ceiling: int,
 ) -> str:
+    if not terms.calls_providers:
+        return _maker_only_report(terms=terms, config_pin=config_pin, approval_token=approval_token)
     rules = terms.mandate_universe_rules()
     bankroll = terms.bankroll_per_strategy_microdollars
     quality = (
@@ -523,6 +545,34 @@ def _report(
         f"{envelope.input_tokens // max(envelope.gemini_calls, 1):,} tokens and outputs up to "
         f"{envelope.output_tokens // max(envelope.gemini_calls, 1):,} tokens per call, "
         f"${_dollars(envelope.cost_microdollars)} maximum.",
+        "",
+        f"Configuration pin (credentials excluded): {config_pin}",
+        f"Approval token: {approval_token}",
+        f"Start it with: {start_command(terms, approval_token)}",
+        "The token starts this campaign once; report again for any later campaign.",
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _maker_only_report(*, terms: CampaignTerms, config_pin: str, approval_token: str) -> str:
+    bankroll = terms.bankroll_per_strategy_microdollars
+    caps = terms.risk_caps
+    lines = (
+        f"Oracle paper campaign: mentions maker only for {terms.days} days",
+        "",
+        f"Funds: {len(terms.strategies)} isolated simulated portfolio of ${_dollars(bankroll)}, "
+        f"{', '.join(STRATEGY_LABELS[strategy] for strategy in terms.strategies)}. "
+        "No demo or production account orders.",
+        *_strategy_lines(terms),
+        f"Risk: {caps.max_category_exposure_bps / 100:g}% per category, "
+        f"{caps.max_total_open_exposure_bps / 100:g}% total open exposure, and a durable halt "
+        f"at {caps.max_drawdown_bps / 100:g}% drawdown.",
+        "Settlement: finalized exchange results only. Settlement and valuation keep "
+        "running after the campaign ends until every position settles.",
+        "",
+        "Provider cost: none. No forecast is scanned for or dispatched, so the campaign makes "
+        "no Gemini or Firecrawl call, reserves no provider budget and needs no Vertex "
+        "credentials.",
         "",
         f"Configuration pin (credentials excluded): {config_pin}",
         f"Approval token: {approval_token}",
