@@ -234,6 +234,11 @@ def _selector_exclusion(
             UniverseReason.EXCLUDED_SERIES,
             "series is owned by another strategy or resolves before research can matter",
         )
+    if selector.category_excluded(market.category):
+        return _excluded(
+            UniverseReason.EXCLUDED_CATEGORY,
+            "category is not forecast by the LLM path",
+        )
     quote = market_quote(market)
     if quote is None or not (
         selector.min_yes_mid_units <= quote.mid_units <= selector.max_yes_mid_units

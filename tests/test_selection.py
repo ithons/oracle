@@ -24,6 +24,7 @@ from oracle.trading.universe import (
     UniverseReason,
     assess_market,
     build_contract_version,
+    favorite_assessment,
 )
 from oracle.venue.kalshi.rest import parse_kalshi_market
 from tests.test_campaign_universe import _NOW, _market
@@ -189,3 +190,53 @@ def test_zero_share_is_the_ranked_selector() -> None:
 
     assert [slot.mode for slot in slots] == [SelectionMode.RANKED] * 3
     assert [slot.candidate for slot in slots] == list(candidates[:3])
+
+
+def test_new_selectors_keep_sports_off_the_llm_path_but_not_off_the_baseline() -> None:
+    # Live research on sports markets failed the quality gate on most runs of the first race.
+    current = SelectionContext(
+        selector=SelectorRules.current(),
+        market_cap_microdollars=50_000_000,
+        forecast_cost_microdollars=530_475,
+    )
+    game = _quoted("KX-GAME")
+    game["category"] = "Sports"
+    favorite_game = _quoted("KX-FAVORITE-GAME", bid="0.8900", ask="0.9000")
+    favorite_game["category"] = "Sports"
+
+    llm = assess_market(
+        parse_kalshi_market(game),
+        now=_NOW,
+        rules=UniverseRules(),
+        entry_rules=_RULES,
+        selection=current,
+    )
+    legacy = _assess(game)
+    baseline = favorite_assessment(
+        parse_kalshi_market(favorite_game),
+        now=_NOW,
+        rules=UniverseRules(),
+        entry_rules=_RULES,
+        selection=current,
+    )
+
+    assert not llm.included
+    assert llm.reason is UniverseReason.EXCLUDED_CATEGORY
+    assert legacy.included
+    assert baseline is not None
+
+
+def test_a_policy_stored_without_category_exclusion_keeps_its_hash_payload() -> None:
+    from oracle.trading.schemas import ForecastPolicy, _omit_unset
+
+    stored = ForecastPolicy(selector=SelectorRules()).model_dump(mode="json")
+    stored_selector = stored["selector"]
+    assert isinstance(stored_selector, dict)
+    del stored_selector["exclude_categories"]
+    legacy = ForecastPolicy.model_validate(stored)
+    rehashed = legacy.model_dump(mode="json")
+    _omit_unset(legacy, rehashed)
+
+    assert legacy.selector.exclude_categories is None
+    assert rehashed["selector"] == stored_selector
+    assert ForecastPolicy().selector.exclude_categories == ("Sports",)

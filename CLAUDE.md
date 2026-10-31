@@ -126,6 +126,8 @@ uv run oracle campaign report-pnl | end
 - Universe rank for a mandate with `forecast_policy` is expected PnL per forecast dollar
   (`trading/selection.py`); `exploration_share_bps` of each scan's slots are drawn uniformly with a
   seed from the mandate and scan and recorded in `forecast_job_selections`.
+  New selectors exclude the Sports category from the LLM path (`SelectorRules.current()`): in
+  the first race most sports runs failed the research gate. The favorite baseline still sees sports.
 - Mentions maker (`services/mentions_maker.py`, `oms/`, `execution/paper_maker.py`): a mention
   event's start comes only from its `/milestones` start date; `occurrence_datetime` and
   `close_time` are a backstop weeks after the speech, so an event without a milestone is never

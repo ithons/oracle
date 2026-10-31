@@ -315,6 +315,9 @@ def two_sided_spread_allowed(
 class SelectorRules(OracleModel):
     """Inputs of the scan-time expected-PnL-per-forecast-dollar score (trading/selection.py)."""
 
+    # Selectors approved before category exclusion existed hash without the key.
+    HASH_OMITTED_WHEN_NONE: ClassVar[frozenset[str]] = frozenset({"exclude_categories"})
+
     min_yes_mid_units: PriceUnits = 1_500
     max_yes_mid_units: PriceUnits = 8_500
     # Prior SD of (blind forecast - market) and the share of it that is real edge; to be
@@ -330,6 +333,19 @@ class SelectorRules(OracleModel):
         r"15M(TEST)?$",
         r"1H(BTTS|SPREAD|TOTAL|SCORE|TEAMTOTAL|FT|WINNER)?$",
     )
+    # Categories the LLM path never forecasts. Live research on sports markets failed the
+    # quality gate on most runs, and sportsbook-priced games leave no research edge.
+    exclude_categories: tuple[str, ...] | None = None
+
+    @classmethod
+    def current(cls) -> SelectorRules:
+        """The selector a new mandate gets."""
+        return cls(exclude_categories=DEFAULT_SELECTOR_EXCLUDED_CATEGORIES)
+
+    def category_excluded(self, category: str | None) -> bool:
+        if not category or not self.exclude_categories:
+            return False
+        return category.casefold() in {name.casefold() for name in self.exclude_categories}
 
     @model_validator(mode="after")
     def ordered(self) -> SelectorRules:
@@ -339,6 +355,8 @@ class SelectorRules(OracleModel):
             re.compile(pattern)
         return self
 
+
+DEFAULT_SELECTOR_EXCLUDED_CATEGORIES: tuple[str, ...] = ("Sports",)
 
 # A triage reject frees its forecast slot; this many triages per forecast slot bound the churn.
 DEFAULT_TRIAGES_PER_FORECAST = 3
@@ -355,7 +373,7 @@ class ForecastPolicy(OracleModel):
     exploration_share_bps: BasisPoints = 2_000
     # Triage rule-risk flags scale the per-market cap: 5% x 20% = 1% of bankroll.
     rule_risk_cap_multiplier_bps: BasisPoints = 2_000
-    selector: SelectorRules = Field(default_factory=SelectorRules)
+    selector: SelectorRules = Field(default_factory=SelectorRules.current)
     # Triage stages (one call and its re-ask) dispatched per UTC day, rejected or not.
     max_daily_triage_calls: int | None = Field(default=None, ge=1)
 
