@@ -158,3 +158,26 @@ def _first_source_and_fetch(prompt: str) -> tuple[str, str]:
     if source_match is None or fetch_match is None:
         raise AssertionError("prompt did not include source and fetch identifiers")
     return source_match.group(1), fetch_match.group(1)
+
+
+def test_an_over_long_supporting_excerpt_is_clipped_instead_of_failing_the_run() -> None:
+    from oracle.research.drafts import MAX_SUPPORTING_EXCERPT_CHARS, EvidenceClaimDraft
+
+    long_excerpt = ("word " * 200).strip()
+    claim = EvidenceClaimDraft.model_validate(
+        {
+            "text": "claim",
+            "source_id": "s",
+            "fetch_id": "f",
+            "supporting_excerpt": long_excerpt,
+            "stance": "supports",
+            "confidence": 0.5,
+            "credibility": 0.5,
+            "recency": 0.5,
+            "importance": 0.5,
+        }
+    )
+
+    assert len(claim.supporting_excerpt) <= MAX_SUPPORTING_EXCERPT_CHARS
+    assert long_excerpt.startswith(claim.supporting_excerpt)
+    assert not claim.supporting_excerpt.endswith(" ")
