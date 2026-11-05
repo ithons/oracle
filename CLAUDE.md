@@ -8,6 +8,9 @@ a no-LLM favorite baseline. An opt-in fifth portfolio, `mentions_maker`
 60-second loop and never reads a forecast.
 Python 3.12 (uv), SQLite, FastAPI loopback API, React/Vite cockpit in `web/`.
 
+Current state, running services, the profit mandate and next steps are in `docs/HANDOFF.md`; read
+it first. Strategy research and verdicts are in `docs/research/README.md`.
+
 ## Commands
 
 ```bash

@@ -13,6 +13,9 @@ blind + 2/3 market log-odds blend, and a favorite baseline that uses no LLM sign
 no demo or production orders in a paper campaign. No persisted result currently establishes that
 Oracle beats the market.
 
+Current state and next steps: [docs/HANDOFF.md](docs/HANDOFF.md). Strategy results:
+[docs/research/README.md](docs/research/README.md).
+
 ## Setup
 
 Provision the repository environment (Python 3.12) and initialize the schema explicitly:
