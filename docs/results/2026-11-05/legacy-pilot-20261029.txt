@@ -1,0 +1,38 @@
+Campaign paper-campaign-20261029T144915Z (expired; 2026-10-29T14:49:15+00:00 to 2026-10-30T14:49:15+00:00)
+As of 2026-11-05T04:09:00+00:00. Money in USD; provider cost is shared by both strategies.
+
+                               blind_aggregate  price_aware_aggregate
+Starting bankroll                  1000.000000            1000.000000
+Cash                                999.780000             999.780000
+Reserved cash                         0.000000               0.000000
+Open exposure                         0.220000               0.220000
+Marked value                          0.080000               0.080000
+Equity                              999.860000             999.860000
+Realized PnL (net of fees)            0.000000               0.000000
+Unrealized PnL                       -0.140000              -0.140000
+Trading fees                          0.014800               0.014800
+Trading PnL                          -0.140000              -0.140000
+Provider cost gross                   1.856933               1.856933
+Provider credit                       0.928466               0.928466
+Provider cost net                     0.928467               0.928467
+Provider reserved, open               0.000000               0.000000
+Provider overrun (in gross)  0.000000 (0 jobs)      0.000000 (0 jobs)
+All-in PnL (net cost)                -1.068467              -1.068467
+Conservative all-in PnL              -1.996933              -1.996933
+Trading ROI                           -0.0140%               -0.0140%
+Conservative all-in ROI               -0.1997%               -0.1997%
+Drawdown from peak                       0.01%                  0.01%
+Peak equity                        1000.000000            1000.000000
+Drawdown halt                               no                     no
+Fallback-marked positions                    1                      1
+Open positions                               1                      1
+Settled positions                            0                      0
+Marks complete                              no                     no
+Components reconcile                       yes                    yes
+Provider cost                            final                  final
+
+blind_aggregate by research quality:
+  degraded open   1  settled   0  realized     0.000000  unrealized    -0.140000  fees   0.014800
+
+price_aware_aggregate by research quality:
+  degraded open   1  settled   0  realized     0.000000  unrealized    -0.140000  fees   0.014800

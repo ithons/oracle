@@ -1,0 +1,84 @@
+Campaign paper-campaign-20261031T184309Z (active; 2026-10-31T18:43:09+00:00 to 2026-11-14T18:43:09+00:00)
+As of 2026-11-05T04:08:56+00:00. Money in USD.
+Provider cost is one shared bill for the forecasts all 4 strategies trade; the (shared) rows charge all of it to every column. favorite_baseline, mentions_maker has no LLM input and zero marginal provider cost; the (own cost) rows charge it nothing.
+
+                                    blind_aggregate       market_blend  favorite_baseline                    mentions_maker
+Starting bankroll                       1000.000000        1000.000000        1000.000000                       1000.000000
+Cash                                     919.450000         940.000000         512.840000                        898.310000
+Reserved cash                              0.000000           0.000000           0.000000                          0.000000
+Open exposure                             60.000000          60.000000         500.000000                         51.340000
+Marked value                              78.710000          78.710000         481.760000                         24.850000
+Equity                                   998.160000        1018.710000         994.600000                        923.160000
+Realized PnL (net of fees)               -20.550000           0.000000          12.840000                        -50.350000
+Unrealized PnL                            18.710000          18.710000         -18.240000                        -26.490000
+Trading fees                               2.175800           1.684400           9.198200                          0.858000
+Trading PnL                               -1.840000          18.710000          -5.400000                        -76.840000
+Provider cost gross (shared)              12.042599          12.042599          12.042599                         12.042599
+Provider credit (shared)                   6.021285           6.021285           6.021285                          6.021285
+Provider cost net (shared)                 6.021314           6.021314           6.021314                          6.021314
+Provider reserved, open (shared)           0.000000           0.000000           0.000000                          0.000000
+Provider overrun (in gross)       0.000000 (0 jobs)  0.000000 (0 jobs)  0.000000 (0 jobs)                 0.000000 (0 jobs)
+Uses LLM forecast                               yes                yes                 no                                no
+All-in PnL (net, shared)                  -7.861314          12.688686         -11.421314                        -82.861314
+All-in PnL (net, own cost)                -7.861314          12.688686          -5.400000                        -76.840000
+Conservative all-in PnL (shared)         -13.882599           6.667401         -17.442599                        -88.882599
+Trading ROI                                -0.1840%            1.8710%           -0.5400%                          -7.6840%
+Conservative all-in ROI (shared)           -1.3883%            0.6667%           -1.7443%                          -8.8883%
+All-in ROI (net, own cost)                 -0.7861%            1.2689%           -0.5400%                          -7.6840%
+Drawdown from peak                            0.19%              0.05%              4.22%                             9.45%
+Peak equity                             1000.130000        1019.320000        1038.470000                       1019.520000
+Drawdown halt                                    no                 no                 no  halted 2026-11-04T03:00:43+00:00
+Fallback-marked positions                         0                  0                  0                                 0
+Open positions                                    2                  2                 18                                 4
+Settled positions                                 2                  0                 19                                71
+Marks complete                                  yes                yes                yes                               yes
+Components reconcile                            yes                yes                yes                               yes
+Provider cost                                 final              final              final                             final
+
+blind_aggregate risk cuts and rejections:
+  No executable depth within the limit (empty_allocation): 1
+  Price outside the entry band (entry_price_band): 3
+
+blind_aggregate by research quality:
+  degraded open   2  settled   2  realized   -20.550000  unrealized    18.710000  fees   2.175800
+
+market_blend risk cuts and rejections:
+  Price outside the entry band (entry_price_band): 1
+
+market_blend by research quality:
+  degraded open   2  settled   0  realized     0.000000  unrealized    18.710000  fees   1.684400
+
+favorite_baseline risk cuts and rejections:
+  No executable depth within the limit (empty_allocation): 26
+
+favorite_baseline by research quality:
+  degraded open   1  settled   1  realized     2.530000  unrealized    -2.020000  fees   0.376200
+  unknown  open  17  settled  18  realized    10.310000  unrealized   -16.220000  fees   8.822000
+
+mentions_maker risk cuts and rejections:
+  Reduced to exposure caps (exposure_reduced): 963
+
+mentions_maker by research quality:
+  unknown  open   4  settled  71  realized   -50.350000  unrealized   -26.490000  fees   0.858000
+
+mentions_maker fills (paper upper bound: only prints strictly through the quote fill):
+  Quotes rested 2115 (16159.40 contracts); refused post-only or self-trade 0; resting now 0; cancelled 1953
+  Fills 345 on 224 quotes in 27 events: 1121.56 contracts; fill rate 10.59% of quotes, 6.94% of contracts
+  Average fill YES price 0.5211; maker fees paid 0.858000
+  Settled fills 1027.35 contracts in 24 events: fill-conditional YES rate 0.5753 vs average fill YES price 0.5270 (kill criterion)
+
+Markout drift toward the blind forecast (cents, signed by its disagreement with the reveal mid; 95% t interval of the mean). Above zero is the go signal:
+  all         +1h     n=26   mean -0.20  [-2.14, +1.74]
+  all         +6h     n=23   mean -1.77  [-5.47, +1.92]
+  all         +24h    n=23   mean +0.39  [-5.17, +5.95]
+  all         cutoff  n=11   mean +1.82  [-5.42, +9.05]
+  exploration +1h     insufficient data (n=7)
+  exploration +6h     insufficient data (n=6)
+  exploration +24h    insufficient data (n=6)
+  exploration cutoff  insufficient data (n=4)
+  ranked      +1h     n=19   mean -0.24  [-2.97, +2.48]
+  ranked      +6h     n=17   mean -2.43  [-7.54, +2.68]
+  ranked      +24h    n=17   mean +0.53  [-7.13, +8.19]
+  ranked      cutoff  insufficient data (n=7)
+  1 runs excluded: their reveal was one-sided or wider than the 10c mid spread cap.
+Recent-move guard: 11 LLM buys checked, 0 refused as against_recent_move.
